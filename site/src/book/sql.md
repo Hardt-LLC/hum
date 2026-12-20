@@ -1,6 +1,6 @@
 # SQL databases
 
-Use a SQL router when your application needs tables, joins or atomic updates across rows. The Rattle handler supplies static SQL and bound values; the Node host owns the SQLite connection and commits the request before reporting success.
+Use a SQL router when your application needs tables, joins or atomic updates across rows. The Rattle handler supplies static SQL and bound values; the Node host owns the SQLite or PostgreSQL connection and commits the request before reporting success.
 
 ## Run the ledger {#ledger}
 
@@ -47,6 +47,8 @@ fn main() -> std::io::Result<()> {
 
 IDs are 1–64 ASCII letters, digits, hyphens or underscores. Up to 128 steps fit in one 65,536-byte JSON migration declaration. Migrations accept `CREATE TABLE`, `CREATE INDEX`, `CREATE UNIQUE INDEX`, `ALTER TABLE`, `DROP TABLE`, `DROP INDEX` and the write statements below. The migration ledger belongs to Hum. Use a separate file from a [snapshot router](state.html#snapshot); there is no automatic conversion. Keep the database in a private directory on a local filesystem that supports SQLite locks and hard links. Stop the host before backing it up or replacing it.
 
+Use `./hum build examples/ledger` followed by `./hum migrate examples/ledger` to check the compiled migration history and apply any pending steps before serving. The command opens the same database as `./hum serve` and exits without starting a listener. The ledger uses SQLite syntax. For an example that runs on SQLite and [PostgreSQL](postgres.html), see [Dispatch](dispatch-app.html).
+
 ## Bind values and read rows {#binding}
 
 `db.query(sql, params)` takes `&Database` and a static `SELECT`. It returns `Result<Vec<Json>, Response>`: one object per row, keyed by column name. Give columns in joins distinct aliases. No matches is an empty vector, not an error. `db.execute(sql, params)` takes `&mut Database` and one static `INSERT`, `UPDATE` or `DELETE`; its `u32` result counts directly changed rows. Zero is a valid result: for example, a conditional debit updated no account. Neither call opens a transaction by itself.
@@ -68,4 +70,4 @@ Register GET handlers with `read`, not `get`. The host sets SQLite to query-only
 
 All statements from a write handler and its middleware share one transaction. A final status below `400` proposes a commit. An error response, a failed SQL call, or a refused host action rolls the transaction back. An ignored SQL error cannot turn a partial update into a successful response. A failed commit is not acknowledged. A lost connection after commit can still hide a successful write from the caller; check the ledger before retrying.
 
-Each request may make 128 SQL calls. A statement fits in 8,192 UTF-8 bytes with at most 64 bindings. Each encoded call and reply fits in 65,536 bytes, and a query returns at most 256 rows; exceeding a bound fails the operation instead of truncating a result. Page large lists with an indexed key and `LIMIT`. These are protocol bounds, not a CPU or memory sandbox for SQL: review expensive joins and expressions before using them. Only SQLite work participates in rollback, not files or network calls. In-process `Router::handle()` and other router modes do not provide a live database connection.
+Each request may make 128 SQL calls. A statement fits in 8,192 UTF-8 bytes with at most 64 bindings. Each encoded call and reply fits in 65,536 bytes, and a query returns at most 256 rows; exceeding a bound fails the operation instead of truncating a result. Page large lists with an indexed key and `LIMIT`. These are protocol bounds, not a CPU or memory sandbox for SQL: review expensive joins and expressions before using them. Only SQL on this connection participates in rollback, not files or network calls. In-process `Router::handle()` and other router modes do not provide a live database connection.

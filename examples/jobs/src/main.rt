@@ -1,0 +1,90 @@
+//! Queue and publish reports from the same SQL database that serves requests.
+#![dialect(Rust)]
+
+use hum::{Bind, Database, Fields, Invalid, Job, Json, Request, Response, Router, JOB_MIGRATIONS};
+
+const REPORTS: &[(&str, &str)] = &[
+    ("report-sources", "CREATE TABLE report_sources(name TEXT PRIMARY KEY NOT NULL, published INTEGER NOT NULL, requests INTEGER NOT NULL, completed INTEGER NOT NULL)"),
+    ("initial-sources", "INSERT INTO report_sources(name,published,requests,completed) VALUES ('sales',1,0,0),('forecast',0,0,0)"),
+    ("reports", "CREATE TABLE reports(id TEXT PRIMARY KEY NOT NULL, source TEXT NOT NULL REFERENCES report_sources(name))"),
+];
+
+struct Submission<'a> { id: &'a str, source: &'a str, at: u32, every: Option<u32> }
+
+impl<'a> Bind<'a> for Submission<'a> {
+    fn bind(f: Fields<'a>) -> Result<Self, Invalid> {
+        f.only(&["id", "source", "at", "every"])?;
+        Ok(Self {
+            id: f.text("id", 64)?, source: f.text("source", 64)?,
+            at: if f.has("at") { f.u32("at", 0, u32::MAX)? } else { 0 },
+            every: if f.has("every") { Some(f.u32("every", 1, u32::MAX)?) } else { None },
+        })
+    }
+}
+
+fn submit(db: &mut Database, req: &Request) -> Result<Response, Response> {
+    let entry = req.bind_json::<Submission>()?;
+    let data = Json::string(entry.source);
+    let (inserted, status) = match (req.path(), entry.every) {
+        ("/reports", None) => (db.enqueue(entry.id, "report", &data, entry.at, 3)?, 202),
+        ("/schedules", Some(every)) => (db.schedule(entry.id, "report", &data, entry.at, every, 3)?, 201),
+        _ => return Err(Response::error(422, "Set every only when creating a schedule")),
+    };
+    if !inserted { return Err(Response::error(409, "ID already used")); }
+    // A rejected request must not leave an orphan job or schedule.
+    let changed = db.execute("UPDATE report_sources SET requests = requests + 1 WHERE name = ?", vec![data])?;
+    if changed != 1 { return Err(Response::error(422, "Unknown report source")); }
+    Ok(Response::empty(status))
+}
+
+fn create(db: &mut Database, req: &Request) -> Response {
+    match submit(db, req) { Ok(value) | Err(value) => value }
+}
+
+fn generate(db: &mut Database, job: &Job) -> Result<(), Response> {
+    if job.kind != "report" { return Err(Response::error(500, "Unknown job kind")); }
+    let source = job.payload.as_str().ok_or_else(|| Response::error(500, "Missing report source"))?;
+    db.execute("INSERT INTO reports(id,source) VALUES (?,?)", vec![Json::string(&job.id), Json::string(source)])?;
+    let n = db.execute("UPDATE report_sources SET completed = completed + 1 WHERE name = ? AND published = 1", vec![Json::string(source)])?;
+    if n == 0 { return Err(Response::error(409, "Report source has not been published")); }
+    Ok(())
+}
+
+fn reports(db: &Database, _: &Request) -> Response {
+    match db.query("SELECT id,source FROM reports ORDER BY id LIMIT 100", vec![]) {
+        Ok(rows) => Response::json(200, Json::Array(rows)), Err(error) => error,
+    }
+}
+
+fn status(db: &Database, req: &Request) -> Response {
+    match db.job_status(req.params().get("id").unwrap_or("")) {
+        Ok(Some(row)) => Response::json(200, row),
+        Ok(None) => Response::error(404, "Job not found"), Err(error) => error,
+    }
+}
+
+fn cancel(db: &mut Database, req: &Request) -> Response {
+    match db.cancel_schedule(req.params().get("id").unwrap_or("")) {
+        Ok(true) => Response::empty(204), Ok(false) => Response::error(404, "Schedule not found"), Err(error) => error,
+    }
+}
+
+fn publish(db: &mut Database, req: &Request) -> Response {
+    match db.execute("UPDATE report_sources SET published = 1 WHERE name = ?", vec![Json::string(req.params().get("name").unwrap_or(""))]) {
+        Ok(1) => Response::empty(204), Ok(_) => Response::error(404, "Source not found"), Err(error) => error,
+    }
+}
+
+fn main() -> std::io::Result<()> {
+    let mut app = Router::new(Database::new());
+    app.read("/", reports);
+    app.read("/reports", reports);
+    app.read("/jobs/:id", status);
+    app.post("/reports", create);
+    app.post("/schedules", create);
+    app.delete("/schedules/:id", cancel);
+    app.post("/sources/:name/publish", publish);
+    let mut steps = REPORTS.to_vec();
+    steps.extend_from_slice(JOB_MIGRATIONS);
+    app.run_sql_jobs(&steps, generate)
+}

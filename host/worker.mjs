@@ -9,6 +9,9 @@ const storedGreeting = Buffer.from('http\t2');
 const tracedGreeting = Buffer.from('http\t1\tsession\ttrace');
 const tracedStore = Buffer.from('http\t2\ttrace');
 const sqlGreeting = Buffer.from('http\t3\t');
+const jobGreeting = Buffer.from('http\t4\t');
+const roleSuffix = Buffer.from('\troles');
+const rolePrefix = Buffer.from('roles\t');
 const sqlPrefix = Buffer.from('SQL\t');
 const grouped = process.platform !== 'win32';
 // The local Docker CLI needs its own configuration, not the general host environment.
@@ -74,10 +77,20 @@ export class Worker {
 
   async startup() {
     const frame = await this.exchange(undefined, bytes => {
-      if (bytes.subarray(0, sqlGreeting.length).equals(sqlGreeting)) {
-        if (bytes.length - sqlGreeting.length > bodyLimit) throw new Error('Oversized migration list.');
-        this.migrations = JSON.parse(utf8.decode(bytes.subarray(sqlGreeting.length)));
+      this.jobs = bytes.subarray(0, jobGreeting.length).equals(jobGreeting);
+      if (this.jobs || bytes.subarray(0, sqlGreeting.length).equals(sqlGreeting)) {
+        let list = bytes.subarray(sqlGreeting.length);
+        this.roles = list.subarray(0, rolePrefix.length).equals(rolePrefix);
+        if (this.roles) list = list.subarray(rolePrefix.length);
+        if (list.length > bodyLimit) throw new Error('Oversized migration list.');
+        this.migrations = JSON.parse(utf8.decode(list));
         if (!Array.isArray(this.migrations)) throw new Error('Invalid migration list.');
+      } else if (bytes.subarray(-roleSuffix.length).equals(roleSuffix)) {
+        const base = bytes.subarray(0, -roleSuffix.length);
+        if (base.equals(tracedGreeting) || base.equals(tracedStore)) {
+          this.roles = true;
+          bytes = base;
+        }
       }
       this.stored = bytes.equals(storedGreeting) || bytes.equals(tracedStore);
       this.traced = this.migrations !== undefined || bytes.equals(tracedGreeting) || bytes.equals(tracedStore);

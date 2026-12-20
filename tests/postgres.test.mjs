@@ -1,0 +1,107 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { openDatabase } from '../host/database.mjs';
+
+const target = process.env.HUM_TEST_POSTGRES;
+const notes = {id:'notes', sql:'CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT NOT NULL UNIQUE)'};
+const seed = {id:'seed', sql:"INSERT INTO notes VALUES (1, 'first')"};
+const call = (db, mode, sql, params = []) => db.request(JSON.stringify([mode, sql, params])).then(JSON.parse);
+const write = (db, id, body) => call(db, 'execute', 'INSERT INTO notes(id,body) VALUES (?,?)', [id, body]);
+const list = db => call(db, 'query', 'SELECT id,body FROM notes ORDER BY id');
+
+test('unsafe connection options fail without including credentials', async () => {
+  for (const url of ['postgres://user:private-secret@remote.invalid/app?sslmode=disable',
+    'postgresql://user:private-secret@localhost/app?host=remote.invalid',
+    'postgres://user:private-secret@localhost/app?options=-csearch_path=other']) {
+    await assert.rejects(openDatabase(url, []), {message:'Could not open or migrate SQL database'});
+  }
+});
+
+test('PostgreSQL router on a dedicated disposable database', {skip:!target && 'set HUM_TEST_POSTGRES to an empty disposable PostgreSQL database'}, async t => {
+  const {Client} = await import('pg');
+  const admin = new Client({connectionString:target});
+  await admin.connect();
+  t.after(() => admin.end());
+  // Never reset a pre-existing application DB to make the test pass.
+  const {rows} = await admin.query("SELECT relname FROM pg_class WHERE relnamespace = 'public'::regnamespace LIMIT 1");
+  assert.equal(rows.length, 0, 'A disposable database with an empty public schema is required');
+  try {
+    await admin.query('CREATE TABLE foreign_data (original integer)');
+    await assert.rejects(openDatabase(target, [notes]));
+    await admin.query('DROP TABLE foreign_data');
+
+    await assert.rejects(openDatabase(target, [notes, seed, {...seed, id:'duplicate'}]));
+    const opens = await Promise.all([openDatabase(target, [notes, seed]), openDatabase(target, [notes, seed])]);
+    const [db, observer] = opens;
+    const memo = "Ben's ?; — 雪\n";
+    try {
+      await db.begin(false);
+      assert.equal(await write(db, 2, memo), 1);
+      await observer.begin(true);
+      assert.deepEqual(await list(observer), [{id:1, body:'first'}]);
+      assert.equal(await db.finish(true), true);
+      assert.equal(await observer.finish(true), true);
+      await observer.begin(true);
+      assert.deepEqual(await list(observer), [{id:1,body:'first'}, {id:2,body:memo}]);
+      assert.deepEqual(await call(observer, 'query', "SELECT '?' AS mark, ? AS n, ? AS missing, 'it''s ?' AS quote;", [7, null]),
+        [{mark:'?', n:7, missing:null, quote:"it's ?"}]);
+      assert.deepEqual(await call(observer, 'query', 'SELECT 3 AS __proto__'), [JSON.parse('{"__proto__":3}')]);
+      assert.deepEqual(await call(observer, 'query', "SELECT repeat('x', ?) AS body, ? AS wide FROM notes JOIN (SELECT 1 AS id) AS q ON notes.id=q.id", [3, 4294967295]),
+        [{body:'xxx', wide:4294967295}]);
+      assert.equal(await write(observer, 9, 'blocked'), null);
+      assert.equal(await observer.finish(true), false);
+      for (const [mode, sql, args] of [
+        ['query','SELECT ?1',[2]], ['query','SELECT $1',[2]], ['query','SELECT 1; SELECT 2'],
+        ['query',"SELECT E'escaped'"], ['query','SELECT 1 /* comment */'], ['query','SELECT * FROM hum_migrations'],
+        ['query','SELECT 1 INTO transient'], ['query',"SELECT set_config('search_path','pg_catalog',false)"],
+        ['execute','DELETE FROM hum_migrations'], ['execute','DELETE FROM notes RETURNING id'],
+        ['query','SELECT 1 AS id, 2 AS id WHERE FALSE'], ['query','SELECT CAST(9007199254740992 AS BIGINT) AS n'],
+        ['query','SELECT CAST(0.1 AS NUMERIC) AS n'], ['query','SELECT TRUE AS n'],
+        ['query','SELECT CAST(\'NaN\' AS DOUBLE PRECISION) AS n'], ['query',"SELECT repeat('a',65536) AS body"],
+        ['query','SELECT ? AS a',[true]], ['query','SELECT ? AS a',["a\0b"]],
+      ]) {
+        await db.begin(false);
+        assert.equal(await write(db, 3, 'must roll back'), 1);
+        assert.equal(await call(db, mode, sql, args), null, sql);
+        assert.equal(await list(db), null);
+        assert.equal(await db.finish(true), false);
+      }
+      await db.begin(false);
+      assert.equal(await write(db, 3, 'uncommitted'), 1);
+    } finally { await db.close(); await observer.close(); }
+
+    for (const steps of [[seed, notes], [notes], [notes, {...seed, sql:seed.sql + ' '}],
+      [notes, seed, {id:'index', sql:'CREATE INDEX by_body ON notes(body)'}, {id:'broken', sql:'DROP TABLE absent'}]]) {
+      await assert.rejects(openDatabase(target, steps));
+    }
+    const steps = [notes, seed, {id:'index', sql:'CREATE INDEX by_body ON notes(body)'},
+      {id:'links', sql:'CREATE TABLE links(parent INTEGER REFERENCES notes(id) DEFERRABLE INITIALLY DEFERRED)'}];
+    const deferred = await openDatabase(target, steps);
+    try {
+      await deferred.begin(false);
+      assert.equal(await call(deferred, 'execute', 'INSERT INTO links VALUES (?)', [37]), 1);
+      await assert.rejects(deferred.finish(true), {message:'SQL transaction could not finish'});
+    } finally { await deferred.close(); }
+    const reopened = await openDatabase(target, steps);
+    try {
+      await reopened.begin(true);
+      assert.deepEqual(await list(reopened), [{id:1,body:'first'}, {id:2,body:memo}]);
+      for (let i = 1; i < 128; i++) assert.deepEqual(await call(reopened, 'query', 'SELECT 1 AS n'), [{n:1}]);
+      assert.equal(await list(reopened), null);
+      assert.equal(await reopened.finish(true), false);
+      await reopened.begin(false);
+      assert.deepEqual(await call(reopened, 'query', 'SELECT parent FROM links'), []);
+      assert.equal(await call(reopened, 'execute', 'INSERT INTO notes (id,body) VALUES (?,?) ON CONFLICT (id) DO NOTHING', [1,'other']), 0);
+      assert.equal(await write(reopened, 3, 'declined'), 1);
+      assert.equal(await reopened.finish(false), false);
+      await admin.query("INSERT INTO notes SELECT n, 'note ' || n FROM generate_series(3, 257) AS n");
+      await reopened.begin(true);
+      assert.equal(await list(reopened), null);
+      assert.equal(await reopened.finish(true), false);
+    } finally { await reopened.close(); }
+    await admin.query('ALTER TABLE public.hum_migrations ADD COLUMN unexpected integer');
+    await assert.rejects(openDatabase(target, steps).then(db => db.close()));
+  } finally {
+    await admin.query('DROP TABLE IF EXISTS public.foreign_data, public.links, public.notes, public.hum_migrations');
+  }
+});

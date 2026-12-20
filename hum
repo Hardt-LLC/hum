@@ -22,7 +22,8 @@ default=app
 if [[ -f host/new.mjs ]]; then default=examples/desk; fi
 usage() {
     echo 'Usage: ./hum {dev|watch|serve|native} [package] [port] | ./hum {build|export} [package] | ./hum worker [package] [args...] | ./hum test | ./hum release [package] [image:tag]' >&2
-    if [[ -f host/new.mjs ]]; then echo 'Create a standalone app: ./hum new [--server] <destination>' >&2; fi
+    if [[ -f host/new.mjs ]]; then echo 'Create a standalone app: ./hum new [--server|--sql] <destination>' >&2; fi
+    echo 'Manage an app: ./hum doctor | ./hum add {postgres|identity|websocket} ... | ./hum migrate [package]' >&2
     echo 'Issue an HTTP access key: ./hum key USER KEY_FILE' >&2
     echo "Default package: $default. A package and its rattle_binary have the same name." >&2
     exit 2
@@ -84,14 +85,8 @@ release() (
     stage=$(mktemp -d)
     trap 'rm -rf -- "$stage"' EXIT
     mkdir "$stage/host" "$stage/web"
-    cp host/{server,worker,policy,security,http,engine,store,sql,sql-worker,auth,files,streams,operations}.mjs "$stage/host/"
-    # Only the optional, pure-JS WebSocket adapter. Never copy a project's node_modules tree.
-    if [[ -f node_modules/ws/package.json ]]; then
-        local ws="$stage/host/node_modules/ws"
-        mkdir -p "$ws/lib"
-        cp node_modules/ws/{LICENSE,package.json,index.js} "$ws/"
-        cp node_modules/ws/lib/{buffer-util,constants,event-target,extension,limiter,permessage-deflate,receiver,sender,stream,subprotocol,validation,websocket-server,websocket}.js "$ws/lib/"
-    fi
+    cp host/{server,worker,policy,security,http,engine,store,sql,sql-worker,database,postgres,auth,identity,files,streams,operations}.mjs "$stage/host/"
+    node host/adapters.mjs release "$stage/host"
     cp web/{hum.js,wire.mjs} "$out/rattle-licenses.tar.gz" LICENSE "$stage/web/"
     if [[ $package = site && -f site/build.mjs ]]; then node site/build.mjs --bundle "$stage/web"; fi
     cp "$binary" "$stage/app"
@@ -100,6 +95,10 @@ release() (
 )
 
 command=${1:-dev}
+case "$command" in
+    doctor) [[ $# = 1 ]] || usage; exec node host/doctor.mjs "$image" ;;
+    add) exec node host/adapters.mjs "$@" ;;
+esac
 package=${2:-$default}
 if [[ $command = native && $default != app ]]; then package=${2:-examples/native}; fi
 [[ $package =~ ^[a-zA-Z_][a-zA-Z0-9_]*(/[a-zA-Z_][a-zA-Z0-9_]*)*$ ]] || usage
@@ -108,15 +107,15 @@ if [[ $command = worker && -n ${HUM_CANDIDATE:-} ]]; then binary=$HUM_CANDIDATE;
 case "$command" in
     test)
         if [[ $default = app ]]; then build test app; exit; fi
-        build test examples/desk examples/counter examples/server examples/ledger examples/gateway examples/native site bench/routes
-        exec node --test tests/{auth,files,gateway,http,live,new,operations,policy,security,service,sql,state,store,streams,watch}.test.mjs ;;
+        build test examples/desk examples/counter examples/server examples/ledger examples/gateway examples/native examples/dispatch examples/jobs site bench/routes
+        exec node --test tests/{auth,dispatch,files,gateway,http,identity,jobs,live,native,new,operations,policy,postgres,security,service,sql,state,store,streams,watch}.test.mjs ;;
     watch)
         [[ $# -le 3 ]] || usage
         exec node host/watch.mjs "$package" "${@:3}" ;;
     export)
         [[ $# -le 2 ]] || usage
         if [[ $package = site && -f site/build.mjs ]]; then
-            build build site examples/counter examples/desk
+            build build site examples/counter examples/desk examples/dispatch
             exec node site/build.mjs
         fi
         build build "$package"
@@ -130,15 +129,17 @@ case "$command" in
     native)
         port=${3:-4317}
         [[ $# -le 3 && $port =~ ^[1-9][0-9]{0,4}$ && $port -le 65535 ]] || usage
-        if [[ -n ${HUM_KEYS+x}${HUM_ORIGIN+x}${HUM_CORS_ORIGINS+x}${HUM_REQUESTS_PER_MINUTE+x}${HUM_SESSION_SECONDS+x} ||
+        if [[ -n ${HUM_KEYS+x}${HUM_IDENTITY+x}${HUM_ORIGIN+x}${HUM_CORS_ORIGINS+x}${HUM_REQUESTS_PER_MINUTE+x}${HUM_SESSION_SECONDS+x} ||
               -n ${HUM_DATABASE+x}${HUM_READERS+x}${HUM_UPLOAD_DIR+x}${HUM_STATIC_DIR+x}${HUM_LOG+x}${HUM_METRICS+x} ]]; then
             echo 'The experimental native listener does not provide host services or authentication.' >&2
             exit 2
         fi ;;
+    migrate) [[ $# -le 2 ]] || usage ;;
     serve|worker) ;;
     *) usage ;;
 esac
 if [[ ! -x $binary ]]; then echo "Build the app first: ./hum build $package" >&2; exit 1; fi
+if [[ $command = migrate ]]; then exec node host/migrate.mjs "$package"; fi
 runtime=("${container[@]}" --init --read-only --pids-limit 32 --user 65534:65534 -v "$binary:/app:ro")
 if [[ $command = native ]]; then
     echo "Experimental native HTTP on http://127.0.0.1:$port (no host authentication)" >&2

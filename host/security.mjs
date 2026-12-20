@@ -1,4 +1,4 @@
-import { endpoint, sessionHost } from './auth.mjs';
+import { callbackEndpoint, endpoint, sessionHost } from './auth.mjs';
 import { requestType } from './http.mjs';
 import { createQuota, permittedSite } from './policy.mjs';
 import { error } from './worker.mjs';
@@ -66,8 +66,14 @@ export function createSecurity({policy, access, corsOrigins = [], requestsPerMin
       } else if (!methods.has(req.method)) throw denied();
     }
 
-    const user = policy ? policy.authenticate(req, foreign ? origin : undefined) :
-      permittedSite(h['sec-fetch-site'], foreign) ? '' : null;
+    // Only the provider's top-level redirect may arrive from another site
+    // without Origin. The access layer still consumes a browser-bound state.
+    const mode = h['sec-fetch-mode'];
+    const callback = http && access?.callback && path === callbackEndpoint && req.method === 'GET' &&
+      !upgrade && origin === undefined && (!mode || mode.length === 1 && mode[0] === 'navigate');
+    if (access?.callback && path === callbackEndpoint && !callback) throw denied();
+    const user = policy ? policy.authenticate(req, foreign ? origin : undefined, callback) :
+      permittedSite(h['sec-fetch-site'], foreign, callback) ? '' : null;
     // The empty transport ID is never a valid account, including one named 'local'.
     if (user === null) throw denied();
     if (foreign) {

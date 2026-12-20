@@ -10,7 +10,7 @@ const revision = '7bb28524d8a404fb3e511551e39e7a8d207f8e58';
 const digest = 'cc52c9ccbfdf47b8c335e43b8dbbb06b95923fdb5e10a946fd161285e2c44785';
 
 // Fetch at build time only. Check cached bytes too: the export runs this code.
-async function emulator() {
+export async function emulator() {
   const cache = join(root, '.hum', `emu-${digest}.wasm`);
   const cached = existsSync(cache);
   let bytes;
@@ -46,7 +46,7 @@ export async function exportApp(pkg, demo) {
     }
     copy('.hum/bin/rattle-licenses.tar.gz');
     copy('LICENSE', 'hum-license.txt');
-    for (const file of ['hum.js', 'local.js', 'machine.js', 'wire.mjs', 'elf-license.txt']) copy(`web/${file}`);
+    for (const file of ['hum.js', 'local.js', 'machine.js', 'process.js', 'wire.mjs', 'elf-license.txt']) copy(`web/${file}`);
     writeFileSync(join(stage, 'emu.wasm'), await emulator());
     const css = `${pkg}/app.css`;
     const stylesheet = existsSync(join(root, css)) ? './app.css' : undefined;

@@ -26,7 +26,7 @@ async function serve(t) {
     }
     const path = req.url.split('?')[0];
     const match = path.startsWith(prefix) &&
-      /^(counter|desk)\/([\w.-]+)?$/.exec(path.slice(prefix.length));
+      /^(counter|desk|dispatch)\/([\w.-]+)?$/.exec(path.slice(prefix.length));
     if (!match) return res.writeHead(404).end();
     const [, demo, file = 'index.html'] = match;
     const type = mime[extname(file)];
@@ -157,6 +157,28 @@ test('real Hum exports under a deployment prefix', async t => {
     assert.equal(await page.locator('.tasks label').count(), 4);
   });
 
+  await t.test('Dispatch runs its Rattle SQL router and API offline without sharing notes between tabs', async t => {
+    const page = await open(t, 'dispatch');
+    const input = page.getByLabel('Handoff note');
+    await input.waitFor();
+    await page.context().setOffline(true);
+    const body = 'Browser only: 5% <script> & 雪';
+    await input.fill(body);
+    await page.getByRole('button', {name: 'Add note'}).click();
+    const row = page.getByRole('listitem').filter({hasText: body});
+    await row.getByRole('button', {name: 'Resolve'}).click();
+    await row.getByRole('button', {name: 'Reopen'}).waitFor();
+    await page.getByRole('link', {name: 'View JSON'}).click();
+    const notes = JSON.parse(await page.locator('pre').innerText());
+    assert.equal(notes.find(note => note.body === body).status, 'resolved');
+    await page.goBack();
+    await row.getByRole('button', {name: 'Reopen'}).waitFor();
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    const other = await open(t, 'dispatch');
+    await other.getByLabel('Handoff note').waitFor();
+    assert.equal(await other.getByText(body, {exact: true}).count(), 0);
+  });
+
   await t.test('a rejected form can be corrected without losing the model', async t => {
     const page = await open(t, 'desk');
     const field = page.getByRole('textbox', { name: 'New task' });
@@ -209,7 +231,7 @@ test('real Hum exports under a deployment prefix', async t => {
 
   // These requests originate in the dedicated worker, not the page. Fail
   // closed if the browser stops reporting worker traffic to the listener.
-  for (const demo of ['desk', 'counter']) {
+  for (const demo of ['desk', 'counter', 'dispatch']) {
     for (const file of ['app.elf', 'emu.wasm']) {
       assert.ok(workerDownloads.has(`${prefix}${demo}/${file}`), `unobserved worker request: ${demo}/${file}`);
     }

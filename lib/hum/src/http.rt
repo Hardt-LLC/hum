@@ -19,6 +19,7 @@ pub struct Request {
     route: Route,
     params: Data,
     user: String,
+    roles: String,
     session: bool,
     request_id: String,
     body: Body,
@@ -33,6 +34,11 @@ impl Request {
     /// Only the host can supply an authenticated principal.
     pub fn user(&self) -> Option<&str> {
         if self.user.is_empty() { None } else { Some(&self.user) }
+    }
+
+    /// Roles are assigned by the host's account mapping, never by form fields or token claims.
+    pub fn has_role(&self, name: &str) -> bool {
+        !name.is_empty() && self.roles.split(',').any(|role| role == name)
     }
 
     /// True for a host-managed browser session, not a bearer key or proxy alone.
@@ -64,6 +70,11 @@ impl Request {
 #[derive(Clone, Copy)]
 pub enum NoMessage {}
 pub type Page = View<NoMessage>;
+
+/// Wrap a page body in shared navigation or other chrome, without raw HTML.
+pub trait Layout {
+    fn render<C: FnOnce(&mut Page)>(&self, ui: &mut Page, title: &str, content: C);
+}
 
 #[derive(Clone)]
 pub struct Response {
@@ -107,6 +118,10 @@ impl Response {
         let mut response = Self::new(status, "html", page.into_html());
         response.title = title.to_string();
         response
+    }
+
+    pub fn page(status: u16, title: &str, layout: &impl Layout, content: impl FnOnce(&mut Page)) -> Self {
+        Self::html(status, title, |ui| layout.render(ui, title, content))
     }
 
     pub fn empty(status: u16) -> Self { Self::new(status, "empty", String::new()) }
@@ -345,10 +360,10 @@ impl<S> Routes<S> {
 impl<S> Router<S> {
     /// Dispatch without a socket. Supply the bare media type, not its charset parameters.
     pub fn handle(&mut self, method: &str, target: &str, content_type: &str, body: &str) -> Response {
-        self.dispatch(method, target, "", false, "", content_type, body)
+        self.dispatch(method, target, "", false, "", "", content_type, body)
     }
 
-    fn dispatch(&mut self, method: &str, target: &str, user: &str, session: bool, id: &str, content_type: &str, body: &str) -> Response {
+    fn dispatch(&mut self, method: &str, target: &str, user: &str, session: bool, roles: &str, id: &str, content_type: &str, body: &str) -> Response {
         if target.len() > 4096 { return Response::error(414, "Target too long"); }
         let bodyless = matches!(method, "GET" | "HEAD" | "OPTIONS");
         if body.contains('\0') || (bodyless && !body.is_empty()) { return Response::error(400, "Unexpected body"); }
@@ -376,7 +391,8 @@ impl<S> Router<S> {
             _ if body.is_empty() => Body::None,
             _ => return Response::error(415, "Unsupported media type"),
         };
-        let request = Request { method: method.to_string(), route, params, user: user.to_string(), session, request_id: id.to_string(), body };
+        let request = Request { method: method.to_string(), route, params, user: user.to_string(), roles: roles.to_string(),
+            session, request_id: id.to_string(), body };
         let layers = self.global.iter().chain(endpoint.layers.iter());
         let mut remaining = self.global.len() + endpoint.layers.len();
         let mut denied = None;
@@ -415,6 +431,16 @@ impl<S> Router<S> {
             if user.is_empty() { return None; }
             last = parts.next();
         }
+        let mut roles = "";
+        if let Some(value) = last.and_then(|field| field.strip_prefix("roles=")) {
+            if user.is_empty() || value.len() > 783 { return None; }
+            for (index, role) in value.split(',').enumerate() {
+                if index >= 16 || role.is_empty() || role.len() > 48 ||
+                    !role.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') { return None; }
+            }
+            roles = value;
+            last = Some(parts.next()?);
+        }
         let id = match last {
             Some(field) => {
                 let value = field.strip_prefix("trace=")?;
@@ -423,14 +449,14 @@ impl<S> Router<S> {
             },
             None => "",
         };
-        Some(self.dispatch(&method, &target, &user, session, id, &content_type, &body))
+        Some(self.dispatch(&method, &target, &user, session, roles, id, &content_type, &body))
     }
 
     /// Reserve stdout for the host protocol. Each input line gets exactly one reply.
     pub fn run(mut self) -> io::Result<()> {
         let mut frame = String::new();
         let mut out = io::stdout().lock();
-        writeln!(out, "http\t1\tsession\ttrace")?;
+        writeln!(out, "http\t1\tsession\ttrace\troles")?;
         out.flush()?;
         for line in io::stdin().lines() {
             let response = self.receive(&line?).unwrap_or_else(|| Response::error(400, "Invalid request frame"));

@@ -78,7 +78,7 @@ Hum compares paths for the requested method. A literal wins over a capture at th
 
 - `HEAD` runs the GET handler and the host suppresses the body. Keep GET handlers free of mutations.
 - `OPTIONS` returns `204` and an `Allow` header for a known path. A different unsupported method gets `405` and the same header. An unknown path gets `404`.
-- The host reserves `/app.css`, `/healthz` and `/readyz`. Access keys reserve `/_hum/session`, [metrics](operations.html) reserve `/_hum/metrics`, and an optional [static directory](files.html#static) reserves `/static/`.
+- The host reserves `/app.css`, `/healthz` and `/readyz`. Access keys and [identity providers](identity.html) reserve `/_hum/session`. Browser authorization also reserves `/_hum/callback`. [Metrics](operations.html) reserve `/_hum/metrics`, and an optional [static directory](files.html#static) reserves `/static/`.
 
 The [Rattle contracts](dispatch.html#routes) check how each segment extends the rank and how the router chooses a higher-ranked match for the requested method. They do not prove the pattern parser, authorization or any handler correct. To share the routes with a client, [publish an OpenAPI reference](openapi.html).
 
@@ -190,7 +190,7 @@ Automatic OPTIONS, routing failures and malformed bodies bypass this chain. Auth
 
 An HTTP router can also [read and write SQL](sql.html), [send live updates](streams.html) and [trace requests](operations.html). Configure [browser origins and request limits](security.html) on the host. For an experimental HTTP/1.1 counter without the host, see the [native listener](native.html).
 
-The Node host handles HTTP, authentication, SQLite and timeouts. Rattle handles routing, validation and application state. By default one worker handles complete requests in sequence. A stored router can add [parallel readers](state.html#readers). Up to 32 requests can be in flight, including bodies still arriving. More get `503`. The host does not replay a request or silently replace a failed worker. Check readiness and restart explicitly.
+The Node host handles HTTP, authentication, database connections and timeouts. Rattle handles routing, validation and application state. By default one worker handles complete requests in sequence. A stored router can add [parallel readers](state.html#readers). Up to 32 requests can be in flight, including bodies still arriving. More get `503`. The host does not replay a request or silently replace a failed worker. Check readiness and restart explicitly.
 
 `./hum watch` keeps the last working app after a failed build. A successful rebuild restarts the router. `run_stored()` reopens its database. `run()` starts fresh. Keep initialization repeatable: watch probes the candidate before publishing it. Reserve stdout for Hum’s protocol.
 

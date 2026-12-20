@@ -92,6 +92,7 @@ test('an existing v1 worker still receives the account after a cookie login', as
   const shared = `127.0.0.1:${port}`;
   assert.equal((await send('POST', session, {Host: shared, Origin: `http://${shared}`, ...bearer(alice)})).status, 403);
   assert.equal((await send('GET', '/', {Host: shared, ...bearer(alice)})).status, 200);
+  assert.equal((await send('GET', '/_hum/callback', bearer(alice))).text, 'alice');
   const login = await send('POST', session, {Origin: origin, ...bearer(alice)});
   const response = await send('GET', '/', {Cookie: login.id});
   assert.equal(response.status, 200);

@@ -1,0 +1,141 @@
+//! Durable work on the same single-writer SQL transaction lane as requests.
+use crate::{Database, Json, Response};
+
+/// Include these steps exactly once in the application's append-only migration list.
+pub const JOB_MIGRATIONS: &[(&str, &str)] = &[
+    ("hum-jobs-v1", "CREATE TABLE hum_jobs(id TEXT PRIMARY KEY NOT NULL, kind TEXT NOT NULL, payload TEXT NOT NULL, state TEXT NOT NULL CHECK(state IN ('queued','running','done','failed')), attempt INTEGER NOT NULL CHECK(attempt >= 0), max_attempts INTEGER NOT NULL CHECK(max_attempts BETWEEN 1 AND 10), eligible_at BIGINT, CHECK((state IN ('queued','running') AND eligible_at IS NOT NULL) OR (state IN ('done','failed') AND eligible_at IS NULL)))"),
+    ("hum-jobs-due-v1", "CREATE INDEX hum_jobs_due ON hum_jobs(eligible_at,id)"),
+    ("hum-schedules-v1", "CREATE TABLE hum_schedules(id TEXT PRIMARY KEY NOT NULL, kind TEXT NOT NULL, payload TEXT NOT NULL, next_at BIGINT, every_seconds BIGINT NOT NULL CHECK(every_seconds > 0), max_attempts INTEGER NOT NULL CHECK(max_attempts BETWEEN 1 AND 10))"),
+    ("hum-schedules-due-v1", "CREATE INDEX hum_schedules_due ON hum_schedules(next_at,id)"),
+];
+
+/// Identity and input are immutable across attempts. `attempt` is one-based.
+pub struct Job {
+    pub id: String,
+    pub kind: String,
+    pub payload: Json,
+    pub attempt: u32,
+}
+
+fn key(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn input(id: &str, kind: &str, payload: &Json, max_attempts: u32) -> Result<Json, Response> {
+    if !key(id) || !key(kind) || !(1..=10).contains(&max_attempts) {
+        return Err(Response::error(422, "Invalid job key, kind or attempt limit"));
+    }
+    let encoded = payload.encode();
+    if encoded.len() > 4096 || Json::parse(&encoded).is_none() {
+        return Err(Response::error(422, "Job payload exceeds the JSON limits"));
+    }
+    Ok(Json::String(encoded))
+}
+
+impl Database {
+    /// Insert once by caller-supplied ID. False means the original was left untouched.
+    pub fn enqueue(&mut self, id: &str, kind: &str, payload: &Json, at: u32, max_attempts: u32) -> Result<bool, Response> {
+        let data = input(id, kind, payload, max_attempts)?;
+        let n = self.execute("INSERT INTO hum_jobs(id,kind,payload,state,attempt,max_attempts,eligible_at) VALUES (?,?,?,'queued',0,?,?) ON CONFLICT (id) DO NOTHING",
+            vec![Json::string(id), Json::string(kind), data, Json::u32(max_attempts), Json::u32(at)])?;
+        Ok(n == 1)
+    }
+
+    /// Register an anchored fixed-rate schedule; duplicate IDs never reset its clock.
+    pub fn schedule(&mut self, id: &str, kind: &str, payload: &Json, first_at: u32, every_seconds: u32, max_attempts: u32) -> Result<bool, Response> {
+        if every_seconds == 0 { return Err(Response::error(422, "Expected a positive schedule interval")); }
+        let data = input(id, kind, payload, max_attempts)?;
+        let n = self.execute("INSERT INTO hum_schedules(id,kind,payload,next_at,every_seconds,max_attempts) VALUES (?,?,?,?,?,?) ON CONFLICT (id) DO NOTHING",
+            vec![Json::string(id), Json::string(kind), data, Json::u32(first_at), Json::u32(every_seconds), Json::u32(max_attempts)])?;
+        Ok(n == 1)
+    }
+
+    /// Stop future occurrences. Jobs already materialized remain in the queue.
+    pub fn cancel_schedule(&mut self, id: &str) -> Result<bool, Response> {
+        Ok(self.execute("DELETE FROM hum_schedules WHERE id = ?", vec![Json::string(id)])? == 1)
+    }
+
+    /// Return metadata (never the payload); no row means this ID is unknown.
+    pub fn job_status(&self, id: &str) -> Result<Option<Json>, Response> {
+        Ok(self.query("SELECT id,kind,state,attempt,max_attempts,eligible_at FROM hum_jobs WHERE id = ?", vec![Json::string(id)])?.pop())
+    }
+}
+
+fn corrupt() -> Response { Response::error(500, "Invalid job queue state") }
+fn text<'a>(row: &'a Json, key: &str) -> Result<&'a str, Response> {
+    row.get(key).and_then(Json::as_str).ok_or_else(corrupt)
+}
+fn number(row: &Json, key: &str) -> Result<u32, Response> {
+    row.get(key).and_then(Json::as_u32).ok_or_else(corrupt)
+}
+
+// Materialize at most one schedule per selection tick. The latest due slot and
+// the next anchor are calculated together, without looping over missed time.
+fn schedule_due(db: &mut Database, now: u32) -> Result<(), Response> {
+    let Some(row) = db.query("SELECT id,next_at,every_seconds FROM hum_schedules WHERE next_at <= ? ORDER BY next_at,id LIMIT 1", vec![Json::u32(now)])?.pop() else { return Ok(()); };
+    let id = text(&row, "id")?;
+    let first = number(&row, "next_at")?;
+    let every = number(&row, "every_seconds")?;
+    if every == 0 { return Err(corrupt()); }
+    let slot = now - (now - first) % every;
+    let occurrence = format!("{}:{}", id, slot);
+    db.execute("INSERT INTO hum_jobs(id,kind,payload,state,attempt,max_attempts,eligible_at) SELECT ?,kind,payload,'queued',0,max_attempts,? FROM hum_schedules WHERE id = ? ON CONFLICT (id) DO NOTHING",
+        vec![Json::String(occurrence), Json::u32(slot), Json::string(id)])?;
+    let next = slot.checked_add(every).map_or(Json::Null, Json::u32);
+    db.execute("UPDATE hum_schedules SET next_at = ? WHERE id = ?", vec![next, Json::string(id)])?;
+    Ok(())
+}
+
+pub(crate) struct Dispatcher {
+    handler: fn(&mut Database, &Job) -> Result<(), Response>,
+    // Only a hint to run on the next transaction. On a lost acknowledgment,
+    // restart, or refused commit, the authoritative state is in the database.
+    claimed: Option<(String, u32)>,
+}
+
+impl Dispatcher {
+    pub(crate) fn new(handler: fn(&mut Database, &Job) -> Result<(), Response>) -> Self {
+        Self { handler, claimed: None }
+    }
+
+    fn execute(&self, db: &mut Database, id: String, attempt: u32) -> Result<(), Response> {
+        let row = db.query("SELECT kind,payload FROM hum_jobs WHERE id = ? AND state = 'running' AND attempt = ?",
+            vec![Json::string(&id), Json::u32(attempt)])?.pop();
+        let Some(row) = row else { return Ok(()); };
+        let job = Job { id, kind: text(&row, "kind")?.to_string(), payload: Json::parse(text(&row, "payload")?).ok_or_else(corrupt)?, attempt };
+        (self.handler)(db, &job)?;
+        let n = db.execute("UPDATE hum_jobs SET state = 'done', eligible_at = NULL WHERE id = ? AND state = 'running' AND attempt = ?",
+            vec![Json::String(job.id), Json::u32(attempt)])?;
+        if n != 1 { return Err(corrupt()); }
+        Ok(())
+    }
+
+    fn step(&mut self, db: &mut Database, now: u32) -> Result<(), Response> {
+        if let Some((id, attempt)) = self.claimed.take() { return self.execute(db, id, attempt); }
+        schedule_due(db, now)?;
+        let row = db.query("SELECT id,attempt,max_attempts FROM hum_jobs WHERE eligible_at <= ? ORDER BY eligible_at,id LIMIT 1", vec![Json::u32(now)])?.pop();
+        let Some(row) = row else { return Ok(()); };
+        let id = text(&row, "id")?;
+        let attempt = number(&row, "attempt")?;
+        let limit = number(&row, "max_attempts")?;
+        if attempt >= limit {
+            db.execute("UPDATE hum_jobs SET state = 'failed', eligible_at = NULL WHERE id = ?", vec![Json::string(id)])?;
+        } else {
+            // Reserve the attempt and its recovery deadline in a transaction
+            // that commits *before* any application SQL can run or fail.
+            let recover_at = now.saturating_add(2u32 << attempt.min(5));
+            db.execute("UPDATE hum_jobs SET state = 'running', attempt = attempt + 1, eligible_at = ? WHERE id = ?",
+                vec![Json::u32(recover_at), Json::string(id)])?;
+            self.claimed = Some((id.to_string(), attempt + 1));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn tick(&mut self, db: &mut Database, now: u32) -> Response {
+        match self.step(db, now) {
+            Ok(()) => Response::empty(204),
+            Err(response) if response.status() >= 400 => response,
+            Err(_) => Response::error(500, "Job handler failed"),
+        }
+    }
+}

@@ -18,10 +18,12 @@ test('a relative guide bundle includes a standalone starter even when tar change
   assert.equal(result, await readFile(join(root, 'examples/counter/src/main.rt'), 'utf8'));
 });
 
-test('the live-only guide cannot silently ignore a configured HTTP key file', () => {
-  assert.throws(() => execFileSync('./hum', ['serve', 'site', '0'], {
-    env: {...process.env, HUM_KEYS: 'missing'}, timeout: 3000, stdio: 'pipe',
-  }), {status: 1});
+test('the live-only guide cannot silently ignore an authentication configuration', () => {
+  for (const key of ['HUM_KEYS', 'HUM_IDENTITY']) {
+    assert.throws(() => execFileSync('./hum', ['serve', 'site', '0'], {
+      env: {...process.env, [key]: 'missing'}, timeout: 3000, stdio: 'pipe',
+    }), {status: 1});
+  }
 });
 
 // Hold one request on its way to the real worker, not the response.
@@ -56,7 +58,7 @@ test('the overview and guide are independent Hum sessions, including a delayed s
   assert.match(await page.getByRole('tabpanel').innerText(), /saturating_add/);
   assert.equal(await root.getAttribute('data-hum-revision'), '1');
 
-  await page.getByRole('link', {name: 'Get started'}).click();
+  await page.getByRole('navigation', {name: 'Main'}).getByRole('link', {name: 'Docs'}).click();
   await page.getByRole('heading', {name: 'Quickstart'}).waitFor();
   assert.notEqual(await root.getAttribute('data-hum-session'), home);
   await page.keyboard.press('/');

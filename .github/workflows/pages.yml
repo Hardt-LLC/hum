@@ -20,6 +20,17 @@ jobs:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_PASSWORD: hum-ci-only
+          POSTGRES_DB: hum_test
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 2s
+          --health-timeout 3s --health-retries 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -28,10 +39,17 @@ jobs:
         with:
           node-version: 24
           package-manager-cache: false
-      - name: Install the pinned WebSocket adapter and browser driver
+      - name: Install pinned adapters and browser dependencies
         run: npm ci --ignore-scripts
-      - name: Check Rattle verdicts, library, CLI and host
-        run: ./hum test
+      - name: Check Rattle verdicts, CLI, host and both SQL drivers
+        env:
+          HUM_BROWSER: chrome
+          HUM_TEST_POSTGRES: postgres://postgres:hum-ci-only@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/hum_test
+          HUM_TEST_DISPATCH: postgres://postgres:hum-ci-only@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/hum_dispatch
+        run: |
+          docker exec ${{ job.services.postgres.id }} createdb -U postgres hum_dispatch
+          ./hum doctor
+          ./hum test
       - name: Serve the Rattle counter without the Node host
         run: |
           ./hum native examples/native 4322 &
@@ -59,6 +77,22 @@ jobs:
           cd "$RUNNER_TEMP/starter"
           ./hum export
           cmp .hum/bin/app/app .hum/export/app/app.elf
+      - name: Check the standalone SQL starter and adapter installation
+        run: |
+          mkdir "$RUNNER_TEMP/dispatch"
+          tar -xzf .hum/site/hum-sql.tar.gz -C "$RUNNER_TEMP/dispatch"
+          cd "$RUNNER_TEMP/dispatch"
+          ./hum add postgres
+          ./hum add identity websocket
+          # Release staging can live under a symlinked temporary directory.
+          mkdir -p "$RUNNER_TEMP/stage/host"
+          ln -s "$RUNNER_TEMP/stage" "$RUNNER_TEMP/release"
+          node host/adapters.mjs release "$RUNNER_TEMP/release/host"
+          (cd "$RUNNER_TEMP/stage/host" && node --input-type=module -e 'import "pg"; import "jose"; import "oauth4webapi"; import "ws";')
+          ./hum build
+          ./hum migrate
+          ./hum migrate
+          HUM_DATABASE=postgres://postgres:hum-ci-only@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/hum_dispatch ./hum migrate
       - name: Check the standalone HTTP starter
         run: |
           mkdir "$RUNNER_TEMP/server"

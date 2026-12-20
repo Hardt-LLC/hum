@@ -1,10 +1,13 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { appendFileSync, existsSync, readFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
+import { callbackEndpoint, createIdentity } from './identity.mjs';
 import { principal } from './policy.mjs';
 import { error } from './worker.mjs';
 
 export const endpoint = '/_hum/session';
+export { callbackEndpoint };
+const noRoles = Object.freeze([]);
 // Cookie scope is a hostname, not an origin. Keep sessions off shared localhost and 127.0.0.1.
 export const sessionHost = port => `hum-${port}.localhost:${port}`;
 const token = () => randomBytes(32).toString('base64url');
@@ -43,41 +46,38 @@ function cookie(req, name) {
   return found;
 }
 
-function form(user, invalid) {
+function form(user, invalid, provider) {
   // Principal IDs are restricted to the proxy's ASCII alphabet. The submitted
   // key is never echoed, even on failure. This page works without a script.
   const content = user
     ? `<h1>Your session</h1><p>Signed in as ${user}</p><form class="add" method="post" action="${endpoint}"><a href="/">Back to app</a><button name="logout" value="1">Sign out</button></form>`
+    : provider?.oauth ? `<h1>Sign in</h1><p>Use your identity provider to sign in to this server.</p><form method="post" action="${endpoint}"><button name="login" value="1">Sign in with identity provider</button></form>`
+    : provider ? '<h1>Private API</h1><p>This server requires a bearer access token from its identity provider.</p>'
     : `<h1>Sign in</h1><p>Use the access key from this server’s administrator.</p><form method="post" action="${endpoint}"><label for="access">Access key</label><div class="add"><input id="access" type="password" name="key" autocomplete="current-password" required${invalid ? ' aria-invalid="true" aria-describedby="error"' : ''}><button>Sign in</button></div></form>${invalid ? '<p role="alert" id="error">Invalid access key. Check the key and try again.</p>' : ''}`;
   return `<main class="access"><header><small>Hum / Private server</small></header>${content}</main>`;
 }
 
-export function createAccess({keys, secure, sessionSeconds = 3600, maxSessions, maxPerUser}) {
+export function createAccess({keys, identity, secure, origin, sessionSeconds = 3600, maxSessions = 32, maxPerUser = maxSessions}) {
+  if ((keys === undefined) === (identity === undefined)) throw new TypeError('Configure exactly one Hum credential source.');
   if (!Number.isSafeInteger(sessionSeconds) || sessionSeconds < 1 || sessionSeconds > 86400) throw configError();
-  const users = accounts(keys);
-  const sessions = new Map();
+  const users = keys === undefined ? null : accounts(keys);
+  const provider = identity === undefined ? null : createIdentity(identity, secure, origin);
+  const sessions = new Map(), name = secure ? '__Host-hum' : 'hum', bindingName = name + '-login';
+  const live = entry => entry !== undefined && performance.now() < entry.until && (entry.expires === undefined || Date.now() < entry.expires);
   function lookup(key, proxyUser) {
     if (!key || !/^[A-Za-z0-9_-]{43}$/.test(key)) return;
     const user = users.get(digest(key));
-    if (!secure || user === proxyUser) return user;
+    if (user && (!secure || user === proxyUser)) return {user, roles: noRoles};
   }
 
-  // Called only after the transport validated Host, any supplied Origin and
-  // (in release mode) the proxy identity. There is no anonymous fallback.
-  return (req, res, path, type, body, proxyUser, show) => {
-    const name = secure ? '__Host-hum' : 'hum';
+  // Called only after Host, Origin and any release proxy principal are verified.
+  async function access(req, res, path, type, body, proxyUser, show) {
     const dedicated = secure || req.headers.host.toLowerCase() === sessionHost(req.socket.localPort);
     const id = dedicated ? cookie(req, name) : undefined;
-    const now = performance.now();
-    // Fixed lifetimes and insertion order keep expiry work amortized O(1).
-    for (const [expired, entry] of sessions) {
-      if (entry.until > now) break;
-      sessions.delete(expired);
-    }
-    const current = sessions.get(id);
-    const owner = !secure || current?.user === proxyUser ? current?.user : undefined;
+    const entry = sessions.get(id);
+    const current = live(entry) && (!secure || entry.user === proxyUser) ? entry : undefined;
     const auth = req.headersDistinct.authorization;
-    const bearer = auth?.length === 1 && /^Bearer ([\w-]{43})$/i.exec(auth[0]);
+    const bearer = auth?.length === 1 && /^Bearer ([A-Za-z0-9._-]+)$/i.exec(auth[0]);
     const wantsPage = req.headers.accept?.includes('text/html');
     const redirect = location => { res.writeHead(303, {Location: location}).end(); };
     const login = () => redirect(dedicated ? endpoint : `http://${sessionHost(req.socket.localPort)}${endpoint}`);
@@ -85,38 +85,80 @@ export function createAccess({keys, secure, sessionSeconds = 3600, maxSessions, 
       res.setHeader('WWW-Authenticate', 'Bearer realm="Hum"');
       throw error(401, 'Authentication required.');
     };
-    const setCookie = (value, seconds) => res.setHeader('Set-Cookie',
-      `${name}=${value}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${seconds}${secure ? '; Secure' : ''}`);
+    const setCookie = (key, value, seconds, sameSite) => res.appendHeader('Set-Cookie',
+      `${key}=${value}; Path=/; HttpOnly; SameSite=${sameSite}; Max-Age=${seconds}${secure ? '; Secure' : ''}`);
     const safe = ['GET', 'HEAD', 'OPTIONS'].includes(req.method);
-    if (!safe && (path === endpoint || id !== undefined) && !req.headers.origin) throw error(403, 'Origin required.');
-
+    if (!safe && (access.account(path) || id !== undefined) && !req.headers.origin) throw error(403, 'Origin required.');
+    const credential = async key => {
+      if (!provider) return lookup(key, proxyUser);
+      try { return await provider.verify(key, proxyUser); } catch (cause) { if (cause.status === 401) return deny(); throw cause; }
+    };
+    function issueSession(account, replaceId) {
+      const duration = Math.min(sessionSeconds * 1000, account.expires === undefined ? Infinity : account.expires - Date.now());
+      if (duration <= 0) return deny();
+      // Token-derived deadlines can precede older entries. Only sweep on mint;
+      // ordinary lookups remain O(1), and expired entries never grant access.
+      let count = 0;
+      for (const [key, value] of sessions) {
+        if (!live(value)) sessions.delete(key);
+        else if (value.user === account.user && key !== replaceId) count++;
+      }
+      if (count >= maxPerUser) throw error(429, 'Too many sessions for this account.');
+      if (!sessions.has(replaceId) && sessions.size >= maxSessions) throw error(503, 'Session limit reached.');
+      sessions.delete(replaceId);
+      const fresh = token();
+      sessions.set(fresh, {...account, until: performance.now() + duration});
+      setCookie(name, fresh, Math.ceil(duration / 1000), 'Strict');
+    }
+    if (provider?.oauth && path === callbackEndpoint) {
+      if (req.method !== 'GET') { res.setHeader('Allow', 'GET'); throw error(405, 'Method not allowed.'); }
+      if (!dedicated || auth) return deny();
+      const query = new URLSearchParams(req.url.slice(req.url.indexOf('?') + 1));
+      const {account, sessionId} = await provider.finish(req.headers.host, query, cookie(req, bindingName), proxyUser);
+      // Strict session cookies may be absent on the cross-site return. Rotate
+      // only the session that started this flow, and never revive a logout.
+      if ((sessionId && !live(sessions.get(sessionId))) || (current && id !== sessionId)) return deny();
+      issueSession(account, sessionId);
+      setCookie(bindingName, '', 0, 'Lax');
+      // A fresh same-origin navigation sends the Strict session cookie. Avoid a
+      // redirect chain originating at the IdP, and never forward the code URL.
+      res.writeHead(200, {'Content-Type': 'text/html; charset=utf-8', 'Referrer-Policy': 'no-referrer'}).end(
+        '<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Signed in · Hum</title><main><h1>Signed in</h1><a href="/">Continue to the app</a></main></html>');
+      return;
+    }
+    if (provider && auth && id !== undefined) return deny();
     if (path === endpoint) {
-      if (req.method === 'GET' && wantsPage) return dedicated ? show(form(owner, false), 200) : login();
+      if (req.method === 'GET' && wantsPage) return dedicated ? show(form(current?.user, false, provider), 200) : login();
       if (req.method === 'POST' || req.method === 'DELETE') {
         if (!dedicated) throw error(403, 'Use the dedicated session hostname.');
         const native = req.method === 'POST' && type === 'application/x-www-form-urlencoded';
         if (native && auth || !native && body) throw error(400, 'Unexpected session input.');
         if (req.method === 'DELETE' || native && body === 'logout=1') {
-          if (auth || !owner) return deny();
+          if (auth || !current) return deny();
+          if (provider?.oauth) {
+            provider.cancel(cookie(req, bindingName));
+            setCookie(bindingName, '', 0, 'Lax');
+          }
           sessions.delete(id);
-          setCookie('', 0);
+          setCookie(name, '', 0, 'Strict');
           if (native) redirect(endpoint); else res.writeHead(204).end();
           return;
         }
-        const key = native ? /^key=([\w-]{43})$/.exec(body)?.[1] : bearer?.[1];
-        const user = lookup(key, proxyUser);
-        if (!user) {
-          if (native && wantsPage) return show(form(undefined, true), 401);
+        if (native && provider?.oauth && body === 'login=1') {
+          const flow = await provider.start(req.headers.host, cookie(req, bindingName), proxyUser, current ? id : undefined);
+          setCookie(bindingName, flow.binding, flow.seconds, 'Lax');
+          // A link starts a new navigation. A form redirect would subject
+          // every subsequent login and MFA origin to this page's form-action.
+          const href = flow.location.replaceAll('&', '&amp;').replaceAll('"', '&quot;');
+          return show(`<main class="access"><h1>Sign in</h1><a rel="noreferrer" href="${href}">Continue to identity provider</a></main>`, 200);
+        }
+        const key = native && !provider ? /^key=([\w-]{43})$/.exec(body)?.[1] : bearer?.[1];
+        const account = await credential(key);
+        if (!account) {
+          if (native && wantsPage) return show(form(undefined, true, provider), 401);
           return deny();
         }
-        let count = 0;
-        for (const entry of sessions.values()) if (entry.user === user) count++;
-        if (count - Number(owner === user) >= maxPerUser) throw error(429, 'Too many sessions for this account.');
-        if (!owner && sessions.size >= maxSessions) throw error(503, 'Session limit reached.');
-        if (owner) sessions.delete(id);
-        const fresh = token();
-        sessions.set(fresh, {user, until: now + sessionSeconds * 1000});
-        setCookie(fresh, sessionSeconds);
+        issueSession(account, current ? id : undefined);
         if (native) redirect('/'); else res.writeHead(204).end();
         return;
       }
@@ -127,19 +169,23 @@ export function createAccess({keys, secure, sessionSeconds = 3600, maxSessions, 
     }
 
     if (auth && id !== undefined) return deny();
-    const user = auth ? lookup(bearer?.[1], proxyUser) : owner;
-    if (!user) {
+    const account = auth ? await credential(bearer?.[1]) : current;
+    if (!account) {
       if (wantsPage && req.method === 'GET' && !auth) return {redirect: login};
       return deny();
     }
+    const {user, roles} = account;
     if (path === endpoint) {
-      res.writeHead(200, {'Content-Type': 'application/json; charset=utf-8'}).end(JSON.stringify({user}));
+      res.writeHead(200, {'Content-Type': 'application/json; charset=utf-8'}).end(JSON.stringify(provider ? {user, roles} : {user}));
       return;
     }
-    // Long-lived subscriptions must not outlast logout, rotation or expiry.
-    const active = auth ? undefined : () => sessions.get(id) === current && performance.now() < current.until;
-    return {user, session: !auth, active};
-  };
+    const active = !auth ? () => sessions.get(id) === current && live(current)
+      : account.expires === undefined ? undefined : () => Date.now() < account.expires;
+    return {user, roles, session: !auth, active};
+  }
+  access.callback = !!provider?.oauth;
+  access.account = path => path === endpoint || access.callback && path === callbackEndpoint;
+  return access;
 }
 
 if (process.argv[1] && import.meta.url === import.meta.resolve(pathToFileURL(process.argv[1]).href)) {

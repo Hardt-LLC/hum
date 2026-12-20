@@ -1,0 +1,14 @@
+**
+!Dockerfile
+!gin/
+!gin/go.mod
+!gin/go.sum
+!gin/main.go
+!axum/
+!axum/Cargo.toml
+!axum/Cargo.lock
+!axum/src/
+!axum/src/main.rs
+!client/
+!client/main.go
+!client/main_test.go

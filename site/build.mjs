@@ -6,6 +6,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createServer, renderDocument } from '../host/server.mjs';
 import { exportApp } from '../host/export.mjs';
 import { createProject, template } from '../host/new.mjs';
+import { exportDispatch } from './demo.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const command = join(root, 'hum');
@@ -26,13 +27,15 @@ function archive(chapters, output) {
   const source = [
     ...template.flatMap(([dir, files]) => files.map(file => join(dir, file))),
     'README.md', 'package.json', 'package-lock.json', 'host/new.mjs',
-    ...['counter', 'desk', 'server', 'gateway', 'ledger', 'native'].flatMap(app =>
+    ...['counter', 'desk', 'server', 'gateway', 'ledger', 'native', 'jobs', 'dispatch'].flatMap(app =>
       ['BUILD.bazel', 'src/main.rt'].map(file => `examples/${app}/${file}`)),
-    ...['counter', 'desk', 'server', 'gateway'].map(app => `examples/${app}/app.css`),
+    ...['counter', 'desk', 'server', 'gateway', 'dispatch'].map(app => `examples/${app}/app.css`),
+    ...['Dockerfile', '.dockerignore', 'bench.sh', 'client/main.go', 'client/main_test.go', 'gin/go.mod', 'gin/go.sum',
+      'gin/main.go', 'axum/Cargo.toml', 'axum/Cargo.lock', 'axum/src/main.rs'].map(file => `bench/http/${file}`),
     'examples/desk/src/screen.rt', 'bench/routes/BUILD.bazel', 'bench/routes/src/main.rt', 'tests/serve.mjs',
     ...['auth', 'browser', 'export', 'files', 'gateway', 'http', 'live', 'new', 'operations', 'policy', 'release', 'security',
-      'service', 'site', 'sql', 'state', 'store', 'streams', 'watch'].map(name => `tests/${name}.test.mjs`),
-    'site/build.mjs', 'site/BUILD.bazel', ...assets.map(file => `site/assets/${file}`),
+      'service', 'site', 'sql', 'state', 'store', 'streams', 'watch', 'dispatch', 'identity', 'jobs', 'native', 'postgres'].map(name => `tests/${name}.test.mjs`),
+    'site/build.mjs', 'site/demo.mjs', 'site/dispatch.js', 'site/dispatch-worker.js', 'site/BUILD.bazel', ...assets.map(file => `site/assets/${file}`),
     ...['main', 'home', 'docs', 'book', 'prose', 'listing'].map(name => `site/src/${name}.rt`),
     ...chapters.map(slug => `site/src/book/${slug}.md`),
   ];
@@ -48,8 +51,8 @@ function archive(chapters, output) {
   execFileSync('tar', ['-czf', join(output, 'hum.tar.gz'), ...source], {cwd: root, env});
   const temp = mkdtempSync(join(tmpdir(), 'hum-download-'));
   try {
-    for (const name of ['starter', 'server']) {
-      const cwd = createProject(join(temp, name), {server: name === 'server'});
+    for (const [name, example] of [['starter', 'counter'], ['server', 'server'], ['sql', 'dispatch']]) {
+      const cwd = createProject(join(temp, name), example);
       execFileSync('tar', ['-czf', join(output, `hum-${name}.tar.gz`), '.'], {cwd, env});
     }
   } finally {
@@ -90,14 +93,14 @@ function build(bundleDir) {
     console.log(`Rendered the Hum overview and ${chapters.length} guides in .hum/site/`);
     return;
   }
-  const files = [...assets.map(name => '/assets/' + name), '/hum.tar.gz', '/hum-starter.tar.gz', '/hum-server.tar.gz'];
+  const files = [...assets.map(name => '/assets/' + name), '/hum.tar.gz', '/hum-starter.tar.gz', '/hum-server.tar.gz', '/hum-sql.tar.gz'];
   const manifest = pathToFileURL(join(output, 'routes.json'));
   writeFileSync(manifest, JSON.stringify({pages: [...pages], assets: files.map(path => [path, types[extname(path)]])}));
   return manifest;
 }
 
 export function siteServer() {
-  if (['HUM_KEYS', 'HUM_CORS_ORIGINS', 'HUM_STATIC_DIR', 'HUM_UPLOAD_DIR'].some(k => process.env[k] !== undefined) ||
+  if (['HUM_KEYS', 'HUM_IDENTITY', 'HUM_CORS_ORIGINS', 'HUM_STATIC_DIR', 'HUM_UPLOAD_DIR'].some(k => process.env[k] !== undefined) ||
       Number(process.env.HUM_READERS ?? 0) !== 0 || Number(process.env.HUM_METRICS ?? 0) !== 0) {
     throw new Error('Configured HTTP services require an HTTP router.');
   }
@@ -119,5 +122,6 @@ if (process.argv[1] && import.meta.url === import.meta.resolve(pathToFileURL(pro
     build();
     await exportApp('examples/counter', 'Counter · Hum');
     await exportApp('examples/desk', 'Release checklist · Hum');
+    await exportDispatch();
   }
 }

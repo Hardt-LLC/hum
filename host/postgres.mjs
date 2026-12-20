@@ -1,0 +1,212 @@
+import { isIP } from 'node:net';
+import { changes, invalid, maxCalls, maxRows, migrationsValid, parseCall, rowEncoder, staticStatement } from './database.mjs';
+
+function connectionOptions(database) {
+  const url = new URL(database);
+  // Never pass arbitrary URL options to pg: they can replace the host or TLS
+  // configuration, or cause the connection-string parser to read local files.
+  const host = url.hostname.replace(/^\[(.*)\]$/, '$1');
+  if (/[\x00-\x20\x7f]/.test(database) || !['postgres:', 'postgresql:'].includes(url.protocol) ||
+      !host || /[%/\\\s]/.test(host) || url.hash || (url.port && Number(url.port) === 0) ||
+      !/^\/[^/]+$/.test(url.pathname)) throw invalid();
+  const local = host.toLowerCase() === 'localhost' || host === '::1' || (isIP(host) === 4 && host.startsWith('127.'));
+  const options = [...url.searchParams];
+  if (options.length > 1 || options.some(([k,v]) => k !== 'sslmode' ||
+      !(v === 'verify-full' || v === 'require' || (v === 'disable' && local)))) throw invalid();
+  const tls = options.length ? options[0][1] !== 'disable' : !local;
+  const [user, password, name] = [url.username, url.password, url.pathname.slice(1)].map(decodeURIComponent);
+  if ([user, password, name].some(s => s.includes('\0'))) throw invalid();
+  return {host, port:url.port ? Number(url.port) : 5432, user, password, database:name,
+    ssl:tls ? {rejectUnauthorized:true} : false, connectionTimeoutMillis:5000,
+    client_encoding:'UTF8', options:'-c standard_conforming_strings=on -c search_path=public',
+    statement_timeout:30000, lock_timeout:5000, application_name:'hum'};
+}
+
+// A selected function can perform writes even in a syntactically valid SELECT.
+// Keep function calls explicit. Grammar words followed by a grouping expression
+// and DDL/DML target names followed by column lists aren't function calls.
+const functions = new Set(('abs avg cast ceil ceiling char_length coalesce concat count floor greatest least length lower ltrim max min nullif octet_length replace repeat round rtrim substring sum trim upper').split(' '));
+const groups = new Set(('all and any as by character check conflict decimal distinct else exists from having in join key not numeric on or references select set then time timestamp unique using values varchar when where').split(' '));
+const name = '[a-z_][a-z_0-9]*';
+const targetList = new RegExp(`^(?:CREATE\\s+TABLE\\s+(?:IF\\s+NOT\\s+EXISTS\\s+)?|INSERT\\s+INTO\\s+|CREATE\\s+(?:UNIQUE\\s+)?INDEX\\s+(?:IF\\s+NOT\\s+EXISTS\\s+)?${name}\\s+ON\\s+)(?:public\\.)?${name}\\s*$`, 'i');
+const refList = new RegExp(`\\bREFERENCES\\s+(?:public\\.)?${name}\\s*$`, 'i');
+function statement(mode, sql, params) {
+  const {source} = staticStatement(mode, sql, params.length);
+  const tokens = source.replace(/'(?:[^']|'')*'/g, '#');
+  if (/[^a-zA-Z0-9_\s(),.*+\/<>=!%?|;#-]|[^\x00-\x7f]|\b[a-z_][a-z_0-9]{63}|\b(?:pg_\w*|hum_migrations|information_schema|regclass|regproc\w*|schema|tablespace|inherits?|partition|operator|owner|trigger|rule)\b|\b(?:e|b|x|n)#|\?(?:[?|&])|\|\?/i.test(tokens)) throw invalid();
+  if (/\bINTO\b/i.test(tokens.replace(/^INSERT\s+INTO\b/i, '')) ||
+      /\bFOR\s+(?:UPDATE|SHARE|NO|KEY)\b/i.test(tokens)) throw invalid();
+  for (const match of tokens.matchAll(/\b([a-z_][a-z_0-9]*)\s*\(/gi)) {
+    const word = match[1].toLowerCase();
+    if (groups.has(word) || functions.has(word)) continue;
+    const before = tokens.slice(0, match.index + match[1].length);
+    if (!targetList.test(before) && !(mode === 'migrate' && refList.test(before))) throw invalid();
+  }
+  let i = 0;
+  // Bind through the extended protocol, never splice data into SQL. Explicit
+  // integer typing also preserves the result type of a bare `SELECT ? AS n`.
+  return source.replace(/;$/, '').replace(/'(?:[^']|'')*'|\?/g, part => {
+    if (part !== '?') return part;
+    const value = params[i++];
+    if (typeof value !== 'number') return `$${i}`;
+    const type = value >= -2147483648 && value <= 2147483647 ? 'integer' : 'bigint';
+    return `CAST($${i} AS ${type})`;
+  });
+}
+
+const marker = 'Hum SQL migration ledger v1';
+async function migrate(client, steps) {
+  // Take a fresh catalog snapshot after waiting for a concurrent startup.
+  await client.query('BEGIN ISOLATION LEVEL READ COMMITTED');
+  // Serialize first publication and suffix application across router instances.
+  await client.query('SELECT pg_advisory_xact_lock(1215655219, 1)');
+  const {rows:[ledger]} = await client.query(`SELECT relkind, relpersistence, relhasrules, relhastriggers, relrowsecurity, relispartition, relhassubclass,
+    obj_description(oid, 'pg_class') AS marker FROM pg_class
+    WHERE relnamespace = 'public'::regnamespace AND relname = 'hum_migrations'`);
+  if (!ledger) {
+    const {rows:[{occupied}]} = await client.query(`SELECT EXISTS (SELECT FROM pg_depend
+      WHERE refclassid = 'pg_namespace'::regclass AND refobjid = 'public'::regnamespace)
+      OR EXISTS (SELECT FROM pg_namespace WHERE nspname <> 'public' AND nspname <> 'information_schema'
+        AND left(nspname,3) <> 'pg_') AS occupied`);
+    if (occupied) throw invalid();
+    await client.query('CREATE TABLE public.hum_migrations (step integer PRIMARY KEY, id text UNIQUE NOT NULL, sql text NOT NULL)');
+    await client.query(`COMMENT ON TABLE public.hum_migrations IS '${marker}'`);
+  } else {
+    if (ledger.marker !== marker || ledger.relkind !== 'r' || ledger.relpersistence !== 'p' || ledger.relispartition ||
+        ledger.relhassubclass || ledger.relhasrules || ledger.relhastriggers || ledger.relrowsecurity) throw invalid();
+    const {rows:columns} = await client.query(`SELECT attname, atttypid, attnotnull, atthasdef, attidentity, attgenerated
+      FROM pg_attribute WHERE attrelid = 'public.hum_migrations'::regclass AND attnum > 0 ORDER BY attnum`);
+    if (columns.length !== 3 || columns.some((col, i) => col.attname !== ['step','id','sql'][i] ||
+        col.atttypid !== [23,25,25][i] || !col.attnotnull || col.atthasdef || col.attidentity || col.attgenerated)) throw invalid();
+    // PostgreSQL 18+ also records column NOT NULL constraints in pg_constraint.
+    const {rows:keys} = await client.query(`SELECT pg_get_constraintdef(oid) AS definition FROM pg_constraint
+      WHERE conrelid = 'public.hum_migrations'::regclass AND contype <> 'n' ORDER BY contype`);
+    if (keys.length !== 2 || keys[0].definition !== 'PRIMARY KEY (step)' || keys[1].definition !== 'UNIQUE (id)') throw invalid();
+  }
+  const {rows} = await client.query(`SELECT step, CASE WHEN octet_length(id) <= 64 THEN id END AS id,
+    CASE WHEN octet_length(sql) <= 8192 THEN sql END AS sql FROM ONLY public.hum_migrations ORDER BY step LIMIT 129`);
+  if (rows.length > steps.length) throw invalid();
+  for (const [i, row] of rows.entries()) {
+    if (row.step !== i + 1 || steps[i].id !== row.id || steps[i].sql !== row.sql) throw invalid();
+  }
+  for (let i = rows.length; i < steps.length; i++) {
+    const {id, sql} = steps[i];
+    await client.query({text:statement('migrate', sql, []), queryMode:'extended'});
+    await client.query('INSERT INTO public.hum_migrations(step,id,sql) VALUES ($1,$2,$3)', [i + 1,id,sql]);
+  }
+  await client.query('COMMIT');
+}
+
+const text = value => value;
+const rawTypes = {getTypeParser:() => text};
+const scalarTypes = new Set([20,21,23,25,700,701,1042,1043]); // int8/2/4, text, float4/8, char, varchar
+function fieldsOf(fields) {
+  const names = new Set();
+  for (const {name, dataTypeID} of fields) {
+    if (names.has(name) || !scalarTypes.has(dataTypeID)) throw invalid();
+    names.add(name);
+  }
+  return fields;
+}
+function scalar(oid, value) {
+  if (value === null) return null;
+  if (oid === 20 || oid === 21 || oid === 23) {
+    const n = Number(value);
+    if (!Number.isSafeInteger(n)) throw invalid();
+    return n;
+  }
+  return oid === 700 || oid === 701 ? Number(value) : value;
+}
+function queryRows(client, Query, sql, values) {
+  // The outer bound detects overflow, not silent truncation. Stream rows rather
+  // than letting the client retain up to 257 individually large row objects.
+  const query = new Query({text:`SELECT * FROM (${sql}) AS hum_result LIMIT ${maxRows + 1}`,
+    values, rowMode:'array', queryMode:'extended', types:rawTypes});
+  const rows = rowEncoder();
+  let fields, failed = false;
+  return new Promise((resolve, reject) => {
+    query.on('row', (values, result) => {
+      if (failed) return;
+      try {
+        fields ??= fieldsOf(result.fields);
+        const row = Object.create(null);
+        for (let i = 0; i < fields.length; i++) row[fields[i].name] = scalar(fields[i].dataTypeID, values[i]);
+        rows.add(row);
+      } catch { failed = true; }
+    });
+    query.once('error', reject);
+    query.once('end', result => {
+      try {
+        if (failed) throw invalid();
+        if (!fields) fieldsOf(result.fields);
+        resolve(rows.result());
+      } catch (error) { reject(error); }
+    });
+    client.query(query);
+  });
+}
+
+export async function openPostgres(database, migrations, disconnect) {
+  let client, Query, broken = false;
+  let phase = 'idle', readOnly = false, failed = false, calls = 0;
+  async function close() {
+    if (phase === 'closed') return;
+    phase = 'closed';
+    if (client) await client.end().catch(() => {});
+  }
+  try {
+    migrationsValid(migrations);
+    const steps = migrations.map(({id, sql}) => ({id, sql}));
+    const options = connectionOptions(database);
+    const pg = await import('pg');
+    Query = pg.Query;
+    client = new pg.Client(options);
+    client.on('error', () => {
+      broken = true;
+      if (phase !== 'closed') disconnect?.(); // Withdraw readiness even when there is no pending query.
+    });
+    await client.connect();
+    await migrate(client, steps);
+  } catch {
+    await close(); // Disconnect rolls back the entire migration batch.
+    throw new Error('Could not open or migrate SQL database');
+  }
+  return {
+    async begin(read) {
+      if (phase !== 'idle' || broken || typeof read !== 'boolean') throw invalid();
+      phase = 'starting';
+      try { await client.query(read ? 'BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY' : 'BEGIN ISOLATION LEVEL SERIALIZABLE'); }
+      catch { await close(); throw new Error('SQL transaction could not start'); }
+      if (phase !== 'starting') throw invalid();
+      phase = 'active'; readOnly = read; failed = false; calls = 0;
+    },
+    async request(payload) {
+      if (phase !== 'active') throw invalid();
+      if (failed) return 'null';
+      phase = 'request';
+      try {
+        if (broken || ++calls > maxCalls) throw invalid();
+        const [mode, sql, values] = parseCall(payload);
+        if (readOnly && mode !== 'query') throw invalid();
+        const source = statement(mode, sql, values);
+        if (mode === 'query') return await queryRows(client, Query, source, values);
+        const result = await client.query({text:source, values, queryMode:'extended'});
+        if (result.fields.length || !['INSERT','UPDATE','DELETE'].includes(result.command)) throw invalid();
+        return changes(result.rowCount);
+      } catch { failed = true; return 'null'; }
+      finally { if (phase === 'request') phase = 'active'; }
+    },
+    async finish(success) {
+      if (phase !== 'active' || typeof success !== 'boolean') throw invalid();
+      const commit = success && !failed;
+      phase = 'finishing';
+      try {
+        const command = commit ? 'COMMIT' : 'ROLLBACK';
+        if (broken || (await client.query(command)).command !== command) throw invalid();
+      } catch { await close(); throw new Error('SQL transaction could not finish'); }
+      if (phase === 'finishing') phase = 'idle';
+      return commit;
+    },
+    close,
+  };
+}
