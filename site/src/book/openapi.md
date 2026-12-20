@@ -28,39 +28,52 @@ The title and version describe your API. Hum puts each registered method under i
 
 ## Describe what a handler accepts and returns {#operations}
 
-Replace the empty-metadata call with `publish(&mut app)` and put the function below in the same file. It describes an existing task-board handler; it does not install a handler. Use the method and full **Hum pattern** (`:id`, not `{id}`), even when registration happens inside nested groups.
+Derive `ApiInput` on a request struct and `ApiObject` on a response struct. The field names and types drive both the schema and the code that reads or writes those fields. For example, the task board uses these declarations for `PATCH /api/tasks/:id`:
 
 ```rt app/src/main.rt
-use hum::{ApiMethod, ApiOperation, ApiSchema};
+use hum::{ApiError, ApiInput, ApiMethod, ApiObject, ApiOperation, ApiValue};
+
+#[derive(ApiInput)]
+struct Status { done: bool }
+
+#[derive(ApiObject)]
+struct Task { id: u32, title: String, done: bool }
 
 fn publish<S>(app: &mut hum::Router<S>) {
-    let task = ApiSchema::object(vec![
-        ("id", ApiSchema::U32, true),
-        ("title", ApiSchema::String, true),
-        ("done", ApiSchema::Boolean, true),
-    ]);
-    let error = ApiSchema::object(vec![("error", ApiSchema::String, true)]);
-    let invalid = ApiSchema::object(vec![
-        ("error", ApiSchema::String, true),
-        ("field", ApiSchema::String, true),
-    ]);
+    let error = ApiError::api_schema();
     let update = ApiOperation::new(ApiMethod::Patch, "/api/tasks/:id", "Update task status")
-        .path("id", ApiSchema::U32, "Task ID as an unsigned decimal integer")
-        .json_body(ApiSchema::object(vec![("done", ApiSchema::Boolean, true)]),
-                   "Set done to true to complete the task, or false to reopen it.")
-        .json_response(200, task, "Updated task")
+        .path("id", u32::api_schema(), "Unsigned decimal task ID")
+        .json_body(Status::api_schema(), "Set done to true to complete the task, or false to reopen it.")
+        .json_response(200, Task::api_schema(), "Updated task")
         .json_response(400, error.clone(), "Malformed task ID or JSON")
         .json_response(404, error.clone(), "Task not found")
-        .json_response(415, error, "Expected application/json")
-        .json_response(422, invalid, "Expected an object with one boolean field named done");
+        .json_response(415, error.clone(), "Expected application/json")
+        .json_response(422, error, "Invalid task status");
     app.openapi("Release tasks", "1.0", vec![update]);
 }
 ```
 
-The third value in an object field tuple means **required**; `false` means optional, not nullable. Object schemas reject extra properties. `ApiSchema::array(item)` describes a list. Use `.query("state", ApiSchema::String, false, "Filter by open or done")` to describe an optional query field, `.form_body(schema, description)` for a required URL-encoded form, and `.response(204, "Task deleted")` when there is no payload to describe. Path parameters are always required.
+The handler reads `req.bind_json::<Status>()` and returns `Response::json(200, task.to_json())`. Call `publish(&mut app)` after registering the handler. Metadata uses the method and full **Hum pattern** (`:id`, not `{id}`), even inside nested groups. It does not install a handler.
+
+`String`, `&str`
+: A JSON string. On input, trim surrounding whitespace and reject empty text or NUL. `#[max_chars(100)]` limits the **trimmed** input to 100 Unicode scalar values.
+`bool`, `u32`
+: A boolean or unsigned integer up to 4,294,967,295. JSON strings do not coerce.
+`Vec<T>`
+: A JSON array with the item schema for `T`. A form or query repeats the name for each scalar item. Use JSON to send an explicitly empty list.
+`Option<T>`
+: An optional object property, not a nullable value. Omit it for `None`. A present input must validate as `T`.
+
+Both derives support named structs with no type parameters and at most one borrow lifetime. Object schemas reject extra properties. An `ApiObject` can contain another `ApiObject`; `Vec::<Task>::api_schema()` describes a list of tasks. Schemas expand inline. Recursive types and more than 32 levels of arrays and objects are rejected at schema construction. Represent links to other nodes with IDs instead.
+
+Input fields accept the scalar types above and their list/optional forms. The schema describes the wire shape; describe normalization and application rules in the operation text. For instance, a limit on trimmed text is not a `maxLength` constraint on the raw JSON string.
+
+Use `.form_body(Status::api_schema(), description)` for the same type bound with `req.bind_form::<Status>()`. Use `.query("state", String::api_schema(), false, description)` for an optional query field and `.response(204, "Task deleted")` when there is no payload. Path parameters are always required.
+
+For custom representations you can still pass an `ApiSchema` directly. For example, `ApiSchema::object(vec![("cursor", ApiSchema::String, false)])` describes a closed object with an optional string. `ApiSchema::array(item)` describes a list. With a manual schema, keep the field types and required flags in sync with the handler yourself.
 
 ## Know what the reference covers {#scope}
 
 Publication takes a snapshot at startup. The two documentation routes themselves, implicit `HEAD` and `OPTIONS`, and paths served by the host rather than the router are not in that snapshot. Leave `/docs` and `/openapi.json` available for publication. To keep the reference private, protect those routes with the same access controls as other HTTP reads. A guard on a particular group does not hide its paths from the root catalog; do not put secrets in paths or descriptions.
 
-If you remove or rename an annotated route, startup fails rather than publishing a stale definition. If two methods have the same path shape but use different names for a capture, OpenAPI requires a single path: Hum uses one set of names and maps the method's parameter descriptions by position. The metadata describes the contract for clients; it does not validate requests or change handler behavior. Keep descriptions aligned with the [input binding used by the handler](http.html).
+If you remove or rename an annotated route, startup fails rather than publishing a stale definition. If two methods have the same path shape but use different names for a capture, OpenAPI requires a single path: Hum uses one set of names and maps the method's parameter descriptions by position. Publishing metadata does not change handler behavior. Use the same derived type in the operation and in the [handler’s binding](http.html#binding) or encoder to keep them aligned.

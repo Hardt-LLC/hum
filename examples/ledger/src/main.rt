@@ -2,6 +2,16 @@
 #![dialect(Rust)]
 
 use hum::{Bind, Database, Fields, Invalid, Json, Request, Response, Router};
+use hum::query::{Column, Integer, Migration, Order, Table, Text};
+
+const ENTRIES: Table = Table::new("entries");
+const ID: Integer = ENTRIES.integer("id");
+const MEMO: Text = ENTRIES.text("memo");
+const CENTS: Integer = ENTRIES.integer("cents");
+const ENTRY_COLUMNS: &[Column] = &[ID.column(), MEMO.column(), CENTS.column()];
+const BUDGET: Table = Table::new("budget");
+const BUDGET_ID: Integer = BUDGET.integer("id");
+const REMAINING: Integer = BUDGET.integer("remaining");
 
 const MIGRATIONS: &[(&str, &str)] = &[
     ("entries", "CREATE TABLE entries(id INTEGER PRIMARY KEY, memo TEXT NOT NULL, cents INTEGER NOT NULL CHECK(cents > 0)) STRICT"),
@@ -19,7 +29,7 @@ impl<'a> Bind<'a> for Expense<'a> {
 }
 
 fn list(db: &Database, _: &Request) -> Response {
-    match db.query("SELECT id,memo,cents FROM entries ORDER BY id DESC LIMIT 64", vec![]) {
+    match db.select(ENTRIES.select(ENTRY_COLUMNS).order_by(ID.column(), Order::Desc).limit(64)) {
         Ok(rows) => Response::json(200, Json::Array(rows)),
         Err(response) => response,
     }
@@ -27,9 +37,10 @@ fn list(db: &Database, _: &Request) -> Response {
 
 fn debit(db: &mut Database, req: &Request) -> Result<Response, Response> {
     let expense = req.bind_json::<Expense>()?;
-    db.execute("INSERT INTO entries(memo,cents) VALUES (?,?)", vec![Json::string(expense.memo), Json::u32(expense.cents)])?;
-    let changed = db.execute("UPDATE budget SET remaining = remaining - ? WHERE id = 1 AND remaining >= ?",
-                             vec![Json::u32(expense.cents), Json::u32(expense.cents)])?;
+    let cents = i64::from(expense.cents);
+    db.insert(ENTRIES, vec![MEMO.set(expense.memo), CENTS.set(cents)])?;
+    let changed = db.update(BUDGET, vec![REMAINING.subtract(cents)],
+                            vec![BUDGET_ID.eq(1), REMAINING.ge(cents)])?;
     if changed != 1 { return Err(Response::error(409, "Expense exceeds the remaining balance")); }
     let mut row = db.query("SELECT id,memo,cents FROM entries WHERE id = last_insert_rowid()", vec![])?;
     match row.pop() {
@@ -47,5 +58,5 @@ fn main() -> std::io::Result<()> {
     app.read("/", list);
     app.read("/entries", list);
     app.post("/entries", create);
-    app.run_sql(MIGRATIONS)
+    app.run_schema(&[Migration::History(MIGRATIONS)])
 }

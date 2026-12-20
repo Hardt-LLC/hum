@@ -40,12 +40,16 @@ test('PostgreSQL router on a dedicated disposable database', {skip:!target && 's
       await observer.begin(true);
       assert.deepEqual(await list(observer), [{id:1, body:'first'}]);
       assert.equal(await db.finish(true), true);
+      assert.deepEqual(await list(observer), [{id:1, body:'first'}]);
       assert.equal(await observer.finish(true), true);
       await observer.begin(true);
       assert.deepEqual(await list(observer), [{id:1,body:'first'}, {id:2,body:memo}]);
       assert.deepEqual(await call(observer, 'query', "SELECT '?' AS mark, ? AS n, ? AS missing, 'it''s ?' AS quote;", [7, null]),
         [{mark:'?', n:7, missing:null, quote:"it's ?"}]);
       assert.deepEqual(await call(observer, 'query', 'SELECT 3 AS __proto__'), [JSON.parse('{"__proto__":3}')]);
+      for (const n of [1, 4294967295, 'first', null, 2]) {
+        assert.deepEqual(await call(observer, 'query', 'SELECT ? AS value', [n]), [{value:n}]);
+      }
       assert.deepEqual(await call(observer, 'query', "SELECT repeat('x', ?) AS body, ? AS wide FROM notes JOIN (SELECT 1 AS id) AS q ON notes.id=q.id", [3, 4294967295]),
         [{body:'xxx', wide:4294967295}]);
       assert.equal(await write(observer, 9, 'blocked'), null);

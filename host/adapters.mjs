@@ -4,7 +4,7 @@ import { join } from 'node:path';
 
 // Generated apps ship the framework's pins, not its development tools. Keep
 // optional packages under host/ so the app can have its own npm workspace.
-const features = new Map([['postgres', ['pg']], ['identity', ['jose', 'oauth4webapi']], ['websocket', ['ws']]]);
+const features = new Map([['postgres', ['pg']], ['identity', ['jose', 'oauth4webapi']], ['websocket', ['ws']], ['redis', ['ioredis']]]);
 const checkout = existsSync('host/new.mjs');
 const [operation, ...args] = process.argv.slice(2);
 // npm ci can treat a symlinked staging prefix as an extra package missing from the lock.
@@ -59,6 +59,6 @@ if (operation === 'add' && args.length && args.every(key => features.has(key))) 
   }
   adapters(args[0], selected);
 } else {
-  console.error('Usage: ./hum add {postgres|identity|websocket} ...');
+  console.error('Usage: ./hum add {postgres|identity|websocket|redis} ...');
   process.exitCode = 2;
 }

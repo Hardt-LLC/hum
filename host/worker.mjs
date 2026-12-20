@@ -10,6 +10,7 @@ const tracedGreeting = Buffer.from('http\t1\tsession\ttrace');
 const tracedStore = Buffer.from('http\t2\ttrace');
 const sqlGreeting = Buffer.from('http\t3\t');
 const jobGreeting = Buffer.from('http\t4\t');
+const ticketGreeting = Buffer.from('http\t5\t');
 const roleSuffix = Buffer.from('\troles');
 const rolePrefix = Buffer.from('roles\t');
 const sqlPrefix = Buffer.from('SQL\t');
@@ -77,8 +78,9 @@ export class Worker {
 
   async startup() {
     const frame = await this.exchange(undefined, bytes => {
-      this.jobs = bytes.subarray(0, jobGreeting.length).equals(jobGreeting);
-      if (this.jobs || bytes.subarray(0, sqlGreeting.length).equals(sqlGreeting)) {
+      const prefix = bytes.subarray(0, sqlGreeting.length);
+      this.jobs = prefix.equals(ticketGreeting) ? 'tickets' : prefix.equals(jobGreeting) ? 'local' : undefined;
+      if (this.jobs || prefix.equals(sqlGreeting)) {
         let list = bytes.subarray(sqlGreeting.length);
         this.roles = list.subarray(0, rolePrefix.length).equals(rolePrefix);
         if (this.roles) list = list.subarray(rolePrefix.length);

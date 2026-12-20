@@ -63,6 +63,37 @@ function decodeReply(bytes) {
   return reply;
 }
 
+// Redis transports only an ID and attempt. Payload, retry deadlines and the
+// authority to perform that attempt stay in SQL. The host never retries a write.
+function ticket(value) {
+  const pair = JSON.parse(value);
+  if (!Array.isArray(pair) || pair.length !== 2 || typeof pair[0] !== 'string' ||
+      !/^[A-Za-z0-9_-]{1,64}(?::[0-9]{1,10})?$/.test(pair[0]) || !Number.isInteger(pair[1]) || pair[1] < 1 || pair[1] > 10)
+    throw error(503, 'Invalid job ticket.');
+  return pair;
+}
+
+function prepareJob(reply) {
+  if (actions.has(reply.kind)) throw error(500, 'Jobs cannot perform HTTP actions.');
+}
+
+async function schedule(send, shared, role, frameTimeoutMs) {
+  if (!shared) return send(`TICK\t${Math.floor(Date.now() / 1000)}\n`);
+  const claim = await shared.claim(role, frameTimeoutMs);
+  if (!claim) return;
+  if (claim.ticket) {
+    const [id, attempt] = ticket(claim.ticket);
+    await send(`PERFORM\t${id}\t${attempt}\n`);
+  } else {
+    const reply = await send(`RESERVE\t${Math.floor(Date.now() / 1000)}\n`);
+    if (reply.status === 200) {
+      ticket(reply.body);
+      return claim.finish(reply.body); // Publish only after SQL commit.
+    }
+  }
+  await claim.finish();
+}
+
 // Admission includes bodies still arriving and requests waiting for a worker.
 export async function httpApplication(worker, render, pageCsp, options) {
   const {access, streams, operations, admit} = options;
@@ -77,9 +108,7 @@ export async function httpApplication(worker, render, pageCsp, options) {
       if (ticking || !engine.available()) return;
       ticking = true;
       try {
-        await engine.exchange('POST', `TICK\t${Math.floor(Date.now() / 1000)}\n`, null, null, always, reply => {
-          if (actions.has(reply.kind)) throw error(500, 'Jobs cannot perform HTTP actions.');
-        });
+        await engine.schedule(send => schedule(send, options.shared, options.jobRole, worker.frameTimeoutMs), prepareJob);
       } catch {
         // A transport failure retires the entire engine. A handler failure is
         // a normal error response; its transaction has already rolled back.

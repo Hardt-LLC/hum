@@ -1,0 +1,88 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+image=hum-service-bench:alpha7
+postgres=postgres:17.12-alpine@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325
+usage() { echo 'Usage: bench/service/bench.sh {build|run|smoke|clean}' >&2; exit 2; }
+[[ $# == 1 ]] || usage
+case $1 in
+  clean) exec docker image rm "$image" ;;
+  build|run|smoke) ;;
+  *) usage ;;
+esac
+arch=$(docker version --format '{{.Server.Os}}/{{.Server.Arch}}')
+if [[ $(uname -s)/$(uname -m) != Linux/x86_64 || $arch != linux/amd64 ]]; then
+  echo 'Run the hosted benchmark on native x86-64 Linux with a local amd64 Docker Engine.' >&2; exit 1
+fi
+if [[ $1 == build ]]; then
+  # Archive just the locked inputs; never send node_modules, local targets, databases or .git.
+  tar -cf - bench/service/{Dockerfile,gin/go.mod,gin/go.sum,gin/main.go,axum/Cargo.toml,axum/Cargo.lock,axum/src,client.mjs,client.test.mjs} \
+    host/*.mjs web/{wire.mjs,hum.js} package{,-lock}.json | docker build --platform linux/amd64 -f bench/service/Dockerfile -t "$image" -
+  exec docker pull --platform linux/amd64 "$postgres"
+fi
+app=$PWD/.hum/bin/bench/service/app/app
+[[ -x $app ]] || { echo 'First run: ./hum build bench/service/app' >&2; exit 1; }
+id=$(docker image inspect --format '{{.Id}}' "$image")
+rounds=3 clients=8 warm=256 units=2048
+if [[ $1 == smoke ]]; then rounds=1 clients=2 warm=2 units=4; fi
+# DB and driver share CPU 1 so this also works on two-vCPU Linux runners.
+common=(--platform linux/amd64 --init --read-only --cap-drop ALL --security-opt no-new-privileges --memory 1g --memory-swap 1g)
+dsn=postgresql://bench:bench@127.0.0.1:5432/service?sslmode=disable
+pg='' server=''
+cleanup() {
+  if [[ -n $server ]]; then docker rm -fv "$server" >/dev/null || :; fi
+  if [[ -n $pg ]]; then docker rm -fv "$pg" >/dev/null || :; fi
+}
+trap cleanup EXIT
+trap 'exit 130' INT; trap 'exit 143' TERM
+engine=$(docker version --format '{{.Server.Version}}')
+docker run --rm -i --network none "${common[@]}" -v "$app:/bench/app:ro" "$id" \
+  node --input-type=module - "$id" "$postgres" "$1" "$rounds" "$clients" "$warm" "$units" "$engine" <<'NODE'
+import {execFileSync} from 'node:child_process';
+import {readFileSync} from 'node:fs';
+import {createHash} from 'node:crypto';
+const [image, postgres_image, profile, rounds, clients, warm, units, docker_version] = process.argv.slice(2);
+console.log(JSON.stringify({type:'environment', utc:new Date().toISOString(), image, postgres_image, profile, docker_version,
+  platform:`${process.platform}/${process.arch}`, node:process.version, pg:JSON.parse(readFileSync('node_modules/pg/package.json')).version,
+  rounds:+rounds, clients:+clients, warmup_units:+warm, measured_units:+units, server_cpu:0, database_cpu:1, client_cpu:1,
+  server_memory_mib:1024, database_memory_mib:1024, client_memory_mib:1024, writer_connections:1, reader_connections:2,
+  sha256:Object.fromEntries(['app','gin','axum'].map(f => [f,execFileSync('sha256sum',[f],{encoding:'utf8'}).split(' ')[0]])),
+  client_sha256:createHash('sha256').update(readFileSync('client.mjs')).digest('hex')}));
+NODE
+names=(hum gin axum)
+for ((r=0; r<rounds; r++)); do
+  for ((p=0; p<3; p++)); do
+    name=${names[(r+p)%3]}
+    echo "Round $((r+1)), position $((p+1)): $name" >&2
+    # Fresh anonymous PGDATA on normal Docker storage (fsync and synchronous commits enabled).
+    pg=$(docker run -d --platform linux/amd64 --network none --cpuset-cpus 1 --memory 1g --memory-swap 1g \
+      -e POSTGRES_PASSWORD=benchmark "$postgres")
+    ready=false
+    for ((n=0; n<60; n++)); do
+      if docker exec "$pg" pg_isready -qh 127.0.0.1; then ready=true; break; fi
+      [[ $(docker inspect --format '{{.State.Running}}' "$pg") == true ]] || break
+      sleep 1
+    done
+    if [[ $ready != true ]]; then docker logs "$pg" >&2; exit 1; fi
+    sql=(docker exec "$pg" psql -X -q -v ON_ERROR_STOP=1 -U postgres)
+    "${sql[@]}" -c "CREATE ROLE bench LOGIN PASSWORD 'bench'" -c 'CREATE DATABASE service OWNER bench' >&2
+    if [[ $name == hum ]]; then
+      args=(node host/server.mjs --port 4317 -- /bench/app)
+    else
+      docker exec "$pg" psql -X -q -v ON_ERROR_STOP=1 -U bench -d service \
+        -c 'CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT NOT NULL)' >&2
+      args=("/bench/$name")
+    fi
+    shared=("${common[@]}" --network "container:$pg" -e HUM_DATABASE="$dsn")
+    server=$(docker run -d "${shared[@]}" --cpuset-cpus 0 -v "$app:/bench/app:ro" -e HUM_READERS=2 "$id" "${args[@]}")
+    if ! docker run --rm "${shared[@]}" --cpuset-cpus 1 "$id" node client.mjs \
+      "$name" "$((r+1))" "$((p+1))" "$clients" "$warm" "$units"; then
+      docker logs "$server" >&2; docker logs "$pg" >&2; exit 1
+    fi
+    if [[ $(docker inspect --format '{{.State.Running}}' "$server") != true ]]; then
+      docker logs "$server" >&2; exit 1
+    fi
+    docker rm -fv "$server" >/dev/null; server=''
+    docker rm -fv "$pg" >/dev/null; pg=''
+  done
+done

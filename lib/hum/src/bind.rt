@@ -1,8 +1,15 @@
 //! Bind one input source at a time. Borrowed text cannot outlive the request.
-use crate::{Data, Json, Request, Response};
+use crate::{ApiValue, Data, Json, Request, Response};
 
 pub trait Bind<'a>: Sized {
     fn bind(fields: Fields<'a>) -> Result<Self, Invalid>;
+}
+
+/// JSON error payload. General errors omit `field`; binding errors include it.
+#[derive(crate::ApiObject)]
+pub struct ApiError<'a> {
+    pub error: &'a str,
+    pub field: Option<&'a str>,
 }
 
 /// Only application-supplied names and explanations go back to the client.
@@ -15,24 +22,34 @@ impl Invalid {
     pub fn new(field: &'static str, message: &'static str) -> Self { Self { field, message } }
 
     fn response(self, status: u16) -> Response {
-        Response::json(status, Json::object(vec![
-            ("error", Json::string(self.message)), ("field", Json::string(self.field)),
-        ]))
+        Response::json(status, ApiError { error: self.message, field: Some(self.field) }.to_json())
     }
 }
 
 #[derive(Clone, Copy)]
-enum Source<'a> { Pairs(&'a Data), Object(&'a Json) }
+enum Value<'a> { Text(&'a str), Json(&'a Json) }
+
+#[derive(Clone, Copy)]
+enum Source<'a> { Pairs(&'a Data), Object(&'a Json), Item(&'static str, Value<'a>) }
 
 pub struct Fields<'a>(Source<'a>);
 
 impl<'a> Fields<'a> {
+    fn single(&self, name: &str) -> Option<Value<'a>> {
+        match self.0 {
+            Source::Pairs(data) => data.single(name).map(Value::Text),
+            Source::Object(object) => object.get(name).map(Value::Json),
+            Source::Item(key, value) if key == name => Some(value),
+            Source::Item(_, _) => None,
+        }
+    }
+
     /// Check for presence, not truthiness. Null and repeated fields are present
     /// and must pass the same validation as required values.
     pub fn has(&self, name: &str) -> bool {
         match self.0 {
             Source::Pairs(data) => data.get(name).is_some(),
-            Source::Object(value) => value.get(name).is_some(),
+            _ => self.single(name).is_some(),
         }
     }
 
@@ -41,15 +58,15 @@ impl<'a> Fields<'a> {
             Source::Pairs(data) => data.fields().iter().all(|(key, _)| names.contains(&key.as_str())),
             Source::Object(Json::Object(fields)) => fields.iter().all(|(key, _)| names.contains(&key.as_str())),
             Source::Object(_) => false,
+            Source::Item(name, _) => names.contains(&name),
         };
         if allowed { Ok(()) } else { Err(Invalid::new("", "Unexpected field")) }
     }
 
     /// Exactly one trimmed, nonempty string, measured in Unicode scalar values.
     pub fn text(&self, name: &'static str, max: usize) -> Result<&'a str, Invalid> {
-        let value = match self.0 {
-            Source::Pairs(data) => data.single(name),
-            Source::Object(value) => value.get(name).and_then(Json::as_str),
+        let value = match self.single(name) {
+            Some(Value::Text(text)) => Some(text), Some(Value::Json(json)) => json.as_str(), None => None,
         };
         value.map(str::trim).filter(|s| !s.is_empty() && !s.contains('\0') && s.chars().nth(max).is_none())
             .ok_or(Invalid::new(name, "Expected one nonempty string within the length limit"))
@@ -57,21 +74,35 @@ impl<'a> Fields<'a> {
 
     /// Inclusive bounds. Neither JSON strings nor padded decimal form fields coerce.
     pub fn u32(&self, name: &'static str, min: u32, max: u32) -> Result<u32, Invalid> {
-        let value = match self.0 {
-            Source::Pairs(data) => data.u32(name),
-            Source::Object(value) => value.get(name).and_then(Json::as_u32),
+        let value = match self.single(name) {
+            Some(Value::Text(text)) => crate::route::decimal_u32(text), Some(Value::Json(json)) => json.as_u32(), None => None,
         };
         value.filter(|n| min <= *n && *n <= max).ok_or(Invalid::new(name, "Expected one integer in range"))
     }
 
     pub fn boolean(&self, name: &'static str) -> Result<bool, Invalid> {
-        let value = match self.0 {
-            Source::Pairs(data) => match data.single(name) {
-                Some("true") => Some(true), Some("false") => Some(false), _ => None,
-            },
-            Source::Object(value) => value.get(name).and_then(Json::as_bool),
+        let value = match self.single(name) {
+            Some(Value::Text("true")) => Some(true), Some(Value::Text("false")) => Some(false),
+            Some(Value::Json(json)) => json.as_bool(), _ => None,
         };
         value.ok_or(Invalid::new(name, "Expected one boolean"))
+    }
+
+    // A vector consumes one JSON array or every occurrence of a form/query name.
+    // Each element goes through exactly the same decoder as a scalar property.
+    pub(crate) fn list<T>(&self, name: &'static str, mut read: impl FnMut(&Fields<'a>) -> Result<T, Invalid>) -> Result<Vec<T>, Invalid> {
+        if let Source::Pairs(data) = self.0 {
+            let mut values = Vec::new();
+            for (key, text) in data.fields() {
+                if key == name { values.push(read(&Fields(Source::Item(name, Value::Text(text))))?); }
+            }
+            if !values.is_empty() { return Ok(values); }
+        } else if let Some(Value::Json(Json::Array(items))) = self.single(name) {
+            let mut values = Vec::with_capacity(items.len());
+            for item in items { values.push(read(&Fields(Source::Item(name, Value::Json(item))))?); }
+            return Ok(values);
+        }
+        Err(Invalid::new(name, "Expected an array"))
     }
 }
 

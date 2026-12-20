@@ -1,8 +1,8 @@
 //! A native HTML form and a JSON API sharing one durable release list.
 #![dialect(Rust)]
 
-use hum::{Attr, Bind, Fields, Invalid, Json, Request, Response, Router, Snapshot, Tag::*};
-use hum::{ApiMethod, ApiOperation, ApiSchema};
+use hum::{Attr, Json, Request, Response, Router, Snapshot, Tag::*};
+use hum::{ApiError, ApiInput, ApiMethod, ApiObject, ApiOperation, ApiValue};
 
 fn main() -> std::io::Result<()> {
     let mut app = Router::new(Board::new());
@@ -22,76 +22,56 @@ fn main() -> std::io::Result<()> {
 
 fn operations() -> Vec<ApiOperation> {
     use ApiMethod::*;
-    let task = ApiSchema::object(vec![
-        ("id", ApiSchema::U32, true), ("title", ApiSchema::String, true), ("done", ApiSchema::Boolean, true),
-    ]);
-    let new = ApiSchema::object(vec![("title", ApiSchema::String, true)]);
-    let status = ApiSchema::object(vec![("done", ApiSchema::Boolean, true)]);
-    let error = ApiSchema::object(vec![("error", ApiSchema::String, true), ("field", ApiSchema::String, false)]);
+    let error = ApiError::api_schema();
     let title = "A nonempty title of up to 100 characters after trimming.";
     let done = "Set done to true to complete the task, or false to reopen it.";
     let id = "Unsigned decimal task ID, without leading zeros.";
     vec![
         ApiOperation::new(Get, "/", "Open the task board").response(200, "HTML board and submission form"),
-        ApiOperation::new(Post, "/tasks", "Add a task from the board").form_body(new.clone(), title)
-            .response(303, "Return to the board").response(422, "Board with the rejected draft"),
-        ApiOperation::new(Post, "/tasks/:id", "Change a task from the board").path("id", ApiSchema::U32, id)
-            .form_body(status.clone(), done).response(303, "Return to the board").response(404, "Task not found")
-            .response(422, "Invalid task status"),
+        ApiOperation::new(Post, "/tasks", "Add a task from the board").form_body(NewTask::api_schema(), title)
+            .response(303, "Return to the board").json_response(400, error.clone(), "Malformed form")
+            .json_response(415, error.clone(), "Expected a form").response(422, "Board with the rejected draft"),
+        ApiOperation::new(Post, "/tasks/:id", "Change a task from the board").path("id", u32::api_schema(), id)
+            .form_body(Status::api_schema(), done).response(303, "Return to the board")
+            .json_response(400, error.clone(), "Invalid task ID or malformed form")
+            .json_response(404, error.clone(), "Task not found").json_response(415, error.clone(), "Expected a form")
+            .json_response(422, error.clone(), "Invalid task status"),
         ApiOperation::new(Get, "/api/tasks", "List tasks")
-            .query("state", ApiSchema::String, false, "Use open or done. Omit to return all tasks.")
-            .json_response(200, ApiSchema::array(task.clone()), "Tasks in creation order")
+            .query("state", String::api_schema(), false, "Use open or done. Omit to return all tasks.")
+            .json_response(200, Vec::<Task>::api_schema(), "Tasks in creation order")
             .json_response(400, error.clone(), "Invalid filter"),
-        ApiOperation::new(Post, "/api/tasks", "Create a task").json_body(new, title)
-            .json_response(201, task.clone(), "New task").json_response(400, error.clone(), "Malformed JSON")
+        ApiOperation::new(Post, "/api/tasks", "Create a task").json_body(NewTask::api_schema(), title)
+            .json_response(201, Task::api_schema(), "New task").json_response(400, error.clone(), "Malformed JSON")
             .json_response(415, error.clone(), "Expected application/json")
             .json_response(422, error.clone(), "Invalid title or full board"),
-        ApiOperation::new(Get, "/api/tasks/:id", "Read a task").path("id", ApiSchema::U32, id)
-            .json_response(200, task.clone(), "Current task").json_response(400, error.clone(), "Invalid task ID")
+        ApiOperation::new(Get, "/api/tasks/:id", "Read a task").path("id", u32::api_schema(), id)
+            .json_response(200, Task::api_schema(), "Current task").json_response(400, error.clone(), "Invalid task ID")
             .json_response(404, error.clone(), "Task not found"),
-        ApiOperation::new(Patch, "/api/tasks/:id", "Update task status").path("id", ApiSchema::U32, id)
-            .json_body(status, done).json_response(200, task, "Updated task")
+        ApiOperation::new(Patch, "/api/tasks/:id", "Update task status").path("id", u32::api_schema(), id)
+            .json_body(Status::api_schema(), done).json_response(200, Task::api_schema(), "Updated task")
             .json_response(400, error.clone(), "Malformed task ID or JSON")
             .json_response(404, error.clone(), "Task not found").json_response(415, error.clone(), "Expected application/json")
             .json_response(422, error.clone(), "Invalid task status"),
-        ApiOperation::new(Delete, "/api/tasks/:id", "Delete a task").path("id", ApiSchema::U32, id)
+        ApiOperation::new(Delete, "/api/tasks/:id", "Delete a task").path("id", u32::api_schema(), id)
             .response(204, "Task deleted").json_response(400, error.clone(), "Invalid task ID")
             .json_response(404, error, "Task not found"),
     ]
 }
 
-struct NewTask<'a> { title: &'a str }
-
-impl<'a> Bind<'a> for NewTask<'a> {
-    fn bind(fields: Fields<'a>) -> Result<Self, Invalid> {
-        fields.only(&["title"])?;
-        Ok(Self { title: fields.text("title", 100)? })
-    }
+#[derive(ApiInput)]
+struct NewTask<'a> {
+    #[max_chars(100)]
+    title: &'a str,
 }
 
+#[derive(ApiInput)]
 struct Status { done: bool }
 
-impl<'a> Bind<'a> for Status {
-    fn bind(fields: Fields<'a>) -> Result<Self, Invalid> {
-        fields.only(&["done"])?;
-        Ok(Self { done: fields.boolean("done")? })
-    }
-}
-
+#[derive(ApiObject)]
 struct Task {
     id: u32,
     title: String,
     done: bool,
-}
-
-impl Task {
-    fn json(&self) -> Json {
-        Json::object(vec![
-            ("id", Json::u32(self.id)),
-            ("title", Json::string(&self.title)),
-            ("done", Json::Bool(self.done)),
-        ])
-    }
 }
 
 struct Board {
@@ -104,7 +84,7 @@ impl Snapshot for Board {
         Json::object(vec![
             ("version", Json::u32(1)),
             ("next_id", Json::u32(self.next_id)),
-            ("tasks", Json::Array(self.tasks.iter().map(Task::json).collect())),
+            ("tasks", self.tasks.to_json()),
         ])
     }
 
@@ -164,14 +144,14 @@ fn list(board: &Board, req: &Request) -> Response {
     };
     let mut tasks = Vec::new();
     for task in &board.tasks {
-        if filter.is_none() || filter == Some(task.done) { tasks.push(task.json()); }
+        if filter.is_none() || filter == Some(task.done) { tasks.push(task.to_json()); }
     }
     Response::json(200, Json::Array(tasks))
 }
 
 fn read(board: &Board, req: &Request) -> Response {
     match board.find(req) {
-        Ok(index) => Response::json(200, board.tasks[index].json()),
+        Ok(index) => Response::json(200, board.tasks[index].to_json()),
         Err(response) => response,
     }
 }
@@ -179,7 +159,7 @@ fn read(board: &Board, req: &Request) -> Response {
 fn create(board: &mut Board, req: &Request) -> Response {
     let input = match req.bind_json::<NewTask>() { Ok(value) => value, Err(error) => return error };
     match board.add(input) {
-        Ok(task) => Response::json(201, task.json()),
+        Ok(task) => Response::json(201, task.to_json()),
         Err(message) => Response::error(422, message),
     }
 }
@@ -188,7 +168,7 @@ fn update(board: &mut Board, req: &Request) -> Response {
     let index = match board.find(req) { Ok(i) => i, Err(response) => return response };
     let input = match req.bind_json::<Status>() { Ok(value) => value, Err(error) => return error };
     board.tasks[index].done = input.done;
-    Response::json(200, board.tasks[index].json())
+    Response::json(200, board.tasks[index].to_json())
 }
 
 fn remove(board: &mut Board, req: &Request) -> Response {

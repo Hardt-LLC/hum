@@ -9,6 +9,7 @@ mod jobs;
 mod json;
 mod native;
 mod openapi;
+pub mod query;
 mod route;
 mod sql;
 mod store;
@@ -20,12 +21,12 @@ mod tests;
 #[cfg(test)]
 mod http_tests;
 
-pub use bind::{Bind, Fields, Invalid};
+pub use bind::{ApiError, Bind, Fields, Invalid};
 pub use files::Upload;
 pub use http::{Layout, Page, Request, Response, Router};
 pub use jobs::{Job, JOB_MIGRATIONS};
 pub use json::Json;
-pub use openapi::{ApiMethod, ApiOperation, ApiSchema};
+pub use openapi::{ApiInputField, ApiMethod, ApiOperation, ApiProperty, ApiSchema, ApiValue};
 pub use route::Route;
 pub use sql::Database;
 pub use store::Snapshot;

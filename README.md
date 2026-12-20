@@ -35,6 +35,8 @@ cd board
 ./hum dev
 ```
 
+Prefer not to clone the repository? [Install the project generator](https://hardt-llc.github.io/hum/docs/deployment.html#install) and run `hum new --server board`. Use `--sql` for a SQL-backed team board, `--jobs` for a report queue, or omit the flag for an interactive counter. Each project includes its own `./hum`.
+
 Open [127.0.0.1:4317](http://127.0.0.1:4317/). In a second terminal, add a task and mark it complete on a fresh server:
 
 ```sh
@@ -46,7 +48,7 @@ curl -i "$base/api/tasks?state=done"
 
 Refresh the page, stop the server and run `./hum serve`. The edit survives. The starter saves a snapshot in `.hum/data/app.sqlite`. `./hum watch` reopens it on a successful rebuild. Use `HUM_DATABASE=:memory: ./hum dev` for a disposable board.
 
-Open [the API reference](http://127.0.0.1:4317/docs) on the running server, or fetch [the OpenAPI 3.1 document](http://127.0.0.1:4317/openapi.json). Hum takes paths and methods from the registered routes. The [operation descriptions](https://hardt-llc.github.io/hum/docs/openapi.html) supply parameters, request bodies and responses; they do not replace input validation.
+Open [the API reference](http://127.0.0.1:4317/docs) or fetch [the OpenAPI 3.1 document](http://127.0.0.1:4317/openapi.json). Hum takes paths and methods from the router. `#[derive(ApiInput)]` generates the request binder and schema; `#[derive(ApiObject)]` generates the JSON encoder and schema. [Operations](https://hardt-llc.github.io/hum/docs/openapi.html) associate those schemas with each route, status and media type.
 
 ### State, inputs and access
 
@@ -82,6 +84,8 @@ cd ../shift
 
 The [walkthrough](https://hardt-llc.github.io/hum/docs/dispatch-app.html) covers reusable `Component` and `Layout` implementations, validation and per-row permissions. `./hum add identity` installs the [OpenID Connect and JWT adapters](https://hardt-llc.github.io/hum/docs/identity.html). An issuer identifies the user; the operator assigns local roles. For WebSockets, use `./hum add websocket`. Commit the generated manifest and lock under `host/`, not `node_modules`. Use `npm ci --prefix host --ignore-scripts` to restore installed adapters.
 
+On PostgreSQL, `HUM_READERS=2 ./hum serve` runs two [parallel readers](https://hardt-llc.github.io/hum/docs/postgres.html#pool) and a writer on three connections. Only identical reads inside one read-only transaction share cached rows. The [typed SQL builder](https://hardt-llc.github.io/hum/docs/sql.html#queries) binds runtime values and requires a predicate on updates and deletes. `run_schema` accepts generated table definitions and existing migration history together.
+
 ### Choose a service example
 
 From the framework checkout, run one example at a time on port 4317:
@@ -102,7 +106,9 @@ The [gateway](examples/gateway/src/main.rt) serves a [file upload form](https://
 
 Run `./hum dev examples/jobs` to [queue reports and schedule recurring work](https://hardt-llc.github.io/hum/docs/jobs.html). Submitting work commits with the request. The handler's SQL and the completion marker commit together. Interrupted attempts count against the retry limit; external effects still need idempotency.
 
-To try the [experimental native listener](https://hardt-llc.github.io/hum/docs/native.html) without Node, run `./hum build examples/native` and `./hum native` with Docker Engine 28+. The listener multiplexes up to 64 sockets with HTTP/1.1 keep-alive and ordered pipelining. Handlers still run sequentially. This local counter has no authentication, TLS or durable storage. The [HTTP benchmark](https://hardt-llc.github.io/hum/docs/benchmark.html) compares the same counter route with Gin and Axum, separate from the hosted server.
+To sign in on one replica and sign out on another, use `./hum add redis` and configure [shared sessions](https://hardt-llc.github.io/hum/docs/redis.html). A PostgreSQL job app can also use Redis to transfer an attempt between a producer and a consumer. PostgreSQL, not Redis, holds the payload and completion record.
+
+To try the [experimental native listener](https://hardt-llc.github.io/hum/docs/native.html) without Node, run `./hum build examples/native` and `HUM_NATIVE_WORKERS=4 ./hum native` with Docker Engine 28+. Up to eight threads share the counter and a limit of 64 sockets. Read handlers can overlap; mutations take exclusive access. This local counter has no authentication, TLS or durable storage. The [benchmarks](https://hardt-llc.github.io/hum/docs/benchmark.html) compare it separately from hosted PostgreSQL CRUD, JSON lists and HTML rendering with Gin and Axum.
 
 ## Build an interactive app
 
@@ -186,7 +192,7 @@ HUM_BROWSER=chrome npm run test:export
 
 If you don't have Chrome, run `npx playwright install chromium` and omit `HUM_BROWSER=chrome`.
 
-For the browser-based OIDC test, set `HUM_BROWSER=chrome` on `./hum test`. PostgreSQL checks require **two separate empty disposable databases**, named by `HUM_TEST_POSTGRES` and `HUM_TEST_DISPATCH` connection URLs. The tests create and drop tables. Omit the variables to skip those checks. CI supplies both databases and Chrome.
+Set `HUM_BROWSER=chrome` on `./hum test` for browser-based OIDC. For the full integration run, use **three separate empty disposable PostgreSQL databases** (`HUM_TEST_POSTGRES`, `HUM_TEST_DISPATCH`, `HUM_TEST_JOBS`) and a disposable Redis server (`HUM_TEST_REDIS`). Supply connection URLs, never application databases: the tests create and drop tables and write expiring Redis keys. Omit a variable to skip its integration checks. CI supplies all four URLs and Chrome.
 
 After `./hum test`, run `./hum worker bench/routes` for a [routing microbenchmark](bench/routes/src/main.rt). It times `Router::handle` over five batches of 500 GETs after warmup, with one or 64 literal paths and one overlapping capture. The median includes target parsing and an empty response, not sockets, worker startup, authentication or SQLite. It does not measure HTTP throughput.
 
@@ -266,6 +272,8 @@ The [event resolver](lib/hum/src/dispatch.rt) is a `#[total]` function. Its two 
 
 For HTTP routes, `extend` checks each bit appended to a path rank without overflow, and `prefer` accepts a candidate if and only if the method matches and the rank is strictly higher. For a stored write, `commit_size` accepts exactly a 200–399 response and a nonempty snapshot of at most 64 KiB that fits beside its reply in a 2 MiB frame. These [total functions](https://hardt-llc.github.io/hum/docs/dispatch.html) do not prove URL decoding, handler behavior, SQL transactions, disk durability or authorization.
 
+Three more [checked decisions](https://hardt-llc.github.io/hum/docs/dispatch.html#access) reject session or role metadata without a principal, require an exact role match in a bounded slot, and prevent a failed SQL transaction from returning a commit-eligible status. These checks do not verify an identity provider, an application's choice of permissions or the database engine.
+
 The `hum` script pins an [unofficial toolchain image](https://github.com/martinshane/rattle-toolchain) by digest, based on [upstream revision 3237c1496](https://github.com/anthropics/rattle/tree/3237c1496bb7566637d2bacf51c67d8c984d4e56). The default `checked=take` trusts prechecked upstream logic and standard library results. The build checks this project's contracts and proofs locally.
 
 To recheck the upstream dependencies too, use a local Rattle build on x86-64 Linux. Set `RATTLE_HOME` to the upstream `rattle/` directory containing `build/rattle` and `MODULE.bazel`:
@@ -342,7 +350,7 @@ chmod 0444 "$HUM_SECRETS_DIR/keys"
 docker compose -f deploy/compose.yaml -f deploy/keys.yaml up -d --wait
 ```
 
-Keep the directory private and use both Compose files for subsequent deployments. Caddy strips `Authorization` after checking Basic credentials, so a second Bearer header cannot be used here. Use the native sign-in form. Change the key file as its owner, restore read permissions and recreate the app to reload the file. Restart clears browser sessions. Signing out does not sign out of Caddy.
+Keep the directory private and use both Compose files for subsequent deployments. Caddy strips `Authorization` after checking Basic credentials, so a second Bearer header cannot be used here. Use the native sign-in form. Change the key file as its owner, restore read permissions and recreate the app to reload the file. A restart clears local browser sessions. With Redis, drain replicas using the old key file. Signing out does not sign out of Caddy.
 
 ### Bring your own authentication
 
@@ -360,7 +368,9 @@ Methods other than `GET`, `HEAD` and `OPTIONS` require an `Origin` matching `HUM
 | `HUM_MAX_SESSIONS` | 32 | New documents or browser sign-ins get `503`. Existing sessions stay open. |
 | `HUM_MAX_PER_USER` | 6 | Additional documents or sign-ins for that user get `429`. |
 | `HUM_SESSION_SECONDS` | 3600 | Key-based sessions expire after this fixed lifetime (1 to 86400 seconds). |
-| `HUM_READERS` | 0 | Add up to 8 read workers on a stored router only. |
+| `HUM_READERS` | 0 | Add up to 8 read workers on a snapshot or PostgreSQL router. |
+| `HUM_REDIS`, `HUM_REDIS_NAMESPACE` | unset | Configure both for shared HTTP sessions or PostgreSQL job dispatch. Connection loss withdraws readiness. |
+| `HUM_JOB_ROLE` | both | With Redis jobs, use `producer` to reserve work or `consumer` to execute it. |
 | `HUM_REQUESTS_PER_MINUTE` | 240 | App requests share a 60-second window starting at the user's first request. Excess requests get `429` with `Retry-After`. |
 | `HUM_IDLE_TIMEOUT_MS` | 900000 | The idle document worker exits. Further events get `410`. |
 | `HUM_FRAME_TIMEOUT_MS` | 30000 | The host stops the unresponsive worker and returns `504`. |

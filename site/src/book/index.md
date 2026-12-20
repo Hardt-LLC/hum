@@ -10,7 +10,22 @@ For a website or API, follow [Websites and APIs](http.html). The [server starter
 
 [Run the counter](https://hardt-llc.github.io/hum/try/counter/) or [edit a checklist](https://hardt-llc.github.io/hum/try/desk/). Both examples run the Rattle executable in your tab. The [browser guide](browser.html) explains how it works and what the emulator can’t do.
 
-To change the code, [download the starter](../hum-starter.tar.gz) and follow [Your first app](first-app.html). To trace an HTTP request, use the full source below.
+To change the code without installing a CLI, [download the counter starter](../hum-starter.tar.gz) and follow [Your first app](first-app.html). To trace an HTTP request in a checkout, use the full source below.
+
+## Start a project {#new}
+
+[Install the user-local CLI](deployment.html#install) to create projects without a checkout. Choose `hum new my-app` for the counter, `--server` for a website and API, `--sql` for Dispatch, or `--jobs` for a report queue. The destination must be new; its parent must already exist.
+
+```
+hum new --jobs my-reports
+cd my-reports
+./hum doctor
+./hum watch
+```
+
+With the reports server running, open `http://127.0.0.1:4317/reports`. It starts with an empty list. [Submit a report and check its job status](jobs.html#reports). Edit `app/src/main.rt` to change the handler.
+
+A generated project has its own `./hum` and does not depend on the installed CLI. In a framework checkout, use `./hum new` instead. Or unpack the [jobs starter](../hum-jobs.tar.gz) in an empty directory and start at `./hum doctor`.
 
 ## Build prerequisites {#prerequisites}
 

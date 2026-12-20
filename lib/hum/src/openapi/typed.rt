@@ -1,0 +1,159 @@
+//! Derive the field list from a named struct instead of duplicating its wire contract.
+use super::ApiSchema;
+use crate::{Fields, Invalid, Json};
+
+/// A JSON value and the schema of that same representation.
+pub trait ApiValue {
+    fn api_schema() -> ApiSchema { Self::schema_at(0) }
+    fn schema_at(depth: usize) -> ApiSchema;
+    fn to_json(&self) -> Json;
+}
+
+impl ApiValue for bool {
+    fn schema_at(_: usize) -> ApiSchema { ApiSchema::Boolean }
+    fn to_json(&self) -> Json { Json::Bool(*self) }
+}
+
+impl ApiValue for u32 {
+    fn schema_at(_: usize) -> ApiSchema { ApiSchema::U32 }
+    fn to_json(&self) -> Json { Json::u32(*self) }
+}
+
+impl ApiValue for &str {
+    fn schema_at(_: usize) -> ApiSchema { ApiSchema::String }
+    fn to_json(&self) -> Json { Json::string(self) }
+}
+
+impl ApiValue for String {
+    fn schema_at(_: usize) -> ApiSchema { ApiSchema::String }
+    fn to_json(&self) -> Json { Json::string(self) }
+}
+
+impl<T: ApiValue> ApiValue for Vec<T> {
+    fn schema_at(depth: usize) -> ApiSchema {
+        assert!(depth < 32, "recursive or too deeply nested API schema");
+        ApiSchema::array(T::schema_at(depth + 1))
+    }
+    fn to_json(&self) -> Json { Json::Array(self.iter().map(T::to_json).collect()) }
+}
+
+/// Object properties may be absent; standalone JSON values cannot be absent.
+pub trait ApiProperty {
+    fn property(name: &'static str, depth: usize) -> (&'static str, ApiSchema, bool);
+    fn write_property(&self, name: &'static str, out: &mut Vec<(String, Json)>);
+}
+
+impl<T: ApiValue> ApiProperty for T {
+    fn property(name: &'static str, depth: usize) -> (&'static str, ApiSchema, bool) { (name, T::schema_at(depth), true) }
+    fn write_property(&self, name: &'static str, out: &mut Vec<(String, Json)>) {
+        out.push((name.to_string(), self.to_json()));
+    }
+}
+
+impl<T: ApiValue> ApiProperty for Option<T> {
+    fn property(name: &'static str, depth: usize) -> (&'static str, ApiSchema, bool) { (name, T::schema_at(depth), false) }
+    fn write_property(&self, name: &'static str, out: &mut Vec<(String, Json)>) {
+        if let Some(value) = self { value.write_property(name, out); }
+    }
+}
+
+/// Decode one property from a request source. Only text fields take a character limit.
+pub trait ApiInputField<'a>: Sized {
+    type Limit: Copy;
+    fn read(fields: &Fields<'a>, name: &'static str, max_chars: Option<Self::Limit>) -> Result<Self, Invalid>;
+}
+
+impl<'a> ApiInputField<'a> for &'a str {
+    type Limit = usize;
+    fn read(fields: &Fields<'a>, name: &'static str, max_chars: Option<usize>) -> Result<Self, Invalid> {
+        fields.text(name, max_chars.unwrap_or(usize::MAX))
+    }
+}
+
+impl<'a> ApiInputField<'a> for String {
+    type Limit = usize;
+    fn read(fields: &Fields<'a>, name: &'static str, max_chars: Option<usize>) -> Result<Self, Invalid> {
+        fields.text(name, max_chars.unwrap_or(usize::MAX)).map(|text| text.to_string())
+    }
+}
+
+impl<'a> ApiInputField<'a> for bool {
+    type Limit = ();
+    fn read(fields: &Fields<'a>, name: &'static str, _: Option<()>) -> Result<Self, Invalid> {
+        fields.boolean(name)
+    }
+}
+
+impl<'a> ApiInputField<'a> for u32 {
+    type Limit = ();
+    fn read(fields: &Fields<'a>, name: &'static str, _: Option<()>) -> Result<Self, Invalid> {
+        fields.u32(name, 0, u32::MAX)
+    }
+}
+
+impl<'a, T: ApiInputField<'a>> ApiInputField<'a> for Vec<T> {
+    type Limit = T::Limit;
+    fn read(fields: &Fields<'a>, name: &'static str, max_chars: Option<Self::Limit>) -> Result<Self, Invalid> {
+        fields.list(name, |item| T::read(item, name, max_chars))
+    }
+}
+
+impl<'a, T: ApiInputField<'a>> ApiInputField<'a> for Option<T> {
+    type Limit = T::Limit;
+    fn read(fields: &Fields<'a>, name: &'static str, max_chars: Option<Self::Limit>) -> Result<Self, Invalid> {
+        if fields.has(name) { T::read(fields, name, max_chars).map(Some) } else { Ok(None) }
+    }
+}
+
+/// Implement ApiValue for a named struct, optionally borrowing one lifetime.
+#[macro_export]
+macro_rules! ApiObject {
+    derive() ($vis:vis struct $name:ident $(<$life:lifetime>)? {
+        $($(#[doc = $doc:literal])* $fv:vis $field:ident: $ty:ty),* $(,)?
+    }) => {
+        impl $(<$life>)? $crate::ApiValue for $name $(<$life>)? {
+            fn schema_at(depth: usize) -> $crate::ApiSchema {
+                assert!(depth < 32, "recursive or too deeply nested API schema");
+                $crate::ApiSchema::object(vec![$(<$ty as $crate::ApiProperty>::property(stringify!($field), depth + 1)),*])
+            }
+            fn to_json(&self) -> $crate::Json {
+                let names: &[&str] = &[$(stringify!($field)),*];
+                let mut out = ::std::vec::Vec::with_capacity(names.len());
+                $(<$ty as $crate::ApiProperty>::write_property(&self.$field, stringify!($field), &mut out);)*
+                $crate::Json::Object(out)
+            }
+        }
+    };
+}
+
+/// Implement Bind and derive a closed input schema from the same named fields.
+#[macro_export]
+#[macro_derive(attributes(max_chars))]
+macro_rules! ApiInput {
+    derive() ($vis:vis struct $name:ident <$life:lifetime> { $($fields:tt)* }) => {
+        $crate::ApiInput!(@input [$life] [<$life>] $name { $($fields)* });
+    };
+    derive() ($vis:vis struct $name:ident { $($fields:tt)* }) => {
+        $crate::ApiInput!(@input ['input] [] $name { $($fields)* });
+    };
+    (@input [$life:lifetime] [$($generics:tt)*] $name:ident {
+        $($(#[doc = $doc:literal])* $(#[max_chars($limit:literal)])? $fv:vis $field:ident: $ty:ty),* $(,)?
+    }) => {
+        impl $($generics)* $name $($generics)* {
+            pub fn api_schema() -> $crate::ApiSchema {
+                $crate::ApiSchema::object(vec![$(<$ty as $crate::ApiProperty>::property(stringify!($field), 1)),*])
+            }
+        }
+        impl<$life> $crate::Bind<$life> for $name $($generics)* {
+            fn bind(fields: $crate::Fields<$life>) -> ::std::result::Result<Self, $crate::Invalid> {
+                fields.only(&[$(stringify!($field)),*])?;
+                Ok(Self {
+                    $($field: <$ty as $crate::ApiInputField<$life>>::read(&fields, stringify!($field),
+                        $crate::ApiInput!(@limit $($limit)?))?,)*
+                })
+            }
+        }
+    };
+    (@limit) => { None };
+    (@limit $limit:literal) => { Some($limit) };
+}

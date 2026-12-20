@@ -35,7 +35,12 @@ else {
     report(machine === 'x86_64' ? 'OK' : 'FAIL', 'Pinned linux/amd64 toolchain launch (build still requires AVX2)');
   }
 }
-for (const [feature, names] of [['postgres', ['pg']], ['identity', ['jose', 'oauth4webapi']], ['websocket', ['ws']]]) {
-  const installed = names.every(name => existsSync(`${existsSync('host/new.mjs') ? '' : 'host/'}node_modules/${name}/package.json`));
-  report(installed ? 'OK' : 'INFO', installed ? `${feature} installed` : `Optional: ./hum add ${feature}`);
+const generator = existsSync('host/new.mjs');
+const modules = generator ? 'node_modules' : 'host/node_modules';
+for (const [feature, names] of [['postgres', ['pg']], ['identity', ['jose', 'oauth4webapi']], ['websocket', ['ws']], ['redis', ['ioredis']]]) {
+  const installed = names.every(name => existsSync(`${modules}/${name}/package.json`));
+  report(installed ? 'OK' : 'INFO', installed ? `${feature} installed` : `Optional in a project: ./hum add ${feature}`);
 }
+if (!process.exitCode) report('INFO', generator
+  ? 'Choose a starter with new: counter (default), --server (snapshot), --sql (Dispatch), or --jobs (reports).'
+  : 'Run ./hum watch to serve this project on loopback.');

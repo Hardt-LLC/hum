@@ -21,6 +21,13 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     services:
+      redis:
+        image: redis:7.4-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
+        ports:
+          - 6379/tcp
+        options: >-
+          --health-cmd "redis-cli ping" --health-interval 2s
+          --health-timeout 3s --health-retries 15
       postgres:
         image: postgres:17-alpine
         env:
@@ -46,13 +53,20 @@ jobs:
           HUM_BROWSER: chrome
           HUM_TEST_POSTGRES: postgres://postgres:hum-ci-only@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/hum_test
           HUM_TEST_DISPATCH: postgres://postgres:hum-ci-only@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/hum_dispatch
+          HUM_TEST_JOBS: postgres://postgres:hum-ci-only@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/hum_jobs
+          HUM_TEST_REDIS: redis://hum-ci:hum-ci-only@127.0.0.1:${{ job.services.redis.ports['6379'] }}
         run: |
           docker exec ${{ job.services.postgres.id }} createdb -U postgres hum_dispatch
+          docker exec ${{ job.services.postgres.id }} createdb -U postgres hum_jobs
+          # Exercise fresh logins and rotation without access to keys outside Hum.
+          docker exec ${{ job.services.redis.id }} redis-cli -e ACL SETUSER hum-ci reset on '>hum-ci-only' '~hum:*' \
+            +ping +info '+client|setinfo' +eval +time +get +getdel +set +del +exists +expire \
+            +zadd +zcard +zrem +zremrangebyscore +llen +lpop +rpush
           ./hum doctor
           ./hum test
       - name: Serve the Rattle counter without the Node host
         run: |
-          ./hum native examples/native 4322 &
+          HUM_NATIVE_WORKERS=2 ./hum native examples/native 4322 &
           pid=$!
           trap 'kill "$pid"; wait "$pid" || true' EXIT
           base=http://127.0.0.1:4322
@@ -83,16 +97,26 @@ jobs:
           tar -xzf .hum/site/hum-sql.tar.gz -C "$RUNNER_TEMP/dispatch"
           cd "$RUNNER_TEMP/dispatch"
           ./hum add postgres
-          ./hum add identity websocket
+          ./hum add identity websocket redis
           # Release staging can live under a symlinked temporary directory.
           mkdir -p "$RUNNER_TEMP/stage/host"
           ln -s "$RUNNER_TEMP/stage" "$RUNNER_TEMP/release"
           node host/adapters.mjs release "$RUNNER_TEMP/release/host"
-          (cd "$RUNNER_TEMP/stage/host" && node --input-type=module -e 'import "pg"; import "jose"; import "oauth4webapi"; import "ws";')
+          (cd "$RUNNER_TEMP/stage/host" && node --input-type=module -e 'import "pg"; import "jose"; import "oauth4webapi"; import "ws"; import "ioredis";')
           ./hum build
           ./hum migrate
           ./hum migrate
           HUM_DATABASE=postgres://postgres:hum-ci-only@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/hum_dispatch ./hum migrate
+      - name: Install the packaged CLI and build the jobs starter
+        run: |
+          export HOME="$RUNNER_TEMP/installer"
+          mkdir -m 700 "$HOME"
+          archive=.hum/site/hum-cli.tar.gz
+          python3 install-hum.py --archive "$archive" --sha256 "$(sha256sum "$archive" | cut -d' ' -f1)"
+          "$HOME/.local/bin/hum" new --jobs "$RUNNER_TEMP/reports"
+          cd "$RUNNER_TEMP/reports"
+          ./hum build
+          ./hum migrate
       - name: Check the standalone HTTP starter
         run: |
           mkdir "$RUNNER_TEMP/server"

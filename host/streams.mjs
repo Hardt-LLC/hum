@@ -13,8 +13,8 @@ const handshakeHeaders = ['X-Request-ID', 'Server-Timing', 'Cache-Control', 'Ref
 
 // An auth check can also throw (for example when a credential is revoked).
 // A failed check must not interrupt delivery to other authenticated clients.
-function authorized(check) {
-  try { return check() === true; } catch { return false; }
+async function authorized(check) {
+  try { return await check() === true; } catch { return false; }
 }
 
 function validate(reply) {
@@ -84,31 +84,32 @@ export function createStreams() {
       if (!clients.size) { clearInterval(heartbeat); heartbeat = undefined; }
     });
     heartbeat ??= setInterval(() => {
-      for (const c of clients) {
-        if (!current(c)) continue;
+      clients.forEach(async c => {
+        if (!await current(c)) return;
         if (c.ws) {
-          if (!c.pong) { c.ws.terminate(); continue; }
+          if (!c.pong) { c.ws.terminate(); return; }
           c.pong = false;
           c.ws.ping();
         } else if (c.res.writableNeedDrain) c.res.destroy();
         else c.res.write(': keep-alive\n\n');
-      }
+      });
     }, 15000).unref();
   }
 
-  function current(c) {
+  async function current(c) {
+    const active = await authorized(c.active);
     if (closed || (c.ws ? c.ws.readyState !== c.ws.OPEN : c.res.destroyed || c.res.writableEnded)) return false;
-    if (authorized(c.active)) return true;
+    if (active) return true;
     if (c.ws) c.ws.close(1008, 'Access expired.');
     else if (c.res.writableNeedDrain) c.res.destroy();
     else c.res.end();
     return false;
   }
 
-  function broadcast({title, body}, bytes) {
+  async function broadcast({title, body}, bytes) {
     let frame;
-    for (const c of clients) {
-      if (c.channel !== title || !current(c)) continue;
+    await Promise.all(Array.from(clients, async c => {
+      if (c.channel !== title || !await current(c)) return;
       if (c.ws) {
         if (c.ws.bufferedAmount + bytes > maxBuffered) c.ws.terminate();
         else c.ws.send(body);
@@ -118,14 +119,14 @@ export function createStreams() {
         frame ??= `data: ${body.replace(/\r\n|[\r\n]/g, '\ndata: ')}\n\n`;
         c.res.write(frame);
       }
-    }
+    }));
   }
 
   // Publishing is a normal authorized write, not a cross-origin subscription.
   // Validate before committing; the sender need not stay online for delivery.
-  function publication(reply, active) {
+  async function publication(reply, active) {
+    if (!await authorized(active)) throw deny();
     if (closed) throw unavailable();
-    if (!authorized(active)) throw deny();
     const bytes = validate(reply);
     return () => broadcast(reply, bytes);
   }
@@ -143,12 +144,11 @@ export function createStreams() {
       ws.on('pong', () => { client.pong = true; });
       let busy = false;
       ws.on('message', async (data, binary) => {
-        if (!current(client)) return;
         if (binary) { ws.close(1003, 'Text messages only.'); return; }
         if (busy || data.includes(0)) { ws.close(1008, 'Message not permitted.'); return; }
         busy = true;
         try {
-          if (!await submit(data.toString('utf8'))) ws.close(1008, 'Message not accepted.');
+          if (await current(client) && !await submit(data.toString('utf8'))) ws.close(1008, 'Message not accepted.');
         } catch (err) {
           ws.close(err.status < 500 ? 1008 : 1011, 'Message not accepted.');
         } finally { busy = false; }
@@ -157,9 +157,9 @@ export function createStreams() {
     });
   }
 
-  function reply(req, res, reply, {active, submit}) {
-    if (closed) throw unavailable();
-    if (res.hasHeader('Access-Control-Allow-Origin') || !authorized(active)) throw deny();
+  async function reply(req, res, reply, {active, submit}) {
+    if (res.hasHeader('Access-Control-Allow-Origin') || !await authorized(active)) throw deny();
+    if (closed || res.destroyed) throw unavailable();
     validate(reply);
     const isUpgrade = heads.has(res);
     if (isUpgrade && reply.kind !== 'websocket') throw error(400, 'This route does not accept WebSockets.');

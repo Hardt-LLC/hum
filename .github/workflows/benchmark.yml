@@ -1,18 +1,25 @@
-name: Compare native HTTP servers
+name: Compare HTTP servers
 
 on:
   workflow_dispatch:
+    inputs:
+      profile:
+        description: Load profile (smoke checks correctness; do not publish its timings)
+        type: choice
+        default: measure
+        options: [measure, smoke]
   push:
     branches: [main]
     paths:
       - .github/workflows/benchmark.yml
       - bench/http/**
+      - bench/service/**
 
 permissions:
   contents: read
 
 jobs:
-  benchmark:
+  native:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
@@ -24,7 +31,9 @@ jobs:
           test "$(uname -m)" = x86_64
           ./hum build examples/native
           bench/http/bench.sh build
-      - name: Measure three rotating rounds on loopback
+      - name: Measure the native counter on loopback
+        env:
+          PROFILE: ${{ inputs.profile || 'measure' }}
         run: |
           mkdir results
           {
@@ -33,10 +42,46 @@ jobs:
             uname -srmo
             lscpu
           } > results/runner.txt
-          bench/http/bench.sh run -warmup 4096 -requests 32768 > results/http-bench.jsonl
+          args=(-warmup 4096 -requests 32768)
+          if [[ $PROFILE == smoke ]]; then args=(-rounds 1 -connections 2 -warmup 32 -requests 256); fi
+          bench/http/bench.sh run "${args[@]}" > results/http-bench.jsonl
           cat results/http-bench.jsonl
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: http-benchmark
+          path: results/
+          if-no-files-found: error
+
+  service:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the checked SQL application and comparators
+        run: |
+          test "$(uname -m)" = x86_64
+          ./hum build bench/service/app
+          bench/service/bench.sh build
+      - name: Measure PostgreSQL CRUD, ordered reads and escaped HTML
+        env:
+          PROFILE: ${{ inputs.profile || 'measure' }}
+        run: |
+          mkdir results
+          {
+            echo "Revision: $GITHUB_SHA"
+            echo "Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            echo "Profile: $PROFILE"
+            echo "Runner image: $ImageOS $ImageVersion"
+            uname -srmo; lscpu; free -h; df -Th .
+            docker info --format 'Storage: {{.Driver}}, CPUs: {{.NCPU}}, kernel: {{.KernelVersion}}'
+          } > results/runner.txt
+          mode=run; if [[ $PROFILE == smoke ]]; then mode=smoke; fi
+          bench/service/bench.sh "$mode" > results/service-bench.jsonl
+          cat results/service-bench.jsonl
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: service-benchmark
           path: results/
           if-no-files-found: error

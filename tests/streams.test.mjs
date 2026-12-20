@@ -88,7 +88,7 @@ test('revocation prevents the next delivery; shutdown releases WS and SSE client
   const {origin, streams} = await listener(t, (req, res, streams) => streams.reply(req, res,
     req.url === '/events' ? events : socketReply,
     {active: () => !(revoked && req.headers.account === 'old'), submit: async text => {
-      streams.publication(publish(text), () => true)();
+      await (await streams.publication(publish(text), () => true))();
       return true;
     }}));
   const old = await connect(t, origin, {account: 'old'}), current = await connect(t, origin);
@@ -142,10 +142,10 @@ test('a sender disconnect cannot suppress an accepted write for other subscriber
 });
 
 test('HTTP publishing isolates channels and frames multiline text as SSE data', async t => {
-  const {origin} = await listener(t, (req, res, streams) => {
+  const {origin} = await listener(t, async (req, res, streams) => {
     if (req.method === 'GET') return streams.reply(req, res, events, {active: () => true});
     const reply = {...publish(req.url === '/other' ? 'private' : 'first\r\nevent: still data\r'), title: req.url.slice(1)};
-    streams.publication(reply, () => true)();
+    await (await streams.publication(reply, () => true))();
     res.writeHead(204).end();
   });
   const feed = await http(origin, '/events');
@@ -171,7 +171,7 @@ test('a shared subscriber limit releases capacity after disconnect', async t => 
   const disconnected = new Promise(resolve => { observeClose = resolve; });
   const {origin} = await listener(t, (req, res, streams) => {
     if (req.headers.leaving) res.once('close', observeClose);
-    streams.reply(req, res, events, {active: () => true});
+    return streams.reply(req, res, events, {active: () => true});
   });
   const clients = [];
   try {

@@ -1,6 +1,6 @@
 # Background jobs and schedules
 
-Enqueue work in the same SQL transaction as the change that requires it. A single writer serves requests and runs jobs; no HTTP endpoint, second worker or public scheduler credential is needed. The reports example shows how a delayed job, its retries and its SQL output survive a restart.
+Enqueue work in the same SQL transaction as the change that requires it. By default one writer serves requests and runs jobs; no HTTP endpoint, second worker or public scheduler credential is needed. To reserve and execute jobs on different hosts, use [PostgreSQL and Redis](redis.html#queue). The reports example shows how a delayed job, its retries and its SQL output survive a restart.
 
 ## Generate a report {#reports}
 
@@ -61,4 +61,4 @@ On success, all handler SQL and the transition to `done` commit together. An err
 
 To see a retry, submit a report from the existing but unpublished `forecast` source. Its handler inserts a report, detects the unavailable source and returns an error: no report is visible. Publish the source with `curl -i -X POST "$base/sources/forecast/publish"` before the retry budget expires; a subsequent successful attempt creates a single report. Leave it unpublished to see terminal failure instead.
 
-**The atomicity guarantee covers only SQL on the same database handle.** A handler may be invoked more than once, or may exhaust its budget after interrupted claims. A network call, payment, message or file write cannot be undone by SQL rollback. For external delivery, write an outbox row in the successful SQL transaction and use a separate sender with a stable, recipient-enforced idempotency key. This queue does not promise exactly-once external effects or coordinate multiple independent writers.
+**The atomicity guarantee covers only SQL on the same database handle.** A handler may be invoked more than once, or may exhaust its budget after interrupted claims. A network call, payment, message or file write cannot be undone by SQL rollback. For external delivery, write an outbox row in the successful SQL transaction and use a separate sender with a stable, recipient-enforced idempotency key. Neither local nor distributed dispatch promises exactly-once external effects.

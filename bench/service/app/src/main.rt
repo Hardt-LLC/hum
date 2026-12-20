@@ -1,0 +1,70 @@
+//! PostgreSQL service benchmark. The driver supplies the same fixture to all servers.
+#![dialect(Rust)]
+
+use hum::{Bind, Database, Fields, Invalid, Json, Request, Response, Router, Tag::*};
+
+const MIGRATIONS: &[(&str, &str)] = &[("notes", "CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT NOT NULL)")];
+const LIST: &str = "SELECT id,body FROM notes ORDER BY id LIMIT 16";
+
+struct Draft<'a> { body: &'a str }
+impl<'a> Bind<'a> for Draft<'a> {
+    fn bind(fields: Fields<'a>) -> Result<Self, Invalid> {
+        fields.only(&["body"])?;
+        Ok(Self { body: fields.text("body", 160)? })
+    }
+}
+
+fn key(req: &Request) -> Result<Json, Response> {
+    req.params().u32("id").filter(|n| *n > 0 && *n <= 2147483647).map(Json::u32)
+        .ok_or_else(|| Response::error(400, "Invalid ID"))
+}
+
+fn mutate(db: &mut Database, req: &Request) -> Result<Response, Response> {
+    let id = key(req)?;
+    let create = req.method() == "POST";
+    let count = if req.method() == "DELETE" {
+        db.execute("DELETE FROM notes WHERE id = ?", vec![id])?
+    } else {
+        let draft = req.bind_json::<Draft>()?;
+        let body = Json::string(draft.body);
+        if create {
+            db.execute("INSERT INTO notes(id,body) VALUES (?,?) ON CONFLICT (id) DO NOTHING", vec![id, body])?
+        } else {
+            db.execute("UPDATE notes SET body = ? WHERE id = ?", vec![body, id])?
+        }
+    };
+    if count == 1 { Ok(Response::empty(if create { 201 } else { 204 })) }
+    else if create { Err(Response::error(409, "Duplicate ID")) }
+    else { Err(Response::error(404, "Missing note")) }
+}
+
+fn write(db: &mut Database, req: &Request) -> Response {
+    match mutate(db, req) { Ok(reply) => reply, Err(error) => error }
+}
+
+fn main() -> std::io::Result<()> {
+    let mut app = Router::new(Database::new());
+    app.post("/notes/:id", write);
+    app.patch("/notes/:id", write);
+    app.delete("/notes/:id", write);
+    app.read("/notes/:id", |db, req| {
+        match key(req).and_then(|id| db.query("SELECT id,body FROM notes WHERE id = ?", vec![id])) {
+            Ok(rows) => Response::json(200, Json::Array(rows)), Err(error) => error,
+        }
+    });
+    app.read("/notes", |db, _| match db.query(LIST, vec![]) {
+        Ok(rows) => Response::json(200, Json::Array(rows)), Err(error) => error,
+    });
+    app.read("/board", |db, _| match db.query(LIST, vec![]) {
+        Ok(rows) => Response::html(200, "Notes", |ui| {
+            ui.el(Ul).with(|ui| {
+                for row in &rows {
+                    let id = row.get("id").unwrap().as_u32().unwrap();
+                    let body = row.get("body").unwrap().as_str().unwrap();
+                    ui.el(Li).text(&format!("{}: {}", id, body));
+                }
+            });
+        }), Err(error) => error,
+    });
+    app.run_sql(MIGRATIONS)
+}

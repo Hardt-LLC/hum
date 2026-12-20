@@ -21,6 +21,8 @@ pub enum Json {
 }
 
 impl Json {
+    pub(crate) fn i64(value: i64) -> Self { Self::Number(JsonNumber(value.to_string())) }
+
     /// Parses exactly one document; malformed or over-limit input returns `None`.
     pub fn parse(input: &str) -> Option<Self> {
         if input.len() > MAX_INPUT_BYTES {

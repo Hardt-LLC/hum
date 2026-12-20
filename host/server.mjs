@@ -5,6 +5,7 @@ import { createServer as httpServer } from 'node:http';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { createAccess } from './auth.mjs';
+import { createRedis } from './redis.mjs';
 import { createOperations } from './operations.mjs';
 import { createSecurity } from './security.mjs';
 import { createStreams } from './streams.mjs';
@@ -42,7 +43,7 @@ export function renderDocument({title = 'Hum', lang = 'en', description, icon, s
 }
 
 export function createServer({ command, args = [], css, title = 'Hum', lang = 'en', proxy, log,
-  manifest, database, readers = 0, keys, identity, sessionSeconds,
+  manifest, database, readers = 0, keys, identity, sessionSeconds, redis, redisNamespace, jobRole,
   corsOrigins, requestsPerMinute, metrics = false, staticDir, uploadDir,
   maxSessions = 32, maxPerUser = proxy ? 6 : maxSessions, idleTimeoutMs = 15 * 60_000,
   frameTimeoutMs = 30_000, shutdownTimeoutMs = 15_000, workerEnv = proxy ? {} : undefined }) {
@@ -52,8 +53,11 @@ export function createServer({ command, args = [], css, title = 'Hum', lang = 'e
     if (!Number.isInteger(n) || n < 1 || n > 0x7fffffff) throw new RangeError('Invalid session limit or timeout.');
   if (!Number.isInteger(readers) || readers < 0 || readers > 8) throw new RangeError('Expected 0 to 8 read workers.');
   const policy = proxy === undefined ? null : createPolicy({requestsPerMinute, ...proxy});
+  const shared = redis === undefined && redisNamespace === undefined ? null : createRedis(redis, redisNamespace);
+  if (jobRole !== undefined && (!shared || !['producer', 'consumer', 'both'].includes(jobRole)))
+    throw new TypeError('Expected a Redis job role: producer, consumer or both.');
   const access = keys === undefined && identity === undefined ? null :
-    createAccess({keys, identity, origin: proxy?.origin, secure: !!policy, sessionSeconds, maxSessions, maxPerUser});
+    createAccess({keys, identity, origin: policy?.origin, secure: !!policy, sessionSeconds, maxSessions, maxPerUser, shared});
   const security = createSecurity({policy, access, corsOrigins, requestsPerMinute});
   const streams = createStreams();
   // The build supplies exact routes and worker arguments. A request path is
@@ -72,7 +76,7 @@ export function createServer({ command, args = [], css, title = 'Hum', lang = 'e
   const operations = createOperations({metrics, log, sessions});
   const counts = new Map();
   const workers = new Set();
-  let draining, probe, app, ready = !access;
+  let draining, probe, app, ready = !access && !shared;
 
   function stopAll() {
     for (const worker of workers) worker.stop();
@@ -236,12 +240,20 @@ export function createServer({ command, args = [], css, title = 'Hum', lang = 'e
     try {
       const mode = await worker.probe();
       if (mode === 'http') {
+        if (shared) {
+          if ((!access || jobRole) && !worker.jobs) throw error(503, 'Redis requires HTTP sessions or a job router.');
+          if (worker.jobs === 'local') throw error(503, 'Rebuild the job application before enabling Redis dispatch.');
+          if (worker.jobs && !/^postgres(?:ql)?:\/\//i.test(database)) throw error(503, 'Shared jobs require PostgreSQL.');
+          worker.closed.then(shared.close);
+          await shared.connect(() => worker.stop(error(503, 'Redis connection lost.')));
+          if (worker.stopped) { shared.close(); throw error(503, 'Application unavailable.'); }
+        }
         app = await httpApplication(worker, reply => renderDocument({title: reply.title || title, lang,
           stylesheet: css ? '/app.css' : undefined}, reply.body), pageCsp,
-          {database, readers, startReader: launch, startWorker, access, staticDir, uploadDir, streams, operations, admit});
+          {database, readers, startReader: launch, startWorker, access, shared, jobRole, staticDir, uploadDir, streams, operations, admit});
         worker.closed.then(() => streams.close());
         if (draining) app.stopScheduling();
-      } else if (access || readers || staticDir || uploadDir || metrics || corsOrigins?.length) {
+      } else if (shared || access || readers || staticDir || uploadDir || metrics || corsOrigins?.length) {
         throw error(503, 'Configured HTTP services require an HTTP router.');
       }
       ready = true;
@@ -287,6 +299,9 @@ async function main(argv) {
   const {production, port, ...options} = values;
   options.database = process.env.HUM_DATABASE ?? options.database ?? (production ? '/var/lib/hum/app.sqlite' : undefined);
   options.readers = Number(process.env.HUM_READERS ?? 0);
+  options.redis = process.env.HUM_REDIS;
+  options.redisNamespace = process.env.HUM_REDIS_NAMESPACE;
+  options.jobRole = process.env.HUM_JOB_ROLE;
   options.keys = process.env.HUM_KEYS;
   options.identity = process.env.HUM_IDENTITY;
   options.staticDir = process.env.HUM_STATIC_DIR;

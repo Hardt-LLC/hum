@@ -2,15 +2,41 @@
 
 Build an app, check its behavior, and run a single instance on a private network.
 
+## Install the project generator {#install}
+
+On macOS or Linux, use Python 3.8+ to install the generator under your home directory. From the [pinned release](https://github.com/Hardt-LLC/hum/releases/tag/v0.1.0-alpha.7), save `install-hum.py` and `hum-cli.tar.gz.sha256` in a new directory. Inspect the installer before running it. The checksum file must come from the trusted release, not from the copy of the archive you want to check.
+
+```
+python3 install-hum.py --sha256 "$(awk '{print $1}' hum-cli.tar.gz.sha256)"
+export PATH="$HOME/.local/bin:$PATH"
+hum --version
+hum new --server my-site
+cd my-site
+./hum doctor
+./hum watch
+```
+
+The installer downloads `hum-cli.tar.gz` from the exact release over HTTPS, verifies SHA-256, then installs regular files. It does not run the downloaded launcher, use sudo, install packages or edit shell profiles. To keep the command on your PATH, add the export to your shell profile yourself. The global command supports `new`, `doctor`, `--help` and `--version`. Use the project's `./hum` for builds and adapter management.
+
+For an offline install, save the same release archive alongside its trusted checksum and pass `--archive ./hum-cli.tar.gz` to the installer. No network or Docker is needed to install or scaffold; the first build needs the [build prerequisites](index.html#prerequisites), toolchain image and Bazel dependencies. If release assets are unavailable, use `./hum new` in a checkout. Maintainers can exercise the installer against a locally packed CLI without downloading a release:
+
+```
+node --test tests/new.test.mjs
+```
+
+Use `--prefix "$HOME/tools"` to choose a different prefix, and put that prefix's `bin` on PATH. Install directories must belong to you and must not be symlinks or writable by group or others. The installer refuses to replace an existing `bin/hum` or version directory. To uninstall, check the target with `readlink "$HOME/.local/bin/hum"`. If it points to this installation, remove just that link and `~/.local/share/hum/v0.1.0-alpha.7`. Substitute your prefix if you used one. Your generated projects are unaffected.
+
+On Linux the build container mounts the project read-only without permission overrides. The generated files respect your shell’s `umask`. If you use a private mask such as `077`, create a private parent directory, then generate the project inside it with `(umask 022; hum new --server board)`. Only `board` is mounted. Keep credentials outside that directory.
+
 ## Local commands {#cli}
 
 Run these commands from the project root. The default package is `app` in a starter project and `examples/desk` in the framework checkout. The default port is `4317`.
 
-`./hum new [--server|--sql] <destination>`
-: In a framework checkout, create a [snapshot server](http.html#start) with `--server`, a [SQL app](dispatch-app.html#start) with `--sql`, or a [counter](first-app.html#package) without a flag. The directory must not exist.
+`hum new [--server|--sql|--jobs] <destination>`
+: Create a [snapshot server](http.html#start) with `--server`, [Dispatch](dispatch-app.html#start) with `--sql`, a [background job service](jobs.html#reports) with `--jobs`, or a [counter](first-app.html#package) without a flag. The parent directory must exist and the destination must not. In a framework checkout use `./hum new` instead. Generated projects use SQLite by default when storage is needed; no adapter install is required.
 `./hum doctor`
 : Check Node, SQLite, tar, Docker, the cached toolchain and optional packages. Missing prerequisites exit nonzero. Warnings include an uncached image or low memory. The check does not pull an image or connect to your application database.
-`./hum add postgres identity websocket`
+`./hum add postgres identity websocket redis`
 : Choose one or more adapters. A standalone starter installs pinned packages with npm under `host/`. Keep `host/package.json`, `host/package-lock.json` and `host/runtime-lock.json` in source control. Restore with `npm ci --prefix host --ignore-scripts`. The framework checkout uses its root manifest and installs the development tools as well.
 `./hum migrate [package]`
 : Check the last built SQL application’s migration history and apply pending steps, without binding a port or starting jobs. Run `./hum build [package]` first. Stop a SQLite server before this command. The database defaults to `.hum/data/<package>.sqlite`; set `HUM_DATABASE` to a persistent file or a [PostgreSQL URL](postgres.html#configure). The command rejects in-memory databases and non-SQL applications.
@@ -28,7 +54,7 @@ Run these commands from the project root. The default package is `app` in a star
 `./hum serve [package] [port]`
 : Serve the existing binary with the package’s `app.css`, if present.
 `./hum native [package] [port]`
-: Launch a previously built app with `--hum-native`. The [experimental listener](native.html) serves HTTP directly in Rattle. It does not enforce host authentication. The default package in a full checkout is `examples/native`.
+: Launch a previously built app with `--hum-native`. Set `HUM_NATIVE_WORKERS` to pass a worker count from 1 to 8. The [experimental listener](native.html) serves HTTP directly in Rattle. It does not enforce host authentication. The default package in a full checkout is `examples/native`.
 `./hum worker [package] [args...]`
 : Run the binary over stdin and stdout without an HTTP server. Arguments after the package go to the binary.
 
@@ -36,7 +62,7 @@ For example, `./hum watch examples/counter 4318` keeps existing tabs running whi
 
 ## Run the tests {#tests}
 
-In a starter, `./hum test` builds the app and runs the Rattle library tests. In a full checkout, use Node 24.16+ LTS or 26.1+ and install the pinned adapters and browser dependencies first. The command builds the examples and [this site](index.html#site) and runs the Node tests. Render the site to exercise the browser examples:
+In a starter, `./hum test` builds the app and runs the Rattle library tests. In a full checkout, use Python 3.8+ for the installer tests and Node 24.16+ LTS or 26.1+, and install the pinned adapters and browser dependencies first. The command builds the examples and [this site](index.html#site) and runs the Node tests. Render the site to exercise the browser examples:
 
 ```
 npm ci --ignore-scripts
@@ -61,7 +87,7 @@ On a trusted build host, package both examples and run the release tests with te
 HUM_BROWSER=chrome npm run test:release
 ```
 
-The release command runs the library tests and checks for the app’s verdict before packaging the native binary, host, browser script and CSS. The host and app share one container and user ID. Installed PostgreSQL, identity and WebSocket adapters are rebuilt from their lockfile pins with npm, without running install scripts or copying an application’s `node_modules` directory. Install the adapters you intend to use before building an image.
+The release command runs the library tests and checks for the app’s verdict before packaging the native binary, host, browser script and CSS. The host and app share one container and user ID. Installed PostgreSQL, Redis, identity and WebSocket adapters are rebuilt from their lockfile pins with npm, without running install scripts or copying an application’s `node_modules` directory. Install the adapters you intend to use before building an image.
 
 For a private, interactive copy of this guide, run `./hum release site hum-site:local` and set `HUM_IMAGE=hum-site:local` for Compose. This image includes the same downloadable source archive as the static site. Review its contents before sharing it.
 
@@ -77,4 +103,4 @@ A live app allows 32 documents, 6 per user by default. The per-user limits retur
 
 Idle document workers expire after 15 minutes. A subsequent event returns `410`. A router has no idle timeout. In either mode a frame taking longer than 30 seconds returns `504`. Do not automatically retry actions with unknown outcomes.
 
-On shutdown the host allows 15 seconds for in-flight requests. Replacing the instance ends all sessions and discards in-memory models. Stored models reopen from the last committed snapshot. Notify users before deploying.
+On shutdown the host allows 15 seconds for in-flight requests. Replacing the instance ends local sessions and discards in-memory models. [Redis sessions](redis.html#sessions) can outlive the host. Stored models reopen from the last committed snapshot. Notify users before deploying.

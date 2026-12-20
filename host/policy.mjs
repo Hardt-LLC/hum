@@ -36,7 +36,7 @@ export function createPolicy({ origin, secret, requestsPerMinute = 240 }) {
     return timingSafeEqual(key, Buffer.from(token[0], 'hex')) ? user[0] : null;
   }
 
-  return { authenticate, sameOrigin, admit: createQuota(requestsPerMinute) };
+  return { origin: canonicalOrigin, authenticate, sameOrigin, admit: createQuota(requestsPerMinute) };
 }
 
 export function createQuota(requestsPerMinute) {

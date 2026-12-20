@@ -117,11 +117,11 @@ function scalar(oid, value) {
   }
   return oid === 700 || oid === 701 ? Number(value) : value;
 }
-function queryRows(client, Query, sql, values) {
+function queryRows(client, Query, sql, values, name) {
   // The outer bound detects overflow, not silent truncation. Stream rows rather
   // than letting the client retain up to 257 individually large row objects.
   const query = new Query({text:`SELECT * FROM (${sql}) AS hum_result LIMIT ${maxRows + 1}`,
-    values, rowMode:'array', queryMode:'extended', types:rawTypes});
+    name, values, rowMode:'array', queryMode:'extended', types:rawTypes});
   const rows = rowEncoder();
   let fields, failed = false;
   return new Promise((resolve, reject) => {
@@ -149,6 +149,13 @@ function queryRows(client, Query, sql, values) {
 export async function openPostgres(database, migrations, disconnect) {
   let client, Query, broken = false;
   let phase = 'idle', readOnly = false, failed = false, calls = 0;
+  // A plan belongs to one server session. The transformed SQL includes the
+  // binding casts; never share a name between int4, int8 and inferred types.
+  const plans = new Map(), results = new Map();
+  function plan(sql) {
+    if (!plans.has(sql) && plans.size < 64) plans.set(sql, `hum_${plans.size}`);
+    return plans.get(sql);
+  }
   async function close() {
     if (phase === 'closed') return;
     phase = 'closed';
@@ -186,11 +193,20 @@ export async function openPostgres(database, migrations, disconnect) {
       phase = 'request';
       try {
         if (broken || ++calls > maxCalls) throw invalid();
+        // Reuse only byte-identical SELECTs in one read-only snapshot. Hits
+        // still count against maxCalls. Never serve a row across requests.
+        const cached = results.get(payload);
+        if (cached !== undefined) return cached;
         const [mode, sql, values] = parseCall(payload);
         if (readOnly && mode !== 'query') throw invalid();
         const source = statement(mode, sql, values);
-        if (mode === 'query') return await queryRows(client, Query, source, values);
-        const result = await client.query({text:source, values, queryMode:'extended'});
+        const name = plan(source);
+        if (mode === 'query') {
+          const rows = await queryRows(client, Query, source, values, name);
+          if (readOnly && results.size < 8) results.set(payload, rows);
+          return rows;
+        }
+        const result = await client.query({name, text:source, values, queryMode:'extended'});
         if (result.fields.length || !['INSERT','UPDATE','DELETE'].includes(result.command)) throw invalid();
         return changes(result.rowCount);
       } catch { failed = true; return 'null'; }
@@ -200,6 +216,7 @@ export async function openPostgres(database, migrations, disconnect) {
       if (phase !== 'active' || typeof success !== 'boolean') throw invalid();
       const commit = success && !failed;
       phase = 'finishing';
+      results.clear();
       try {
         const command = commit ? 'COMMIT' : 'ROLLBACK';
         if (broken || (await client.query(command)).command !== command) throw invalid();
