@@ -64,12 +64,19 @@ function patch(el, fresh, ctx) {
     if (el.data !== fresh.data) el.data = fresh.data;
     return;
   }
+  // A matching event is not a successful validation. Keep the entire draft
+  // if the response marks the submitted form or one of its controls invalid.
+  if (el === ctx.form && ctx.reset) {
+    // A named form field can shadow a DOM method on HTMLFormElement.
+    const invalid = '[aria-invalid="true"]';
+    ctx.invalid = Element.prototype.matches.call(fresh, invalid) || !!Element.prototype.querySelector.call(fresh, invalid);
+  }
   const field = control(el) && el.type !== 'file';
   const snapshot = ctx.reset;
   const submitted = field && snapshot?.has(el) && el.form === ctx.form;
   const before = field && state(el);
   const newer = field && (ctx.edits.get(el) > ctx.at || ctx.composing.has(el));
-  const reset = submitted && !newer && sameState(snapshot.get(el), before);
+  const reset = submitted && !ctx.invalid && !newer && sameState(snapshot.get(el), before);
   const keep = field && !reset && (el === ctx.active || newer || submitted);
   const select = el.localName === 'select';
   const changed = field && (select ? el.options.length !== fresh.options.length ||
@@ -128,6 +135,7 @@ export function mount(root, local) {
   const queue = [];
   const session = local ? null : {'X-Hum-Session': root.dataset.humSession};
   let clock = 0, busy = false, expired = false;
+  let confirmedHash = '', navigation = null;
 
   function report(message) {
     if (!error) return;
@@ -145,8 +153,10 @@ export function mount(root, local) {
     root.setAttribute('aria-busy', 'true');
     try {
       while (queue.length && !signal.aborted) {
-        const {target, kind, fields, reset, at} = queue.shift();
-        if (!target.isConnected || !root.contains(target) || target.matches(':disabled')) continue;
+        const {target: source, kind, fields, reset, at, hash} = queue.shift();
+        // A previous response may have replaced the router or moved its slot.
+        const target = kind === 'navigate' ? root.querySelector('[data-hum-navigate]') : source;
+        if (!target?.isConnected || !root.contains(target) || target.matches(':disabled')) continue;
         const binding = target.getAttribute(`data-hum-${kind}`);
         if (!uint32(binding)) continue;
         const slot = Number(binding), revision = root.dataset.humRevision;
@@ -190,11 +200,14 @@ export function mount(root, local) {
         const ctx = {active: doc.activeElement, edits, composing, at, form: target, reset: stale ? null : reset};
         // A checked radio in a different subtree can be unchecked as a side
         // effect of patching its peer. Remember protected selections up front.
-        const radios = Array.from(root.querySelectorAll('input[type=radio]:checked')).filter(el =>
-          edits.get(el) > at || (ctx.reset?.has(el) ? !ctx.reset.get(el) : el === ctx.active));
+        const radios = root.querySelectorAll('input[type=radio]:checked');
         children(root, template.content, ctx);
-        for (const el of radios) if (root.contains(el) && !el.checked) el.checked = true;
+        for (const el of radios) {
+          if (!el.checked && root.contains(el) && (edits.get(el) > at ||
+              (ctx.reset?.has(el) ? ctx.invalid || !ctx.reset.get(el) : el === ctx.active))) el.checked = true;
+        }
         root.dataset.humRevision = frame.revision;
+        if (kind === 'navigate' && !stale) confirmedHash = hash;
         if (stale) report('The page changed before your action arrived. Review the updated page and try again.');
         else if (error) error.hidden = true;
         root.dispatchEvent(new CustomEvent('hum:render', {detail: {revision: frame.revision, kind, slot}}));
@@ -202,17 +215,32 @@ export function mount(root, local) {
     } catch (err) {
       queue.length = 0;
       if (!signal.aborted) report(expired ? 'This session has expired.' : `Could not confirm whether the action succeeded (${err.message}).`);
+      if (local) expired = true; // A failed worker has already been terminated.
     } finally {
       busy = false;
       if (!signal.aborted) root.removeAttribute('aria-busy');
+      if (navigation && !expired) {
+        const {hash, link} = navigation;
+        navigation = null;
+        root.inert = false;
+        // A rate limit, stale frame or earlier failed action can discard a
+        // queued navigation. Restore the visible URL without replaying anything.
+        if (hash !== confirmedHash && doc.location.hash === hash) {
+          const {history} = doc.defaultView;
+          history.replaceState(history.state, '', doc.location.href.split('#', 1)[0] + confirmedHash);
+        }
+        if (link?.isConnected && doc.activeElement === doc.body) link.focus({preventScroll: true});
+      }
     }
   }
 
   function enqueue(target, kind, fields, reset = null) {
-    if (expired || !target.hasAttribute(`data-hum-${kind}`)) return;
+    // Modal dialogs can escape an inert ancestor. Never rebind an action
+    // from the outgoing page to a control on the incoming page.
+    if (expired || (navigation && kind !== 'navigate') || !target.hasAttribute(`data-hum-${kind}`)) return;
     const last = queue.at(-1);
-    const entry = {target, kind, fields, reset, at: clock};
-    if (kind === 'input' && last?.kind === kind && last.target === target) queue[queue.length - 1] = entry;
+    const entry = {target, kind, fields, reset, at: clock, hash: navigation?.hash};
+    if (last?.kind === kind && (kind === 'navigate' || (kind === 'input' && last.target === target))) queue[queue.length - 1] = entry;
     else queue.push(entry);
     void drain();
   }
@@ -263,8 +291,26 @@ export function mount(root, local) {
     }
   }
 
+  // Let the browser own history, modified clicks and copying links. Never
+  // forward document queries, conventional anchors or unrelated fragments.
+  function navigate() {
+    const hash = doc.location.hash;
+    if (expired || hash === (navigation?.hash ?? confirmedHash)) return;
+    // Location.hash is empty for both the bare address and href="#".
+    if (hash ? !hash.startsWith('#/') : doc.location.href.endsWith('#')) return;
+    const target = root.querySelector('[data-hum-navigate]');
+    if (!target) return;
+    navigation = {hash, link: navigation?.link ?? doc.activeElement?.closest('a[href]')};
+    root.inert = true;
+    enqueue(target, 'navigate', [['url', hash.slice(1) || '/']]);
+  }
+
   for (const kind of ['click', 'input', 'change', 'submit', 'compositionstart', 'compositionend']) {
     root.addEventListener(kind, handle, {signal});
+  }
+  if (root.querySelector('[data-hum-navigate]')) {
+    doc.defaultView.addEventListener('hashchange', navigate, {signal});
+    navigate();
   }
   // A page restored from the back/forward cache still owns its session.
   // Navigation may cancel this best-effort request; the server also expires idle workers.
@@ -278,6 +324,8 @@ export function mount(root, local) {
     if (signal.aborted) return;
     life.abort();
     queue.length = 0;
+    if (navigation) root.inert = false;
+    navigation = null;
     root.removeAttribute('aria-busy');
     mounted.delete(root);
   }

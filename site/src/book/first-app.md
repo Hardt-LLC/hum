@@ -43,13 +43,15 @@ ui.button(Msg::Add).text("Add two");
 Run the new package on a separate port:
 
 ```
-./hum dev app 4319
+./hum watch app 4319
 ```
 
 Visit `http://127.0.0.1:4319`. Click **Add two** twice, then **Reset**. The score should go from 0 to 2 to 4 and back to 0.
 
 ## Make another edit {#edits}
 
-After changing a `.rt` file, stop the server with Ctrl+C, run the same command again, and reload. For a change to `app/app.css`, just reload. A reload always starts a fresh model.
+Change `2` to `3` and update the button label. Save the file. `./hum watch` checks the app again. When the terminal prints **Checked app**, refresh the page and click **Add three**. The score starts at zero and goes to 3.
+
+A failed build leaves the last checked binary in place. Fix the error and save again. Hum never reloads the tab for you: refreshing discards the current model. Use Ctrl+C to stop watching, or `./hum dev` to build and serve just once.
 
 Run `./hum test` to build your app and check the library tests. Run `./hum export` to [publish the scorekeeper as static files](browser.html#export).

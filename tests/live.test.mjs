@@ -41,6 +41,30 @@ test('SSR and replay isolation across two live documents', async t => {
   assert.match((await a.event('1', add, 'click')).html, /<output[^>]*>2<\/output>/);
 });
 
+test('navigation shares revision and kind checks; malformed routes never select a task', async t => {
+  const open = await documents(t, 'desk');
+  const page = await open();
+  const slot = +page.html.match(/data-hum-navigate="(\d+)"/)[1];
+  const to = url => [['url', url]];
+  await page.event('0', slot, 'click', [], 409);
+  const one = await page.event('0', slot, 'navigate', to('/tasks/1'));
+  assert.match(one.html, />Task #1</);
+  assert.deepEqual(await page.event('0', slot, 'navigate', to('/tasks/2'), 409), one);
+  let revision = one.revision;
+  for (const url of ['/tasks/1%2F2', '/tasks/%ff', '/tasks/4294967296', '/?state=open&state=done', '/unknown']) {
+    const frame = await page.event(revision, slot, 'navigate', to(url));
+    assert.match(frame.html, />Page not found</);
+    assert.doesNotMatch(frame.html, /data-hum-change/);
+    revision = frame.revision;
+  }
+  const restored = await page.event(revision, slot, 'navigate', to('/'));
+  assert.equal((restored.html.match(/data-hum-change/g) ?? []).length, 5);
+  const add = +restored.html.match(/data-hum-submit="(\d+)"/)[1];
+  const invalid = await page.event(restored.revision, add, 'submit', [['title', 'ambiguous'], ['title', 'second']]);
+  assert.match(invalid.html, /aria-invalid="true"/);
+  assert.doesNotMatch(invalid.html, /ambiguous/);
+});
+
 test('form fields cannot turn into markup, a second event or a double-decoded escape', async t => {
   const open = await documents(t, 'desk');
   const page = await open();

@@ -1,6 +1,6 @@
 // The HTTP host and the browser worker speak the same line protocol to Rattle.
 const utf8 = new TextDecoder('utf-8', {fatal: true, ignoreBOM: true});
-const kinds = new Set(['click', 'input', 'change', 'submit']);
+const kinds = new Set(['click', 'input', 'change', 'submit', 'navigate']);
 export const frameLimit = 2 * 1024 * 1024;
 const isRevision = s => typeof s === 'string' && /^(0|[1-9][0-9]{0,9})$/.test(s) && Number(s) <= 0xffffffff;
 // Unicode mode treats a valid surrogate pair as one non-surrogate code point.

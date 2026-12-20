@@ -27,6 +27,7 @@ pub fn chapters() -> Vec<Chapter> {
         chapter("model", build, include_str!("book/model.md")),
         chapter("views", build, include_str!("book/views.md")),
         chapter("events", build, include_str!("book/events.md")),
+        chapter("routing", build, include_str!("book/routing.md")),
         chapter("keys", build, include_str!("book/keys.md")),
         chapter("session", reference, include_str!("book/session.md")),
         chapter("dispatch", reference, include_str!("book/dispatch.md")),

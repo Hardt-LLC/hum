@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import { copyFileSync, lstatSync, mkdirSync, mkdtempSync, readlinkSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { extname, join } from 'node:path';
+import { extname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createServer, renderDocument } from '../host/server.mjs';
 import { exportApp } from '../host/export.mjs';
@@ -26,13 +26,13 @@ function archive(chapters, output) {
   const source = [
     '.bazelrc', '.bazelversion', '.gitignore', 'MODULE.bazel', 'LICENSE', 'README.md', 'hum', 'package.json', 'package-lock.json',
     'lib/hum/BUILD.bazel', 'lib/hum/proofs/Lib.antt', 'lib/hum/specs/Lib.antt',
-    ...['lib', 'dispatch', 'wire', 'view', 'tests'].map(name => `lib/hum/src/${name}.rt`),
-    'host/policy.mjs', 'host/server.mjs', 'host/worker.mjs', 'host/export.mjs', 'host/new.mjs',
+    ...['lib', 'dispatch', 'route', 'wire', 'view', 'tests'].map(name => `lib/hum/src/${name}.rt`),
+    'host/policy.mjs', 'host/server.mjs', 'host/worker.mjs', 'host/export.mjs', 'host/new.mjs', 'host/watch.mjs',
     'web/hum.js', 'web/local.js', 'web/machine.js', 'web/wire.mjs', 'web/elf-license.txt',
     'deploy/Caddyfile', 'deploy/compose.yaml', 'deploy/Dockerfile',
     ...['counter', 'desk'].flatMap(app => ['BUILD.bazel', 'app.css', 'src/main.rt'].map(file => `examples/${app}/${file}`)),
     'examples/desk/src/screen.rt', 'tests/serve.mjs',
-    ...['browser', 'export', 'live', 'new', 'policy', 'release', 'service', 'site'].map(name => `tests/${name}.test.mjs`),
+    ...['browser', 'export', 'live', 'new', 'policy', 'release', 'service', 'site', 'watch'].map(name => `tests/${name}.test.mjs`),
     'site/build.mjs', 'site/BUILD.bazel', ...assets.map(file => `site/assets/${file}`),
     ...['main', 'home', 'docs', 'book', 'prose', 'listing'].map(name => `site/src/${name}.rt`),
     ...chapters.map(slug => `site/src/book/${slug}.md`),
@@ -55,7 +55,8 @@ function archive(chapters, output) {
 
 function build(bundleDir) {
   const frames = execFileSync(command, [...args, '--export'], { encoding: 'utf8', maxBuffer: 8 * 1024 * 1024, timeout: 30000 });
-  const output = bundleDir ?? join(root, '.hum/site');
+  // The starter archive runs tar from a different working directory.
+  const output = bundleDir ? resolve(bundleDir) : join(root, '.hum/site');
   if (!bundleDir) {
     rmSync(output, { recursive: true, force: true });
     mkdirSync(join(output, 'docs'), { recursive: true });
@@ -92,7 +93,9 @@ function build(bundleDir) {
 }
 
 export function siteServer() {
-  return createServer({command, args, manifest: build(join(root, '.hum/site-live'))});
+  const dir = process.env.HUM_WATCH_DIR;
+  const manifest = dir ? pathToFileURL(join(dir, 'routes.json')) : build(join(root, '.hum/site-live'));
+  return createServer({command, args, manifest});
 }
 
 if (process.argv[1] && import.meta.url === import.meta.resolve(pathToFileURL(process.argv[1]).href)) {

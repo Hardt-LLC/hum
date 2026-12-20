@@ -12,6 +12,8 @@ Choose when a value leaves the browser: on each edit, on change, or when the use
 : Reports a committed change. For a checkbox or radio button, read `data.get("checked")` as well as `data.get("value")`.
 `ui.form(msg)`
 : Binds `Event::Submit` and sends the form’s named string fields.
+`.on(Event::Navigate, msg)`
+: Reports a [local route](routing.html) from a link or the browser’s history. Bind it once on a stable element, not on each link.
 
 For a checkbox, test `data.get("checked") == Some("true")`. The value `"false"` is a string, not an absent field.
 
@@ -33,16 +35,44 @@ ui.form(Msg::Add).with(|ui| {
 
 ## Read the fields {#fields}
 
-In `update`, `data.get(name)` returns the first matching value or `None`. To read repeated names, iterate over `data.fields()` in submission order.
+Use the same `Data` methods for forms, path captures and query fields. Choose whether a repeated name is meaningful or an error.
 
-```
-let title = data.get("title").unwrap_or("").trim();
+`data.fields()`
+: All name-value pairs in order, including repeats. `data.get(name)` returns just the first match.
+`data.single(name)`
+: The original string only if the name occurs exactly once. An empty string is still a value.
+`data.text(name, max)`
+: One value, trimmed and nonempty, with at most `max` Unicode scalar values. A visible character can contain more than one scalar.
+`data.u32(name)`
+: One decimal integer from 0 to 4294967295. Signs, whitespace and leading zeros other than `0` are invalid.
+
+```rt In update
+let Some(title) = data.text("title", 100) else {
+    self.title_error = true;
+    return;
+};
+self.title_error = false;
+self.tasks.push(title.to_string());
 ```
 
-Reject empty titles and enforce your own limits in `update`. Hum accepts at most 64 fields and 64 KiB of JSON per event. File uploads are not supported. In a browser export, validation runs on the user’s device. Recheck any values you send to a server there.
+Hum accepts at most 64 fields and 64 KiB of JSON per event. File uploads are not supported. In a browser export, validation runs on the user’s device. Recheck values and permissions on any server that receives them.
 
 ## Keep the next draft {#reset}
 
 Use `ui.form(msg).reset_on_submit()` to reset unchanged fields after an accepted submit. If you type a new draft before the response arrives, the later edit survives.
 
-> Acceptance means the event matched its binding. It does not mean the title passed validation. Omit automatic reset when users need to correct invalid input.
+An accepted event can still fail validation. Keep the same form and controls in the response and mark the form or an invalid field with `aria-invalid="true"`. Hum skips the reset for the whole form. Associate the error with the field so a screen reader can announce it:
+
+```rt Inside the form
+let input = ui.el(Tag::Input).attr(Attr::Name, "title").label("Title");
+if self.title_error {
+    input.attr(Attr::AriaInvalid, "true")
+        .attr(Attr::AriaDescribedBy, "title-error").empty();
+    ui.el(Tag::P).attr(Attr::Id, "title-error").attr(Attr::Role, "alert")
+        .text("Enter a title of 1 to 100 characters.");
+} else {
+    input.empty();
+}
+```
+
+Try submitting spaces in the [checklist](https://hardt-llc.github.io/hum/try/desk/), then correct the title. The input clears only on the second submission.

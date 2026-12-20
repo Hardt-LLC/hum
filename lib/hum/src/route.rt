@@ -1,0 +1,248 @@
+//! Local navigation targets and typed access to ordered form fields.
+use crate::Data;
+
+impl Data {
+    /// Returns the original value only when this name occurs exactly once.
+    pub fn single(&self, name: &str) -> Option<&str> {
+        let mut found = None;
+        for (key, value) in self.fields() {
+            if key.as_str() == name {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(value.as_str());
+            }
+        }
+        found
+    }
+
+    /// Trims surrounding whitespace; the limit counts Unicode scalar values.
+    pub fn text(&self, name: &str, max: usize) -> Option<&str> {
+        let value = self.single(name)?.trim();
+        if value.is_empty() || value.chars().nth(max).is_some() {
+            return None;
+        }
+        Some(value)
+    }
+
+    /// Accepts unsigned decimal digits without a sign, padding or whitespace.
+    pub fn u32(&self, name: &str) -> Option<u32> {
+        let value = self.single(name)?;
+        if value.len() > 10 || !value.as_bytes().first()?.is_ascii_digit() || (value.len() > 1 && value.starts_with('0')) {
+            return None;
+        }
+        value.parse::<u32>().ok()
+    }
+
+    /// A navigation event carries a single field, named `url`.
+    pub fn route(&self) -> Option<Route> {
+        if self.fields().len() != 1 {
+            return None;
+        }
+        Route::parse(self.get("url")?)
+    }
+}
+
+/// A local absolute path and its ordered query fields, decoded once.
+pub struct Route {
+    path: String,
+    query: Data,
+}
+
+fn hex(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn decode_component(raw: &str, query: bool) -> Option<String> {
+    let mut out = Vec::with_capacity(raw.len());
+    let mut bytes = raw.bytes();
+    while let Some(byte) = bytes.next() {
+        let decoded = match byte {
+            b'%' => {
+                let high = hex(bytes.next()?)?;
+                let low = hex(bytes.next()?)?;
+                let value = high * 16 + low;
+                if !query && value == b'/' {
+                    return None;
+                }
+                value
+            }
+            b'+' if query => b' ',
+            _ => byte,
+        };
+        if !query && decoded == b'\\' {
+            return None;
+        }
+        out.push(decoded);
+    }
+    let value = String::from_utf8(out).ok()?;
+    if value.chars().any(char::is_control) {
+        return None;
+    }
+    Some(value)
+}
+
+impl Route {
+    /// Parses the part after `#`: at most 4096 bytes and 64 query fields.
+    pub fn parse(url: &str) -> Option<Route> {
+        if url.len() > 4096 || !url.starts_with('/') || url.contains('#') {
+            return None;
+        }
+        let (raw_path, raw_query) = url.split_once('?').unwrap_or((url, ""));
+        let path = decode_component(raw_path, false)?;
+        if path != "/" {
+            for segment in path[1..].split('/') {
+                if segment.is_empty() || segment == "." || segment == ".." {
+                    return None;
+                }
+            }
+        }
+        let mut query = Data::new();
+        for pair in raw_query.split('&') {
+            if pair.is_empty() {
+                continue;
+            }
+            if query.fields().len() == 64 {
+                return None;
+            }
+            let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+            query.push(decode_component(name, true)?, decode_component(value, true)?);
+        }
+        Some(Route { path, query })
+    }
+
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    pub fn query(&self) -> &Data {
+        &self.query
+    }
+
+    /// Matches decoded literals and captures each `:name` as one segment.
+    pub fn at(&self, pattern: &str) -> Option<Data> {
+        let parts = pattern.strip_prefix('/')?;
+        let mut segments = self.path[1..].split('/');
+        let mut captures = Data::new();
+        for part in parts.split('/') {
+            let segment = segments.next()?;
+            if let Some(name) = part.strip_prefix(':') {
+                if name.is_empty() || segment.is_empty() || captures.get(name).is_some() {
+                    return None;
+                }
+                captures.push(name.to_string(), segment.to_string());
+            } else if part != segment {
+                return None;
+            }
+        }
+        if segments.next().is_some() {
+            return None;
+        }
+        Some(captures)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Route;
+    use crate::Data;
+
+    #[test]
+    fn typed_fields_never_select_one_of_several_values() {
+        let mut data = Data::new();
+        data.push("name".to_string(), "  猫é  ".to_string());
+        assert_eq!(data.single("missing"), None);
+        assert_eq!(data.single("name"), Some("  猫é  "));
+        assert_eq!(data.text("name", 2), Some("猫é"));
+        assert_eq!(data.text("name", 1), None);
+        data.push("name".to_string(), "  ".to_string());
+        assert_eq!(data.single("name"), None);
+        assert_eq!(data.text("name", 10), None);
+        data.push("blank".to_string(), " \t ".to_string());
+        assert_eq!(data.text("blank", 10), None);
+    }
+
+    #[test]
+    fn integer_fields_require_unique_canonical_u32_values() {
+        for value in ["", "00", "01", "+1", "-1", " 1", "1 ", "１", "4294967296"] {
+            let mut data = Data::new();
+            data.push("id".to_string(), value.to_string());
+            assert_eq!(data.u32("id"), None);
+        }
+        let mut data = Data::new();
+        data.push("id".to_string(), "4294967295".to_string());
+        data.push("zero".to_string(), "0".to_string());
+        assert_eq!(data.u32("id"), Some(4294967295));
+        assert_eq!(data.u32("zero"), Some(0));
+        data.push("id".to_string(), "1".to_string());
+        assert_eq!(data.u32("id"), None);
+    }
+
+    #[test]
+    fn navigation_requires_exactly_one_url_field() {
+        let mut data = Data::new();
+        assert!(data.route().is_none());
+        data.push("url".to_string(), "/catalog?q=tea".to_string());
+        assert_eq!(data.route().unwrap().query().get("q"), Some("tea"));
+        data.push("other".to_string(), "value".to_string());
+        assert!(data.route().is_none());
+        let mut wrong = Data::new();
+        wrong.push("path".to_string(), "/".to_string());
+        assert!(wrong.route().is_none());
+    }
+
+    #[test]
+    fn url_components_decode_once_after_splitting() {
+        let route = Route::parse("/caf%C3%A9/a+b%252f?x+y=1%262%3D3&x%2By=%2F%23&x+y=+&flag&empty=").unwrap();
+        assert_eq!(route.path(), "/café/a+b%2f");
+        let fields = route.query().fields();
+        assert_eq!(fields.len(), 5);
+        assert_eq!(fields[0].0, "x y");
+        assert_eq!(fields[0].1, "1&2=3");
+        assert_eq!(fields[1].0, "x+y");
+        assert_eq!(fields[1].1, "/#");
+        assert_eq!(fields[2].0, "x y");
+        assert_eq!(fields[2].1, " ");
+        assert_eq!(route.query().single("flag"), Some(""));
+        assert_eq!(route.query().single("empty"), Some(""));
+    }
+
+    #[test]
+    fn malformed_or_ambiguous_urls_are_not_routes() {
+        for url in ["", "relative", "//host", "/a//b", "/a/", "/.", "/a/.%2e", "/a%2fb", "/a%5Cb", "/a\\b", "/#frag", "/?x=#frag", "/bad%", "/bad%0", "/bad%xy", "/%c0%af", "/?%ff=x", "/?x=%fe", "/%00", "/\n", "/?q=%C2%85"] {
+            assert!(Route::parse(url).is_none(), "{}", url);
+        }
+    }
+
+    #[test]
+    fn url_limits_apply_to_input_bytes_and_ordered_pairs() {
+        let mut url = "/é".to_string();
+        url.push_str(&"x".repeat(4093));
+        assert!(Route::parse(&url).is_some());
+        url.push('a');
+        assert!(Route::parse(&url).is_none());
+        let mut query = "/?x".to_string();
+        query.push_str(&"&x".repeat(63));
+        assert_eq!(Route::parse(&query).unwrap().query().fields().len(), 64);
+        query.push_str("&x");
+        assert!(Route::parse(&query).is_none());
+    }
+
+    #[test]
+    fn patterns_match_whole_decoded_segments_and_unique_parameters() {
+        let route = Route::parse("/team/%C3%A9?member=ignored").unwrap();
+        assert!(route.at("/team/é").is_some());
+        assert_eq!(route.at("/team/:member").unwrap().single("member"), Some("é"));
+        for pattern in ["team/:id", "/teams/:id", "/team", "/team/:id/extra", "/team/:", "/:id/:id"] {
+            assert!(route.at(pattern).is_none(), "{}", pattern);
+        }
+        let root = Route::parse("/?").unwrap();
+        assert!(root.at("/").is_some());
+        assert!(root.at("/:id").is_none());
+    }
+}

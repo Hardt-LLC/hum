@@ -17,6 +17,18 @@ fn item(ui: &mut View<Msg>, task: &Task) {
 
 `ui.text` writes an escaped text node. `ui.button` opens a button, sets its type, and records a click binding. No callback needs to outlive the render.
 
+## Reuse a control {#reuse}
+
+A component doesn’t have to know about your model or message enum. Accept a value of type `M: Copy` and let the caller choose the message:
+
+```rt A button shared across apps
+fn action<M: Copy>(ui: &mut View<M>, label: &str, message: M) {
+    ui.button(message).class("primary").text(label);
+}
+```
+
+A counter can call `action(ui, "Add one", Msg::Add)`. A checklist can pass `Msg::Save(id)` to a control that edits a specific task. The [checklist source](https://github.com/Hardt-LLC/hum/blob/main/examples/desk/src/screen.rt) uses one generic `title_form` for both adding and editing, with an optional cancel message.
+
 ## Finish each element {#linear}
 
 `ui.el(tag)` lends the view to an `Element`. The element is a linear Rattle value with no `Drop` implementation. You must consume it before you can use the original view again.

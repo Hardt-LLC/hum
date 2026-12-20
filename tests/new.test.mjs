@@ -20,7 +20,7 @@ test('the CLI creates an independent starter relative to the caller', t => {
   execFileSync(fileURLToPath(new URL('../hum', import.meta.url)), ['new', 'first project'], { cwd });
   const project = join(cwd, 'first project');
   accessSync(join(project, 'hum'), constants.X_OK);
-  for (const file of ['hum', 'host/export.mjs', 'lib/hum/src/tests.rt', 'web/machine.js', 'app/BUILD.bazel', 'app/app.css', 'app/src/main.rt']) {
+  for (const file of ['hum', 'host/export.mjs', 'host/watch.mjs', 'lib/hum/src/tests.rt', 'lib/hum/src/route.rt', 'web/machine.js', 'app/BUILD.bazel', 'app/app.css', 'app/src/main.rt']) {
     const stat = lstatSync(join(project, file));
     assert.ok(stat.isFile(), file);
     assert.equal(stat.nlink, 1, file);

@@ -12,7 +12,32 @@ struct Task {
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Filter { All, Open, Done }
+enum Page { All, Open, Done, Task(u32), Missing }
+
+impl Page {
+    fn from_url(data: &Data) -> Self {
+        let Some(route) = data.route() else { return Page::Missing; };
+        let query = route.query();
+        if route.path() == "/" {
+            return match query.single("state") {
+                None if query.get("state").is_none() => Page::All,
+                Some("open") => Page::Open,
+                Some("done") => Page::Done,
+                _ => Page::Missing,
+            };
+        }
+        if let Some(params) = route.at("/tasks/:id") {
+            if let Some(id) = params.u32("id") {
+                return Page::Task(id);
+            }
+        }
+        Page::Missing
+    }
+
+    fn list(self) -> bool {
+        matches!(self, Page::All | Page::Open | Page::Done)
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 enum Msg {
@@ -22,7 +47,7 @@ enum Msg {
     Save(u32),
     Cancel,
     Remove(u32),
-    Show(Filter),
+    Navigate,
     Reverse,
     Reset,
 }
@@ -30,9 +55,10 @@ enum Msg {
 struct Desk {
     tasks: Vec<Task>,
     next_id: u32,
-    filter: Filter,
+    page: Page,
     editing: Option<u32>,
-    notice: String,
+    // Only the form that failed validation should report an error.
+    error: Option<(Option<u32>, &'static str)>,
     sequence: u32,
     log: Vec<Msg>,
 }
@@ -40,8 +66,8 @@ struct Desk {
 impl Desk {
     fn new() -> Self {
         let mut desk = Desk {
-            tasks: Vec::new(), next_id: 1, filter: Filter::All, editing: None,
-            notice: String::new(), sequence: 0, log: Vec::new(),
+            tasks: Vec::new(), next_id: 1, page: Page::All, editing: None,
+            error: None, sequence: 0, log: Vec::new(),
         };
         desk.seed();
         desk
@@ -49,7 +75,6 @@ impl Desk {
 
     fn seed(&mut self) {
         self.tasks.clear();
-        self.filter = Filter::All;
         self.editing = None;
         self.add("Submit a task with Enter", false);
         self.add("Check the cursor during IME input", false);
@@ -64,31 +89,36 @@ impl Desk {
     }
 
     fn visible(&self, task: &Task) -> bool {
-        match self.filter {
-            Filter::All => true,
-            Filter::Open => !task.done,
-            Filter::Done => task.done,
+        match self.page {
+            Page::All => true,
+            Page::Open => !task.done,
+            Page::Done => task.done,
+            Page::Task(id) => task.id == id,
+            Page::Missing => false,
+        }
+    }
+
+    fn form_error(&self, id: Option<u32>) -> Option<&'static str> {
+        match self.error {
+            Some((target, message)) if target == id => Some(message),
+            _ => None,
         }
     }
 
     fn submit(&mut self, id: Option<u32>, data: &Data) {
-        let title = data.get("title").unwrap_or("").trim();
-        if title.is_empty() || title.chars().count() > 100 {
-            self.notice = "Use 1 to 100 characters for the task title. Spaces alone don't count.".to_string();
+        let Some(title) = data.text("title", 100) else {
+            self.error = Some((id, "Use 1 to 100 characters. Spaces alone don’t count."));
             return;
-        }
+        };
         if let Some(id) = id {
             if let Some(task) = self.tasks.iter_mut().find(|task| task.id == id) {
                 task.title = title.to_string();
             }
             self.editing = None;
         } else if self.tasks.len() >= 100 {
-            self.notice = "This list holds 100 tasks. Delete one to add another.".to_string();
+            self.error = Some((id, "This list holds 100 tasks. Delete one to add another."));
         } else {
             self.add(title, false);
-            if self.filter == Filter::Done {
-                self.filter = Filter::All;
-            }
         }
     }
 }
@@ -102,7 +132,7 @@ impl App for Desk {
             self.log.remove(0);
         }
         self.log.push(msg);
-        self.notice.clear();
+        self.error = None;
         match msg {
             Msg::Add => self.submit(None, data),
             Msg::Save(id) => self.submit(Some(id), data),
@@ -114,9 +144,13 @@ impl App for Desk {
                 }
             }
             Msg::Remove(id) => self.tasks.retain(|t| t.id != id),
-            Msg::Show(filter) => {
-                self.filter = filter;
-                self.editing = None;
+            Msg::Navigate => {
+                self.page = Page::from_url(data);
+                if let Some(id) = self.editing {
+                    if !self.tasks.iter().any(|task| task.id == id && self.visible(task)) {
+                        self.editing = None;
+                    }
+                }
             }
             Msg::Reverse => self.tasks.reverse(),
             Msg::Reset => self.seed(),

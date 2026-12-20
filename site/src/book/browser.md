@@ -10,7 +10,7 @@ Publish an interactive Hum app as a directory of static files. The browser runs 
 2. Click **Reverse order**. Your draft follows the row to the bottom.
 3. Compare the draft with **Recent messages**. The model has handled `Edit` and `Reverse`, but it hasn’t received the text. Click **Save** to send it.
 
-After the first render, switch your browser’s network panel to **Offline** and add another task. It still works. Reloading needs the static files again and starts a new model.
+After the first render, switch your browser’s network panel to **Offline** and add another task. Follow its number, then use Back. Both the edit and the [route change](routing.html) run in the tab. Reloading needs the static files again and starts a new model.
 
 ## Export your app {#export}
 
@@ -38,7 +38,7 @@ The browser sends the revision, slot, event kind and fields to the worker instea
 
 ## When to use it {#limits}
 
-Use browser export for small, self-contained examples and local tools. It packages a single app and its optional `app.css`. It does not bundle arbitrary assets, serve routes, persist data or provide a server-side trust boundary.
+Use browser export for small, self-contained examples and local tools. It packages a single app and its optional `app.css`. It supports fragment links, not HTTP routes. It does not bundle arbitrary assets, persist data or provide a server-side trust boundary.
 
 > Everything shipped to the browser is public. Never embed credentials, private data or authoritative access checks. The emulator, Web Worker and DOM patcher are not covered by the [dispatch proof](dispatch.html#scope).
 

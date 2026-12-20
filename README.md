@@ -4,7 +4,7 @@
 
 [Try the checklist](https://hardt-llc.github.io/hum/try/desk/) · [Run the counter](https://hardt-llc.github.io/hum/try/counter/) · [Download a starter](https://hardt-llc.github.io/hum/hum-starter.tar.gz) · [Read the guide](https://hardt-llc.github.io/hum/docs/)
 
-In the checklist, click **Edit**, type a title and click **Reverse order** before saving. The draft follows its row. The inspector shows `Edit` and `Reverse`, but the model doesn't receive the title until you click **Save**. This runs in your tab, even if you disconnect after the first render.
+[Open task 2](https://hardt-llc.github.io/hum/try/desk/#/tasks/2). Edit the title, save it, click **All**, then press Back. Your edit is still there. The inspector shows which messages reached the model. This works even if you disconnect after the first render. The link identifies a view, not a saved copy of your list.
 
 Consider a delete button:
 
@@ -24,10 +24,10 @@ You'll need Bash, `tar`, Node.js 22 or later, and Docker with `linux/amd64`, AVX
 git clone https://github.com/Hardt-LLC/hum.git
 ./hum/hum new score
 cd score
-./hum dev
+./hum watch
 ```
 
-Open [127.0.0.1:4317](http://127.0.0.1:4317/). Edit `app/src/main.rt` to [make a click worth two points](https://hardt-llc.github.io/hum/docs/first-app.html#score), then restart `./hum dev`. The generated directory is independent of the checkout. The starter download contains the same files.
+Open [127.0.0.1:4317](http://127.0.0.1:4317/). Edit `app/src/main.rt` to [make a click worth two points](https://hardt-llc.github.io/hum/docs/first-app.html#score). Save, wait for `Checked app`, then refresh. The generated directory is independent of the checkout. The starter download contains the same files.
 
 ### Publish static files
 
@@ -68,7 +68,9 @@ From the framework checkout, not the starter:
 ./hum serve examples/desk
 ```
 
-Rebuild after editing `.rt` files, then reload the page. For CSS changes, just reload. Binaries live in `.hum/bin/`. Bazel uses the `hum-bazel-3237c14` Docker volume unless you set `HUM_BAZEL_CACHE`.
+For automatic rebuilds, use `./hum watch examples/desk` or `./hum watch examples/counter 4318`. A failed check leaves the previous binary in place. After a successful check, refresh to open the new binary. An existing tab keeps its own process and model until you refresh. Changing the CLI, adding or removing `app.css`, or rebuilding the guide with `./hum watch site` restarts the server. Stop with Ctrl+C.
+
+Watch covers the selected package, local libraries under `lib/`, the launcher and root Bazel settings. It doesn't discover arbitrary external dependencies. Binaries live in `.hum/bin/`. Bazel uses the `hum-bazel-3237c14` Docker volume unless you set `HUM_BAZEL_CACHE`.
 
 The development server listens on loopback without authentication. Don't put it behind a public proxy. To talk to a worker over stdin and stdout without HTTP, run `./hum worker examples/counter`.
 
@@ -106,13 +108,35 @@ fn item(ui: &mut View<Msg>, task: &Task) {
 }
 ```
 
-The full example separates the [model and updates](examples/desk/src/main.rt) from the [view](examples/desk/src/screen.rt).
+The full example separates the [model and updates](examples/desk/src/main.rt) from the [view](examples/desk/src/screen.rt). To [share a control](https://hardt-llc.github.io/hum/docs/views.html#reuse) across apps, take `&mut View<M>` and let the caller supply messages of type `M: Copy`. The checklist uses one `title_form` for both adding and editing.
 
 `ui.el(tag)` returns a [linear `Element`](lib/hum/src/view.rt). It borrows the view and has no `Drop` implementation. You have to finish it with `.with(...)`, `.text(...)`, or `.empty()`. Use `.empty()` for `Tag::Input`, `Tag::Img`, and `Tag::Br`.
 
 `Tag` and `Attr` are closed enums. Hum escapes text, keys, and attribute values. There is no raw HTML, inline script, or inline style API. `.href()` accepts `https://`, `#`, `./`, and `../` prefixes. `ui.image("./assets/mark.svg", "Hum").empty()` accepts only the two relative prefixes. Serve local assets from an explicit file list, as the [site host](site/build.mjs) does. You're responsible for valid nesting and unique keys among siblings.
 
 A key identifies a DOM node across renders. Use the item's ID rather than its position if rows can move. For `Details`, `Attr::Open` sets the initial state. After that, the browser remembers the user's choice. Change the key to start over.
+
+### Link to a screen
+
+Bind navigation once on a stable element, including on the not-found screen. Use real links rather than click handlers:
+
+```rust
+ui.el(Tag::Main).on(Event::Navigate, Msg::Navigate).with(|ui| {
+    ui.link("/?state=open").text("Open tasks");
+    ui.link("/tasks/2").text("Task 2");
+});
+```
+
+The second link points to `#/tasks/2`. In `update`, read the URL from `data` when handling `Msg::Navigate`:
+
+```rust
+fn task_id(data: &Data) -> Option<u32> {
+    let route = data.route()?;
+    route.at("/tasks/:id")?.u32("id")
+}
+```
+
+`route.at(...)` matches the entire decoded path. Query fields stay separate in `route.query()`. A direct link sends a navigation event after the first render; Back and Forward use the same session. Normal anchors such as `#notes` stay in the browser. These are [UI routes](https://hardt-llc.github.io/hum/docs/routing.html), not HTTP endpoints. They work under a static host's path prefix without redirects or rewrites.
 
 ### Events and forms
 
@@ -121,8 +145,11 @@ A key identifies a DOM node across renders. Use the item's ID rather than its po
 | `ui.button(msg)` or `.on(Event::Click, msg)` | The bound message |
 | `.on(Event::Input, msg)` or `.on(Event::Change, msg)` | The message and `data.get("value")`; checkboxes and radio buttons also report `data.get("checked")` |
 | `ui.form(msg)` | The message and named string fields. `data.get(name)` returns the first value. `data.fields()` preserves order and repeated names. |
+| `.on(Event::Navigate, msg)` | The message and one `url` field. Use `data.route()` to parse it. |
 
-File uploads aren't supported. With `.reset_on_submit()`, Hum resets only fields that haven't changed since submission. **An accepted event can still fail your app's validation.** Leave off automatic reset if you need to keep invalid input for correction.
+Use `data.single("title")` to reject missing or repeated names, `data.text("title", 100)` for trimmed, nonempty text of at most 100 Unicode scalar values, and `data.u32("id")` for an unsigned decimal with no sign or padding. File uploads aren't supported.
+
+With `.reset_on_submit()`, Hum resets only fields that haven't changed since submission. **An accepted event can still fail your app's validation.** Keep the form mounted and return `Attr::AriaInvalid` set to `"true"` on the form or a field to [preserve the draft for correction](https://hardt-llc.github.io/hum/docs/events.html#reset).
 
 The browser sends one event at a time over HTTP or to the local worker. It coalesces consecutive queued `input` events for the same control. Each response contains a full HTML fragment. The browser matches keys and tags and patches the existing DOM. Listen for `hum:render` on `#hum-root` to inspect `{revision, kind, slot}` in the event's `detail`.
 
@@ -230,6 +257,8 @@ Events are limited to 64 KiB and 64 fields. Worker frames are limited to 2 MiB. 
 [Elm](https://guide.elm-lang.org/architecture/) and [Yew](https://yew.rs/docs/advanced-topics/struct-components/lifecycle) informed the update loop and typed messages. Rather than keep callbacks alive across renders, Hum rebuilds the binding table alongside the HTML, reusing both buffers.
 
 The distinction between a key and a slot matters. A key follows a row across renders, as in [Leptos](https://book.leptos.dev/view/04_iteration.html). A slot is valid for one revision. The browser protects local edits while a response is in flight, much as [Phoenix LiveView](https://hexdocs.pm/phoenix_live_view/syncing-changes.html) does, but Hum uses sequential HTTP requests rather than a WebSocket or server push.
+
+The `:id` syntax comes from [Gin's single-segment parameters](https://gin-gonic.com/en/docs/routing/param-in-path/). Gin selects an HTTP handler. Hum uses the capture to select a view in an existing model. Like [Leptos links](https://book.leptos.dev/router/19_a.html) and [LiveView patches](https://hexdocs.pm/phoenix_live_view/live-navigation.html), the checklist keeps navigation in browser history without a full reload. Hum uses a fragment so one URL works on both the live host and a static file server.
 
 ## License
 

@@ -41,23 +41,29 @@ progress { display: block; width: 100%; height: 5px; margin: 1.3rem 0 2.1rem; ap
 progress::-webkit-progress-bar { background: #e5e8e1; }
 progress::-webkit-progress-value { background: var(--hot); border-radius: inherit; }
 progress::-moz-progress-bar { background: var(--hot); }
-form { width: 100%; gap: .5rem; }
-input[type=text] { min-width: 0; width: 100%; padding: .7rem 1rem; border: 1px solid #cbd1c8; background: white; border-radius: 8px; }
+form { width: 100%; flex-wrap: wrap; gap: .5rem; }
+input[type=text] { min-width: 0; flex: 1; padding: .7rem 1rem; border: 1px solid #cbd1c8; background: white; border-radius: 8px; }
+input[aria-invalid=true] { border-color: #9d331d; }
+form [role=alert] { flex-basis: 100%; margin: 0; }
+[role=status] { margin-top: .6rem; font-size: .875rem; }
+[role=status] a, .empty a { text-decoration: underline; text-underline-offset: .2em; }
 input::placeholder { color: #717970; }
 input[type=text]:focus { outline: 2px solid #bd4b26; outline-offset: 1px; }
 .primary { background: #242823; color: white; font-weight: 600; padding: 0 1.2rem; align-self: stretch; }
 .primary:hover { background: var(--accent); color: white; }
 [role=alert] { color: #9d331d; margin-top: .5rem; font-size: .875rem; }
 nav { margin-top: 1.75rem; gap: 1.35rem; border-bottom: 1px solid var(--line); }
-nav button { padding: .8rem 0; color: var(--muted); border-radius: 0; border-bottom: 2px solid transparent; margin-bottom: -1px; }
+nav button, nav a { padding: .8rem 0; color: var(--muted); border-radius: 0; border-bottom: 2px solid transparent; margin-bottom: -1px; white-space: nowrap; }
 nav button:hover { color: var(--accent); background: none; }
-nav [aria-pressed=true] { border-color: var(--hot); color: #20231f; font-weight: 700; }
+nav [aria-current] { border-color: var(--hot); color: #20231f; font-weight: 700; }
 nav span { margin-left: .38rem; font: 500 .8rem var(--mono); color: var(--muted); }
-nav [aria-pressed=true] span { color: var(--accent); }
+nav [aria-current] span { color: var(--accent); }
 .reverse { margin-left: auto; font-weight: 500; font-size: .81rem; }
 .tasks li { min-height: 68px; padding: .5rem 0; border-bottom: 1px solid var(--line); }
 .tasks label { gap: .9rem; flex: 1; min-width: 0; padding: .75rem .75rem .75rem 0; }
 .tasks label span { min-width: 0; overflow-wrap: anywhere; }
+.task-link { font: 500 .8rem/44px var(--mono); min-width: 2.5rem; text-align: center; color: var(--accent); }
+.task-link:hover { text-decoration: underline; text-underline-offset: .2em; }
 input[type=checkbox] { width: 1.2rem; height: 1.2rem; flex: none; margin: 0; accent-color: var(--accent); }
 input:checked + span { text-decoration: line-through; color: var(--muted); }
 .tasks button:not(.primary) { color: var(--muted); font-size: .8125rem; }
