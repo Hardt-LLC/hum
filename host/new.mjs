@@ -48,7 +48,8 @@ export function createProject(destination) {
   return project;
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+// Node resolves symlinks for import.meta.url, but not for argv[1].
+if (process.argv[1] && import.meta.url === import.meta.resolve(pathToFileURL(process.argv[1]).href)) {
   if (process.argv.length !== 3 || !process.argv[2]) {
     console.error('Usage: ./hum new <destination>');
     process.exitCode = 1;
