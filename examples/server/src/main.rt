@@ -1,19 +1,39 @@
-//! A native HTML form and a JSON API working on one in-memory release list.
+//! A native HTML form and a JSON API sharing one durable release list.
 #![dialect(Rust)]
 
-use hum::{Attr, Json, Request, Response, Router, Tag::*};
+use hum::{Attr, Bind, Fields, Invalid, Json, Request, Response, Router, Snapshot, Tag::*};
 
 fn main() -> std::io::Result<()> {
     let mut app = Router::new(Board::new());
-    app.get("/", home);
+    app.read("/", home);
     app.post("/tasks", submit);
     app.post("/tasks/:id", set_status);
-    app.get("/api/tasks", list);
-    app.post("/api/tasks", create);
-    app.get("/api/tasks/:id", read);
-    app.patch("/api/tasks/:id", update);
-    app.delete("/api/tasks/:id", remove);
-    app.run()
+    app.group("/api/tasks", |tasks| {
+        tasks.read("/", list);
+        tasks.post("/", create);
+        tasks.read("/:id", read);
+        tasks.patch("/:id", update);
+        tasks.delete("/:id", remove);
+    });
+    app.run_stored()
+}
+
+struct NewTask<'a> { title: &'a str }
+
+impl<'a> Bind<'a> for NewTask<'a> {
+    fn bind(fields: Fields<'a>) -> Result<Self, Invalid> {
+        fields.only(&["title"])?;
+        Ok(Self { title: fields.text("title", 100)? })
+    }
+}
+
+struct Status { done: bool }
+
+impl<'a> Bind<'a> for Status {
+    fn bind(fields: Fields<'a>) -> Result<Self, Invalid> {
+        fields.only(&["done"])?;
+        Ok(Self { done: fields.boolean("done")? })
+    }
 }
 
 struct Task {
@@ -37,6 +57,39 @@ struct Board {
     next_id: u32,
 }
 
+impl Snapshot for Board {
+    fn snapshot(&self) -> Json {
+        Json::object(vec![
+            ("version", Json::u32(1)),
+            ("next_id", Json::u32(self.next_id)),
+            ("tasks", Json::Array(self.tasks.iter().map(Task::json).collect())),
+        ])
+    }
+
+    fn restore(value: &Json) -> Option<Self> {
+        if value.get("version")?.as_u32()? != 1 { return None; }
+        let next_id = value.get("next_id")?.as_u32()?;
+        let Json::Array(items) = value.get("tasks")? else { return None; };
+        if items.len() > 100 { return None; }
+        let mut tasks = Vec::with_capacity(items.len());
+        let mut last = 0;
+        for item in items {
+            let id = item.get("id")?.as_u32()?;
+            let title = item.get("title")?.as_str()?;
+            let done = item.get("done")?.as_bool()?;
+            if id <= last || !valid_title(title) { return None; }
+            tasks.push(Task { id, title: title.to_string(), done });
+            last = id;
+        }
+        if next_id <= last { return None; }
+        Some(Board { tasks, next_id })
+    }
+}
+
+fn valid_title(title: &str) -> bool {
+    !title.is_empty() && title.trim() == title && !title.contains('\0') && title.chars().nth(100).is_none()
+}
+
 impl Board {
     fn new() -> Self {
         Board { next_id: 3, tasks: vec![
@@ -50,21 +103,17 @@ impl Board {
         self.tasks.iter().position(|task| task.id == id).ok_or_else(|| Response::error(404, "Task not found"))
     }
 
-    fn add(&mut self, title: &str) -> Result<&Task, &'static str> {
-        let title = title.trim();
-        if title.is_empty() || title.contains('\0') || title.chars().nth(100).is_some() {
-            return Err("Enter a title of 1 to 100 characters.");
-        }
+    fn add(&mut self, input: NewTask<'_>) -> Result<&Task, &'static str> {
         if self.tasks.len() >= 100 || self.next_id == u32::MAX {
             return Err("This list is full. Delete a task before adding another.");
         }
-        self.tasks.push(Task { id: self.next_id, title: title.to_string(), done: false });
+        self.tasks.push(Task { id: self.next_id, title: input.title.to_string(), done: false });
         self.next_id += 1;
         Ok(self.tasks.last().unwrap())
     }
 }
 
-fn list(board: &mut Board, req: &Request) -> Response {
+fn list(board: &Board, req: &Request) -> Response {
     let filter = match req.query().single("state") {
         None if req.query().get("state").is_none() => None,
         Some("open") => Some(false),
@@ -78,7 +127,7 @@ fn list(board: &mut Board, req: &Request) -> Response {
     Response::json(200, Json::Array(tasks))
 }
 
-fn read(board: &mut Board, req: &Request) -> Response {
+fn read(board: &Board, req: &Request) -> Response {
     match board.find(req) {
         Ok(index) => Response::json(200, board.tasks[index].json()),
         Err(response) => response,
@@ -86,9 +135,8 @@ fn read(board: &mut Board, req: &Request) -> Response {
 }
 
 fn create(board: &mut Board, req: &Request) -> Response {
-    let Some(body) = req.json() else { return Response::error(415, "Expected JSON"); };
-    let Some(title) = body.get("title").and_then(Json::as_str) else { return Response::error(422, "Expected a title string"); };
-    match board.add(title) {
+    let input = match req.bind_json::<NewTask>() { Ok(value) => value, Err(error) => return error };
+    match board.add(input) {
         Ok(task) => Response::json(201, task.json()),
         Err(message) => Response::error(422, message),
     }
@@ -96,9 +144,8 @@ fn create(board: &mut Board, req: &Request) -> Response {
 
 fn update(board: &mut Board, req: &Request) -> Response {
     let index = match board.find(req) { Ok(i) => i, Err(response) => return response };
-    let Some(body) = req.json() else { return Response::error(415, "Expected JSON"); };
-    let Some(done) = body.get("done").and_then(Json::as_bool) else { return Response::error(422, "Expected a done boolean"); };
-    board.tasks[index].done = done;
+    let input = match req.bind_json::<Status>() { Ok(value) => value, Err(error) => return error };
+    board.tasks[index].done = input.done;
     Response::json(200, board.tasks[index].json())
 }
 
@@ -108,35 +155,47 @@ fn remove(board: &mut Board, req: &Request) -> Response {
     Response::empty(204)
 }
 
-fn home(board: &mut Board, _req: &Request) -> Response {
-    page(board, "", None)
+fn home(board: &Board, req: &Request) -> Response {
+    page(board, req, "", None)
 }
 
 fn submit(board: &mut Board, req: &Request) -> Response {
-    let Some(form) = req.form() else { return Response::error(415, "Expected a form"); };
-    let title = form.single("title").unwrap_or("");
-    match board.add(title) {
+    let input = match req.bind_form::<NewTask>() {
+        Ok(value) => value,
+        Err(error) if error.status() == 422 => {
+            let draft = req.form().and_then(|form| form.single("title")).unwrap_or("");
+            return page(board, req, draft, Some("Enter one title of 1 to 100 characters."));
+        },
+        Err(error) => return error,
+    };
+    let draft = input.title;
+    match board.add(input) {
         Ok(_) => Response::redirect("/"),
-        Err(message) => page(board, title, Some(message)),
+        Err(message) => page(board, req, draft, Some(message)),
     }
 }
 
 fn set_status(board: &mut Board, req: &Request) -> Response {
     let index = match board.find(req) { Ok(i) => i, Err(response) => return response };
-    let Some(form) = req.form() else { return Response::error(415, "Expected a form"); };
-    board.tasks[index].done = match form.single("done") {
-        Some("true") => true,
-        Some("false") => false,
-        _ => return Response::error(422, "Expected true or false"),
-    };
+    let input = match req.bind_form::<Status>() { Ok(value) => value, Err(error) => return error };
+    board.tasks[index].done = input.done;
     Response::redirect("/")
 }
 
-fn page(board: &Board, draft: &str, error: Option<&str>) -> Response {
+fn page(board: &Board, req: &Request, draft: &str, error: Option<&str>) -> Response {
     Response::html(if error.is_some() { 422 } else { 200 }, "Release tasks · Hum", |ui| {
         ui.el(Main).with(|ui| {
             ui.el(Header).with(|ui| {
-                ui.el(Small).text("Hum / Server example");
+                if let Some(user) = req.user() {
+                    ui.el(Small).text(&format!("Signed in as {}", user));
+                    if req.has_session() {
+                        ui.post("/_hum/session").with(|ui| {
+                            ui.el(Button).attr(Attr::Name, "logout").attr(Attr::Value, "1").text("Sign out");
+                        });
+                    }
+                } else {
+                    ui.el(Small).text("Hum / Server example");
+                }
                 ui.el(A).href("/api/tasks").text("View JSON");
             });
             ui.el(H1).text("Release tasks");
@@ -165,7 +224,7 @@ fn page(board: &Board, draft: &str, error: Option<&str>) -> Response {
                 }
             });
             ui.el(Footer).with(|ui| {
-                ui.text("Shared by everyone on this server. Restarting clears your changes.");
+                ui.text("Everyone on this server shares the same list. Changes are saved in SQLite.");
                 ui.el(A).href("https://hardt-llc.github.io/hum/docs/http.html").text("Read the HTTP guide");
             });
         });

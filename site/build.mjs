@@ -26,13 +26,13 @@ function archive(chapters, output) {
   const source = [
     '.bazelrc', '.bazelversion', '.gitignore', 'MODULE.bazel', 'LICENSE', 'README.md', 'hum', 'package.json', 'package-lock.json',
     'lib/hum/BUILD.bazel', 'lib/hum/proofs/Lib.antt', 'lib/hum/specs/Lib.antt',
-    ...['lib', 'dispatch', 'route', 'wire', 'view', 'http', 'json', 'http_tests', 'tests'].map(name => `lib/hum/src/${name}.rt`),
-    ...['policy', 'server', 'worker', 'http', 'inspect', 'export', 'new', 'watch'].map(name => `host/${name}.mjs`),
+    ...['lib', 'dispatch', 'route', 'wire', 'view', 'http', 'bind', 'json', 'store', 'http_tests', 'tests'].map(name => `lib/hum/src/${name}.rt`),
+    ...['policy', 'server', 'worker', 'http', 'auth', 'engine', 'store', 'inspect', 'export', 'new', 'watch'].map(name => `host/${name}.mjs`),
     'web/hum.js', 'web/local.js', 'web/machine.js', 'web/wire.mjs', 'web/elf-license.txt',
-    'deploy/Caddyfile', 'deploy/compose.yaml', 'deploy/Dockerfile',
+    'deploy/Caddyfile', 'deploy/compose.yaml', 'deploy/keys.yaml', 'deploy/Dockerfile',
     ...['counter', 'desk', 'server'].flatMap(app => ['BUILD.bazel', 'app.css', 'src/main.rt'].map(file => `examples/${app}/${file}`)),
-    'examples/desk/src/screen.rt', 'tests/serve.mjs',
-    ...['browser', 'export', 'http', 'live', 'new', 'policy', 'release', 'service', 'site', 'watch'].map(name => `tests/${name}.test.mjs`),
+    'examples/desk/src/screen.rt', 'bench/routes/BUILD.bazel', 'bench/routes/src/main.rt', 'tests/serve.mjs',
+    ...['auth', 'browser', 'export', 'http', 'live', 'new', 'policy', 'release', 'service', 'site', 'state', 'store', 'watch'].map(name => `tests/${name}.test.mjs`),
     'site/build.mjs', 'site/BUILD.bazel', ...assets.map(file => `site/assets/${file}`),
     ...['main', 'home', 'docs', 'book', 'prose', 'listing'].map(name => `site/src/${name}.rt`),
     ...chapters.map(slug => `site/src/book/${slug}.md`),
@@ -98,6 +98,9 @@ function build(bundleDir) {
 }
 
 export function siteServer() {
+  if (process.env.HUM_KEYS !== undefined || Number(process.env.HUM_READERS ?? 0) !== 0) {
+    throw new Error('Access keys and read workers require an HTTP router.');
+  }
   const dir = process.env.HUM_WATCH_DIR;
   const manifest = dir ? pathToFileURL(join(dir, 'routes.json')) : build(join(root, '.hum/site-live'));
   return createServer({command, args, manifest});

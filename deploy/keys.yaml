@@ -1,0 +1,10 @@
+# Use with -f deploy/compose.yaml -f deploy/keys.yaml for a stored or in-memory HTTP router.
+services:
+  app:
+    environment:
+      HUM_KEYS: /run/secrets/hum_keys
+    secrets: [hum_keys]
+
+secrets:
+  hum_keys:
+    file: ${HUM_SECRETS_DIR:?set HUM_SECRETS_DIR to a private directory}/keys

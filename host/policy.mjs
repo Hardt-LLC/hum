@@ -2,7 +2,7 @@ import { timingSafeEqual } from 'node:crypto';
 
 const windowMs = 60_000, maxUsers = 4096;
 const hexKey = /^[0-9a-f]{64}$/;
-const principal = /^[A-Za-z0-9_.@+-]{1,128}$/;
+export const principal = /^[A-Za-z0-9_.@+-]{1,128}$/;
 const invalid = () => new Error('Invalid proxy policy configuration.');
 
 export function createPolicy({ origin, secret, requestsPerMinute = 240 }) {

@@ -31,9 +31,9 @@ curl -i -X DELETE "$base/api/tasks/3"
 curl -i "$base/api/tasks/3"
 ```
 
-The responses are `201 Created`, `204 No Content`, then `404 Not Found`. The example holds up to 100 tasks in memory. Restarting resets the list for everyone.
+The responses are `201 Created`, `204 No Content`, then `404 Not Found`. Stop the server and run `./hum serve` in the starter. The new task is still there and task 3 is still gone. The board holds up to 100 tasks in [SQLite](state.html#restart).
 
-> The local server has no authentication. Keep it on loopback. Hum and Rattle are experimental. Use only trusted code, users and build caches.
+> The starter shares one board with everyone who can reach it. [Enable access keys](state.html#keys) to require sign-in. Keep development on loopback. Hum and Rattle are experimental. Use only trusted code, users and build caches.
 
 ## Write a handler {#handler}
 
@@ -66,19 +66,19 @@ fn main() -> std::io::Result<()> {
 }
 ```
 
-`Router::new(())` needs no shared data. The [task server](https://github.com/Hardt-LLC/hum/blob/main/examples/server/src/main.rt) passes a `Board` instead. Each handler takes `&mut Board` and `&Request` and returns one `Response`. The request is borrowed for that call. Store owned values if they need to survive it.
+`Router::new(())` needs no shared data. The [task server](https://github.com/Hardt-LLC/hum/blob/main/examples/server/src/main.rt) passes a `Board` instead. A `read` handler borrows `&Board`. A write handler takes `&mut Board`. Both borrow `&Request` for one call and return one `Response`. Store owned values if they need to survive the call.
 
 To dispatch a request without a listener, call `app.handle("GET", "/api/hello/Ada", "", "")` before `run`. The last two arguments are the bare media type and body. Inspect `status()`, `body()`, `allow()` and `location()` on the response. For HTML, `body()` is the page fragment before the host adds the document shell.
 
 ## Choose a route {#routes}
 
-Register `get`, `post`, `put`, `patch` or `delete` with a literal pattern and a handler. Use `/` for the root. A `:name` captures one nonempty path segment. Names contain ASCII letters, digits or underscores and must be unique within the pattern. Use at most 31 segments. There are no wildcards or automatic trailing-slash redirects.
+Register `read`, `get`, `post`, `put`, `patch` or `delete` with a pattern and a handler. Both `get` and `read` register GET routes. Use `read` for read-only access and for every GET on a [stored router](state.html#readers). Use `/` for the root. A `:name` captures one nonempty path segment. Names contain ASCII letters, digits or underscores and must be unique within the pattern. Use at most 31 segments. There are no wildcards or automatic trailing-slash redirects.
 
 Hum compares paths for the requested method. A literal wins over a capture at the first differing segment, regardless of registration order. `GET /posts/top` can coexist with `GET /posts/:id`. A second `GET /posts/:name` would be ambiguous and fails at registration.
 
 - `HEAD` runs the GET handler and the host suppresses the body. Keep GET handlers free of mutations.
 - `OPTIONS` returns `204` and an `Allow` header for a known path. A different unsupported method gets `405` and the same header. An unknown path gets `404`.
-- The host reserves `/app.css`, `/healthz` and `/readyz`. It does not turn arbitrary paths into filenames.
+- The host reserves `/app.css`, `/healthz` and `/readyz`, plus `/_hum/session` when access keys are enabled. It does not turn arbitrary paths into filenames.
 
 The [Rattle contract](https://github.com/Hardt-LLC/hum/blob/main/lib/hum/src/dispatch.rt) on `prefer` checks one step of selection. A matching path’s candidate replaces the current choice if and only if its method matches and its rank is higher. This does not prove the pattern parser, the rank calculation, authorization or any handler correct.
 
@@ -95,9 +95,46 @@ The [Rattle contract](https://github.com/Hardt-LLC/hum/blob/main/lib/hum/src/dis
 `req.text()`
 : The `text/plain` body, without trimming.
 `req.user()`
-: The ID authenticated by the [private proxy](deployment.html#release), or `None` in development. A client-supplied identity header does not sign a user in.
+: The ID authenticated by the [private proxy](deployment.html#release), a [key or a session](state.html#keys), or `None` on an anonymous local server. A client-supplied identity header does not sign a user in.
 
 A body must be UTF-8, at most 65,536 bytes and uncompressed. GET, HEAD and OPTIONS take no body. For writes use `application/json`, `application/x-www-form-urlencoded` or `text/plain`. A malformed body gets `400`, an oversized one `413`, and an unsupported encoding or nonempty media type outside that list `415`. Check the expected type and validate fields before mutating state. The task API uses `422` for a well-formed document with an invalid title or status.
+
+## Bind a request to a type {#binding}
+
+Define the input once. This is the type the starter uses for both `POST /api/tasks` and the native `POST /tasks` form. The trimmed title borrows the request. The board only copies it after validation succeeds.
+
+```rt A shared input type
+use hum::{Bind, Fields, Invalid};
+
+struct NewTask<'a> { title: &'a str }
+
+impl<'a> Bind<'a> for NewTask<'a> {
+    fn bind(fields: Fields<'a>) -> Result<Self, Invalid> {
+        fields.only(&["title"])?;
+        Ok(Self { title: fields.text("title", 100)? })
+    }
+}
+```
+
+```rt Inside a JSON handler
+let input = match req.bind_json::<NewTask>() {
+    Ok(task) => task,
+    Err(error) => return error,
+};
+```
+
+Use `bind_form`, `bind_query` or `bind_params` to read a different source. They never merge values. A binding error returns `400` for parameters or a query and `422` for a parsed body. A different media type returns `415`. The error object names the `field` and explains the `error` without copying the submitted value.
+
+`fields.only(&["title"])`
+: Reject unknown fields. This check does not require the listed fields to be present.
+`fields.text("title", 100)`
+: Require exactly one nonempty string after trimming, up to 100 Unicode scalar values.
+`fields.u32("page", 1, 50)`
+: Require an integer within inclusive bounds. Padded decimals and JSON strings are not integers.
+`fields.boolean("done")`
+: Require a JSON boolean, or exactly `true` or `false` in a form, query or path.
+`fields.has("page")`
+: Test for an optional field before validating it. A repeated field or an explicit JSON `null` is present, not a default. Return `Invalid::new("page", "Page out of range")` for an application-specific rule.
 
 ## Return a page or data {#responses}
 
@@ -114,11 +151,22 @@ After accepting a form, return `Response::redirect("/")`. The browser follows th
 
 Use `Response::json(status, value)` for data, `Response::error(status, message)` for a JSON object with an `error` field, `Response::text(status, text)` for plain text or `Response::empty(204)` when there’s no representation. Build values with `Json::object`, `Json::Array`, `Json::string`, `Json::u32`, `Json::Bool` and `Json::Null`. `Json::parse` and `encode` also work outside a handler.
 
-The response must fit in a 2 MiB worker frame, including JSON escaping and metadata. An oversized reply becomes a `500` error. This does not undo changes the handler has already made.
+The response must fit in a 2 MiB worker frame, including JSON escaping, metadata and any [snapshot](state.html#commit). An oversized reply becomes a `500` error. A stored router rolls the model back. `run()` does not.
 
-## Guard a handler {#guards}
+## Group routes and apply middleware {#guards}
 
-Register a function with `app.guard(require_user)` before `app.run()`. This example deliberately denies access on the unauthenticated development server.
+A group prefixes its routes and can nest other groups. The child `/` means the group root: the first route below is `GET /api/tasks`, not `GET /api/tasks/`. Parameters in the prefix are available through `req.params()`.
+
+```rt A protected group
+app.group("/api/tasks", |tasks| {
+    tasks.middleware(require_user, hide_missing);
+    tasks.read("/", list);
+    tasks.read("/:id", read);
+    tasks.post("/", create);
+});
+```
+
+Use `guard(require_user)` for an entry check alone, or `middleware(before, after)` to transform a response too. This pair requires an identity and avoids disclosing which record was missing.
 
 ```rt A guard for the task server
 fn require_user(_: &Board, req: &Request) -> Option<Response> {
@@ -127,14 +175,21 @@ fn require_user(_: &Board, req: &Request) -> Option<Response> {
     }
     None
 }
+
+fn hide_missing(_: &Board, _: &Request, response: Response) -> Response {
+    if response.status() == 404 { Response::error(404, "Not found") }
+    else { response }
+}
 ```
 
-Guards borrow state read-only and run in registration order before a selected handler. The first `Some(response)` stops dispatch. Automatic OPTIONS and routing errors don’t invoke handlers or guards. Authentication alone does not grant access to any particular record. Check permissions before reading or changing it.
+Root middleware applies to all routes. Inside a group, register middleware before the routes or nested groups that should inherit it. Leaving a group restores the previous prefix and policy. Entry checks run outside in, in registration order. The first `Some(response)` skips the handler. Response functions run in reverse order for entered layers only, including the layer that stopped dispatch.
+
+Automatic OPTIONS, routing failures and malformed bodies bypass this chain. Authentication does not grant access to any particular record. Check permissions before reading or changing it.
 
 ## Run the process {#process}
 
-The Node host handles HTTP, authentication and timeouts. One Rattle worker owns the routes and shared state. It handles one complete request at a time. Up to 32 requests can be in flight, including bodies still arriving. More get `503`. A slow handler blocks later work. The host does not replay a request or silently replace a failed worker. Check readiness and restart explicitly.
+The Node host handles HTTP, authentication, SQLite and timeouts. Rattle handles routing, validation and application state. By default one worker handles complete requests in sequence. A stored router can add [parallel readers](state.html#readers). Up to 32 requests can be in flight, including bodies still arriving. More get `503`. The host does not replay a request or silently replace a failed worker. Check readiness and restart explicitly.
 
-`./hum watch` keeps the last working app after a failed build. Each successful server rebuild starts fresh state. Keep initialization repeatable: watch probes the candidate before publishing it. Reserve stdout for Hum’s protocol.
+`./hum watch` keeps the last working app after a failed build. A successful rebuild restarts the router. `run_stored()` reopens its database. `run()` starts fresh. Keep initialization repeatable: watch probes the candidate before publishing it. Reserve stdout for Hum’s protocol.
 
 Use `./hum release app hum-board:local` in the starter and follow the [private deployment guide](deployment.html#release). An HTTP router cannot run on GitHub Pages. For a self-contained tab with no server, use an [interactive app](first-app.html) and [browser export](browser.html) instead.

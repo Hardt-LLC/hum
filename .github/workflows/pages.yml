@@ -53,10 +53,25 @@ jobs:
           tar -xzf .hum/site/hum-server.tar.gz -C "$RUNNER_TEMP/server"
           cd "$RUNNER_TEMP/server"
           ./hum test
-          ./hum serve app 4319 &
-          pid=$!
-          trap 'kill "$pid"; wait "$pid"' EXIT
-          curl -fsS --retry 10 --retry-delay 1 --retry-connrefused http://127.0.0.1:4319/api/tasks/1 | jq -e '.id == 1 and .done == false'
+          export HUM_KEYS="$RUNNER_TEMP/board.keys" HUM_READERS=2
+          key=$(./hum key ci "$HUM_KEYS")
+          base=http://127.0.0.1:4319
+          api() {
+            printf 'Authorization: Bearer %s\n' "$key" | curl -fsS -H @- "$@"
+          }
+          start() {
+            ./hum serve app 4319 &
+            pid=$!
+            trap 'kill "$pid"; wait "$pid"' EXIT
+            curl -fsS --retry 10 --retry-delay 1 --retry-connrefused "$base/readyz"
+          }
+          start
+          test "$(curl -sS -o /dev/null -w '%{http_code}' "$base/api/tasks")" = 401
+          api "$base/api/tasks/1" | jq -e '.id == 1 and .done == false'
+          api --json '{"title":"Check restart"}' "$base/api/tasks" | jq -e '.id == 3'
+          kill "$pid"; wait "$pid"; trap - EXIT
+          start
+          api "$base/api/tasks/3" | jq -e '.title == "Check restart"'
       - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
         if: github.ref == 'refs/heads/main'
         with:

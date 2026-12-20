@@ -1,5 +1,61 @@
-use crate::{Request, Response, Router, Tag};
+use crate::{Bind, Fields, Invalid, Request, Response, Router, Tag};
 use crate::http::pattern_rank;
+
+struct Report<'a> {
+    name: &'a str,
+    page: u32,
+    all: bool,
+}
+
+impl<'a> Bind<'a> for Report<'a> {
+    fn bind(fields: Fields<'a>) -> Result<Self, Invalid> {
+        fields.only(&["name", "page", "all"])?;
+        Ok(Self { name: fields.text("name", 2)?, page: fields.u32("page", 1, 50)?,
+                  all: if fields.has("all") { fields.boolean("all")? } else { false } })
+    }
+}
+
+fn report(_: &mut (), req: &Request) -> Response {
+    let result: Result<Report<'_>, Response> = match req.method() {
+        "POST" => req.bind_json(),
+        "PUT" => req.bind_form(),
+        "GET" => req.bind_query(),
+        _ => req.bind_params(),
+    };
+    match result {
+        Ok(r) => Response::text(200, &format!("{}:{}:{}", r.name, r.page, r.all)),
+        Err(error) => error,
+    }
+}
+
+#[test]
+fn binding_keeps_sources_distinct_and_rejects_ambiguous_or_coerced_input() {
+    let mut app = Router::new(());
+    app.get("/", report);
+    app.post("/", report);
+    app.put("/", report);
+    app.delete("/:name/:page", report);
+    let json = "application/json";
+    let form = "application/x-www-form-urlencoded";
+    assert_eq!(app.handle("DELETE", "/ok/50?page=3", "", "").body(), "ok:50:false");
+    assert_eq!(app.handle("DELETE", "/ok/51", "", "").status(), 400);
+    assert_eq!(app.handle("GET", "/?page=1&name=a&all=true", "", "").body(), "a:1:true");
+    assert_eq!(app.handle("PUT", "/?page=7", form, "name=+ab+&page=4").body(), "ab:4:false");
+    assert_eq!(app.handle("POST", "/", json, r#"{"name":" 雪é ","page":5,"all":false}"#).body(), "雪é:5:false");
+    assert_eq!(app.handle("POST", "/", form, "name=a&page=1").status(), 415);
+    for raw in ["name=a&page=1&all=false&all=true", "page=01&name=a", "name=a&page=0", "name=a&page=2&x=b"] {
+        assert_eq!(app.handle("PUT", "/", form, raw).status(), 422);
+        assert_eq!(app.handle("GET", &format!("/?{}", raw), "", "").status(), 400);
+    }
+    for raw in ["null", "[]", r#"{"name":"x","page":"4"}"#, r#"{"name":"x","page":4,"all":"true"}"#,
+                r#"{"name":"x","page":1.5}"#, r#"{"name":"x","page":1,"all":null}"#] {
+        assert_eq!(app.handle("POST", "/", json, raw).status(), 422);
+    }
+    let response = app.handle("POST", "/", json, r#"{"name":"private","page":1}"#);
+    assert_eq!(response.status(), 422);
+    assert!(response.body().contains("\"field\":\"name\""));
+    assert!(!response.body().contains("private"));
+}
 
 fn item(_state: &mut (), req: &Request) -> Response {
     Response::text(200, req.params().single("name").unwrap())
@@ -59,6 +115,63 @@ fn patterns_are_canonical_and_rank_the_leftmost_literal_first() {
     assert!(pattern_rank("/posts/:id").unwrap() > pattern_rank("/:kind/top").unwrap());
     assert!(pattern_rank(&"/x".repeat(31)).is_some());
     assert!(pattern_rank(&"/x".repeat(32)).is_none());
+}
+
+fn ok(_: &u32, _: &Request) -> Option<Response> { None }
+
+fn outer(_: &u32, _: &Request, response: Response) -> Response {
+    Response::text(response.status(), &format!("outer({})", response.body()))
+}
+
+fn inner(_: &u32, _: &Request, response: Response) -> Response {
+    Response::text(response.status(), &format!("inner({})", response.body()))
+}
+
+fn count(state: &u32, _: &Request) -> Response { Response::text(200, &state.to_string()) }
+
+fn bump(state: &mut u32, req: &Request) -> Response {
+    *state += 1;
+    Response::text(201, req.params().single("team").unwrap())
+}
+
+#[test]
+fn nested_groups_inherit_layers_and_unwind_only_entered_middleware() {
+    let mut app = Router::new(0u32);
+    app.middleware(ok, outer);
+    app.group("/teams/:team", |team| {
+        team.read("/", count);
+        team.guard(guard);
+        team.group("/posts", |posts| {
+            posts.middleware(ok, inner);
+            posts.post("/", bump);
+        });
+        team.post("/next", bump);
+    });
+    app.read("/", count);
+    let denied = app.handle("POST", "/teams/a/posts", "", "");
+    assert_eq!(denied.status(), 403);
+    assert!(denied.body().starts_with("outer({"));
+    assert_eq!(app.handle("GET", "/teams/a", "", "").body(), "outer(0)");
+    assert_eq!(app.handle("POST", "/teams/%C3%A9/posts?mode=write", "", "").body(), "outer(inner(é))");
+    assert_eq!(app.handle("POST", "/teams/b/next?mode=write", "", "").body(), "outer(b)");
+    assert_eq!(app.handle("GET", "/", "", "").body(), "outer(2)");
+    assert_eq!(app.handle("GET", "/teams/a/posts", "", "").allow(), "POST, OPTIONS");
+    assert!(app.reads_only());
+    app.get("/legacy", |_, _| Response::empty(204));
+    assert!(!app.reads_only());
+}
+
+#[test]
+fn static_index_preserves_captures_and_allow_for_other_methods() {
+    let mut app = Router::new(());
+    app.group("/posts", |posts| {
+        posts.get("/top", featured);
+        posts.post("/:name", item);
+    });
+    assert_eq!(app.handle("GET", "/posts/%74op", "", "").body(), "editor’s pick");
+    assert_eq!(app.handle("POST", "/posts/top", "", "").body(), "top");
+    assert_eq!(app.handle("OPTIONS", "/posts/top", "", "").allow(), "GET, HEAD, POST, OPTIONS");
+    assert_eq!(app.handle("DELETE", "/posts/other", "", "").allow(), "POST, OPTIONS");
 }
 
 fn guard(_state: &u32, req: &Request) -> Option<Response> {

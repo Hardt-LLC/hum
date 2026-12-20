@@ -2,7 +2,10 @@ import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { request } from 'node:http';
 import { createServer as tcpServer } from 'node:net';
-import { resolve } from 'node:path';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { openStore } from '../host/store.mjs';
 import { randomBytes } from 'node:crypto';
 import { test } from 'node:test';
 import { createServer } from '../host/server.mjs';
@@ -176,6 +179,75 @@ test('disconnecting an active HTTP request does not deliver its reply to the nex
   const response = await next;
   assert.equal(response.status, 200);
   assert.equal(response.text, '2 /two');
+});
+
+test('a blocked read does not hold the next read or writer, and an uncommitted success retires the app', {timeout: 6500}, async t => {
+  const gate = tcpServer();
+  gate.listen(0, '127.0.0.1');
+  await once(gate, 'listening');
+  t.after(() => gate.close());
+  const {server, send} = await service(t, {database: ':memory:', readers: 2, command: process.execPath, args: ['-e', `
+    let state = '0';
+    process.stdout.write('http\\t2\\n');
+    require('node:readline').createInterface({input: process.stdin}).on('line', line => {
+      const [method, target] = line.split('\\t');
+      if (method === 'LOAD') { state = target || state; console.log(state); return; }
+      if (method === 'POST') state = '1';
+      const prefix = target === '/save' ? state : '';
+      const reply = () => console.log(prefix + '\\t' + JSON.stringify({status: 200, kind: 'text', body: state,
+        title: '', allow: '', location: ''}));
+      if (target === '/block') require('node:net').connect(${gate.address().port}, '127.0.0.1').once('data', reply);
+      else reply();
+    });
+  `]});
+  await server.probe();
+  const entered = once(gate, 'connection');
+  const blocked = send('/block', 'lee');
+  const [control] = await entered;
+  t.after(() => control.destroy());
+  assert.equal((await send('/other', 'lee')).text, '0');
+  assert.equal((await send('/save', 'lee', 'write', {}, '{}')).text, '1');
+  assert.equal((await send('/next', 'lee')).text, '1');
+  control.end('reply');
+  assert.equal((await blocked).text, '0');
+  assert.equal((await send('/broken', 'lee', 'write', {}, '{}')).status, 502);
+  assert.equal((await send('/readyz')).status, 503);
+  assert.equal((await send('/next', 'lee')).status, 503);
+});
+
+test('graceful shutdown commits an already dispatched write even after client disconnect', {timeout: 6000}, async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'hum-drain-'));
+  const database = join(dir, 'state.sqlite');
+  t.after(() => rmSync(dir, {recursive: true, force: true}));
+  const gate = tcpServer();
+  gate.listen(0, '127.0.0.1');
+  await once(gate, 'listening');
+  t.after(() => gate.close());
+  const {server, start} = await service(t, {database, command: process.execPath, args: ['-e', `
+    process.stdout.write('http\\t2\\n');
+    require('node:readline').createInterface({input: process.stdin}).on('line', line => {
+      if (line.startsWith('LOAD\\t')) return console.log('0');
+      require('node:net').connect(${gate.address().port}, '127.0.0.1').once('data', () => {
+        console.log('1\\t' + JSON.stringify({status: 204, kind: 'empty', body: '', title: '', allow: '', location: ''}));
+      });
+    });
+  `]});
+  await server.probe();
+  const entered = once(gate, 'connection');
+  const {req, result} = start('/save', 'lee', 'write');
+  req.end('{}');
+  const [control] = await entered;
+  t.after(() => control.destroy());
+  const disconnected = assert.rejects(result, {code: 'ECONNRESET'});
+  req.destroy();
+  await disconnected;
+  const closed = once(server, 'close');
+  const draining = server.drain();
+  await closed;
+  control.end('finish');
+  await draining;
+  const store = openStore(database);
+  try { assert.equal(store.load(), '1'); } finally { store.close(); }
 });
 
 test('an idle worker is retired without requiring another page visit', {timeout: 5000}, async t => {

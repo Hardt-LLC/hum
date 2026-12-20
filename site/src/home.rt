@@ -25,8 +25,9 @@ pub fn view(ui: &mut Ui, site: &Site<'_>) {
         ui.el(Section).attr(Attr::Id, "examples").class("example").attr(Attr::AriaLabelledBy, "server-title").with(|ui| {
             ui.el(Div).class("step").with(|ui| {
                 ui.el(H2).attr(Attr::Id, "server-title").text("One list, two clients");
-                ui.el(P).text("Add a task in the browser. Mark it complete with curl. Both requests reach the same board, and the form works without JavaScript.");
+                ui.el(P).text("Add a task in the browser. Mark it complete with curl. Restart the server and the change is still there. The form works without JavaScript.");
                 ui.el(A).class("forward").href("./docs/http.html#start").text("Run the example");
+                ui.el(A).class("forward").href("./docs/state.html").text("Explore SQLite and access keys");
                 ui.el(A).class("forward").href("./hum-server.tar.gz").attr(Attr::Download, "").text("Download the server starter");
             });
             let source = include_str!("server.txt");

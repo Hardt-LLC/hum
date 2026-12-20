@@ -18,6 +18,12 @@ test('a relative guide bundle includes a standalone starter even when tar change
   assert.equal(result, await readFile(join(root, 'examples/counter/src/main.rt'), 'utf8'));
 });
 
+test('the live-only guide cannot silently ignore a configured HTTP key file', () => {
+  assert.throws(() => execFileSync('./hum', ['serve', 'site', '0'], {
+    env: {...process.env, HUM_KEYS: 'missing'}, timeout: 3000, stdio: 'pipe',
+  }), {status: 1});
+});
+
 // Hold one request on its way to the real worker, not the response.
 async function holdSearch(page, input, query) {
   const release = Promise.withResolvers();

@@ -1,4 +1,6 @@
 import { error, readBody } from './worker.mjs';
+import { startEngine } from './engine.mjs';
+import { endpoint } from './auth.mjs';
 
 const utf8 = new TextDecoder('utf-8', {fatal: true, ignoreBOM: true});
 const requestTypes = new Set(['application/json', 'application/x-www-form-urlencoded', 'text/plain']);
@@ -58,28 +60,40 @@ function decodeReply(bytes) {
   return reply;
 }
 
-// Admission includes bodies still arriving. Complete requests exchange one
-// line at a time; even after a disconnect we consume the outstanding reply.
-export function httpApplication(worker, render, pageCsp) {
-  let admitted = 0, tail = Promise.resolve();
-  const unavailable = () => error(503, 'HTTP application unavailable.');
+// Admission includes bodies still arriving and requests waiting for a worker.
+export async function httpApplication(worker, render, pageCsp, options) {
+  const engine = await startEngine(worker, decodeReply, options);
+  let admitted = 0;
   return {
-    get available() { return !worker.stopped; },
-    async serve(req, res, user, type) {
-      if (worker.stopped) throw unavailable();
+    get available() { return engine.available(); },
+    settled: engine.settled,
+    async serve(req, res, user, type, path) {
+      if (!engine.available()) throw error(503, 'HTTP application unavailable.');
       if (admitted >= 32) throw error(503, 'HTTP application busy.');
       admitted++;
       try {
+        const {access} = options;
+        // Only the session endpoint accepts credentials in a form. Reject an
+        // anonymous app upload before it can hold a body slot open.
+        let identity;
+        if (access && path !== endpoint) {
+          identity = access(req, res, path, type, undefined, user);
+          if (!identity) return;
+        }
         const body = await readBody(req);
         if (body && !requestTypes.has(type)) throw unsupported();
-        const line = [req.method, req.url, user, type, body].map(escapeField).join('\t') + '\n';
-        const pending = tail.then(() => {
-          if (res.destroyed) return;
-          if (worker.stopped) throw unavailable();
-          return worker.exchange(line, decodeReply);
-        });
-        tail = pending.then(() => {}, () => {});
-        const reply = await pending;
+        if (access && path === endpoint) {
+          access(req, res, path, type, body, user, (body, status) => {
+            res.writeHead(status, {'Content-Type': 'text/html; charset=utf-8', 'Content-Security-Policy': pageCsp,
+              'Referrer-Policy': 'same-origin'}).end(render({title: 'Account · Hum', body}));
+          });
+          return;
+        }
+        // A cookie may have been revoked or expired during an upload.
+        if (identity?.session && body) identity = access(req, res, path, type, undefined, user);
+        const session = identity?.session && worker.sessionField;
+        const line = [req.method, req.url, identity?.user ?? user, type, body].map(escapeField).join('\t') + (session ? '\tsession\n' : '\n');
+        const reply = await engine.exchange(req.method, line, res);
         if (res.destroyed || !reply) return;
         if (reply.allow && (reply.status === 405 || req.method === 'OPTIONS')) res.setHeader('Allow', reply.allow);
         if (reply.kind === 'redirect') res.setHeader('Location', reply.location);

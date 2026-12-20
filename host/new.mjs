@@ -7,11 +7,11 @@ const root = fileURLToPath(new URL('../', import.meta.url));
 const template = [
   ['.', ['.bazelrc', '.bazelversion', '.gitignore', 'MODULE.bazel', 'LICENSE', 'hum']],
   ['lib/hum', ['BUILD.bazel']],
-  ['lib/hum/src', ['lib.rt', 'dispatch.rt', 'route.rt', 'wire.rt', 'view.rt', 'http.rt', 'json.rt', 'http_tests.rt', 'tests.rt']],
+  ['lib/hum/src', ['lib.rt', 'dispatch.rt', 'route.rt', 'wire.rt', 'view.rt', 'http.rt', 'bind.rt', 'json.rt', 'store.rt', 'http_tests.rt', 'tests.rt']],
   ['lib/hum/proofs', ['Lib.antt']],
   ['lib/hum/specs', ['Lib.antt']],
-  ['deploy', ['Caddyfile', 'compose.yaml', 'Dockerfile']],
-  ['host', ['worker.mjs', 'policy.mjs', 'server.mjs', 'http.mjs', 'inspect.mjs', 'export.mjs', 'watch.mjs']],
+  ['deploy', ['Caddyfile', 'compose.yaml', 'keys.yaml', 'Dockerfile']],
+  ['host', ['worker.mjs', 'policy.mjs', 'server.mjs', 'http.mjs', 'auth.mjs', 'engine.mjs', 'store.mjs', 'inspect.mjs', 'export.mjs', 'watch.mjs']],
   ['web', ['hum.js', 'wire.mjs', 'local.js', 'machine.js', 'elf-license.txt']],
 ];
 

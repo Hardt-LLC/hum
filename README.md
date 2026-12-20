@@ -6,23 +6,26 @@
 
 ```rust
 let mut app = Router::new(Board::new());
-app.get("/", home);
+app.read("/", home);
 app.post("/tasks", submit);
-app.get("/api/tasks", list);
-app.post("/api/tasks", create);
-app.get("/api/tasks/:id", read);
-app.patch("/api/tasks/:id", update);
-app.delete("/api/tasks/:id", remove);
-app.run()
+app.post("/tasks/:id", set_status);
+app.group("/api/tasks", |tasks| {
+    tasks.read("/", list);
+    tasks.post("/", create);
+    tasks.read("/:id", read);
+    tasks.patch("/:id", update);
+    tasks.delete("/:id", remove);
+});
+app.run_stored()
 ```
 
-In the [task server](examples/server/src/main.rt), the form and the JSON API share one `Board`. Each handler takes `&mut Board` and `&Request` and returns a `Response`. The form works without JavaScript. The Node host owns the sockets; method selection, parameters, body parsing, application state and rendering live in Rattle.
+In the [task server](examples/server/src/main.rt), the native form and the JSON API share a `Board` and the same input types. Read handlers borrow `&Board`; writes take `&mut Board`. Rattle owns routing, validation, state and HTML rendering. The Node host handles sockets, credentials and SQLite commits. The form works without JavaScript.
 
 > **Experimental.** [Rattle's authors advise against production use](https://github.com/anthropics/rattle#security-considerations) because of known issues in Rattle and AnTT. Keep the Hum server private, with trusted users, code and build caches. A browser export is public code and data, not a place for credentials or access control. Hum is independent of Anthropic.
 
 ## Serve a website and API
 
-You'll need Bash, `tar`, Node.js 22 or later, and Docker with `linux/amd64`, AVX2 and at least 8 GiB of memory. The first build downloads the pinned toolchain and Bazel dependencies. No npm install is needed to run an app.
+You'll need Bash, `tar`, Node.js 22.13 or later with `node:sqlite`, and Docker with `linux/amd64`, AVX2 and at least 8 GiB of memory. The first build downloads the pinned toolchain and Bazel dependencies. No npm install is needed to run an app.
 
 ```sh
 git clone https://github.com/Hardt-LLC/hum.git
@@ -40,9 +43,24 @@ curl -i -X PATCH --json '{"done":true}' "$base/api/tasks/3"
 curl -i "$base/api/tasks?state=done"
 ```
 
-Refresh the page to see the same changes. Use `./hum watch` to rebuild on save. A successful rebuild restarts the router and clears the in-memory board. All users share this example's data. Use [guards and authorization checks](https://hardt-llc.github.io/hum/docs/http.html#guards) for private resources.
+Refresh the page, stop the server and run `./hum serve`. The edit survives. The starter saves a snapshot in `.hum/data/app.sqlite`. `./hum watch` reopens it on a successful rebuild. Use `HUM_DATABASE=:memory: ./hum dev` for a disposable board.
 
-The [HTTP guide](https://hardt-llc.github.io/hum/docs/http.html) covers routing, native forms, JSON, request limits and handler tests. The [server starter](https://hardt-llc.github.io/hum/hum-server.tar.gz) is a standalone project, not a static export.
+### State, inputs and access
+
+- **Storage.** `run()` keeps state in memory. With [`run_stored()`](https://hardt-llc.github.io/hum/docs/state.html#snapshot), implement `Snapshot` for one small model. The host commits changes before replying. A failed write rolls back the model, not external side effects. The compact JSON snapshot must fit in 64 KiB. This is not a general-purpose SQL API.
+- **Concurrency.** Writes run in order on one worker. Start with `HUM_READERS=2 ./hum serve` for two extra read workers on a stored router. A read started after a write succeeds sees that change or a later commit. Overlapping reads can see the previous snapshot.
+- **Validation.** Implement `Bind` once and call `req.bind_json::<NewTask>()` or `req.bind_form::<NewTask>()`. [Validate one source at a time](https://hardt-llc.github.io/hum/docs/http.html#binding), including parameters and query fields. A title can borrow from the request until you decide to store it.
+- **Permissions.** An authenticated account is not an authorization policy. The example shares all tasks. Use [groups, guards and middleware](https://hardt-llc.github.io/hum/docs/http.html#guards) to enforce access before a handler runs.
+
+To require sign-in, stop the starter, issue a key outside the project and restart:
+
+```sh
+keys=$(mktemp -d)/accounts
+./hum key alice "$keys"
+HUM_KEYS="$keys" ./hum serve
+```
+
+Save the printed key. The file contains only account IDs and key digests. Visit the local address for a sign-in form, or use a Bearer key for API calls. [State and access](https://hardt-llc.github.io/hum/docs/state.html) covers the dedicated browser hostname, session lifetime, revocation and database backups. The [server starter](https://hardt-llc.github.io/hum/hum-server.tar.gz) requires a server, not a static host.
 
 ## Build an interactive app
 
@@ -111,7 +129,7 @@ For automatic rebuilds, use `./hum watch examples/desk` or `./hum watch examples
 
 Watch covers the selected package, local libraries under `lib/`, the launcher and root Bazel settings. It doesn't discover arbitrary external dependencies. Binaries live in `.hum/bin/`. Bazel uses the `hum-bazel-3237c14` Docker volume unless you set `HUM_BAZEL_CACHE`.
 
-The development server listens on loopback without authentication. Don't put it behind a public proxy. To talk to a worker over stdin and stdout without HTTP, run `./hum worker examples/counter`.
+The development server listens on loopback without authentication by default. Don't put it behind a public proxy. To talk to a worker over stdin and stdout without HTTP, run `./hum worker examples/counter`.
 
 ### Tests
 
@@ -125,6 +143,8 @@ HUM_BROWSER=chrome npm run test:export
 ```
 
 If you don't have Chrome, run `npx playwright install chromium` and omit `HUM_BROWSER=chrome`.
+
+After `./hum test`, run `./hum worker bench/routes` for a [routing microbenchmark](bench/routes/src/main.rt). It times `Router::handle` over five batches of 500 GETs after warmup, with one or 64 literal paths and one overlapping capture. The median includes target parsing and an empty response, not sockets, worker startup, authentication or SQLite. It does not measure HTTP throughput.
 
 ## Write an interactive view
 
@@ -215,7 +235,7 @@ node host/server.mjs --css examples/desk/app.css -- bazel-bin/examples/desk/desk
 
 ## Run on a private network
 
-An HTTP router owns one long-lived worker and shares its state across callers. An interactive `App` gives each document a separate worker and model. Reloading an interactive page creates a new document. Neither example persists state between instances.
+An HTTP router shares state across callers. The server example uses one SQLite file at `/var/lib/hum/app.sqlite` on the `app_data` volume. Run one instance per database. An interactive `App` gives each document a separate worker and model. Reloading an interactive page creates a new document.
 
 ### Build the image
 
@@ -223,13 +243,14 @@ Use a trusted build machine. The toolchain can read the entire workspace, so kee
 
 ```sh
 ./hum release examples/desk hum-desk:local
+./hum release examples/server hum-server:local
 npm ci
 HUM_BROWSER=chrome npm run test:release
 ```
 
 The release command runs the library tests and requires the app's `.verdict` before packaging it. The image contains the native app, Node host, browser script, and CSS. It needs neither the compiler nor a Docker socket at runtime. The host and app share a container and UID. They aren't sandboxed from each other.
 
-The release test uses the checklist image, a separate Compose project, and temporary accounts. In a starter, run `./hum release app hum-score:v1` and `export HUM_IMAGE=hum-score:v1`. Builds stay local. To deploy elsewhere, use a trusted registry and pin the image by digest.
+The release tests use the checklist and server images, isolated Compose projects and temporary accounts. They check TLS, authentication and persistence across container replacement. In a starter, run `./hum release app hum-score:v1` and `export HUM_IMAGE=hum-score:v1`. Builds stay local. To deploy elsewhere, use a trusted registry and pin the image by digest.
 
 For the HTTP example, run `./hum release examples/server hum-server:local` and `export HUM_IMAGE=hum-server:local` before starting Compose. A server starter uses `./hum release app hum-server:local` instead.
 
@@ -267,6 +288,18 @@ docker compose -f deploy/compose.yaml logs --tail 30 app
 
 To serve other machines, set `HUM_BIND_IP` to a private interface, `HUM_HOSTNAME` to a lowercase internal DNS name, and `HUM_HTTPS_PORT` to the external HTTPS port before starting Compose. Restrict access at the firewall. Distribute only the public CA certificate through your organization's trust process. Keep TLS verification enabled. Protect the `caddy_data` volume: it holds the CA private key.
 
+### Require a second credential for an HTTP router
+
+The default Compose setup authenticates at the proxy only. For a browser sign-in in addition to HTTP Basic, issue a Hum key for the same ID as the proxy account. Run these commands in the same shell as the proxy setup, with `HUM_IMAGE` set to the HTTP image:
+
+```sh
+./hum key alice "$HUM_SECRETS_DIR/keys"
+chmod 0444 "$HUM_SECRETS_DIR/keys"
+docker compose -f deploy/compose.yaml -f deploy/keys.yaml up -d --wait
+```
+
+Keep the directory private and use both Compose files for subsequent deployments. Caddy strips `Authorization` after checking Basic credentials, so a second Bearer header cannot be used here. Use the native sign-in form. Change the key file as its owner, restore read permissions and recreate the app to reload the file. Restart clears browser sessions. Signing out does not sign out of Caddy.
+
 ### Bring your own authentication
 
 You can replace Caddy with an SSO proxy. Keep `app:4317` on a private network accessible only to that proxy. Set `HUM_ORIGIN` to one HTTPS origin with no path or trailing slash. Authenticate every public route, preserve the external `Host` and browser `Origin`, strip `Authorization`, and **overwrite** both of these headers:
@@ -280,13 +313,15 @@ Methods other than `GET`, `HEAD` and `OPTIONS` require an `Origin` matching `HUM
 
 | Variable | Default | Behavior at the limit |
 | --- | ---: | --- |
-| `HUM_MAX_SESSIONS` | 32 | New documents get `503`. Existing sessions stay open. |
-| `HUM_MAX_PER_USER` | 6 | Additional documents for that user get `429`. |
+| `HUM_MAX_SESSIONS` | 32 | New documents or browser sign-ins get `503`. Existing sessions stay open. |
+| `HUM_MAX_PER_USER` | 6 | Additional documents or sign-ins for that user get `429`. |
+| `HUM_SESSION_SECONDS` | 3600 | Key-based sessions expire after this fixed lifetime (1 to 86400 seconds). |
+| `HUM_READERS` | 0 | Add up to 8 read workers on a stored router only. |
 | `HUM_REQUESTS_PER_MINUTE` | 240 | App requests share a 60-second window starting at the user's first request. Excess requests get `429` with `Retry-After`. |
 | `HUM_IDLE_TIMEOUT_MS` | 900000 | The idle document worker exits. Further events get `410`. |
 | `HUM_FRAME_TIMEOUT_MS` | 30000 | The host stops the unresponsive worker and returns `504`. |
 
-The session count and idle settings apply only to live documents. A router admits up to 32 requests, including bodies in transit, and handles completed requests one at a time. Overload returns `503`. A failed worker makes `/readyz` return `503` until restart; the host never replays writes or silently resets the application.
+The idle timeout applies only to live documents. A router admits up to 32 requests, including bodies in transit. Overload returns `503`. A failed worker or failed database commit makes `/readyz` return `503` until restart. The host never replays writes or silently resets the application.
 
 The browser asks the host to close a document on navigation. If the document enters the back/forward cache or the request never arrives, the worker can live until the idle timeout.
 
@@ -295,7 +330,7 @@ Events are limited to 64 KiB and 64 fields. Worker frames are limited to 2 MiB. 
 - **Startup.** Before listening, the host reads the worker greeting. It keeps a router alive or checks that invalid input leaves an initial live view unchanged. `GET /healthz` and `GET /readyz` are loopback-only probes inside the container. Neither opens a session. Readiness doesn't imply spare capacity. Don't publish the probes.
 - **Logs.** Watch `status`, `ms`, and `sessions` in the host's JSON logs. For `429` or `503`, check request rates and capacity. For `502` or `504`, check worker failures and latency. Logs omit user IDs, query strings, headers, and form values. Worker stdout is reserved for the protocol. Only the development host forwards worker stderr. Don't automatically retry actions with unknown outcomes.
 - **Shutdown.** `docker compose -f deploy/compose.yaml stop` sends `SIGTERM`. The host stops accepting connections, waits up to 15 seconds for in-flight requests, then closes remaining connections and workers. Compose allows 25 seconds. Warn users that replacing the instance interrupts service and resets their pages.
-- **Upgrades and rollback.** Keep the previous image digest, settings, and secrets. Set `HUM_IMAGE` to the new digest, run `docker compose -f deploy/compose.yaml up -d --wait`, then sign in and make an edit. To roll back, restore the previous values and run the same command. Don't use `down --volumes` on a deployment you intend to keep: it deletes the CA.
+- **Upgrades and rollback.** Keep the previous image digest, settings and secrets. For stored apps, stop the app and back up `app_data` before changing the snapshot format. There is no automatic migration. Set `HUM_IMAGE` to the new digest, bring the project up with the same Compose files, then sign in and make an edit. A rollback needs a compatible database as well as the old image. Don't use `down --volumes` on a deployment you intend to keep: it deletes the CA and application data.
 
 ## Design notes
 

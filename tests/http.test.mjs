@@ -73,6 +73,10 @@ test('HTTP semantics distinguish paths, methods, malformed inputs and size limit
   const wrong = await request('/api/tasks/1', post({title: 'not allowed'}));
   assert.equal(wrong.status, 405);
   assert.equal(wrong.headers.get('allow'), options.headers.get('allow'));
+  const unsupported = await request('/api/tasks/1', {method: 'COPY'});
+  assert.equal(unsupported.status, 405);
+  assert.equal(unsupported.headers.get('allow'), options.headers.get('allow'));
+  assert.equal((await request('/missing', {method: 'COPY'})).status, 404);
   const body = raw => ({method: 'POST', headers: {'Content-Type': json}, body: raw});
   for (const [path, init, status] of [
     ['/unknown', {}, 404], ['/api/tasks/%2F', {}, 400], ['/api/tasks/%00', {}, 400],
@@ -83,6 +87,10 @@ test('HTTP semantics distinguish paths, methods, malformed inputs and size limit
     ['/api/tasks', {...post({title: 'no'}), headers: {'Content-Type': 'image/png'}}, 415],
     ['/api/tasks', post({title: '  '}), 422], ['/api/tasks', post({title: 23}), 422],
     ['/api/tasks', post({title: '𐐷'.repeat(101)}), 422],
+    ['/api/tasks', post({title: 'No extra fields', done: true}), 422],
+    ['/api/tasks/1', {...post({done: 'true'}), method: 'PATCH'}, 422],
+    ['/tasks/1', {method: 'POST', body: new URLSearchParams('done=false&done=true')}, 422],
+    ['/tasks', {method: 'POST', body: new URLSearchParams('title=test&extra=1')}, 422],
     ['/api/tasks', {...post({title: 'no'}), headers: {Origin: 'https://elsewhere.test', 'Content-Type': json}}, 403],
     ['/tasks', {method: 'POST', body: new URLSearchParams('title=a&title=b')}, 422],
     ['/' + 'a'.repeat(4096), {}, 414],
