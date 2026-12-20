@@ -1,0 +1,7 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+rattle_library(
+    name = "hum_records",
+    const_eval = True,
+    deps = ["//lib/hum", "@rattle//library/std"],
+)

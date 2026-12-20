@@ -5,7 +5,7 @@ import { pathToFileURL } from 'node:url';
 
 // Generated apps ship the framework's pins, not its development tools. Keep
 // optional packages under host/ so the app can have its own npm workspace.
-const features = new Map([['postgres', ['pg']], ['identity', ['jose', 'oauth4webapi']], ['websocket', ['ws']], ['redis', ['ioredis']]]);
+const features = new Map([['postgres', ['pg']], ['identity', ['jose', 'oauth4webapi']], ['websocket', ['ws']], ['redis', ['ioredis']], ['s3', ['aws4']]]);
 // npm ci can treat a symlinked staging prefix as an extra package missing from the lock.
 const install = (dir, command) => execFileSync('npm', [command, '--prefix', realpathSync(dir),
   '--ignore-scripts', '--no-audit', '--no-fund'], {stdio: 'inherit'});
@@ -53,7 +53,7 @@ function main([operation, ...args]) {
     }
     dir = args[0];
   } else {
-    console.error('Usage: ./hum add {postgres|identity|websocket|redis} ...');
+    console.error('Usage: ./hum add {postgres|identity|websocket|redis|s3} ...');
     process.exitCode = 2;
     return;
   }

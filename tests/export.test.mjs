@@ -6,11 +6,12 @@ import { createServer } from 'node:http';
 import { extname } from 'node:path';
 import { chromium } from 'playwright';
 
-const prefix = '/preview/hum/try/';
-const releases = new URL('../.hum/site/try/', import.meta.url);
+const prefix = '/preview/hum/';
+const releases = new URL('../.hum/site/', import.meta.url);
 const mime = {
   '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8',
   '.js': 'text/javascript', '.mjs': 'text/javascript',
+  '.svg': 'image/svg+xml', '.woff2': 'font/woff2',
   '.wasm': 'application/wasm', '.elf': 'application/octet-stream',
 };
 
@@ -26,7 +27,7 @@ async function serve(t) {
     }
     const path = req.url.split('?')[0];
     const match = path.startsWith(prefix) &&
-      /^(counter|desk|dispatch)\/([\w.-]+)?$/.exec(path.slice(prefix.length));
+      /^(try\/(?:counter|desk|dispatch)|docs|assets)\/([\w.-]+)?$/.exec(path.slice(prefix.length));
     if (!match) return res.writeHead(404).end();
     const [, demo, file = 'index.html'] = match;
     const type = mime[extname(file)];
@@ -86,8 +87,24 @@ test('real Hum exports under a deployment prefix', async t => {
     return page;
   }
 
+  await t.test('a loaded guide can search other chapters offline and navigate under the deployment prefix', async t => {
+    const page = await open(t, 'docs');
+    await page.context().setOffline(true);
+    await page.keyboard.press('/');
+    const search = page.getByRole('textbox', {name: 'Search docs'});
+    const results = page.getByRole('navigation', {name: 'Search results'}).getByRole('link');
+    await search.fill('not-an-existing-topic');
+    assert.equal(await results.count(), 0);
+    await search.fill('RESET_ON_SUBMIT');
+    assert.equal(await results.first().getAttribute('href'), './events.html#reset');
+    await page.context().setOffline(false);
+    await search.press('Enter');
+    await page.waitForURL(`${site.origin}${prefix}docs/events.html#reset`);
+    await page.getByRole('heading', {name: 'Keep the next draft'}).waitFor();
+  });
+
   await t.test('counter keeps updating its rendered revision offline', async t => {
-    const page = await open(t, 'counter');
+    const page = await open(t, 'try/counter');
     const output = page.locator('#hum-root output');
     const add = page.getByRole('button', { name: 'Add one', exact: true });
     await revision(page, 0);
@@ -105,7 +122,7 @@ test('real Hum exports under a deployment prefix', async t => {
   });
 
   await t.test('mobile desk moves an unsaved edit and submits literal text', async t => {
-    const page = await open(t, 'desk');
+    const page = await open(t, 'try/desk');
     await revision(page, 0);
     const rows = page.locator('.tasks > li');
     const titles = rows.locator('label span');
@@ -132,7 +149,7 @@ test('real Hum exports under a deployment prefix', async t => {
   });
 
   await t.test('a deep link can be edited offline and reached again through history', async t => {
-    const page = await open(t, 'desk', { hash: '#/tasks/2' });
+    const page = await open(t, 'try/desk', { hash: '#/tasks/2' });
     await page.getByRole('heading', { name: 'Task #2' }).waitFor();
     await page.context().setOffline(true);
     await page.getByRole('button', { name: /^Edit / }).click();
@@ -158,7 +175,7 @@ test('real Hum exports under a deployment prefix', async t => {
   });
 
   await t.test('Dispatch runs its Rattle SQL router and API offline without sharing notes between tabs', async t => {
-    const page = await open(t, 'dispatch');
+    const page = await open(t, 'try/dispatch');
     const input = page.getByLabel('Handoff note');
     await input.waitFor();
     await page.context().setOffline(true);
@@ -174,13 +191,13 @@ test('real Hum exports under a deployment prefix', async t => {
     await page.goBack();
     await row.getByRole('button', {name: 'Reopen'}).waitFor();
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
-    const other = await open(t, 'dispatch');
+    const other = await open(t, 'try/dispatch');
     await other.getByLabel('Handoff note').waitFor();
     assert.equal(await other.getByText(body, {exact: true}).count(), 0);
   });
 
   await t.test('a rejected form can be corrected without losing the model', async t => {
-    const page = await open(t, 'desk');
+    const page = await open(t, 'try/desk');
     const field = page.getByRole('textbox', { name: 'New task' });
     await field.fill('First edit');
     await field.press('Enter');
@@ -201,7 +218,7 @@ test('real Hum exports under a deployment prefix', async t => {
     const started = Promise.withResolvers(), resume = Promise.withResolvers();
     site.hold = () => { started.resolve(); return resume.promise; };
     t.after(() => { site.hold = null; resume.resolve(); });
-    const page = await open(t, 'counter', { clock: true });
+    const page = await open(t, 'try/counter', { clock: true });
     await started.promise;
     await page.clock.fastForward(31_000);
     resume.resolve();
@@ -214,7 +231,7 @@ test('real Hum exports under a deployment prefix', async t => {
   for (const asset of ['app.elf', 'hum.js']) {
     await t.test(`missing ${asset} offers a working reload, not a stale counter`, async t => {
       site.missing = asset;
-      const page = await open(t, 'counter');
+      const page = await open(t, 'try/counter');
       const alert = page.locator('#hum-error[role="alert"]');
       await alert.waitFor();
       for (const name of ['Add one', 'Reset']) {
@@ -233,7 +250,7 @@ test('real Hum exports under a deployment prefix', async t => {
   // closed if the browser stops reporting worker traffic to the listener.
   for (const demo of ['desk', 'counter', 'dispatch']) {
     for (const file of ['app.elf', 'emu.wasm']) {
-      assert.ok(workerDownloads.has(`${prefix}${demo}/${file}`), `unobserved worker request: ${demo}/${file}`);
+      assert.ok(workerDownloads.has(`${prefix}try/${demo}/${file}`), `unobserved worker request: ${demo}/${file}`);
     }
   }
   assert.deepEqual(site.violations, [], 'exports must never POST or contact another origin');

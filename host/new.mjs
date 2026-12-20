@@ -11,29 +11,33 @@ export const template = [
   ['lib/hum/src', ['lib.rt', 'dispatch.rt', 'route.rt', 'wire.rt', 'view.rt', 'http.rt', 'bind.rt', 'json.rt', 'store.rt',
     'sql.rt', 'query.rt', 'jobs.rt', 'openapi.rt', 'files.rt', 'streams.rt', 'native.rt', 'http_tests.rt', 'tests.rt']],
   ['lib/hum/src/openapi', ['typed.rt']],
-  ['lib/hum/src/native', ['persistence.rt', 'postgres.rt']],
+  ['lib/hum/src/native', ['auth.rt', 'persistence.rt', 'postgres.rt']],
   ['lib/hum/src/native/postgres', ['wire.rt']],
   ['lib/hum/src/query', ['model.rt']],
   ['lib/hum/proofs', ['Lib.antt']],
   ['lib/hum/specs', ['Lib.antt']],
+  ...['lib/hum_csv', 'lib/hum_pagination', 'lib/hum_records', 'lib/hum_records/releases/alpha_10'].flatMap(dir => [
+    [dir, ['BUILD.bazel']], [`${dir}/src`, ['lib.rt']],
+  ]),
   ['deploy', ['Caddyfile', 'compose.yaml', 'keys.yaml', 'identity.yaml', 'Dockerfile']],
   ['deploy/pg-tunnel', ['Dockerfile', 'main.go', 'go.mod', 'go.sum']],
   ['host', ['worker.mjs', 'policy.mjs', 'server.mjs', 'http.mjs', 'auth.mjs', 'engine.mjs', 'store.mjs', 'sql.mjs', 'sql-worker.mjs',
     'identity.mjs', 'accounts.mjs', 'database.mjs', 'postgres.mjs', 'redis.mjs', 'adapters.mjs', 'doctor.mjs', 'migrate.mjs',
     'format.sh', 'diagnostics.mjs', 'openapi.mjs', 'package.mjs', 'pg-tunnel.sh',
-    'security.mjs', 'files.mjs', 'streams.mjs', 'operations.mjs', 'inspect.mjs', 'export.mjs', 'watch.mjs', 'testing.mjs']],
+    'security.mjs', 'files.mjs', 's3.mjs', 'streams.mjs', 'operations.mjs', 'inspect.mjs', 'export.mjs', 'watch.mjs', 'testing.mjs']],
   ['web', ['hum.js', 'wire.mjs', 'local.js', 'machine.js', 'process.js', 'elf-license.txt']],
 ];
 
-const flags = new Map([['--server', 'server'], ['--api', 'api'], ['--sql', 'dispatch'], ['--jobs', 'jobs'], ['--fieldnotes', 'fieldnotes'], ['--relay', 'relay']]);
+const flags = new Map([['--server', 'server'], ['--api', 'api'], ['--sql', 'dispatch'], ['--jobs', 'jobs'], ['--fieldnotes', 'fieldnotes'], ['--relay', 'relay'], ['--triage', 'triage']]);
 const examples = new Set(['counter', ...flags.values()]);
 function appFiles(example) {
   return [
     [`examples/${example}`, ['api', 'jobs'].includes(example) ? ['BUILD.bazel'] : ['BUILD.bazel', 'app.css'], 'app'],
-    [`examples/${example}/src`, ['main.rt'], 'app/src'],
+    [`examples/${example}/src`, example === 'triage' ? ['main.rt', 'pages.rt'] : ['main.rt'], 'app/src'],
     ...(example === 'server' ? [['tests', ['board.test.mjs']]] : []),
     ...(example === 'relay' ? [['examples/relay', ['app.js'], 'app'], ['tests', ['relay.test.mjs']]] : []),
-    ...(example === 'api' ? [['lib/hum_records', ['BUILD.bazel']], ['lib/hum_records/src', ['lib.rt']], ['tests', ['records.test.mjs']]] : []),
+    ...(example === 'api' ? [['tests', ['records.test.mjs']]] : []),
+    ...(example === 'triage' ? [['tests', ['triage.test.mjs']]] : []),
   ];
 }
 // The installed generator reads the same regular files as a checkout. Never package a whole directory.
@@ -100,15 +104,15 @@ if (process.argv[1] && import.meta.url === import.meta.resolve(pathToFileURL(pro
   if (ci >= 0) args.splice(ci, 1);
   const example = args.length === 0 ? 'counter' : flags.get(args[0]);
   if (!example || args.length > 1 || !destination || destination.startsWith('-')) {
-    console.error('Usage: hum new [--server|--api|--sql|--jobs|--fieldnotes|--relay] [--ci] <destination>');
+    console.error('Usage: hum new [--server|--api|--sql|--jobs|--fieldnotes|--relay|--triage] [--ci] <destination>');
     process.exitCode = 1;
   } else {
     try {
       console.log(`Created Hum project at ${createProject(destination, example, ci >= 0)}`);
-      const start = example === 'fieldnotes' ? 'HUM_ACCOUNTS=.hum/data/accounts.sqlite ./hum watch' :
+      const start = ['fieldnotes', 'triage'].includes(example) ? 'HUM_ACCOUNTS=.hum/data/accounts.sqlite ./hum watch' :
         example === 'relay' ? './hum add websocket && HUM_PAGE_SCRIPT="$PWD/app/app.js" ./hum watch' : './hum watch';
       console.log(`Inside that directory, run ./hum doctor, then ${start}. Edit app/src/main.rt to rebuild.`);
-      if (['api', 'dispatch', 'jobs', 'fieldnotes'].includes(example)) console.log('For SQLite, use Node 24.16+ LTS or 26.1+.');
+      if (['api', 'dispatch', 'jobs', 'fieldnotes', 'triage'].includes(example)) console.log('For SQLite, use Node 24.16+ LTS or 26.1+.');
       if (example === 'jobs') console.log('Once running, GET http://127.0.0.1:4317/reports to see completed jobs.');
     } catch (error) {
       console.error(error.code === 'EEXIST' ? `Destination already exists: ${destination}` : `Could not create project: ${error.message}`);

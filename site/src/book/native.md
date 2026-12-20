@@ -22,6 +22,36 @@ curl "$base/api/count"
 
 On a fresh process the response bodies are `0`, `1`, and `1`: JSON numbers, not strings or objects. All clients share the same in-memory counter. Stop the listener with Ctrl-C; restarting resets it. To use a different host port, change the last argument to `./hum native` and use that port in the URL.
 
+## Require a machine bearer key {#keys}
+
+By default, anyone who can reach this listener can call its routes. Set `HUM_NATIVE_KEYS` to require a key on **every request**, including HTML, `/app.css`, `HEAD`, `OPTIONS` and requests on an already authenticated connection. This works with any worker count, in memory, with snapshots, or with PostgreSQL. It is for trusted local machine clients: it does not add incoming TLS, browser login, sessions or a proxy. Keep the port on loopback.
+
+Build the counter as above and create a fresh private directory outside your project and snapshot store. This example creates a key without printing it or putting it in a command argument or environment variable:
+
+```
+private=$(mktemp -d)
+keys="$private/native.keys"
+(umask 077; { printf 'buildbot operator '; openssl rand -hex 32; } > "$keys")
+printf 'Key file: %s\n' "$keys"
+HUM_NATIVE_KEYS="$keys" ./hum native examples/native 4317
+```
+
+In a second terminal, use the printed **file path**. The first call returns `401 Unauthorized`. The second sends the header through a pipe rather than the process list or shell history:
+
+```
+keys=/absolute/path/to/native.keys
+base=http://127.0.0.1:4317
+curl -i "$base/api/access/buildbot"
+awk '$1 == "buildbot" { print "Authorization: Bearer " $3; exit }' "$keys" |
+  curl -fsS -H @- "$base/api/access/buildbot"
+```
+
+The counter’s `/api/access/:owner` guard allows the named owner or a key with the `operator` role. The reply here is `{"user":"buildbot","session":false}`. A valid key without authority gets `403` on that route. A valid key by itself is **not** a per-resource permission check: use `req.user()`, `req.has_role(...)` or `req.can_manage(stored_owner, role)` in your guards. A cookie, forwarded identity header, form field or query parameter cannot supply a principal. Missing, unknown or ambiguous bearer credentials get a closing `401` with a Bearer challenge, not a login page.
+
+**File format:** one to 64 lines of `USER ROLES KEY`, exactly one ASCII space between fields, each line ending with LF. No blank lines, comments, extra columns or CRLF. A user ID is 1–128 ASCII letters, digits or `_.@+-`. Use `-` for no roles; otherwise list up to 16 distinct comma-separated roles. Each role is 1–48 ASCII letters, digits, `_` or `-`; the single dash is reserved. Each key is exactly 64 lowercase hex digits from 32 random bytes and must be unique in the file. Each line maps only that key. Never substitute a password or paste a digest from a hosted `HUM_KEYS` file: this is a separate format containing **live credentials**, not digests. `./hum key` is for the hosted server only.
+
+Use an absolute path to a regular file owned by the launching user, mode `0400` or `0600`, at most 16,384 bytes. Hum rejects symbolic links, additional hard links and macOS ACLs. Rebuild older applications before enabling this setting. The launcher first runs the executable with `--hum-probe-native-keys` in a network-disabled container without credentials or storage. Call `Native::from_args()` before opening resources or performing startup writes: it answers the probe and exits. A missing or incompatible answer stops the launch. The launcher mounts it read-only at `/run/secrets/hum_native_keys` under the same UID policy as a native snapshot. Do not share the mapping with clients; give each client only its own key through a private channel. Protect logs, shell tracing and backups. The process reads the file once before opening storage or binding the port; invalid configuration stops startup. To revoke or rotate a key, replace the file and restart Hum. Restarting alone does not revoke a key.
+
 ## Run the task board {#board}
 
 Use a different port so the counter can keep running. Build once, then launch four workers sharing one board:
@@ -76,7 +106,7 @@ docker exec "$pg" psql -v ON_ERROR_STOP=1 -U postgres \
 HUM_NATIVE_PG_SOCKET="$socket" HUM_NATIVE_WORKERS=2 ./hum native examples/api 4317
 ```
 
-Try the [record edits](sql.html#records) from another terminal. Stop Hum with Ctrl-C and run the last line again: the saved record remains. In a generated `--api` project replace `examples/api` with `app` throughout. For a shift board, use `examples/dispatch` or a `--sql` project with a **different fresh cluster**, then visit `http://127.0.0.1:4317/`. This listener has no login or role checks at the host boundary.
+Try the [record edits](sql.html#records) from another terminal. Stop Hum with Ctrl-C and run the last line again: the saved record remains. In a generated `--api` project replace `examples/api` with `app` throughout. For a shift board, use `examples/dispatch` or a `--sql` project with a **different fresh cluster**, then visit `http://127.0.0.1:4317/`. To authenticate calls to either API, configure [machine keys](#keys) separately from the database credentials.
 
 When finished, stop Hum and remove **only this disposable example** in the original shell. This deletes its database:
 
@@ -122,15 +152,15 @@ match Native::from_args()? {
 }
 ```
 
-No arguments selects the hosted branch. For a router without `Snapshot`, use `native.serve(app)` and `app.run()` instead. `--hum-native` selects one native worker; `--hum-native N` accepts a single digit from 1 through 8. Setting `HUM_NATIVE_STORE` adds `--store` after the count; only `serve_stored` accepts this flag. `HUM_NATIVE_PG_SOCKET` instead adds `--postgres` for `serve_postgres`. Without either flag the task board keeps state in memory; the SQL examples refuse to start in native mode without a socket. `Native::new(n)?` selects a worker count directly if your application handles its own arguments.
+No arguments selects the hosted branch. For a router without `Snapshot`, use `native.serve(app)` and `app.run()` instead. `--hum-native` selects one native worker; `--hum-native N` accepts a single digit from 1 through 8. `HUM_NATIVE_KEYS` adds `--keys` immediately after the worker count, with no value. Storage flags follow: `HUM_NATIVE_STORE` adds `--store` for `serve_stored`; `HUM_NATIVE_PG_SOCKET` adds `--postgres` for `serve_postgres`. For example, a keyed four-worker listener sharing two PostgreSQL sessions receives `--hum-native 4 --keys --postgres 2`. Without a storage flag the task board stays in memory; the SQL examples require a socket. Hosted `HUM_KEYS`, account and identity settings are not native alternatives. Rebuild custom applications and use `Native::from_args()` to honor the launcher configuration.
 
 The stylesheet is optional: `native.serve(app)` serves HTML without a style link. Rattle resolves `include_str!` inside the crate root directory. The server starter links `src/app.css` to `../app.css` so both modes use one file. For an existing hosted app, run `ln -s ../app.css src/app.css` from its package directory, then rebuild. Edit the original `app.css` and rebuild to change the compiled style. `stylesheet` registers `GET /app.css`; leave that route free. It uses the router’s normal path validation, `HEAD`, `OPTIONS` and global middleware. The socket writer borrows the static bytes rather than cloning the file for each request. No request path is resolved against a directory. Pages may load a same-origin stylesheet, not inline styles or scripts.
 
-The native entry point consumes the router and returns `std::io::Result<()>`. Routes, guards and middleware use the same dispatch as `Router::handle`. `req.user()` is absent and `req.has_session()` is false. Socket operations are unconfined effects; the program uses the TCP implementation from [pinned Rattle](https://github.com/anthropics/rattle/blob/3237c1496/rattle/library/third_party/rust/std/src/net/tcp.rt), not a new verified HTTP stack.
+The native entry point consumes the router and returns `std::io::Result<()>`. Routes, guards and middleware use the same dispatch as `Router::handle`. Without keys, `req.user()` is absent. With keys, it is the mapped user; `req.has_session()` is false in both cases. Socket operations are unconfined effects; the program uses the TCP implementation from [pinned Rattle](https://github.com/anthropics/rattle/blob/3237c1496/rattle/library/third_party/rust/std/src/net/tcp.rt), not a new verified HTTP stack.
 
 ## Use multiple workers {#workers}
 
-By default one socket loop serves every client. For state that is neither `Send` nor `Sync`, use `app.run_native()` directly. The configurable `Native::serve` entry point requires `S: Send + Sync`. To opt into multiple workers, start the example with:
+By default one socket loop serves every client. For an unkeyed app whose state is neither `Send` nor `Sync`, use `app.run_native()` directly. `run_native()`, `run_native_workers()` and `Native::new(...)` do not load the launcher's credential mapping and refuse to bind if it requested `--keys`. For a keyed listener, use `Native::from_args()` as shown above. The configurable `Native::serve` entry point requires `S: Send + Sync`. To opt into multiple workers, start the example with:
 
 ```
 HUM_NATIVE_WORKERS=4 ./hum native examples/native 4317
@@ -142,9 +172,9 @@ An idle connection does not hold the state lock. A long handler still delays oth
 
 ## Know the boundary {#boundary}
 
-The listener binds `0.0.0.0:4317` **inside** the container so Docker can forward a port. The CLI publishes that port only on `127.0.0.1`. Never launch the native binary directly on a shared host, publish on all interfaces, or attach untrusted peers to its Docker network. A loopback Host header is not authentication: any local program or reachable container can supply it. Use trusted applications, build caches and clients. This prototype is not a public-facing server.
+The listener binds `0.0.0.0` **inside** the container so Docker can forward a port. It uses port `4317` for anonymous access and `4318` only after loading a valid key file. A keyed launch never forwards to the anonymous port, even with an older cached executable. The CLI publishes that port only on `127.0.0.1`. Never launch the native binary directly on a shared host, publish on all interfaces, or attach untrusted peers to its Docker network. A loopback Host header is not authentication: any local program or reachable container can supply it. Use trusted applications, build caches and clients. This prototype is not a public-facing server.
 
-The listener accepts a local path and optional query, one `Host` (`127.0.0.1`, `localhost` or `[::1]`, optionally with a decimal port), and at most one `Origin`, which must exactly equal `http://` plus that Host. Cross-site and same-site-but-different-origin Fetch Metadata requests are denied. Command-line requests may omit Origin. There is no CORS mode, proxy identity, access key, cookie session, or TLS.
+The listener accepts a local path and optional query, one `Host` (`127.0.0.1`, `localhost` or `[::1]`, optionally with a decimal port), and at most one `Origin`, which must exactly equal `http://` plus that Host. Cross-site and same-site-but-different-origin Fetch Metadata requests are denied. Command-line requests may omit Origin. [Machine keys](#keys) do not relax these checks. There is no CORS mode, trusted proxy identity, cookie session or incoming TLS.
 
 ## Reuse a connection {#connections}
 

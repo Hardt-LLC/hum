@@ -162,13 +162,9 @@ async function migrate(client, steps) {
 const text = value => value;
 const rawTypes = {getTypeParser:() => text};
 const scalarTypes = new Set([20,21,23,25,700,701,1042,1043]); // int8/2/4, text, float4/8, char, varchar
-function fieldsOf(fields) {
-  const names = new Set();
-  for (const {name, dataTypeID} of fields) {
-    if (names.has(name) || !scalarTypes.has(dataTypeID)) throw invalid();
-    names.add(name);
-  }
-  return fields;
+function resultEncoder(fields) {
+  for (const {dataTypeID} of fields) if (!scalarTypes.has(dataTypeID)) throw invalid();
+  return rowEncoder(fields, scalar);
 }
 function scalar(oid, value) {
   if (value === null) return null;
@@ -221,21 +217,18 @@ async function queryRows(client, sql, values, name, opening) {
   // than letting the client retain up to 257 individually large row objects.
   const query = new Statement({text:`SELECT * FROM (${sql}) AS hum_result LIMIT ${maxRows + 1}`,
     name, values, rowMode:'array', queryMode:'extended', types:rawTypes}, opening);
-  const rows = rowEncoder();
-  let fields, failed = false;
+  let rows, failed = false;
   query.on('row', (values, result) => {
     if (failed) return;
     try {
-      fields ??= fieldsOf(result.fields);
-      const row = Object.create(null);
-      for (let i = 0; i < fields.length; i++) row[fields[i].name] = scalar(fields[i].dataTypeID, values[i]);
-      rows.add(row);
+      rows ??= resultEncoder(result.fields);
+      rows.add(values);
     } catch { failed = true; }
   });
   const result = await query.run(client);
   if (failed) throw invalid();
-  if (!fields) fieldsOf(result.fields);
-  return rows.result();
+  // An empty result still has a schema to validate.
+  return (rows ?? resultEncoder(result.fields)).result();
 }
 
 // Only explicit server rejections establish that a transaction did not commit.

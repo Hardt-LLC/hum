@@ -1,0 +1,66 @@
+//! Checked offset cursors for a stable, ordered collection. Parsing and page
+//! slicing borrow their input; only the next cursor allocates a string.
+#![dialect(Rust)]
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum PageError { Cursor, Size }
+
+pub struct Page { offset: usize, size: usize }
+
+pub struct Window<'a, T> {
+    pub items: &'a [T],
+    pub next: Option<String>,
+}
+
+fn decimal(text: &str) -> Option<usize> {
+    if text.len() > 20 || text.is_empty() || (text.starts_with('0') && text.len() > 1) ||
+        !text.bytes().all(|b| b.is_ascii_digit()) { return None; }
+    text.parse::<usize>().ok()
+}
+
+impl Page {
+    /// An absent cursor starts at zero. An absent size selects 25 items;
+    /// explicit sizes must be canonical decimal integers between 1 and 100.
+    pub fn parse(cursor: Option<&str>, size: Option<&str>) -> Result<Self, PageError> {
+        let offset = match cursor {
+            Some(text) => text.strip_prefix("v1.").and_then(decimal).ok_or(PageError::Cursor)?,
+            None => 0,
+        };
+        let size = match size {
+            Some(text) => decimal(text).filter(|n| *n > 0 && *n <= 100).ok_or(PageError::Size)?,
+            None => 25,
+        };
+        Ok(Self { offset, size })
+    }
+
+    /// An offset past the end returns an empty page, never an invalid slice.
+    pub fn window<'a, T>(&self, rows: &'a [T]) -> Window<'a, T> {
+        let start = self.offset.min(rows.len());
+        let end = start + self.size.min(rows.len() - start);
+        let next = if end < rows.len() { Some(format!("v1.{}", end)) } else { None };
+        Window { items: &rows[start..end], next }
+    }
+}
+
+#[test]
+fn emitted_cursor_resumes_at_next_item_and_stops_at_end() {
+    let rows = [11, 12, 13, 14];
+    let first = Page::parse(None, Some("2")).unwrap().window(&rows);
+    assert_eq!(first.items, &[11, 12]);
+    assert_eq!(first.next.as_deref(), Some("v1.2"));
+    let last = Page::parse(first.next.as_deref(), Some("2")).unwrap().window(&rows);
+    assert_eq!(last.items, &[13, 14]);
+    assert_eq!(last.next, None);
+    let past = Page::parse(Some("v1.99"), None).unwrap().window(&rows);
+    assert!(past.items.is_empty() && past.next.is_none());
+}
+
+#[test]
+fn rejects_malformed_tokens_and_out_of_range_limits() {
+    for cursor in ["", "0", "v2.1", "v1.", "v1.-1", "v1.01", "v1.+2", "v1.18446744073709551616"] {
+        assert!(matches!(Page::parse(Some(cursor), None), Err(PageError::Cursor)));
+    }
+    for size in ["", "0", "101", "01", "-1", " 2", "+2"] {
+        assert!(matches!(Page::parse(None, Some(size)), Err(PageError::Size)));
+    }
+}

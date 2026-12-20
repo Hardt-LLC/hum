@@ -1,7 +1,7 @@
 //! The same App serves live documents and renders the static distribution.
 #![dialect(Rust)]
 
-use hum::{App, Attr, Data, Session, Tag::*, View, run};
+use hum::{App, Attr, Data, Json, Session, Tag::*, View, run};
 use std::io::{self, Write};
 
 mod book;
@@ -96,5 +96,12 @@ fn main() -> io::Result<()> {
         writeln!(out, "{}\t{}\t{}\t{}", file, title, description, frame.html())?;
     }
     assert!(export, "unknown site page");
-    Ok(())
+    // Emit the native search index once, not a hidden copy of the book on every page.
+    let mut index = Vec::new();
+    for chapter in chapters {
+        for section in chapter.sections {
+            index.push((section.href, Json::String(section.search)));
+        }
+    }
+    writeln!(out, "{}", Json::Object(index).encode())
 }

@@ -183,7 +183,7 @@ async function trial() {
         WHERE datname=current_database() AND application_name='hum-native'`);
       assert.deepEqual(sessions.rows, [{local: true}]);
     }
-    const scenarios = revision ? ['postgres-crud'] : ['postgres-crud', 'postgres-list', 'postgres-ssr'];
+    const scenarios = ['postgres-crud', 'postgres-list', 'postgres-ssr'];
     for (let i = 0; i < scenarios.length; i++) {
       const scenario = scenarios[(round - 1 + i) % scenarios.length];
       await batch(scenario, warm, clients, false); await verify();

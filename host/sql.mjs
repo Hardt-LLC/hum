@@ -15,10 +15,6 @@ function statement(db, mode, sql, count) {
   if (mode === 'migrate') source = source.replace(/^(ALTER TABLE [a-z_][a-z_0-9]* ADD COLUMN [a-z_][a-z_0-9]* )BIGINT(?= NOT NULL DEFAULT -?\d+$|$)/i, '$1INTEGER');
   const stmt = db.prepare(source);
   if (stmt.sourceSQL.trim() !== source) throw invalid();
-  if (mode === 'query') {
-    const names = stmt.columns().map(column => column.name);
-    if (new Set(names).size !== names.length) throw invalid();
-  }
   return stmt;
 }
 
@@ -123,8 +119,8 @@ function open(path, steps) {
   return connect(path, false, steps);
 }
 
-function query(stmt, params) {
-  const rows = rowEncoder();
+function query(stmt, fields, params) {
+  const rows = rowEncoder(fields);
   for (const row of stmt.iterate(...params)) rows.add(row);
   return rows.result();
 }
@@ -144,11 +140,16 @@ export function openSql(path, migrations) {
     const cached = prepared.get(sql);
     if (cached) {
       if (cached.mode !== mode || cached.count !== count) throw invalid();
-      return cached.stmt;
+      return cached;
     }
     const stmt = statement(db, mode, sql, count);
-    if (prepared.size < 64) prepared.set(sql, {mode, count, stmt});
-    return stmt;
+    const plan = {mode, count, stmt};
+    if (mode === 'query') {
+      stmt.setReturnArrays(true);
+      plan.fields = stmt.columns();
+    }
+    if (prepared.size < 64) prepared.set(sql, plan);
+    return plan;
   }
   return {
     begin(read) {
@@ -163,10 +164,10 @@ export function openSql(path, migrations) {
         if (++calls > maxCalls) throw invalid();
         const [mode, sql, params] = parseCall(payload);
         if (readOnly && mode === 'execute') throw invalid();
-        const stmt = prepare(mode, sql, params.length);
+        const {stmt, fields} = prepare(mode, sql, params.length);
         // Bind integers as SQLite INTEGER rather than REAL.
         for (let i = 0; i < params.length; i++) if (typeof params[i] === 'number') params[i] = BigInt(params[i]);
-        return mode === 'query' ? query(stmt, params) : changes(stmt.run(...params).changes);
+        return mode === 'query' ? query(stmt, fields, params) : changes(stmt.run(...params).changes);
       } catch {
         failed = true;
         return 'null';

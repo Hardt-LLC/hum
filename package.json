@@ -15,7 +15,7 @@
     "test:export": "node --test tests/export.test.mjs",
     "test:site": "node --test tests/site.test.mjs",
     "test": "./hum test",
-    "test:browser": "node --test tests/browser.test.mjs tests/relay-browser.test.mjs",
+    "test:browser": "node --test tests/browser.test.mjs tests/relay-browser.test.mjs tests/triage-browser.test.mjs",
     "test:release": "node --test tests/release.test.mjs"
   },
   "devDependencies": {
@@ -23,6 +23,7 @@
     "sql.js": "1.17.0"
   },
   "dependencies": {
+    "aws4": "1.13.2",
     "ioredis": "6.2.0",
     "jose": "6.3.1",
     "oauth4webapi": "3.8.9",

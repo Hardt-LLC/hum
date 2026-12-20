@@ -84,7 +84,10 @@ if (gallery) {
 }
 
 const dialog = root.querySelector('dialog');
-if (dialog) {
+if (dialog && !offline) setupSearch();
+
+// Static guides import this module with the book's shared search index.
+export function setupSearch(index) {
   const sidebar = root.querySelector('.sidebar details');
   const small = matchMedia('(max-width: 48rem)');
   const sizeSidebar = () => { sidebar.open = !small.matches; };
@@ -106,15 +109,15 @@ if (dialog) {
   root.addEventListener('hum:render', current);
 
   if (offline) {
-    const topics = [...results.children];
+    const topics = Array.from(results.children, link => ({link, text: index[link.getAttribute('href')]}));
     input.addEventListener('input', () => {
       const query = input.value.trim().toLowerCase();
       const words = query.split(/\s+/);
-      const matches = topics.filter(link => words.every(word => link.lastElementChild.textContent.includes(word)));
+      const matches = topics.filter(topic => words.every(word => topic.text.includes(word)));
       status.textContent = !query ? 'Browse sections' : matches.length
         ? `${matches.length} ${matches.length === 1 ? 'result' : 'results'}`
         : 'No results. Try a different word or an API name.';
-      results.replaceChildren(...matches);
+      results.replaceChildren(...matches.map(topic => topic.link));
     });
   }
   function showSearch() {

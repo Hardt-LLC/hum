@@ -1,10 +1,14 @@
 import { createHash } from 'node:crypto';
-import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, opendirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { accessSync, closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, opendirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 const lock = 'hum-packages.lock', vendor = 'hum_packages', stage = '.hum-package-write';
 const MiB = 1024 * 1024, maxPackages = 64, maxFiles = 256, maxBytes = 8 * MiB;
-const usage = `Usage: ./hum package install NAME github OWNER/REPO COMMIT PACKAGE_PATH
+const usage = `Usage: ./hum package search [TEXT]
+       ./hum package versions NAME
+       ./hum package {install|update} NAME EXACT_VERSION
+       ./hum package install NAME github OWNER/REPO COMMIT PACKAGE_PATH
        ./hum package install NAME local PROJECT_RELATIVE_PACKAGE_PATH
        ./hum package {list|verify|restore}`;
 const check = (condition, message) => { if (!condition) throw new Error(message); };
@@ -13,6 +17,32 @@ const object = value => value !== null && typeof value === 'object' && !Array.is
 const shape = (value, keys) => object(value) && Object.keys(value).length === keys.length && keys.every(k => Object.hasOwn(value, k));
 const matches = (value, regex) => typeof value === 'string' && regex.test(value);
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
+
+// Releases refer only to reviewed files shipped beside this CLI. Keep earlier
+// snapshots and their module digests immutable when adding a new version.
+const bundledRoot = fileURLToPath(new URL('../', import.meta.url));
+const release = (path, hash) => ({ path, files: { 'lib.rt': hash } });
+const catalog = {
+  hum_csv: { summary: 'Write quoted UTF-8 CSV records with embedded line breaks.', versions: {
+    '0.1.0': release('lib/hum_csv', '7a87a8bbfb26da7b62d0e555eda0dffc26dd31636d1366572b64325ede2bc358'),
+  } },
+  hum_pagination: { summary: 'Validate offset cursors and page sizes; slice ordered collections.', versions: {
+    '0.1.0': release('lib/hum_pagination', 'ed703be9da2525d2eacda018273becd0b6cc792ad7aa139cbda83f41f98588f2'),
+  } },
+  hum_records: { summary: 'Mount a revision-checked text records API with SQL migrations.', versions: {
+    '0.1.0-alpha.11': release('lib/hum_records', 'feb0a6b51166ce4adef36e06e2d0f344d07403b645736fc7a0427c069049c9d9'),
+    '0.1.0-alpha.10': release('lib/hum_records/releases/alpha_10', 'f4613263d537f217492c5082aeafd7b1f3e6ca841a546f8d520c3cf0205b77db'),
+  } },
+};
+function catalogVersions(name) {
+  check(typeof name === 'string' && Object.hasOwn(catalog, name), 'Unknown catalog package. Use package search.');
+  return catalog[name].versions;
+}
+function catalogRelease(name, version) {
+  const versions = catalogVersions(name);
+  check(typeof version === 'string' && Object.hasOwn(versions, version), `Unknown catalog version. Use package versions ${name}.`);
+  return versions[version];
+}
 function portable(part) {
   return part.length <= 100 && /^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$/.test(part) && !part.endsWith('.') &&
     !/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i.test(part);
@@ -25,6 +55,11 @@ function modulePath(path) {
 }
 function validatePackage({ name, source }) {
   check(matches(name, /^[a-z][a-z0-9_]{0,63}$/) && portable(name) && !['hum', 'std', 'core'].includes(name), 'Invalid or reserved package name.');
+  if (source?.type === 'catalog') {
+    check(shape(source, ['type', 'version']), 'Invalid catalog source.');
+    catalogRelease(name, source.version);
+    return;
+  }
   check(object(source) && (source.path === '.' || safePath(source.path)), 'Unsafe package source path.');
   if (source.type === 'github') {
     check(shape(source, ['type', 'repo', 'commit', 'path']) && matches(source.repo, /^[A-Za-z0-9][A-Za-z0-9-]{0,38}\/[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}$/) &&
@@ -44,8 +79,7 @@ function readRegular(path, max) {
   } finally { closeSync(fd); }
 }
 function directory(path) { check(info(path)?.isDirectory(), `Expected directory, not a link: ${path}`); }
-function localRoot(source) {
-  let dir = '.';
+function localRoot(source, dir = '.') {
   for (const part of (source.path === '.' ? [] : source.path.split('/')).concat('src')) {
     dir = join(dir, part);
     directory(dir);
@@ -54,10 +88,11 @@ function localRoot(source) {
 }
 // A source package contains only lowercase .rt modules below src/. Never copy
 // sibling BUILD files, repository metadata, tools, or package-supplied scripts.
-function localFiles(root) {
+function localFiles(root, retiring = false) {
   const files = [];
   let bytes = 0, entries = 0;
   function visit(prefix) {
+    if (retiring) accessSync(join(root, prefix), constants.W_OK | constants.X_OK);
     const dir = opendirSync(join(root, prefix));
     let count = 0;
     try {
@@ -97,11 +132,28 @@ function parseLock() {
     for (const [path, hash] of Object.entries(pkg.files)) {
       check(modulePath(path) && matches(hash, /^[a-f0-9]{64}$/), `Invalid locked source entry: ${path}`);
     }
+    if (pkg.source.type === 'catalog') {
+      const reviewed = catalogRelease(pkg.name, pkg.source.version).files;
+      sameFiles(Object.keys(reviewed), pkg.files, pkg.name);
+      for (const [path, hash] of Object.entries(reviewed)) check(pkg.files[path] === hash, `Catalog integrity mismatch: ${pkg.name}/src/${path}`);
+    }
   }
   return data.packages;
 }
 function sameFiles(paths, files, name) {
   check(paths.length === Object.keys(files).length && paths.every(path => Object.hasOwn(files, path)), `Source file set changed: ${name}`);
+}
+function verifyPackage(pkg, base, retiring = false) {
+  directory(base);
+  if (retiring) accessSync(base, constants.W_OK | constants.X_OK);
+  const entries = readdirSync(base);
+  check(entries.length === 2 && entries.includes('src') && entries.includes('BUILD.bazel'), `Unexpected package contents: ${base}`);
+  check(readRegular(join(base, 'BUILD.bazel'), 4096).equals(Buffer.from(generatedBuild(pkg.name))), `Generated BUILD.bazel changed: ${base}`);
+  const src = join(base, 'src');
+  directory(src);
+  const paths = localFiles(src, retiring);
+  sameFiles(paths, pkg.files, pkg.name);
+  for (const path of paths) check(digest(readRegular(join(src, path), MiB)) === pkg.files[path], `Integrity mismatch: ${base}/src/${path}`);
 }
 function verify(packages, allowMissing) {
   const names = new Set(packages.map(pkg => pkg.name));
@@ -111,16 +163,9 @@ function verify(packages, allowMissing) {
   }
   const missing = [];
   for (const pkg of packages) {
-    const base = join(vendor, pkg.name), src = join(base, 'src');
+    const base = join(vendor, pkg.name);
     if (!info(base) && allowMissing) { missing.push(pkg); continue; }
-    directory(base);
-    const entries = readdirSync(base);
-    check(entries.length === 2 && entries.includes('src') && entries.includes('BUILD.bazel'), `Unexpected package contents: ${base}`);
-    check(readRegular(join(base, 'BUILD.bazel'), 4096).equals(Buffer.from(generatedBuild(pkg.name))), `Generated BUILD.bazel changed: ${base}`);
-    directory(src);
-    const paths = localFiles(src);
-    sameFiles(paths, pkg.files, pkg.name);
-    for (const path of paths) check(digest(readRegular(join(src, path), MiB)) === pkg.files[path], `Integrity mismatch: ${base}/src/${path}`);
+    verifyPackage(pkg, base);
   }
   return missing;
 }
@@ -156,8 +201,10 @@ async function githubFiles({ repo, commit, path }) {
   return files.sort();
 }
 async function materialize(pkg) {
-  const { name, source, files } = pkg;
-  const local = source.type === 'local' ? localRoot(source) : undefined;
+  const { name, source } = pkg;
+  const snapshot = source.type === 'catalog' ? catalogRelease(name, source.version) : undefined;
+  const files = snapshot ? snapshot.files : pkg.files;
+  const local = snapshot ? localRoot(snapshot, bundledRoot) : source.type === 'local' ? localRoot(source) : undefined;
   const paths = local ? localFiles(local) : files ? Object.keys(files).sort() : await githubFiles(source);
   check(paths.includes('lib.rt'), `Missing src/lib.rt: ${name}`);
   if (files) sameFiles(paths, files, name);
@@ -181,16 +228,33 @@ async function materialize(pkg) {
   return { name, source, files: hashes };
 }
 function describe({ name, source }) {
-  return `${name}\t${source.type === 'local' ? 'local ' + source.path : `${source.repo}@${source.commit} ${source.path}`}\t//${vendor}/${name}`;
+  const pin = source.type === 'catalog' ? `catalog ${source.version}` : source.type === 'local' ? `local ${source.path}` : `${source.repo}@${source.commit} ${source.path}`;
+  return `${name}\t${pin}\t//${vendor}/${name}`;
 }
 async function main([cmd, ...args]) {
   if (cmd === '--help' || cmd === 'help') { console.log(usage); return; }
-  let install;
-  if (cmd === 'install') {
+  if (cmd === 'search') {
+    check(args.length <= 1, usage);
+    const query = (args[0] ?? '').trim().toLowerCase();
+    for (const [name, { summary, versions }] of Object.entries(catalog)) {
+      if (`${name} ${summary}`.toLowerCase().includes(query)) console.log(`${name}\t${Object.keys(versions)[0]}\t${summary}`);
+    }
+    return;
+  }
+  if (cmd === 'versions') {
+    check(args.length === 1, usage);
+    for (const version of Object.keys(catalogVersions(args[0]))) console.log(version);
+    return;
+  }
+  let request;
+  if (cmd === 'install' || cmd === 'update') {
     const [name, type, a, b, c] = args;
-    check((type === 'local' && args.length === 3) || (type === 'github' && args.length === 5), usage);
-    install = { name, source: type === 'local' ? { type, path: a } : { type, repo: a, commit: b, path: c } };
-    validatePackage(install);
+    if (args.length === 2) request = { name, source: { type: 'catalog', version: type } };
+    else {
+      check(cmd === 'install' && ((type === 'local' && args.length === 3) || (type === 'github' && args.length === 5)), usage);
+      request = { name, source: type === 'local' ? { type, path: a } : { type, repo: a, commit: b, path: c } };
+    }
+    validatePackage(request);
   } else check(['list', 'verify', 'restore'].includes(cmd) && !args.length, usage);
   if (cmd === 'list' || cmd === 'verify') {
     const packages = parseLock();
@@ -202,29 +266,55 @@ async function main([cmd, ...args]) {
   // pre-existing directory (including one left by a killed writer).
   try { mkdirSync(stage, { mode: 0o700 }); }
   catch (error) { if (error.code === 'EEXIST') throw new Error(`${stage} exists; another writer may be active.`); throw error; }
+  let preserve = false;
   try {
-    const packages = parseLock(), missing = verify(packages, cmd === 'restore');
-    if (install) {
-      check(!packages.some(p => p.name === install.name), `Package already locked: ${install.name}`);
-      check(packages.length < maxPackages, 'Too many packages.');
-      missing.push(install);
-    }
-    for (const pkg of missing) {
-      const locked = await materialize(pkg);
-      if (install) packages.push(locked);
-    }
-    if (install) {
+    const packages = parseLock(), missing = verify(packages, cmd !== 'install');
+    const pending = request ? [] : missing;
+    if (request) {
+      const index = packages.findIndex(p => p.name === request.name);
+      const previous = packages[index];
+      if (cmd === 'update') {
+        check(index >= 0 && packages[index].source.type === 'catalog', `Not locked from the catalog: ${request.name}`);
+        check(packages[index].source.version !== request.source.version, `Already locked at ${request.source.version}.`);
+      } else {
+        check(index < 0, `Package already locked: ${request.name}`);
+        check(packages.length < maxPackages, 'Too many packages.');
+      }
+      const locked = await materialize(request);
+      if (cmd === 'update') packages[index] = locked; else packages.push(locked);
+      pending.push(locked);
       packages.sort((a, b) => a.name < b.name ? -1 : 1);
       const json = JSON.stringify({ version: 1, packages }, null, 2) + '\n';
       check(Buffer.byteLength(json) <= 8 * MiB, 'Package lock exceeds size limit.');
       writeFileSync(join(stage, '.lock'), json, { flag: 'wx' });
       // Publish the lock first: an interrupted writer can leave a missing
       // package, recoverable with restore, but never an unpinned usable one.
-      renameSync(join(stage, '.lock'), lock);
+      // For an update, first retire the verified old directory. A crash on
+      // either side of the lock rename leaves an absent, restorable package.
+      const destination = join(vendor, request.name), retired = join(stage, '.previous');
+      const replacing = previous && !missing.includes(previous);
+      if (replacing) renameSync(destination, retired);
+      try {
+        // An editor may have saved since the first scan. Check the exact tree
+        // we would discard, including permissions needed to remove it.
+        if (replacing) verifyPackage(previous, retired, true);
+        check(!info(destination), `Package appeared during installation: ${destination}`);
+        renameSync(join(stage, '.lock'), lock);
+      } catch (error) {
+        if (replacing) {
+          preserve = true;
+          check(!info(destination), `Concurrent edit: recover the previous package from ${retired}.`);
+          renameSync(retired, destination);
+          preserve = false;
+        }
+        throw error;
+      }
+    } else {
+      for (const pkg of missing) await materialize(pkg);
     }
-    if (missing.length && !info(vendor)) mkdirSync(vendor);
-    for (const pkg of missing) renameSync(join(stage, pkg.name), join(vendor, pkg.name));
-    console.log(install ? `Installed ${describe(install)}` : `Restored ${missing.length} package(s).`);
-  } finally { rmSync(stage, { recursive: true, force: true }); }
+    if (pending.length && !info(vendor)) mkdirSync(vendor);
+    for (const pkg of pending) renameSync(join(stage, pkg.name), join(vendor, pkg.name));
+    console.log(request ? `${cmd === 'update' ? 'Updated' : 'Installed'} ${describe(request)}` : `Restored ${missing.length} package(s).`);
+  } finally { if (!preserve) rmSync(stage, { recursive: true, force: true }); }
 }
 main(process.argv.slice(2)).catch(error => { console.error(`Package error: ${error.message}`); process.exitCode = 1; });

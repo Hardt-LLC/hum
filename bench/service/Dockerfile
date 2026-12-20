@@ -17,7 +17,7 @@ COPY package.json package-lock.json ./
 RUN npm ci --omit=dev --ignore-scripts --no-audit --no-fund
 COPY host/ host/
 COPY web/wire.mjs web/hum.js web/
-COPY bench/service/client*.mjs ./
+COPY bench/service/client*.mjs bench/service/rows.mjs ./
 RUN node --test client.test.mjs
 COPY --from=go-build /bin/gin ./gin
 COPY --from=rust-build /src/target/release/axum-service ./axum

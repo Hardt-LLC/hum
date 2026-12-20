@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-image=hum-service-bench:alpha11
+image=hum-service-bench:alpha12
 postgres=postgres:17.12-alpine@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325
 usage() { echo 'Usage: bench/service/bench.sh {build|run|smoke|clean}' >&2; exit 2; }
 [[ $# == 1 ]] || usage
@@ -16,7 +16,7 @@ if [[ $(uname -s)/$(uname -m) != Linux/x86_64 || $arch != linux/amd64 ]]; then
 fi
 if [[ $1 == build ]]; then
   # Archive just the locked inputs; never send node_modules, local targets, databases or .git.
-  tar -cf - bench/service/{Dockerfile,gin/go.mod,gin/go.sum,gin/main.go,axum/Cargo.toml,axum/Cargo.lock,axum/src,client.mjs,client.test.mjs} \
+  tar -cf - bench/service/{Dockerfile,gin/go.mod,gin/go.sum,gin/main.go,axum/Cargo.toml,axum/Cargo.lock,axum/src,client.mjs,client.test.mjs,rows.mjs} \
     host/*.mjs web/{wire.mjs,hum.js} package{,-lock}.json | docker build --platform linux/amd64 -f bench/service/Dockerfile -t "$image" -
   exec docker pull --platform linux/amd64 "$postgres"
 fi
@@ -28,7 +28,6 @@ if [[ -n $baseline ]]; then
   # never import another dependency tree or give it the Docker socket.
   prior=$baseline/.hum/bin/bench/service/app/app
   [[ $baseline = /* && -x $prior && -f $baseline/host/server.mjs ]]
-  cmp package-lock.json "$baseline/package-lock.json"
   cmp bench/service/app/src/main.rt "$baseline/bench/service/app/src/main.rt"
   printf '{"type":"baseline","revision":"%s","app_sha256":"%s"}\n' \
     "$(git -C "$baseline" rev-parse HEAD)" "$(sha256sum "$prior" | cut -d' ' -f1)"
@@ -61,6 +60,12 @@ console.log(JSON.stringify({type:'environment', utc:new Date().toISOString(), im
   sha256:Object.fromEntries(['app','gin','axum'].map(f => [f,execFileSync('sha256sum',[f],{encoding:'utf8'}).split(' ')[0]])),
   client_sha256:createHash('sha256').update(readFileSync('client.mjs')).digest('hex')}));
 NODE
+if [[ -n $baseline ]]; then
+  # Check both locks in the actual runtime, then compare the row adapters.
+  docker run --rm --network none "${common[@]}" --cpuset-cpus 0 \
+    -v "$baseline/host:/bench/prior/host:ro" -v "$baseline/package-lock.json:/bench/prior/package-lock.json:ro" \
+    "$id" node rows.mjs prior
+fi
 names=(hum gin axum)
 for ((r=0; r<rounds; r++)); do
   for ((p=0; p<3; p++)); do
@@ -125,7 +130,7 @@ for ((r=0; r<rounds; r++)); do
       args=(/bench/app --hum-native 1 --postgres)
       measure "${dsn/service/native}" '' native
       if [[ -n $baseline ]]; then
-        # Matched CRUD pairs on the same runner. The native app has a fixed
+        # Matched service pairs on the same runner. The native app has a fixed
         # database name, so rename each finished database out of the way.
         versions=(baseline candidate)
         for transport in hosted native; do

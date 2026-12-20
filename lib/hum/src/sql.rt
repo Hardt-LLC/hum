@@ -36,22 +36,22 @@ impl Database {
             return result;
         }
         let mut payload = String::with_capacity(sql.len() + 24);
-        payload.push('[');
+        payload.push_str("SQL\t[");
         crate::json::write_string(&mut payload, op);
         payload.push(',');
         crate::json::write_string(&mut payload, sql);
         payload.push(',');
         Json::Array(params).write_to(&mut payload);
-        payload.push(']');
-        if payload.len() > MAX_BYTES { return None; }
+        payload.push_str("]\n");
+        if payload.len() > MAX_BYTES + 5 { return None; } // Prefix and newline are not JSON.
         {
             let mut out = io::stdout().lock();
-            writeln!(out, "SQL\t{}", payload).ok()?;
+            out.write_all(payload.as_bytes()).ok()?;
             out.flush().ok()?;
         }
-        let mut reply = String::new();
-        io::stdin().read_line(&mut reply).ok()?;
-        Json::parse(reply.strip_suffix('\n')?)
+        payload.clear();
+        io::stdin().read_line(&mut payload).ok()?;
+        Json::parse(payload.strip_suffix('\n')?)
     }
 
     fn read_rows(&self, sql: &str, params: Vec<Json>) -> Option<Vec<Json>> {
@@ -85,6 +85,17 @@ impl Database {
     pub fn select<T>(&self, select: Select<'_, T>) -> Result<Vec<T>, Response> {
         select.run(|stmt| self.read_rows(&stmt.sql, stmt.params))
             .ok_or_else(|| { self.blocked.set(true); sql_error() })
+    }
+
+    /// Run work in the existing request transaction. An Err vetoes commit even if
+    /// the caller later ignores it. Ok never commits independently of the request.
+    pub fn transaction<T>(&mut self, work: impl FnOnce(&mut Self) -> Result<T, Response>) -> Result<T, Response> {
+        if self.blocked.get() { return Err(sql_error()); }
+        // Pin the request guard: application code may replace its mutable handle.
+        let guard = self.blocked.clone();
+        let result = work(self);
+        if result.is_err() || self.blocked.get() { guard.set(true); }
+        match result { Ok(_) if guard.get() => Err(sql_error()), other => other }
     }
 
     pub fn insert_model<M: Model>(&mut self, row: &M) -> Result<u32, Response> {
@@ -250,6 +261,36 @@ fn transactions_stop_before_an_out_of_bounds_statement_or_revision() {
     assert_eq!(next_revision(2147483647, 2147483647), None);
     assert_eq!(next_revision(1, 2), None);
     assert_eq!(next_revision(0, 0), None);
+}
+
+#[cfg(test)]
+#[test]
+fn a_domain_error_vetoes_success_outside_the_scope_but_not_the_next_request() {
+    let mut router = Router::new(Database::new());
+    router.post("/ignored", |db, _| {
+        let outer = db.transaction(|tx| {
+            let inner: Result<(), Response> = tx.transaction(|_| Err(Response::error(409, "Stale selection")));
+            assert_eq!(inner.err().unwrap().status(), 409);
+            Ok(())
+        });
+        assert!(outer.is_err());
+        Response::empty(204)
+    });
+    router.post("/restore", |db, _| {
+        let mut original = None;
+        let _: Result<(), Response> = db.transaction(|tx| {
+            original = Some(std::mem::replace(tx, Database::new()));
+            Err(Response::error(409, "Stale selection"))
+        });
+        *db = original.unwrap();
+        Response::empty(204)
+    });
+    router.post("/reported", |db, _| Response::from(db.transaction(|_| Err(Response::error(409, "Stale selection")))));
+    router.post("/next", |db, _| Response::from(db.transaction(|_| Ok(Response::empty(204)))));
+    assert_eq!(router.sql_request("POST\t/ignored\t\t\t", None).status(), 500);
+    assert_eq!(router.sql_request("POST\t/restore\t\t\t", None).status(), 500);
+    assert_eq!(router.sql_request("POST\t/reported\t\t\t", None).status(), 409);
+    assert_eq!(router.sql_request("POST\t/next\t\t\t", None).status(), 204);
 }
 
 #[cfg(test)]

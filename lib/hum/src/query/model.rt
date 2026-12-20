@@ -1,5 +1,5 @@
 //! Typed projections over the same bound statement and transaction as raw rows.
-use super::{Assignment, Column, Integer, Json, Relation, Select, Source, Statement, Table, Text, safe_integer};
+use super::{Assignment, Column, Integer, Json, Order, Relation, Select, Source, Statement, Table, Text, safe_integer};
 use std::fmt::Write;
 
 pub(super) fn same_column(a: Column, b: Column) -> bool {
@@ -162,20 +162,29 @@ impl Relation {
 #[derive(Clone, Copy)]
 pub(super) struct CollectionPage {
     relation: Relation, parents: &'static [Column], children: &'static [Column], child_id: Integer,
-    after: Option<i64>, size: u32,
+    link_child: Option<Integer>, child_order: Order, after: Option<i64>, size: u32,
 }
 
 impl CollectionPage {
     pub(super) fn build(self) -> Option<Statement> {
         let r = self.relation;
         let (pk, fk) = (r.keys.0, r.keys.1);
+        let child = self.child_id.0.table;
+        let projected = self.parents.len() + self.children.len();
         if !r.outer || r.left.name == r.right.name || !pk.integer || !fk.integer || !(1..=256).contains(&self.size) ||
-            !r.left.columns(self.parents, |c| *c) || !r.right.columns(self.children, |c| *c) ||
-            self.parents.len() + self.children.len() > 64 || !declared(self.parents, pk) ||
-            !declared(self.children, fk) || !declared(self.children, self.child_id.0) { return None; }
+            !r.left.columns(self.parents, |c| *c) || !child.columns(self.children, |c| *c) ||
+            projected > 64 || !declared(self.parents, pk) || !declared(self.children, self.child_id.0) { return None; }
+        match self.link_child {
+            Some(target) => {
+                if child.name == r.left.name || child.name == r.right.name || projected > 62 ||
+                    !r.right.columns(&[fk, target.0], |c| *c) { return None; }
+            }
+            None => { if child.name != r.right.name || !declared(self.children, fk) { return None; } }
+        }
         let mut stmt = Statement::new("SELECT ");
         project(&mut stmt.sql, self.parents, 0);
         project(&mut stmt.sql, self.children, self.parents.len());
+        if let Some(target) = self.link_child { project(&mut stmt.sql, &[fk, target.0], projected); }
         stmt.sql.push_str(" FROM (SELECT ");
         for (i, c) in self.parents.iter().enumerate() {
             if i != 0 { stmt.sql.push(','); }
@@ -189,15 +198,19 @@ impl CollectionPage {
         write!(stmt.sql, " ORDER BY {} ASC LIMIT ?) AS {}", pk.name, r.left.name).unwrap();
         super::Value::Integer(i64::from(self.size)).bind(&mut stmt.params)?;
         r.write_join(&mut stmt.sql);
+        if let Some(target) = self.link_child { r.right.left_join(child, target.matches(self.child_id)).write_join(&mut stmt.sql); }
         stmt.sql.push_str(" ORDER BY "); pk.qualified(&mut stmt.sql);
-        stmt.sql.push_str(" ASC,"); self.child_id.0.qualified(&mut stmt.sql); stmt.sql.push_str(" ASC");
+        stmt.sql.push_str(" ASC,"); self.child_id.0.qualified(&mut stmt.sql); stmt.sql.push_str(self.child_order.sql());
         if stmt.sql.len() > 8192 { None } else { Some(stmt) }
     }
 
     fn groups<P: Model, C: Model>(self, rows: Vec<Json>) -> Option<Vec<(P, Vec<C>)>> {
         let (pk, fk) = (self.relation.keys.0, self.relation.keys.1);
         let p = self.parents.iter().position(|&c| same_column(c, pk))?;
-        let f = self.children.iter().position(|&c| same_column(c, fk))?;
+        // The link keys follow the child projection. A dangling link must not look
+        // like an unlinked parent, even when all of the child's cells are NULL.
+        let link_columns = if self.link_child.is_some() { 2 } else { 0 };
+        let f = if link_columns == 0 { self.children.iter().position(|&c| same_column(c, fk))? } else { self.children.len() };
         let k = self.children.iter().position(|&c| same_column(c, self.child_id.0))?;
         let mut groups = Vec::new();
         let mut parent_cells = Vec::new();
@@ -205,7 +218,7 @@ impl CollectionPage {
         let mut previous = self.after;
         let mut last_child = None;
         for row in rows {
-            let mut cells = fields(row, self.parents.len() + self.children.len())?;
+            let mut cells = fields(row, self.parents.len() + self.children.len() + link_columns)?;
             let (a, b) = cells.split_at_mut(self.parents.len());
             let id = a[p].1.as_i64().filter(|n| safe_integer(*n))?;
             let same = !parent_cells.is_empty() && previous == Some(id);
@@ -225,9 +238,10 @@ impl CollectionPage {
             } else {
                 if b[f].1.as_i64() != Some(id) { return None; }
                 let child = b[k].1.as_i64().filter(|n| safe_integer(*n))?;
-                if last_child.map_or(false, |prev| child <= prev) { return None; }
+                if link_columns != 0 && b[f + 1].1.as_i64() != Some(child) { return None; }
+                if last_child.map_or(false, |prev| match self.child_order { Order::Asc => child <= prev, Order::Desc => child >= prev }) { return None; }
                 last_child = Some(child);
-                children.push(decode::<C>(b)?);
+                children.push(decode::<C>(&mut b[..self.children.len()])?);
             }
             if !same { cells.truncate(self.parents.len()); parent_cells = cells; }
         }
@@ -240,8 +254,18 @@ impl Relation {
     /// Page by a unique non-null integer parent key; order children by their unique integer ID.
     /// Requires a left join from parent to child. An oversized result fails, never truncates.
     pub fn collection<'a, P: Model, C: Model>(self, child_id: Integer, after: Option<i64>, size: u32) -> Select<'a, (P, Vec<C>)> {
-        let source = if self.left.name == P::TABLE.name && self.right.name == C::TABLE.name {
-            Source::Collection(CollectionPage { relation: self, parents: P::COLUMNS, children: C::COLUMNS, child_id, after, size })
+        self.collection_page::<P, C>(None, child_id, Order::Asc, after, size)
+    }
+
+    /// Page whole parents through a link table in one query. Start with a parent-to-link
+    /// left join; supply the link's other integer key, the child primary key and its order.
+    pub fn through<'a, P: Model, C: Model>(self, link_child: Integer, child_id: Integer, order: Order, after: Option<i64>, size: u32) -> Select<'a, (P, Vec<C>)> {
+        self.collection_page::<P, C>(Some(link_child), child_id, order, after, size)
+    }
+
+    fn collection_page<'a, P: Model, C: Model>(self, link_child: Option<Integer>, child_id: Integer, child_order: Order, after: Option<i64>, size: u32) -> Select<'a, (P, Vec<C>)> {
+        let source = if self.left.name == P::TABLE.name && child_id.0.table.name == C::TABLE.name {
+            Source::Collection(CollectionPage { relation: self, parents: P::COLUMNS, children: C::COLUMNS, child_id, link_child, child_order, after, size })
         } else { Source::Invalid };
         Select::typed(source, |source, rows| match source {
             Source::Collection(page) => page.groups::<P, C>(rows), _ => None,
@@ -297,7 +321,7 @@ impl Text {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::query::{Keyset, Order};
+    use crate::query::Keyset;
 
     const A: Table = Table::new("articles");
     const B: Table = Table::new("brands");
@@ -365,6 +389,34 @@ mod tests {
         assert!(query().filter(FK.eq(2)).build().is_none());
         assert!(rel.collection::<Brand, Entry>(ID, None, 1).build().is_none());
         assert!(rel.collection::<Brand, Entry>(ARTICLE_ID, None, 257).build().is_none());
+    }
+
+    #[test]
+    fn through_pages_reject_miswired_links_and_never_hide_dangling_or_duplicate_members() {
+        const LINKS: Table = Table::new("article_links");
+        const OWNER: Integer = LINKS.integer("brand_id");
+        const REF: Integer = LINKS.integer("article_id");
+        const ARTICLE: Integer = A.integer("id");
+        crate::model! { struct Entry(A) { id: i64 => ARTICLE } }
+        let rel = B.left_join(LINKS, ID.matches(OWNER));
+        let query = || rel.through::<Brand, Entry>(REF, ARTICLE, Order::Desc, Some(0), 1);
+        let run = |rows: &[&str]| query().run(|_| Some(rows.iter().map(|s| Json::parse(s).unwrap()).collect()));
+        let one = r#"{"c0":1,"c1":null,"c2":3,"c3":1,"c4":3}"#;
+        assert_eq!(run(&[one]).unwrap()[0].1[0].id, 3);
+        for row in [r#"{"c0":1,"c1":null,"c2":null,"c3":1,"c4":3}"#, // dangling target
+                    r#"{"c0":1,"c1":null,"c2":null,"c3":1,"c4":null}"#,
+                    r#"{"c0":1,"c1":null,"c2":3,"c3":2,"c4":3}"#,
+                    r#"{"c0":1,"c1":null,"c2":3,"c3":1,"c4":2}"#] {
+            assert!(run(&[row]).is_none());
+        }
+        assert!(run(&[one, one]).is_none());
+        assert!(run(&[one, r#"{"c0":1,"c1":null,"c2":4,"c3":1,"c4":4}"#]).is_none());
+        assert!(rel.through::<Brand, Entry>(OWNER, ARTICLE, Order::Asc, None, 1).build().is_none());
+        assert!(rel.through::<Brand, Entry>(FK, ARTICLE, Order::Asc, None, 1).build().is_none());
+        assert!(rel.through::<Brand, Entry>(REF, FK, Order::Asc, None, 1).build().is_none());
+        assert!(rel.through::<Brand, Brand>(REF, ID, Order::Asc, None, 1).build().is_none());
+        assert!(rel.through::<Brand, Entry>(REF, ARTICLE, Order::Asc, Some(9007199254740992), 1).build().is_none());
+        assert!(query().limit(1).build().is_none());
     }
 
     #[test]

@@ -89,23 +89,29 @@ export function parseCall(payload) {
   return call;
 }
 
-export function rowEncoder() {
-  const rows = [];
-  let bytes = 2;
+// Both drivers stream positional rows. Define own properties (even __proto__)
+// once per result, then overwrite every slot before serializing each row.
+export function rowEncoder(fields, decode) {
+  const row = Object.fromEntries(fields.map(({name}) => [name, null]));
+  if (Object.keys(row).length !== fields.length) throw invalid();
+  let text = '[', count = 0, bytes = 2;
   return {
-    add(row) {
-      if (rows.length === maxRows) throw invalid();
-      for (const value of Object.values(row)) {
+    add(values) {
+      if (count === maxRows || values.length !== fields.length) throw invalid();
+      for (let i = 0; i < fields.length; i++) {
+        const value = decode ? decode(fields[i].dataTypeID, values[i]) : values[i];
         if (typeof value === 'string') {
           if (value.length > maxBytes - bytes) throw invalid();
-        } else if (value !== null && !(typeof value === 'number' && Number.isFinite(value))) throw invalid();
+        } else if (value !== null && !Number.isFinite(value)) throw invalid();
+        row[fields[i].name] = value;
       }
       const encoded = JSON.stringify(row);
-      bytes += Buffer.byteLength(encoded) + (rows.length ? 1 : 0);
+      bytes += Buffer.byteLength(encoded) + (count ? 1 : 0);
       if (bytes > maxBytes) throw invalid();
-      rows.push(encoded);
+      if (count++) text += ',';
+      text += encoded;
     },
-    result() { return `[${rows.join(',')}]`; },
+    result() { return text + ']'; },
   };
 }
 

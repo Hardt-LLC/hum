@@ -49,22 +49,24 @@ jq -r 'select(.type == "native-sql") | [.round,.scenario,.requests_per_second,.p
 
 ## Compare two Hum revisions {#paired}
 
-The release workflow builds the current service and the same app from [alpha.10](https://github.com/Hardt-LLC/hum/tree/63227cda8dea90f99c4bf3866ff692f5847fc8be). In addition to the ordinary trials, it runs both versions on the same machine and PostgreSQL cluster with fresh databases, switching which revision goes first by round. Each pair uses the same client, workload, dependency lock, CPU placement and durability checks. Compare hosted to hosted, and native to native. These rows are not additional Gin or Axum trials.
+The release workflow builds the current service and the same app from [alpha.11](https://github.com/Hardt-LLC/hum/tree/364ff745fd050ff06051330757e19b28d4dcf9e0). In addition to the ordinary trials, it runs both versions on the same machine and PostgreSQL cluster with fresh databases, switching which revision goes first by round. Each pair uses the same client, workload, installed dependencies, CPU placement and durability checks. The script verifies that the dependency locks agree except for the new S3 signer, unused by both SQL services. Compare hosted to hosted, and native to native. These rows are not additional Gin or Axum trials.
 
-To reproduce, build `bench/service/app` in both trusted checkouts and pass the absolute path of the older checkout in `HUM_BENCH_BASELINE` when running the current script. The `baseline` record identifies its commit and executable digest. The `paired` rows record the version, transport, position, CRUD throughput and latency.
+To reproduce, build `bench/service/app` in both trusted checkouts and pass the absolute path of the older checkout in `HUM_BENCH_BASELINE` when running the current script. The `baseline` record identifies its commit and executable digest. The `paired` rows record the version, transport, position, throughput and latency for each of CRUD, the JSON list and the HTML board.
 
 ```
 HUM_BENCH_BASELINE="$HOME/hum-prior" bench/service/bench.sh run > .hum/paired.jsonl
-jq -r 'select(.type == "paired") | [.framework,.round,.revision,.requests_per_second,.p95_us] | @tsv' .hum/paired.jsonl
+jq -r 'select(.type == "paired") | [.framework,.scenario,.round,.revision,.requests_per_second,.p95_us] | @tsv' .hum/paired.jsonl
 ```
 
 ## Read service evidence {#service-results}
 
-The [alpha.11 release](https://github.com/Hardt-LLC/hum/releases/tag/v0.1.0-alpha.11) pairs the service results with raw trials and runner details. Filter by `type`: `trial` for the three hosted service stacks, `pool` for writer scaling, `native-sql` for direct PostgreSQL and `paired` for same-runner CRUD. The counter baseline is a different workload. Different runner hardware can change the numbers even when the code is unchanged.
+The [alpha.12 release](https://github.com/Hardt-LLC/hum/releases/tag/v0.1.0-alpha.12) includes raw trials and runner details. Filter by `type`: `trial` for the three hosted service stacks, `pool` for writer scaling, `native-sql` for direct PostgreSQL and `paired` for the two versions of each Hum deployment. The counter baseline is a different workload. Different runner hardware can change the numbers even when the code is unchanged.
+
+With a baseline, the `adapter` rows isolate the SQLite query and JSON result path. Both versions read the same 16 rows from an in-memory database in one Node process. The harness alternates the order of execution, discards four warm-up batches and reports nanoseconds per query for ten batches of 100. It checks the exact JSON result outside each timed batch. These times exclude HTTP, process communication, disk and transaction setup.
 
 For a narrower measurement, build `./hum build bench/service/codec` and run `./hum worker bench/service/codec`. It checks a 16-row JSON round trip, then times decoding and encoding separately over five batches of 100 operations. The medians include allocation and dropping the decoded rows or encoded string, not the database, process communication or HTTP. The service artifact includes this output as `codec.txt`. See [request timings](operations.html#timing) to separate SQL calls and finalization on a running server.
 
-`service-bench.jsonl` starts with an environment record (image IDs/digests, executable hashes, Node and driver versions, CPU placement, limits and load). Each subsequent row identifies the framework, scenario, round and position. Throughput counts **HTTP requests**, not CRUD cycles. The aggregate p50, p95 and p99 are nearest-rank **microseconds per HTTP request**, including body consumption and validation; `operations` breaks these out by CRUD step. Compare one scenario at a time and retain the individual trials:
+`service-bench.jsonl` starts with an environment record (image IDs/digests, executable hashes, Node and driver versions, CPU placement, limits and load). HTTP trial rows identify the framework, scenario, round and position. Throughput counts **HTTP requests**, not CRUD cycles. The aggregate p50, p95 and p99 are nearest-rank **microseconds per HTTP request**, including body consumption and validation; `operations` breaks these out by CRUD step. Compare one scenario at a time and retain the individual trials:
 
 ```
 jq -r 'select(.type == "trial" and .scenario == "postgres-crud") | [.round,.framework,.requests,.requests_per_second,.p95_us] | @tsv' .hum/service-bench.jsonl

@@ -79,12 +79,9 @@ fn search(ui: &mut Ui, site: &Site<'_>) {
         else { message.text(&format!("{} results", results.len())); }
         ui.el(Nav).label("Search results").with(|ui| {
             for (chapter, section) in results {
-                let href = format!("./{}.html#{}", chapter.slug, section.id);
-                ui.el(A).href(&href).key(&href).with(|ui| {
+                ui.el(A).href(&section.href).key(&section.href).with(|ui| {
                     ui.el(Small).text(chapter.title);
                     ui.text(section.title);
-                    // Static hosting has no worker. Include the native index for local filtering.
-                    if site.offline { ui.el(Span).attr(Attr::Hidden, "").text(&section.search); }
                 });
             }
         });

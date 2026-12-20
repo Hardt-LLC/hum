@@ -11,6 +11,7 @@ pub struct Chapter {
 
 pub struct Section {
     pub id: &'static str,
+    pub href: String,
     pub title: &'static str,
     pub body: &'static str,
     pub search: String,
@@ -25,6 +26,7 @@ pub fn chapters() -> Vec<Chapter> {
         chapter("index", start, include_str!("book/index.md")),
         chapter("http", start, include_str!("book/http.md")),
         chapter("dispatch-app", start, include_str!("book/dispatch-app.md")),
+        chapter("triage", start, include_str!("book/triage.md")),
         chapter("fieldnotes", start, include_str!("book/fieldnotes.md")),
         chapter("first-app", start, include_str!("book/first-app.md")),
         chapter("browser", start, include_str!("book/browser.md")),
@@ -65,7 +67,8 @@ fn chapter(slug: &'static str, group: &'static str, source: &'static str) -> Cha
         let body = text.trim();
         let mut search = format!("{} {} {}", title, name, body).to_ascii_lowercase();
         if body.contains("```include ") { search.push_str(&listing::counter().to_ascii_lowercase()); }
-        sections.push(Section { id, title: name, body, search });
+        let href = format!("./{}.html#{}", slug, id);
+        sections.push(Section { id, href, title: name, body, search });
     }
     Chapter { slug, group, title, description: lead.trim(), sections }
 }

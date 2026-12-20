@@ -1,0 +1,29 @@
+//! Append UTF-8 CSV rows to a caller-owned buffer. Every field is quoted;
+//! doubled quotes preserve literal quotes, and CRLF terminates each record.
+#![dialect(Rust)]
+
+/// Append one nonempty record, preserving empty fields, whitespace and line
+/// breaks. A row with no columns is rejected without changing the buffer.
+pub fn write_row(out: &mut String, fields: &[&str]) -> bool {
+    if fields.is_empty() { return false; }
+    for (index, field) in fields.iter().enumerate() {
+        if index != 0 { out.push(','); }
+        out.push('"');
+        for (part, text) in field.split('"').enumerate() {
+            if part != 0 { out.push_str("\"\""); }
+            out.push_str(text);
+        }
+        out.push('"');
+    }
+    out.push_str("\r\n");
+    true
+}
+
+#[test]
+fn preserves_record_boundaries_and_empty_columns() {
+    let mut csv = String::new();
+    assert!(write_row(&mut csv, &["ab,cd", "\"café\"\r\nx", ""]));
+    assert!(!write_row(&mut csv, &[]));
+    assert!(write_row(&mut csv, &[""]));
+    assert_eq!(csv, "\"ab,cd\",\"\"\"café\"\"\r\nx\",\"\"\r\n\"\"\r\n");
+}

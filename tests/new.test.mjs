@@ -11,7 +11,7 @@ import { cliFiles, createProject } from '../host/new.mjs';
 const generator = fileURLToPath(new URL('../host/new.mjs', import.meta.url));
 const installer = fileURLToPath(new URL('../install-hum.py', import.meta.url));
 const root = fileURLToPath(new URL('../', import.meta.url));
-const version = 'v0.1.0-alpha.11';
+const version = 'v0.1.0-alpha.12';
 
 function archive(dir, base, files) {
   const file = join(dir, 'hum-cli.tar.gz');
@@ -46,6 +46,24 @@ test('a verified offline CLI creates a jobs app outside the install prefix', t =
   assert.equal(readFileSync(join(project, 'app/src/main.rt'), 'utf8'), readFileSync(join(root, 'examples/jobs/src/main.rt'), 'utf8'));
   assert.equal(existsSync(join(project, 'app/app.css')), false);
   assert.equal(JSON.parse(readFileSync(join(project, 'host/runtime-lock.json'))).packages[''].devDependencies, undefined);
+});
+
+test('a Triage starter restores pinned libraries after the installed generator is gone', t => {
+  const home = workspace(t);
+  install(home, archive(home, root, cliFiles));
+  const cwd = join(home, 'inbox');
+  execFileSync(join(home, '.local/bin/hum'), ['new', '--triage', cwd]);
+  rmSync(join(home, '.local'), {recursive:true});
+  const packages = (...args) => execFileSync('./hum', ['package', ...args], {cwd, encoding:'utf8'});
+  packages('install', 'hum_records', '0.1.0-alpha.10');
+  packages('update', 'hum_records', '0.1.0-alpha.11');
+  packages('install', 'hum_csv', '0.1.0');
+  packages('install', 'hum_pagination', '0.1.0');
+  rmSync(join(cwd, 'hum_packages'), {recursive:true});
+  packages('restore');
+  for (const name of ['hum_records', 'hum_csv', 'hum_pagination']) {
+    assert.deepEqual(readFileSync(join(cwd, 'hum_packages', name, 'src/lib.rt')), readFileSync(join(root, 'lib', name, 'src/lib.rt')));
+  }
 });
 
 test('private CLI files do not hide the build inputs from Docker or override a private caller mask', t => {

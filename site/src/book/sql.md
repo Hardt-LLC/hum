@@ -175,7 +175,7 @@ let changed = db.update(NOTES, vec![BODY.set(replacement)], vec![ID.eq(id)])?;
 let removed = db.delete(NOTES, vec![ID.eq(id)])?;
 ```
 
-`select` takes `&Database` and returns named JSON rows. Repeated `filter` calls mean `AND`; `order_by` and `limit` each set one option. Writes return the number of changed rows. Both column types support `set` and `eq`. Integer columns also support `lt`, `le`, `gt`, `ge`, and `subtract(n)` as an atomic update assignment. Use `column().clear()` to bind null, and `column().is_null()` or `is_not_null()` to test for null. The database enforces constraints, including non-nullability. For aggregates, self-joins, joins across more than two tables, or more complex conditions, use static SQL.
+`select` takes `&Database` and returns named JSON rows for an untyped projection, or decoded values for a model query. Repeated `filter` calls mean `AND`; `order_by` and `limit` each set one option. Writes return the number of changed rows. Both column types support `set` and `eq`. Integer columns also support `lt`, `le`, `gt`, `ge`, and `subtract(n)` as an atomic update assignment. Use `column().clear()` to bind null, and `column().is_null()` or `is_not_null()` to test for null. The database enforces constraints, including non-nullability. For self-joins or conditions beyond the typed queries below, use static SQL.
 
 Names must be unquoted lower-case ASCII identifiers of at most 63 bytes: start with a letter or underscore, then use letters, digits or underscores. Avoid SQL keywords on both engines. The portable builder also excludes system names, `pg_`, `sqlite_` and `regproc` prefixes, and database control words such as `owner`, `schema`, `trigger` and `rule`. Use a name like `owner_id` instead.
 
@@ -258,6 +258,30 @@ The single SQL statement first selects the next `size` parents in ascending ID o
 
 `size` counts parents, not joined rows (1–256 in the builder, 1–64 on this endpoint). Do not add `filter`, `order_by`, `page` or `limit` to a collection. If the join exceeds 256 rows or the 65,536-byte SQL reply limit, the request fails rather than returning partial children. Use a smaller parent page; if one parent alone is too large, page the children separately.
 
+## Page a many-to-many relation {#through}
+
+A brand can feature items from any publisher, and several brands can feature the same item. The catalog stores each association once in `catalog_features(brand_id,item_id)`. Its composite primary key prevents duplicate links and indexes lookups by brand. Both columns are non-null foreign keys.
+
+```rt Inside the catalog
+let links = BRANDS.left_join(FEATURES, BRAND_ID.matches(FEATURE_BRAND));
+let groups = db.select(links.through::<Brand, Item>(FEATURE_ITEM, ID, Order::Desc, after_id, size))?;
+```
+
+Start with a left join from the parent ID to the link's parent key. Pass the link's **other** column and the child ID to `through`. Declare all three distinct tables and all four integer keys in application code, never from request strings. The parent and child models must include their respective IDs; both must be unique and non-null in their tables. A link table needs no model. A second left join allows Hum to distinguish an empty group from a link pointing at a missing child: the latter fails the request. Duplicate members of a group also fail rather than being silently dropped.
+
+One SQL call selects the parent page, then loads **all** its members. Parents always sort by ascending ID; `Order::Asc` or `Order::Desc` controls only the child IDs within each group. `after_id` is the exclusive **parent** cursor. The same parent-page, row and byte limits as [direct collections](#collections) apply. Two of the 64 projection slots are used to check the link keys, leaving at most 62 fields across both models. Do not add a row filter, limit, page or order to this query.
+
+After the sample [shipment](#batches), try featuring Loose leaf, then replacing it with Almanac:
+
+```
+base=http://127.0.0.1:4317/brands/featured
+curl -i --json '{"brand_id":1,"item_id":4}' "$base"
+curl "$base?size=1"
+curl -i --json '{"brand_id":1,"item_id":17,"replaces":4}' "$base"
+```
+
+Each successful write returns `201`. If either ID is unknown, the link already exists, or the old item is not featured by that brand, the request returns `409` and the feature list is unchanged. A successful replacement changes only the link, not the publisher of either item. `GET /brands/featured` returns the same `brand` and `items` shape as `/brands/items`, but uses the link table and orders items by descending ID.
+
 ## Bind values and read rows {#binding}
 
 `db.query(sql, params)` takes `&Database` and a static `SELECT`. It returns `Result<Vec<Json>, Response>`: one object per row, keyed by column name. Give columns in joins distinct aliases. No matches is an empty vector, not an error. `db.execute(sql, params)` takes `&mut Database` and one static `INSERT`, `UPDATE` or `DELETE`; its `u32` result counts directly changed rows. Zero is a valid result: for example, a conditional debit updated no account. The first SQL call starts the request transaction; subsequent calls reuse it.
@@ -278,5 +302,18 @@ Keep SQL in the application source. Do not format request data into statements. 
 Register GET handlers with `read`, not `get`. With SQLite, one Rattle worker handles requests in order and the host sets the database to query-only for reads. A separate process owns the SQLite connection so that a slow statement cannot block the HTTP event loop. With PostgreSQL, you can add [parallel readers and writers](postgres.html#pool). A confirmed transaction conflict returns `409` without replaying the request. A worker timeout retires the service; check for a possible commit before retrying.
 
 Requests that do not reach SQL skip transaction setup entirely. SQLite reuses up to 64 prepared statements per connection, not result rows. All statements from a write handler and its middleware share one transaction. A final status below `400` proposes a commit. An error response, a failed SQL call, or a refused host action rolls the transaction back. An ignored SQL error cannot turn a partial update into a successful response. A failed commit is not acknowledged. A lost connection after commit can still hide a successful write from the caller; check the ledger before retrying.
+
+Use `db.transaction(|tx| ...)` to make a **domain error** veto the request too. The closure receives `&mut Database` and returns `Result<T, Response>`. Return `Err` for an unmet condition, even when the SQL itself succeeded (a conditional delete can change zero rows). For example, the catalog inserts a new feature and, on replacement, requires the old link to be removed:
+
+```rt Inside a write handler returning Result<_, Response>
+db.transaction(|tx| {
+    tx.insert(FEATURES, vec![FEATURE_BRAND.set(brand), FEATURE_ITEM.set(new_item)])?;
+    let removed = tx.delete(FEATURES, vec![FEATURE_BRAND.eq(brand), FEATURE_ITEM.eq(old_item)])?;
+    if removed != 1 { return Err(Response::error(409, "Old feature no longer exists")); }
+    Ok(())
+})?;
+```
+
+Propagate the `Err` to keep its error response. Even if the caller discards it and returns success, Hum rolls back the **entire request** and returns `500`. Return the error **from** the closure; the framework cannot see application errors that the closure handles internally and converts to `Ok`. Success returns the closure's value, not a commit receipt. The scope sends no `BEGIN` or `COMMIT`; nested scopes share the same request and cannot recover from an inner failure. There are no savepoints or automatic retries.
 
 Each request may make 128 SQL calls. A statement fits in 8,192 UTF-8 bytes with at most 64 bindings. Each encoded call and reply fits in 65,536 bytes, and a query returns at most 256 rows; exceeding a bound fails the operation instead of truncating a result. Page large lists with an indexed key and `LIMIT`. These are protocol bounds, not a CPU or memory sandbox for SQL: review expensive joins and expressions before using them. Only SQL on this connection participates in rollback, not files or network calls. In-process `Router::handle()` and other router modes do not provide a live database connection.

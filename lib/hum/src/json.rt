@@ -45,7 +45,11 @@ impl Json {
     /// Writes compact JSON. Even a manually assembled `Object` emits each name
     /// only once, using the same first-field-wins policy as `object` and `get`.
     pub fn encode(&self) -> String {
-        let mut out = String::new();
+        let mut out = match self {
+            Self::String(text) => String::with_capacity(text.len() + 2),
+            Self::Array(values) if !values.is_empty() => String::with_capacity(2 + values.len().min(256) * 16),
+            _ => String::new(),
+        };
         self.write_to(&mut out);
         out
     }
@@ -66,11 +70,12 @@ impl Json {
             }
             Self::Object(fields) => {
                 out.push('{');
-                let mut seen = HashSet::new();
+                let mut seen = if fields.len() > SMALL_OBJECT { Some(HashSet::with_capacity(fields.len())) } else { None };
                 for (i, (key, value)) in fields.iter().enumerate() {
-                    let unique = if fields.len() <= SMALL_OBJECT {
-                        !fields[..i].iter().any(|(previous, _)| previous == key)
-                    } else { seen.insert(key.as_str()) };
+                    let unique = match &mut seen {
+                        None => !fields[..i].iter().any(|(previous, _)| previous == key),
+                        Some(set) => set.insert(key.as_str()),
+                    };
                     if unique {
                         if i != 0 { out.push(','); }
                         write_string(out, key);
@@ -112,10 +117,14 @@ impl Json {
 
     /// Keeps the first occurrence of each key, in insertion order.
     pub fn object(fields: Vec<(&str, Json)>) -> Self {
-        let mut seen = HashSet::new();
-        let mut out = Vec::with_capacity(fields.len());
+        let mut seen = if fields.len() > SMALL_OBJECT { Some(HashSet::with_capacity(fields.len())) } else { None };
+        let mut out: Vec<(String, Json)> = Vec::with_capacity(fields.len());
         for (key, value) in fields {
-            if seen.insert(key) { out.push((key.to_string(), value)); }
+            let unique = match &mut seen {
+                None => !out.iter().any(|(previous, _)| previous.as_str() == key),
+                Some(set) => set.insert(key),
+            };
+            if unique { out.push((key.to_string(), value)); }
         }
         Self::Object(out)
     }
@@ -155,7 +164,9 @@ struct Reader<'a> {
 
 impl<'a> Reader<'a> {
     fn whitespace(&mut self) {
-        self.rest = self.rest.trim_start_matches(|ch| matches!(ch, ' ' | '\t' | '\r' | '\n'));
+        if matches!(self.rest.as_bytes().first(), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+            self.rest = self.rest.trim_start_matches(|ch| matches!(ch, ' ' | '\t' | '\r' | '\n'));
+        }
     }
 
     fn take(&mut self, token: &str) -> bool {
@@ -182,9 +193,9 @@ impl<'a> Reader<'a> {
     }
 
     fn digits(&mut self) -> bool {
-        let len = self.rest.len();
-        self.rest = self.rest.trim_start_matches(|ch: char| ch.is_ascii_digit());
-        self.rest.len() != len
+        let count = self.rest.bytes().take_while(|byte| byte.is_ascii_digit()).count();
+        self.rest = &self.rest[count..];
+        count != 0
     }
 
     fn number(&mut self) -> Option<Json> {
@@ -229,17 +240,19 @@ impl<'a> Reader<'a> {
         let mut out = String::new();
         loop {
             let end = self.rest.bytes().position(|byte| byte == b'"' || byte == b'\\' || byte < b' ')?;
-            out.push_str(&self.rest[..end]);
-            self.rest = &self.rest[end..];
-            match self.next_char()? {
-                '"' => return Some(out),
-                '\\' => out.push(match self.next_char()? {
-                    '"' => '"', '\\' => '\\', '/' => '/', 'b' => '\x08', 'f' => '\x0c',
-                    'n' => '\n', 'r' => '\r', 't' => '\t', 'u' => self.unicode()?,
-                    _ => return None,
-                }),
+            // The delimiter is ASCII, so the whole run can be copied in one go.
+            let run = &self.rest[..end];
+            let delimiter = self.rest.as_bytes()[end];
+            self.rest = &self.rest[end + 1..];
+            if delimiter == b'"' && out.is_empty() { return Some(run.to_string()); }
+            out.push_str(run);
+            if delimiter == b'"' { return Some(out); }
+            if delimiter != b'\\' { return None; }
+            out.push(match self.next_char()? {
+                '"' => '"', '\\' => '\\', '/' => '/', 'b' => '\x08', 'f' => '\x0c',
+                'n' => '\n', 'r' => '\r', 't' => '\t', 'u' => self.unicode()?,
                 _ => return None,
-            }
+            });
         }
     }
 
@@ -338,6 +351,10 @@ mod tests {
         let value = Json::object(vec![("k", Json::u32(7)), ("k", Json::Null), ("v", Json::string("ok"))]);
         assert_eq!(value.get("k").unwrap().as_u32(), Some(7));
         assert_eq!(value.encode(), r#"{"k":7,"v":"ok"}"#);
+        let direct = Json::Object(vec![("".to_string(), Json::Null), ("".to_string(), Json::Bool(false)),
+            ("é".to_string(), Json::string("a\\\"b"))]);
+        assert_eq!(direct.encode(), r#"{"":null,"é":"a\\\"b"}"#);
+        assert_eq!(Json::parse(&direct.encode()).unwrap().get("é").unwrap().as_str(), Some("a\\\"b"));
     }
 
     #[test]
