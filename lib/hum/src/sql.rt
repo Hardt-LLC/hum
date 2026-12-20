@@ -179,7 +179,8 @@ impl Router<Database> {
         let steps = migration_steps(migrations, jobs.is_some())?;
         {
             let mut out = io::stdout().lock();
-            writeln!(out, "http\t{}\troles\t{}", if jobs.is_some() { 4 } else { 3 }, steps)?;
+            // Version 5 accepts RESERVE and PERFORM as well as local TICKs.
+            writeln!(out, "http\t{}\troles\t{}", if jobs.is_some() { 5 } else { 3 }, steps)?;
             out.flush()?;
         }
         let mut line = String::new();

@@ -57,7 +57,7 @@ export function createServer({ command, args = [], css, title = 'Hum', lang = 'e
   if (jobRole !== undefined && (!shared || !['producer', 'consumer', 'both'].includes(jobRole)))
     throw new TypeError('Expected a Redis job role: producer, consumer or both.');
   const access = keys === undefined && identity === undefined ? null :
-    createAccess({keys, identity, origin: proxy?.origin, secure: !!policy, sessionSeconds, maxSessions, maxPerUser, shared});
+    createAccess({keys, identity, origin: policy?.origin, secure: !!policy, sessionSeconds, maxSessions, maxPerUser, shared});
   const security = createSecurity({policy, access, corsOrigins, requestsPerMinute});
   const streams = createStreams();
   // The build supplies exact routes and worker arguments. A request path is
@@ -241,7 +241,8 @@ export function createServer({ command, args = [], css, title = 'Hum', lang = 'e
       const mode = await worker.probe();
       if (mode === 'http') {
         if (shared) {
-          if (!access && !worker.jobs || jobRole && !worker.jobs) throw error(503, 'Redis requires HTTP sessions or a job router.');
+          if ((!access || jobRole) && !worker.jobs) throw error(503, 'Redis requires HTTP sessions or a job router.');
+          if (worker.jobs === 'local') throw error(503, 'Rebuild the job application before enabling Redis dispatch.');
           if (worker.jobs && !/^postgres(?:ql)?:\/\//i.test(database)) throw error(503, 'Shared jobs require PostgreSQL.');
           worker.closed.then(shared.close);
           await shared.connect(() => worker.stop(error(503, 'Redis connection lost.')));

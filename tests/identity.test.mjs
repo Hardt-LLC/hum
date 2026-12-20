@@ -209,7 +209,10 @@ test('two hosts share a one-use OIDC return, session limits, mapping changes and
   const idp = await issuer(t), proxy = {origin: 'https://desk.test', secret: randomBytes(32).toString('hex')};
   idp.config.oauth.redirectUri = proxy.origin + callback;
   const options = {proxy, redis: process.env.HUM_TEST_REDIS, redisNamespace: randomBytes(12).toString('hex'), maxPerUser: 1};
-  const [a, b] = await Promise.all([app(t, idp, options), app(t, idp, options)]);
+  // Explicit and implicit HTTPS default ports identify the same public origin.
+  const [a, b] = await Promise.all([app(t, idp, options), app(t, idp, {
+    ...options, proxy: {...proxy, origin: proxy.origin + ':443'},
+  })]);
   const headers = {'X-Hum-Proxy': proxy.secret, 'X-Hum-User': user};
   const {path, binding} = await begin(a, headers);
   const finish = app => app.send('GET', path, {...navigation, ...headers, Cookie: binding});

@@ -48,6 +48,24 @@ test('a verified offline CLI creates a jobs app outside the install prefix', t =
   assert.equal(JSON.parse(readFileSync(join(project, 'host/runtime-lock.json'))).packages[''].devDependencies, undefined);
 });
 
+test('private CLI files do not hide the build inputs from Docker or override a private caller mask', t => {
+  const home = workspace(t);
+  install(home, archive(home, root, cliFiles));
+  const cli = join(home, '.local/bin/hum');
+  for (const mask of ['022', '077']) {
+    const dir = join(home, `project-${mask}`);
+    execFileSync('/bin/sh', ['-c', 'umask "$1"; exec "$2" new --jobs "$3"', 'sh', mask, cli, dir]);
+    const mode = path => lstatSync(join(dir, path)).mode;
+    for (const path of ['.', 'app', 'app/src', 'lib/hum/src']) {
+      assert.equal(mode(path) & 0o055, mask === '022' ? 0o055 : 0, path);
+    }
+    for (const path of ['MODULE.bazel', '.bazelrc', 'app/BUILD.bazel', 'app/src/main.rt', 'lib/hum/src/lib.rt']) {
+      assert.equal(mode(path) & 0o044, mask === '022' ? 0o044 : 0, path);
+    }
+    accessSync(join(dir, 'hum'), constants.X_OK);
+  }
+});
+
 test('an invalid digest fails before publishing any install', t => {
   const home = workspace(t);
   writeFileSync(join(home, 'hum-cli.tar.gz'), 'not an archive');

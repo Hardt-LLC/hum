@@ -169,6 +169,22 @@ test('oversized raw SQL declarations and incompatible trace readers fail before 
   }
 });
 
+test('a tick-only job binary remains usable locally but cannot join a distributed queue', async t => {
+  const binary = {command: process.execPath, args: ['-e', `
+    console.log('http\\t4\\troles\\t[]');
+    process.stdin.resume();
+  `]};
+  const local = await service(t, {...binary, database: ':memory:'});
+  assert.equal(await local.server.probe(), 'http');
+  assert.equal((await local.send('/readyz')).status, 200);
+  await local.server.drain();
+  // A capability mismatch must fail before dialing either service.
+  const shared = await service(t, {...binary, database: 'postgres://127.0.0.1:1/jobs',
+    redis: 'redis://127.0.0.1:1', redisNamespace: 'legacy', jobRole: 'consumer'});
+  await assert.rejects(shared.server.probe(), {status: 503, message: /rebuild.*job/i});
+  assert.equal((await shared.send('/readyz')).status, 503);
+});
+
 test('a refused channel action rolls back SQL before the next request', async t => {
   const {server, send} = await service(t, {database: ':memory:', command: process.execPath, args: ['-e', `
     console.log('http\\t3\\t' + JSON.stringify([{id:'items', sql:'CREATE TABLE items(n INTEGER)'}]));

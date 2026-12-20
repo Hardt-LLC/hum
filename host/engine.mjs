@@ -161,7 +161,11 @@ export async function startEngine(worker, decodeReply, {database, readers, start
     // Queue the entire tick, including Redis acquisition and post-commit
     // publication. Shutdown must not split either from the SQL transaction.
     schedule(task, prepare) {
-      return enqueue(writer, () => task(line => run(writer, line, false, null, null, () => true, prepare)));
+      return enqueue(writer, () => {
+        // A preceding request may have retired the writer while this tick waited.
+        if (!available()) throw unavailable();
+        return task(line => run(writer, line, false, null, null, () => true, prepare));
+      });
     },
     exchange(method, line, res, trace, active, prepare) {
       const read = !['POST', 'PUT', 'PATCH', 'DELETE'].includes(method);

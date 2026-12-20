@@ -35,6 +35,9 @@ export function createProject(destination, example = 'counter') {
   if (!examples.has(example)) throw new Error('Unknown starter.');
   const project = resolve(destination);
   const filesets = [...template, ...appFiles(example)];
+  // The installed templates are private. The generated sources follow the
+  // caller's umask so a capability-free Linux builder can read a normal project.
+  const allowed = ~process.umask();
   // Claim the destination before entering the cleanup scope. Never reuse an existing path.
   mkdirSync(project, {mode: 0o700});
   try {
@@ -44,7 +47,8 @@ export function createProject(destination, example = 'counter') {
       for (const file of files) {
         const source = join(root, from, file);
         const target = join(dir, file);
-        if (!lstatSync(source).isFile()) throw new Error(`Expected a regular file: ${source}`);
+        const info = lstatSync(source);
+        if (!info.isFile()) throw new Error(`Expected a regular file: ${source}`);
         if (to === 'app' && file === 'BUILD.bazel') {
           const build = readFileSync(source, 'utf8');
           writeFileSync(target, build.replace(`name = "${example}"`, 'name = "app"'));
@@ -53,6 +57,8 @@ export function createProject(destination, example = 'counter') {
           writeFileSync(target, compose.replace('hum-desk:local', 'hum-app:local'));
         } else {
           copyFileSync(source, target);
+          const mode = (file === 'hum' ? 0o755 : 0o644) & allowed;
+          if ((info.mode & 0o7777) !== mode) chmodSync(target, mode);
         }
       }
     }
@@ -60,7 +66,7 @@ export function createProject(destination, example = 'counter') {
     delete lock.packages[''].devDependencies;
     for (const [key, pkg] of Object.entries(lock.packages)) if (pkg.dev) delete lock.packages[key];
     writeFileSync(join(project, 'host/runtime-lock.json'), JSON.stringify(lock, null, 2) + '\n');
-    chmodSync(join(project, 'hum'), 0o755);
+    chmodSync(project, 0o755 & allowed);
   } catch (error) {
     rmSync(project, { recursive: true, force: true });
     throw error;

@@ -13,8 +13,8 @@ local user, ttl = ARGV[1], tonumber(ARGV[2])
 local own = all .. ':user:' .. user
 local clock = redis.call('TIME')
 local now = clock[1] * 1000 + math.floor(clock[2] / 1000)
-local prior = old ~= '' and redis.call('GET', old)
-if old ~= '' and not prior and ARGV[6] == 'required' then return 401 end
+local prior = old and redis.call('GET', old)
+if old and not prior and ARGV[6] == 'required' then return 401 end
 local oldUser = prior and (cjson.decode(prior).user or '')
 redis.call('ZREMRANGEBYSCORE', all, '-inf', now)
 redis.call('ZREMRANGEBYSCORE', own, '-inf', now)
@@ -99,7 +99,10 @@ export function createRedis(value, namespace) {
           if (value !== null) return JSON.parse(value);
         },
         async put(id, value, ttl, previous, required = true) {
-          const code = await command('eval', put, 3, index, key(id), previous ? key(previous) : '',
+          // Redis checks ACLs on every declared key, including an empty string.
+          const keys = [index, key(id)];
+          if (previous) keys.push(key(previous));
+          const code = await command('eval', put, keys.length, ...keys,
             value.user ?? '', Math.floor(ttl), JSON.stringify(value), perUser, total, required ? 'required' : 'optional');
           if (code === 401) throw error(401, 'Session expired.');
           if (code === 429 && value.user) throw error(429, 'Too many sessions for this account.');

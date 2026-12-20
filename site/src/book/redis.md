@@ -16,6 +16,8 @@ Set both variables on every replica. The namespace is 1–64 ASCII letters, digi
 
 Use a trusted, private standalone Redis 7 server with a dedicated account, enough memory and a no-eviction policy. For a remote server use `rediss://` with a trusted certificate and hostname. Plain `redis://` is restricted to loopback. Pass credentials as a secret, not in command history. Hum accepts an optional numeric database path, not arbitrary client options or query parameters. The service uses Redis scripts, expiring keys, sorted sets and lists. The default Compose network is internal; add services to that private network or provide explicit restricted connectivity. Do not publish Redis to the Internet.
 
+All session and queue keys start with `hum:` followed by the namespace and a colon. For example, limit the Redis account for `reports_dev` to the key pattern `~hum:reports_dev:*`. The client needs `PING` and `INFO` for startup and `SELECT` for a nonzero database. Allow `EVAL` and the commands used by the scripts: `TIME`, `GET`, `GETDEL`, `SET`, `DEL`, `EXISTS`, `EXPIRE`, `ZADD`, `ZCARD`, `ZREM`, `ZREMRANGEBYSCORE`, `LLEN`, `LPOP` and `RPUSH`.
+
 ## Share sign-in and revocation {#sessions}
 
 With [access keys](state.html#sessions) or [OIDC](identity.html), replicas must use the same public origin, credential file contents, session lifetime, quotas and namespace. Keep the clock synchronized on all hosts. A new key file or account mapping selects a new set of session records. Drain old hosts when changing access policy: until then, they can still honor the previous policy.
@@ -25,6 +27,8 @@ Rotation, account limits and global capacity are checked together in Redis. Sess
 This does not share a live document's Rattle process, rate-limit counters, uploaded files or WebSocket subscribers. Use sticky routing for live documents. Session sharing does not replicate a local SQLite file or an in-memory application. Use one PostgreSQL database for shared mutable service state.
 
 ## Hand off background work {#queue}
+
+When upgrading a local queue, stop every old scheduler and rebuild the job binary and host together before enabling Redis. An older binary can still run local ticks with the new host, but startup rejects it for distributed dispatch before touching the queue.
 
 Generate `hum new --jobs reports`, change into `reports`, run `./hum add postgres redis` and `./hum build`. Supply `HUM_DATABASE` for a dedicated [PostgreSQL database](postgres.html#configure) and the Redis settings above. Run these in separate terminals with the same environment:
 

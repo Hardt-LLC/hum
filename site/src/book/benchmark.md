@@ -31,6 +31,8 @@ Each closed-loop client sends one HTTP/1.1 request at a time over keep-alive. Ba
 
 ## Read service evidence {#service-results}
 
+The [alpha.7 release](https://github.com/Hardt-LLC/hum/releases/tag/v0.1.0-alpha.7) pairs the service results with the raw trials and runner details. Use the hosted comparison for a SQL service and the separate native measurement for the single JSON counter route.
+
 `service-bench.jsonl` starts with an environment record (image IDs/digests, executable hashes, Node and driver versions, CPU placement, limits and load). Each subsequent row identifies the framework, scenario, round and position. Throughput counts **HTTP requests**, not CRUD cycles. The aggregate p50, p95 and p99 are nearest-rank **microseconds per HTTP request**, including body consumption and validation; `operations` breaks these out by CRUD step. Compare one scenario at a time and retain the individual trials:
 
 ```

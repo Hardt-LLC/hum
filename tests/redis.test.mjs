@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
+import { resolve } from 'node:path';
 import { test } from 'node:test';
+import { startEngine } from '../host/engine.mjs';
+import { Worker } from '../host/worker.mjs';
 import { createRedis } from '../host/redis.mjs';
 import { serve } from './serve.mjs';
 
@@ -51,6 +54,24 @@ test('a reservation or running consumer excludes other producers until SQL finis
   assert.equal(await a.claim('consumer', 3000), undefined);
   const next = await a.claim('producer', 3000);
   await next.finish();
+});
+
+test('a tick queued before writer shutdown leaves the ticket for another consumer', {skip: !redis}, async t => {
+  const queue = createRedis(redis, namespace());
+  t.after(() => queue.close());
+  await queue.connect();
+  const selection = await queue.claim('producer', 3000);
+  await selection.finish('["report",3]');
+  const worker = new Worker({command: resolve('hum'), args: ['worker', 'examples/jobs']});
+  t.after(async () => { worker.stop(); await worker.closed; });
+  await worker.probe();
+  const engine = await startEngine(worker, JSON.parse, {database: ':memory:', readers: 0, startWorker: opts => new Worker(opts)});
+  const tick = engine.schedule(() => queue.claim('consumer', 3000));
+  worker.stop();
+  await assert.rejects(tick, {status: 503});
+  const remaining = await queue.claim('consumer', 3000);
+  assert.equal(remaining.ticket, '["report",3]');
+  await remaining.finish();
 });
 
 test('two schedulers hand committed jobs through Redis without duplicate SQL effects', {skip: !redis || !database}, async t => {
