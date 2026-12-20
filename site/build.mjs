@@ -1,8 +1,11 @@
 import { execFileSync } from 'node:child_process';
-import { copyFileSync, lstatSync, mkdirSync, readlinkSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, lstatSync, mkdirSync, mkdtempSync, readlinkSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { extname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createServer, renderDocument } from '../host/server.mjs';
+import { exportApp } from '../host/export.mjs';
+import { createProject } from '../host/new.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const command = join(root, 'hum');
@@ -24,11 +27,12 @@ function archive(chapters, output) {
     '.bazelrc', '.bazelversion', '.gitignore', 'MODULE.bazel', 'LICENSE', 'README.md', 'hum', 'package.json', 'package-lock.json',
     'lib/hum/BUILD.bazel', 'lib/hum/proofs/Lib.antt', 'lib/hum/specs/Lib.antt',
     ...['lib', 'dispatch', 'wire', 'view', 'tests'].map(name => `lib/hum/src/${name}.rt`),
-    'host/policy.mjs', 'host/server.mjs', 'host/worker.mjs', 'web/hum.js',
+    'host/policy.mjs', 'host/server.mjs', 'host/worker.mjs', 'host/export.mjs', 'host/new.mjs',
+    'web/hum.js', 'web/local.js', 'web/machine.js', 'web/wire.mjs', 'web/elf-license.txt',
     'deploy/Caddyfile', 'deploy/compose.yaml', 'deploy/Dockerfile',
     ...['counter', 'desk'].flatMap(app => ['BUILD.bazel', 'app.css', 'src/main.rt'].map(file => `examples/${app}/${file}`)),
     'examples/desk/src/screen.rt', 'tests/serve.mjs',
-    ...['browser', 'live', 'policy', 'release', 'service', 'site'].map(name => `tests/${name}.test.mjs`),
+    ...['browser', 'export', 'live', 'new', 'policy', 'release', 'service', 'site'].map(name => `tests/${name}.test.mjs`),
     'site/build.mjs', 'site/BUILD.bazel', ...assets.map(file => `site/assets/${file}`),
     ...['main', 'home', 'docs', 'book', 'prose', 'listing'].map(name => `site/src/${name}.rt`),
     ...chapters.map(slug => `site/src/book/${slug}.md`),
@@ -38,9 +42,15 @@ function archive(chapters, output) {
   }
   const example = 'site/src/counter.txt';
   if (readlinkSync(join(root, example)) !== '../../examples/counter/src/main.rt') throw new Error('Unexpected counter source link');
-  execFileSync('tar', ['-czf', join(output, 'hum.tar.gz'), ...source, example], {
-    cwd: root, env: { ...process.env, COPYFILE_DISABLE: '1' },
-  });
+  const env = { ...process.env, COPYFILE_DISABLE: '1' };
+  execFileSync('tar', ['-czf', join(output, 'hum.tar.gz'), ...source, example], {cwd: root, env});
+  const temp = mkdtempSync(join(tmpdir(), 'hum-download-'));
+  try {
+    const cwd = createProject(join(temp, 'starter'));
+    execFileSync('tar', ['-czf', join(output, 'hum-starter.tar.gz'), '.'], {cwd, env});
+  } finally {
+    rmSync(temp, {recursive: true, force: true});
+  }
 }
 
 function build(bundleDir) {
@@ -62,7 +72,11 @@ function build(bundleDir) {
     if (guide) chapters.push(guide[1]);
     const base = guide ? '../assets/' : './assets/';
     const page = { title, description, args: [file], icon: base + 'mark.svg', stylesheet: base + 'site.css', script: base + 'site.js' };
-    if (!bundleDir) writeFileSync(join(output, file), renderDocument(page, html));
+    if (!bundleDir) {
+      page.canonical = 'https://hardt-llc.github.io/hum/' + file.replace(/\bindex\.html$/, '');
+      page.preview = 'https://hardt-llc.github.io/hum/assets/hummingbird.webp';
+      writeFileSync(join(output, file), renderDocument(page, html));
+    }
     pages.set('/' + file, page);
     if (file.endsWith('index.html')) pages.set('/' + file.slice(0, -'index.html'.length), page);
   }
@@ -71,7 +85,7 @@ function build(bundleDir) {
     console.log(`Rendered the Hum overview and ${chapters.length} guides in .hum/site/`);
     return;
   }
-  const files = [...assets.map(name => '/assets/' + name), '/hum.tar.gz'];
+  const files = [...assets.map(name => '/assets/' + name), '/hum.tar.gz', '/hum-starter.tar.gz'];
   const manifest = pathToFileURL(join(output, 'routes.json'));
   writeFileSync(manifest, JSON.stringify({pages: [...pages], assets: files.map(path => [path, types[extname(path)]])}));
   return manifest;
@@ -91,5 +105,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     server.listen(Number(process.argv[3] ?? 4321), '127.0.0.1', () => console.log(`http://127.0.0.1:${server.address().port}/`));
   } else {
     build();
+    await exportApp('examples/counter', 'Counter · Hum');
+    await exportApp('examples/desk', 'Release checklist · Hum');
   }
 }

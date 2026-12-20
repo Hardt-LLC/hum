@@ -26,6 +26,7 @@ button:active { background: #dde1d8; }
 .mast, .heading, aside header, footer { justify-content: space-between; }
 .mast { min-height: 82px; border-bottom: 1px solid var(--line); }
 .brand { gap: .75rem; }
+.brand a { color: inherit; }
 .brand strong { font-size: 1.2rem; letter-spacing: -.045em; }
 .mark { width: 5px; height: 26px; margin: 0 12px; border-radius: 4px; background: var(--hot); box-shadow: -8px 0 0 -1px var(--hot), 8px 0 0 -1px var(--hot); }
 .example { border-left: 1px solid #cdd3ca; padding-left: .85rem; margin-left: .2rem; font: .8125rem/1.3 var(--mono); color: var(--muted); }
@@ -56,6 +57,7 @@ nav [aria-pressed=true] span { color: var(--accent); }
 .reverse { margin-left: auto; font-weight: 500; font-size: .81rem; }
 .tasks li { min-height: 68px; padding: .5rem 0; border-bottom: 1px solid var(--line); }
 .tasks label { gap: .9rem; flex: 1; min-width: 0; padding: .75rem .75rem .75rem 0; }
+.tasks label span { min-width: 0; overflow-wrap: anywhere; }
 input[type=checkbox] { width: 1.2rem; height: 1.2rem; flex: none; margin: 0; accent-color: var(--accent); }
 input:checked + span { text-decoration: line-through; color: var(--muted); }
 .tasks button:not(.primary) { color: var(--muted); font-size: .8125rem; }

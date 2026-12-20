@@ -1,0 +1,192 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { once } from 'node:events';
+import { readFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { extname } from 'node:path';
+import { chromium } from 'playwright';
+
+const prefix = '/preview/hum/try/';
+const releases = new URL('../.hum/site/try/', import.meta.url);
+const mime = {
+  '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8',
+  '.js': 'text/javascript', '.mjs': 'text/javascript',
+  '.wasm': 'application/wasm', '.elf': 'application/octet-stream',
+};
+
+async function serve(t) {
+  const violations = [];
+  const fixture = { missing: null, hold: null };
+  const server = createServer(async (req, res) => {
+    // Chromium uses this same listener as a denying proxy for non-loopback
+    // traffic. This covers worker requests even without a page event.
+    if (req.method !== 'GET' || !req.url.startsWith('/')) {
+      violations.push(`${req.method} ${req.url}`);
+      return res.writeHead(403).end();
+    }
+    const path = req.url.split('?')[0];
+    const match = path.startsWith(prefix) &&
+      /^(counter|desk)\/([\w.-]+)?$/.exec(path.slice(prefix.length));
+    if (!match) return res.writeHead(404).end();
+    const [, demo, file = 'index.html'] = match;
+    const type = mime[extname(file)];
+    if (!type || file === fixture.missing) return res.writeHead(404).end();
+    if (file === 'app.elf' && fixture.hold) await fixture.hold();
+    try {
+      const data = await readFile(new URL(`${demo}/${file}`, releases));
+      res.writeHead(200, { 'Content-Type': type, 'Cache-Control': 'no-store' }).end(data);
+    } catch (error) {
+      res.writeHead(error.code === 'ENOENT' ? 404 : 500).end();
+    }
+  });
+  // Deny every tunnel. Chrome also uses this proxy for its own search and
+  // autofill services, so attribute requests to the app in the context below.
+  server.on('connect', (_req, socket) => {
+    socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise(resolve => { server.close(resolve); server.closeAllConnections(); }));
+  return Object.assign(fixture, { origin: `http://127.0.0.1:${server.address().port}`, violations });
+}
+
+function revision(page, n) {
+  return page.locator(`#hum-root[data-hum-revision="${n}"]`).waitFor();
+}
+
+test('real Hum exports under a deployment prefix', async t => {
+  const site = await serve(t);
+  const browser = await chromium.launch({ channel: process.env.HUM_BROWSER });
+  const workerDownloads = new Set();
+  t.after(() => browser.close());
+
+  async function open(t, demo, clock = false) {
+    const context = await browser.newContext({
+      viewport: { width: 375, height: 812 }, isMobile: true,
+      proxy: { server: site.origin, bypass: new URL(site.origin).host },
+    });
+    t.after(() => context.close());
+    context.on('request', req => {
+      const url = new URL(req.url());
+      if (req.method() !== 'GET' || (/^(https?|wss?):$/.test(url.protocol) && url.origin !== site.origin)) {
+        site.violations.push(`${req.method()} ${url}`);
+      }
+      if (url.pathname.endsWith('/app.elf') || url.pathname.endsWith('/emu.wasm')) {
+        workerDownloads.add(url.pathname);
+      }
+    });
+    await context.routeWebSocket('**/*', socket => {
+      site.violations.push(`WebSocket ${socket.url()}`);
+      return socket.close();
+    });
+    const page = await context.newPage();
+    page.setDefaultTimeout(8000);
+    if (clock) await page.clock.install();
+    await page.goto(`${site.origin}${prefix}${demo}/`);
+    return page;
+  }
+
+  await t.test('counter keeps updating its rendered revision offline', async t => {
+    const page = await open(t, 'counter');
+    const output = page.locator('#hum-root output');
+    const add = page.getByRole('button', { name: 'Add one', exact: true });
+    await revision(page, 0);
+    assert.equal(await output.textContent(), '0');
+    await add.click();
+    await revision(page, 1);
+    assert.equal(await output.textContent(), '1');
+    await page.context().setOffline(true);
+    await add.click();
+    await revision(page, 2);
+    assert.equal(await output.textContent(), '2');
+    await page.getByRole('button', { name: 'Reset', exact: true }).click();
+    await revision(page, 3);
+    assert.equal(await output.textContent(), '0');
+  });
+
+  await t.test('mobile desk moves an unsaved edit and submits literal text', async t => {
+    const page = await open(t, 'desk');
+    await revision(page, 0);
+    const rows = page.locator('.tasks > li');
+    const titles = rows.locator('label span');
+    await titles.first().waitFor();
+    const before = await titles.allTextContents();
+    await rows.first().getByRole('button', { name: /^Edit / }).click();
+    const editor = page.getByRole('textbox', { name: 'Edit task title' });
+    await editor.fill('Keep this draft');
+    await page.getByRole('button', { name: /Reverse order/ }).click();
+    await revision(page, 2);
+    assert.equal(await rows.last().getByRole('textbox').inputValue(), 'Keep this draft');
+    await rows.last().getByRole('button', { name: 'Save' }).click();
+    await revision(page, 3);
+    assert.deepEqual(await titles.allTextContents(), [...before.slice(1).reverse(), 'Keep this draft']);
+
+    const title = 'Literal %0A — 雪 <b>not markup</b> & café';
+    const field = page.getByRole('textbox', { name: 'New task' });
+    await field.fill(title);
+    await field.press('Enter');
+    await revision(page, 4);
+    assert.equal(await titles.last().textContent(), title);
+    assert.equal(await rows.locator('b').count(), 0);
+    assert.ok(await page.evaluate(() => innerWidth === 375 && document.documentElement.scrollWidth <= innerWidth));
+  });
+
+  await t.test('a rejected form can be corrected without losing the model', async t => {
+    const page = await open(t, 'desk');
+    const field = page.getByRole('textbox', { name: 'New task' });
+    await field.fill('First edit');
+    await field.press('Enter');
+    await revision(page, 1);
+    await field.fill('Invalid\0title');
+    await field.press('Enter');
+    await page.locator('#hum-error').waitFor();
+    assert.equal(await field.inputValue(), 'Invalid\0title');
+    await field.fill('Corrected title');
+    await field.press('Enter');
+    await revision(page, 2);
+    const titles = await page.locator('.tasks label span').allTextContents();
+    assert.deepEqual(titles.slice(-2), ['First edit', 'Corrected title']);
+    assert.equal(await page.locator('#hum-error').isVisible(), false);
+  });
+
+  await t.test('a slow download does not consume the execution deadline', {timeout: 12000}, async t => {
+    const started = Promise.withResolvers(), resume = Promise.withResolvers();
+    site.hold = () => { started.resolve(); return resume.promise; };
+    t.after(() => { site.hold = null; resume.resolve(); });
+    const page = await open(t, 'counter', true);
+    await started.promise;
+    await page.clock.fastForward(31_000);
+    resume.resolve();
+    await revision(page, 0);
+    await page.getByRole('button', { name: 'Add one' }).click();
+    await revision(page, 1);
+    assert.equal(await page.locator('#hum-root output').textContent(), '1');
+  });
+
+  for (const asset of ['app.elf', 'hum.js']) {
+    await t.test(`missing ${asset} offers a working reload, not a stale counter`, async t => {
+      site.missing = asset;
+      const page = await open(t, 'counter');
+      const alert = page.locator('#hum-error[role="alert"]');
+      await alert.waitFor();
+      for (const name of ['Add one', 'Reset']) {
+        assert.equal(await page.getByRole('button', { name, exact: true, disabled: false }).count(), 0);
+      }
+      site.missing = null;
+      await alert.getByRole('button', { name: /reload/i }).click();
+      await alert.waitFor({ state: 'hidden' });
+      await page.getByRole('button', { name: 'Add one' }).click();
+      await revision(page, 1);
+      assert.equal(await page.locator('#hum-root output').textContent(), '1');
+    });
+  }
+
+  // These requests originate in the dedicated worker, not the page. Fail
+  // closed if the browser stops reporting worker traffic to the listener.
+  for (const demo of ['desk', 'counter']) {
+    for (const file of ['app.elf', 'emu.wasm']) {
+      assert.ok(workerDownloads.has(`${prefix}${demo}/${file}`), `unobserved worker request: ${demo}/${file}`);
+    }
+  }
+  assert.deepEqual(site.violations, [], 'exports must never POST or contact another origin');
+});

@@ -1,12 +1,9 @@
 import { spawn } from 'node:child_process';
+import { decodeFrame, encodeEvent, frameLimit } from '../web/wire.mjs';
 
 const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
-const kinds = new Set(['click', 'input', 'change', 'submit']);
-const bodyLimit = 65536, frameLimit = 2 * 1024 * 1024;
+const bodyLimit = 65536;
 export const error = (status, message) => Object.assign(new Error(message), { status });
-const isRevision = s => typeof s === 'string' && /^(0|[1-9][0-9]{0,9})$/.test(s) && Number(s) <= 0xffffffff;
-const isField = s => typeof s === 'string' && s.isWellFormed() && !s.includes('\0');
-const field = s => s.replaceAll('%', '%25').replaceAll('\t', '%09').replaceAll('\r', '%0D').replaceAll('\n', '%0A');
 
 export async function eventLine(req) {
   if (req.headers['content-type']?.split(';')[0].trim().toLowerCase() !== 'application/json')
@@ -24,24 +21,9 @@ export async function eventLine(req) {
   let data;
   try { data = JSON.parse(utf8.decode(chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, size))); }
   catch { throw error(400, 'Expected UTF-8 JSON.'); }
-  const { revision, slot, kind, fields } = data ?? {};
-  if (!isRevision(revision) || !Number.isInteger(slot) || slot < 0 || slot > 0xffffffff || !kinds.has(kind) ||
-      !Array.isArray(fields) || fields.length > 64) throw error(400, 'Invalid event.');
-  const parts = [revision, slot, kind];
-  for (const pair of fields) {
-    if (!Array.isArray(pair) || pair.length !== 2 || !pair.every(isField)) throw error(400, 'Invalid field pair.');
-    parts.push(field(pair[0]), field(pair[1]));
-  }
-  return parts.join('\t') + '\n';
-}
-
-function decodeFrame(bytes) {
-  const line = utf8.decode(bytes);
-  const match = /^(ok|stale)\t([0-9]{1,10})\t/.exec(line);
-  if (!match || !isRevision(match[2])) throw new Error('Invalid worker frame header.');
-  const html = line.slice(match[0].length);
-  if (/[\0\t\r\n]/.test(html)) throw new Error('Invalid worker fragment.');
-  return { status: match[1], revision: match[2], html };
+  const line = encodeEvent(data);
+  if (line === null) throw error(400, 'Invalid event.');
+  return line;
 }
 
 // Exactly one expected reply; an unsolicited byte, truncated frame, or timeout

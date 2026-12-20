@@ -4,17 +4,17 @@ A key identifies a node across renders. A slot identifies an event binding in ju
 
 ## Run the checklist {#checklist}
 
-From the source directory, run the default example:
+[Try the checklist in your browser](https://hardt-llc.github.io/hum/try/desk/) or run it locally from the full source directory:
 
 ```
 ./hum dev
 ```
 
-Open `http://127.0.0.1:4317` and try this:
+If you’re running locally, open `http://127.0.0.1:4317`. Try this in either version:
 
 1. Click **Edit** on the first task. Type a new title without saving.
 2. Click **Reverse order**. The editor moves to the last row, with your draft intact.
-3. Check the state inspector. The server has received `Edit` and `Reverse`, but not the new title. Click **Save** to send it.
+3. Check the state inspector. The model has received `Edit` and `Reverse`, but not the new title. Click **Save** to send it.
 
 ## Key the row {#identity}
 

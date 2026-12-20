@@ -1,0 +1,63 @@
+import { chmodSync, copyFileSync, lstatSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+const root = fileURLToPath(new URL('../', import.meta.url));
+// Source directory, regular files, and (only for the example) destination directory.
+const template = [
+  ['.', ['.bazelrc', '.bazelversion', '.gitignore', 'MODULE.bazel', 'LICENSE', 'hum']],
+  ['lib/hum', ['BUILD.bazel']],
+  ['lib/hum/src', ['lib.rt', 'dispatch.rt', 'wire.rt', 'view.rt', 'tests.rt']],
+  ['lib/hum/proofs', ['Lib.antt']],
+  ['lib/hum/specs', ['Lib.antt']],
+  ['deploy', ['Caddyfile', 'compose.yaml', 'Dockerfile']],
+  ['host', ['worker.mjs', 'policy.mjs', 'server.mjs', 'export.mjs']],
+  ['web', ['hum.js', 'wire.mjs', 'local.js', 'machine.js', 'elf-license.txt']],
+  ['examples/counter', ['BUILD.bazel', 'app.css'], 'app'],
+  ['examples/counter/src', ['main.rt'], 'app/src'],
+];
+
+export function createProject(destination) {
+  const project = resolve(destination);
+  // Claim the destination before entering the cleanup scope. Never reuse an existing path.
+  mkdirSync(project);
+  try {
+    for (const [from, files, to = from] of template) {
+      const dir = join(project, to);
+      if (to !== '.') mkdirSync(dir, { recursive: true });
+      for (const file of files) {
+        const source = join(root, from, file);
+        const target = join(dir, file);
+        if (!lstatSync(source).isFile()) throw new Error(`Expected a regular file: ${source}`);
+        if (to === 'app' && file === 'BUILD.bazel') {
+          const build = readFileSync(source, 'utf8');
+          writeFileSync(target, build.replace('name = "counter"', 'name = "app"'));
+        } else if (from === 'deploy' && file === 'compose.yaml') {
+          const compose = readFileSync(source, 'utf8');
+          writeFileSync(target, compose.replace('hum-desk:local', 'hum-app:local'));
+        } else {
+          copyFileSync(source, target);
+        }
+      }
+    }
+    chmodSync(join(project, 'hum'), 0o755);
+  } catch (error) {
+    rmSync(project, { recursive: true, force: true });
+    throw error;
+  }
+  return project;
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  if (process.argv.length !== 3 || !process.argv[2]) {
+    console.error('Usage: ./hum new <destination>');
+    process.exitCode = 1;
+  } else {
+    try {
+      console.log(`Created Hum project at ${createProject(process.argv[2])}\nRun ./hum dev there, then edit app/src/main.rt.`);
+    } catch (error) {
+      console.error(error.code === 'EEXIST' ? `Destination already exists: ${process.argv[2]}` : `Could not create project: ${error.message}`);
+      process.exitCode = 1;
+    }
+  }
+}

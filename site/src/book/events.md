@@ -39,7 +39,7 @@ In `update`, `data.get(name)` returns the first matching value or `None`. To rea
 let title = data.get("title").unwrap_or("").trim();
 ```
 
-Reject empty titles and enforce your own limits on the server. The HTTP host accepts at most 64 fields and 64 KiB per event. File uploads are not supported.
+Reject empty titles and enforce your own limits in `update`. Hum accepts at most 64 fields and 64 KiB of JSON per event. File uploads are not supported. In a browser export, validation runs on the user’s device. Recheck any values you send to a server there.
 
 ## Keep the next draft {#reset}
 

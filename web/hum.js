@@ -120,13 +120,13 @@ function resetSnapshot(form) {
   return result;
 }
 
-export function mount(root) {
+export function mount(root, local) {
   if (mounted.has(root)) return mounted.get(root);
   const doc = root.ownerDocument, error = doc.getElementById('hum-error');
   const life = new AbortController(), {signal} = life;
   const edits = new WeakMap(), composing = new WeakMap(), committed = new WeakMap();
   const queue = [];
-  const session = {'X-Hum-Session': root.dataset.humSession};
+  const session = local ? null : {'X-Hum-Session': root.dataset.humSession};
   let clock = 0, busy = false, expired = false;
 
   function report(message) {
@@ -150,29 +150,40 @@ export function mount(root) {
         const binding = target.getAttribute(`data-hum-${kind}`);
         if (!uint32(binding)) continue;
         const slot = Number(binding), revision = root.dataset.humRevision;
-        const body = JSON.stringify({revision, slot, kind, fields});
+        const event = {revision, slot, kind, fields};
+        const body = local && !fields.length ? '' : JSON.stringify(event);
         if (fields.length > 64 || (body.length > 21845 && new TextEncoder().encode(body).length > 65536)) {
           report('Too much data to send. Shorten the text or submit fewer fields.');
           continue;
         }
-        const res = await fetch('/_hum', {
-          method: 'POST', signal, redirect: 'error',
-          headers: {'Content-Type': 'application/json', ...session}, body,
-        });
-        if (signal.aborted) return;
-        if (res.status === 429 || res.status === 503) {
-          queue.length = 0;
-          const retry = res.headers.get('Retry-After');
-          report(retry ? `Too many requests. Try again in ${retry} ${retry === '1' ? 'second' : 'seconds'}.` :
-            'The server is busy. Try again in a moment.');
-          return;
+        let frame, stale;
+        if (local) {
+          frame = await local(event);
+          if (frame.status === 'invalid') {
+            report('A field contains invalid text. Remove null or malformed characters and try again.');
+            continue;
+          }
+          stale = frame.status === 'stale';
+        } else {
+          const res = await fetch('/_hum', {
+            method: 'POST', signal, redirect: 'error',
+            headers: {'Content-Type': 'application/json', ...session}, body,
+          });
+          if (signal.aborted) return;
+          if (res.status === 429 || res.status === 503) {
+            queue.length = 0;
+            const retry = res.headers.get('Retry-After');
+            report(retry ? `Too many requests. Try again in ${retry} ${retry === '1' ? 'second' : 'seconds'}.` :
+              'The server is busy. Try again in a moment.');
+            return;
+          }
+          if (res.status === 410) expired = true;
+          if (res.status !== 200 && res.status !== 409) throw new Error(`HTTP ${res.status}`);
+          stale = res.status === 409;
+          frame = await res.json();
         }
-        if (res.status === 410) expired = true;
-        if (res.status !== 200 && res.status !== 409) throw new Error(`HTTP ${res.status}`);
-        const frame = await res.json();
         if (signal.aborted) return;
-        if (!uint32(frame.revision) || typeof frame.html !== 'string') throw new Error('invalid server response');
-        const stale = res.status === 409;
+        if (!uint32(frame.revision) || typeof frame.html !== 'string') throw new Error('invalid worker response');
         if (stale) queue.length = 0;
         const template = doc.createElement('template');
         template.innerHTML = frame.html;
@@ -257,7 +268,7 @@ export function mount(root) {
   }
   // A page restored from the back/forward cache still owns its session.
   // Navigation may cancel this best-effort request; the server also expires idle workers.
-  doc.defaultView.addEventListener('pagehide', event => {
+  if (!local) doc.defaultView.addEventListener('pagehide', event => {
     if (event.persisted || expired) return;
     void fetch('/_hum/close', {
       method: 'POST', headers: session, keepalive: true, redirect: 'error',
@@ -275,4 +286,4 @@ export function mount(root) {
 }
 
 const root = document.getElementById('hum-root');
-if (root) mount(root);
+if (root?.hasAttribute('data-hum-session')) mount(root);

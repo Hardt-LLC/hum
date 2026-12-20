@@ -4,7 +4,12 @@ Build an app, check its behavior, and run a single instance on a private network
 
 ## Local commands {#cli}
 
-Run these commands from the project root. The default package is `examples/desk` and the default port is `4317`.
+Run these commands from the project root. The default package is `app` in a starter project and `examples/desk` in the framework checkout. The default port is `4317`.
+
+`./hum new <destination>`
+: In a framework checkout, create an independent [starter project](first-app.html#package) in a new directory.
+`./hum export [package]`
+: Build an experimental [browser export](browser.html#export) for a static host. `./hum export site` builds the overview, guide, demos and downloads.
 
 `./hum dev [package] [port]`
 : Build and serve the package on loopback, without authentication.
@@ -17,20 +22,22 @@ Run these commands from the project root. The default package is `examples/desk`
 
 ## Run the tests {#tests}
 
-Build both examples and [this site](index.html#site), then run the Rattle library and Node host tests. Install Playwright to run the browser tests against Chrome:
+In a starter, `./hum test` builds the app and runs the Rattle library tests. In a full checkout, it also builds both examples and [this site](index.html#site) and runs the Node tests. Render the site and install Playwright to exercise both transports in Chrome:
 
 ```
 ./hum test
+node site/build.mjs
 npm ci
 HUM_BROWSER=chrome npm run test:browser
 HUM_BROWSER=chrome npm run test:site
+HUM_BROWSER=chrome npm run test:export
 ```
 
 Without Chrome, run `npx playwright install chromium` after `npm ci` and omit `HUM_BROWSER=chrome`.
 
 ## Package a private app {#release}
 
-> Do not expose Hum apps to the public internet. Release mode does not resolve the known issues in [Rattle and AnTT](https://github.com/anthropics/rattle#security-considerations). Use trusted users, code, machines and caches. Keep secrets outside the checkout.
+> Do not expose the Hum server to the public internet. Release mode does not resolve the known issues in [Rattle and AnTT](https://github.com/anthropics/rattle#security-considerations). Use trusted users, code, machines and caches. Keep secrets outside the checkout.
 
 On a trusted build host, package the checklist and run the release test with temporary accounts:
 

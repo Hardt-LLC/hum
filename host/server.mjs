@@ -28,11 +28,17 @@ function localRequest(req) {
 
 // Only the shell is host-owned. Both static output and live responses use the
 // fragment from the app's Session, without interpreting it as a template.
-export function renderDocument({title = 'Hum', lang = 'en', description, icon, stylesheet, script}, html, token) {
-  const meta = description ? `<meta name="description" content="${htmlEscape(description)}">` : '';
+export function renderDocument({title = 'Hum', lang = 'en', description, icon, stylesheet, script, browser, canonical, preview}, html, token) {
+  let meta = description ? `<meta name="description" content="${htmlEscape(description)}">` : '';
+  if (canonical) {
+    meta += `<link rel="canonical" href="${htmlEscape(canonical)}">`;
+    for (const [key, value] of Object.entries({title, description, type: 'website', url: canonical, image: preview})) {
+      if (value) meta += `<meta property="og:${key}" content="${htmlEscape(value)}">`;
+    }
+  }
   const style = stylesheet ? `<link rel="stylesheet" href="${htmlEscape(stylesheet)}">` : '';
   const session = token ? ` data-hum-session="${token}" data-hum-revision="0"` : '';
-  const runtime = token ? '<p id="hum-error" role="alert" hidden></p><script type="module" src="/hum.js"></script>' : '';
+  const runtime = token || browser ? `<p id="hum-error" role="alert" hidden></p><script type="module" src="${browser ? './local.js' : '/hum.js'}"></script>` : '';
   const client = script ? `<script type="module" src="${htmlEscape(script)}"></script>` : '';
   return `<!doctype html><html lang="${htmlEscape(lang)}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${htmlEscape(title)}</title>${meta}<link rel="icon" href="${htmlEscape(icon ?? 'data:,')}">${style}</head><body><div id="hum-root"${session}>${html}</div>${runtime}${client}</body></html>`;
 }

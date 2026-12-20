@@ -4,31 +4,29 @@ Turn the counter into a scorekeeper. Change the value of a click without touchin
 
 ## Create a package {#package}
 
-From the root of the [Hum source](index.html#run), copy the example into a new directory:
+Check the [build prerequisites](index.html#prerequisites). [Download the starter](../hum-starter.tar.gz) and unpack it in an empty directory:
 
 ```
-cp -R examples/counter myapp
+mkdir score && tar -xzf hum-starter.tar.gz -C score && cd score
 ```
 
-The CLI expects the directory and the binary to have the same name. In `myapp/BUILD.bazel`, change `name = "counter"` to `name = "myapp"`. Keep the two dependencies:
+If you already have the full Hum checkout, run these commands **instead** from its root:
 
 ```
-load("@rattle//bazel:rules.bzl", "rattle_binary")
-
-rattle_binary(
-    name = "myapp",
-    deps = ["//lib/hum", "@rattle//library/std"],
-)
+./hum new ../score
+cd ../score
 ```
+
+Both paths give you the same independent project. `app/` contains the counter, `lib/hum/` contains the framework and `./hum` runs the tools. No package installation is necessary. The generator refuses to replace an existing destination.
 
 ## Read the counter {#source}
 
-Open `myapp/src/main.rt`. This is the whole application. Start at `main`: the call to `run` gives Hum a new model with an initial count of zero.
+Open `app/src/main.rt`. This is the whole application. Start at `main`: the call to `run` gives Hum a new model with an initial count of zero.
 
-```include examples/counter/src/main.rt
+```include app/src/main.rt
 ```
 
-Hum uses Rattle’s Rust dialect for UI and I/O. Despite the familiar syntax, this file goes to the Rattle compiler, not Cargo. The resulting x86-64 Linux binary runs on the server.
+Hum uses Rattle’s Rust dialect for UI and I/O. Despite the familiar syntax, this file goes to the Rattle compiler, not Cargo. The same x86-64 Linux binary can run on a server or [in a browser](browser.html).
 
 ## Score two points {#score}
 
@@ -45,11 +43,13 @@ ui.button(Msg::Add).text("Add two");
 Run the new package on a separate port:
 
 ```
-./hum dev myapp 4319
+./hum dev app 4319
 ```
 
 Visit `http://127.0.0.1:4319`. Click **Add two** twice, then **Reset**. The score should go from 0 to 2 to 4 and back to 0.
 
 ## Make another edit {#edits}
 
-After changing a `.rt` file, stop the server with Ctrl+C, run the same command again, and reload. For a change to `myapp/app.css`, just reload. A reload always starts a fresh model.
+After changing a `.rt` file, stop the server with Ctrl+C, run the same command again, and reload. For a change to `app/app.css`, just reload. A reload always starts a fresh model.
+
+Run `./hum test` to build your app and check the library tests. Run `./hum export` to [publish the scorekeeper as static files](browser.html#export).

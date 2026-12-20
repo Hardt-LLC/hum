@@ -1,8 +1,14 @@
 # Quickstart
 
-Run the counter locally and trace a click from the browser to a Rattle message.
+Try an app without installing anything, then run the same counter on a local server.
 
-## Prerequisites {#prerequisites}
+## Try it now {#try}
+
+[Run the counter](https://hardt-llc.github.io/hum/try/counter/) or [edit a checklist](https://hardt-llc.github.io/hum/try/desk/). Both examples run the Rattle executable in your tab. The [browser guide](browser.html) explains how it works and what the emulator can’t do.
+
+To change the code, [download the starter](../hum-starter.tar.gz) and follow [Your first app](first-app.html). To trace an HTTP request, use the full source below.
+
+## Build prerequisites {#prerequisites}
 
 - Bash, `tar`, and Node.js 22 or later
 - Docker with `linux/amd64` and AVX2 support
@@ -50,7 +56,7 @@ Open `http://127.0.0.1:4321/` and choose **Update** in the counter example. The 
 
 `site/src/docs.rt` renders the chapters in `site/src/book/`. The Rattle compiler includes the Markdown and the actual counter source in the binary. Rebuild after changing either one.
 
-For static hosting, run `npm run docs:build` and publish the contents of `.hum/site/`. The same views render at build time. A small browser script switches the pre-rendered panels and filters the embedded index without a running worker.
+For static hosting, run `npm run docs:build` and publish the contents of `.hum/site/`. The same views render at build time. A small script switches the pre-rendered panels and filters the embedded index. Only the two example pages load the emulator.
 
 ## Next steps {#next}
 
