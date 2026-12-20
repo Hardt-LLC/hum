@@ -1,7 +1,7 @@
 use crate::{Msg, Site, Ui, listing};
 use hum::{Attr, Tag::*};
 
-pub const INTRO: &str = "Hum renders HTML on the server and checks each event against the view that produced it.";
+pub const INTRO: &str = "Hum checks each event against the view that produced it. Run the same app on a server or in a browser tab.";
 
 pub fn view(ui: &mut Ui, site: &Site<'_>) {
     ui.el(Main).attr(Attr::Id, "main").with(|ui| {
@@ -15,10 +15,9 @@ pub fn view(ui: &mut Ui, site: &Site<'_>) {
                 });
                 ui.el(P).text(INTRO);
                 ui.el(Div).class("actions").with(|ui| {
-                    ui.el(A).class("primary forward").href("./docs/").text("Get started");
-                    ui.el(Button).class("command copy").label("Copy command: ./hum dev").with(|ui| {
-                        ui.el(Code).text("./hum dev");
-                    });
+                    let demo = if site.offline { "./try/desk/" } else { "https://hardt-llc.github.io/hum/try/desk/" };
+                    ui.el(A).class("primary forward").href(demo).text("Try in browser");
+                    ui.el(A).class("start").href("./docs/").text("Get started");
                 });
             });
             ui.image("./assets/hummingbird.webp", "An engraved hummingbird with a copper throat in front of a sound wave.")
@@ -42,7 +41,7 @@ pub fn view(ui: &mut Ui, site: &Site<'_>) {
                 });
                 ui.el(Div).with(|ui| {
                     ui.el(H3).text("A click belongs to one view.");
-                    ui.el(P).text("Hum checks the revision, slot, and event kind. If a click is stale, the server returns the current HTML without running the action.");
+                    ui.el(P).text("Hum checks the revision, slot, and event kind. If a click is stale, the app returns the current HTML without running the action.");
                 });
             });
             ui.el(A).class("forward").href("./docs/dispatch.html").text("Read the dispatch contract");
@@ -56,7 +55,7 @@ fn example(ui: &mut Ui, site: &Site<'_>) {
     let update = &app[app.find("    fn update").unwrap()..];
     let (change, view) = update.split_at(update.find("    fn view").unwrap());
     let steps = [
-        ("Model", "One number holds the count. Two messages describe what the buttons can do. The model stays on the server.", model),
+        ("Model", "One number holds the count. Two messages describe what the buttons can do. The model lives in the Rattle process.", model),
         ("Update", "Add increments the count without wrapping. Reset sets it to zero. Only update gets a mutable reference to the model.", change),
         ("View", "The view prints the count and binds each button to a message. The browser gets HTML and slot numbers, not the messages themselves.", view.split_once("\n}").unwrap().0),
     ];
@@ -76,7 +75,9 @@ fn example(ui: &mut Ui, site: &Site<'_>) {
                 let text = ui.el(P).attr(Attr::Id, &format!("note-{}", i));
                 if site.step == i { text.text(note); } else { text.attr(Attr::Hidden, "").text(note); }
             }
-            ui.el(A).class("forward").href("./docs/first-app.html").text("Walk through the example");
+            let demo = if site.offline { "./try/counter/" } else { "https://hardt-llc.github.io/hum/try/counter/" };
+            ui.el(A).class("forward").href(demo).text("Run the counter");
+            ui.el(A).class("forward").href("./docs/first-app.html").text("Build your own");
         });
         for (i, &(_, _, sample)) in steps.iter().enumerate() {
             let panel = ui.el(Div).class("sample").attr(Attr::Role, "tabpanel").attr(Attr::Id, &format!("panel-{}", i))

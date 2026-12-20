@@ -1,5 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
+# Interpret a new project's path relative to the caller, not the template.
+if [[ ${1:-} = new && -f $(dirname "$0")/host/new.mjs ]]; then
+    shift
+    exec node "$(dirname "$0")/host/new.mjs" "$@"
+fi
 cd "$(dirname "$0")"
 
 # Unofficial distribution of upstream 3237c1496: compiler, standard library
@@ -9,9 +14,12 @@ out="$PWD/.hum/bin"
 cache=${HUM_BAZEL_CACHE:-hum-bazel-3237c14}
 container=(docker run --rm --platform linux/amd64 --cap-drop ALL --security-opt no-new-privileges)
 
+default=app
+if [[ -f host/new.mjs ]]; then default=examples/desk; fi
 usage() {
-    echo 'Usage: ./hum {dev|build|serve} [package] [port] | ./hum worker [package] [args...] | ./hum test | ./hum release [package] [image:tag]' >&2
-    echo 'Default package: examples/desk. A package and its rattle_binary have the same name.' >&2
+    echo 'Usage: ./hum {dev|serve} [package] [port] | ./hum {build|export} [package] | ./hum worker [package] [args...] | ./hum test | ./hum release [package] [image:tag]' >&2
+    if [[ -f host/new.mjs ]]; then echo 'Create a standalone app: ./hum new <destination>' >&2; fi
+    echo "Default package: $default. A package and its rattle_binary have the same name." >&2
     exit 2
 }
 
@@ -36,8 +44,11 @@ build() (
             "$operation" --lockfile_mode=off --symlink_prefix=/tmp/hum- "${targets[@]}" >&2
         cd /tmp/hum-bin
         for binary in "${binaries[@]}"; do test -s "$binary.verdict"; done
-        tar -chf - "${binaries[@]}"
+        # Ship the upstream redistribution notices alongside exported binaries.
+        tar -czf /tmp/rattle-licenses.tar.gz -C /opt/licenses/runtime upstream
+        tar -chf - "${binaries[@]}" -C /tmp rattle-licenses.tar.gz
     ' hum "$@" | tar -xf - -C "$stage"
+    mv -f "$stage/rattle-licenses.tar.gz" "$out/"
     shift
     for package in "$@"; do
         name=${package##*/}
@@ -53,21 +64,30 @@ release() (
     trap 'rm -rf -- "$stage"' EXIT
     mkdir "$stage/host" "$stage/web"
     cp host/{server,worker,policy}.mjs "$stage/host/"
-    cp web/hum.js "$stage/web/"
-    if [[ $package = site ]]; then node site/build.mjs --bundle "$stage/web"; fi
+    cp web/{hum.js,wire.mjs} "$out/rattle-licenses.tar.gz" LICENSE "$stage/web/"
+    if [[ $package = site && -f site/build.mjs ]]; then node site/build.mjs --bundle "$stage/web"; fi
     cp "$binary" "$stage/app"
     if [[ -f $package/app.css ]]; then cp "$package/app.css" "$stage/app.css"; else : > "$stage/app.css"; fi
     docker build --platform linux/amd64 --tag "$1" --file deploy/Dockerfile "$stage"
 )
 
 command=${1:-dev}
-package=${2:-examples/desk}
+package=${2:-$default}
 [[ $package =~ ^[a-zA-Z_][a-zA-Z0-9_]*(/[a-zA-Z_][a-zA-Z0-9_]*)*$ ]] || usage
 binary="$out/$package/${package##*/}"
 case "$command" in
     test)
+        if [[ $default = app ]]; then build test app; exit; fi
         build test examples/desk examples/counter site
-        exec node --test tests/{live,policy,service}.test.mjs ;;
+        exec node --test tests/{live,new,policy,service}.test.mjs ;;
+    export)
+        [[ $# -le 2 ]] || usage
+        if [[ $package = site && -f site/build.mjs ]]; then
+            build build site examples/counter examples/desk
+            exec node site/build.mjs
+        fi
+        build build "$package"
+        exec node host/export.mjs "$package" ;;
     release)
         build test "$package"
         release "${3:-hum-${package##*/}:local}"
@@ -81,7 +101,7 @@ if [[ ! -x $binary ]]; then echo "Build the app first: ./hum build $package" >&2
 worker=("${container[@]}" -i --network none --read-only --pids-limit 32 --user 65534:65534
     -v "$binary:/app:ro" "$image" /app)
 if [[ $command = worker ]]; then exec "${worker[@]}" "${@:3}"; fi
-if [[ $package = site ]]; then exec node site/build.mjs --serve "${3:-4321}"; fi
+if [[ $package = site && -f site/build.mjs ]]; then exec node site/build.mjs --serve "${3:-4321}"; fi
 options=(--port "${3:-4317}")
 if [[ -f $package/app.css ]]; then options+=(--css "$package/app.css"); fi
 exec node host/server.mjs "${options[@]}" -- "${worker[@]}"

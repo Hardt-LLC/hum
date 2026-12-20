@@ -1,8 +1,10 @@
 # Hum
 
-[Overview](https://hardt-llc.github.io/hum/) · [Quickstart](https://hardt-llc.github.io/hum/docs/) · [Your first app](https://hardt-llc.github.io/hum/docs/first-app.html) · [API reference](https://hardt-llc.github.io/hum/docs/session.html)
+**Hum for Rattle** is an experimental web framework for [Rattle](https://github.com/anthropics/rattle). Write your model, messages, `update` and `view` in `.rt` files. Run the same executable on a server or in a browser tab.
 
-**Hum for Rattle** is a small, independent experiment in writing interactive web apps in [Rattle](https://github.com/anthropics/rattle). The app runs on the server. You write the model, messages, `update`, and `view` in `.rt` files. A single browser script handles events and DOM updates for every app.
+[Try the checklist](https://hardt-llc.github.io/hum/try/desk/) · [Run the counter](https://hardt-llc.github.io/hum/try/counter/) · [Download a starter](https://hardt-llc.github.io/hum/hum-starter.tar.gz) · [Read the guide](https://hardt-llc.github.io/hum/docs/)
+
+In the checklist, click **Edit**, type a title and click **Reverse order** before saving. The draft follows its row. The inspector shows `Edit` and `Reverse`, but the model doesn't receive the title until you click **Save**. This runs in your tab, even if you disconnect after the first render.
 
 Consider a delete button:
 
@@ -10,9 +12,33 @@ Consider a delete button:
 ui.button(Msg::Remove(task.id)).text("Delete");
 ```
 
-What happens if the list changes between rendering the button and receiving the click? The browser sends a revision, a slot number, and the event kind. The server looks up the message in the table it built while rendering that revision. If the slot now belongs to a different row, the old click can't delete it.
+What if a different row now occupies the same slot? Each event carries a revision, slot and kind. Hum's [event resolver](lib/hum/src/dispatch.rt) rejects a stale revision before looking up the message. The [dispatch contract](https://hardt-llc.github.io/hum/docs/dispatch.html) states exactly when a lookup must succeed or fail.
 
-> **Status:** Experimental. [Rattle's authors advise against production use](https://github.com/anthropics/rattle#security-considerations) because of known issues in Rattle and AnTT. Hum's release mode doesn't fix those issues. Use one instance on a private network with trusted users, code, and build caches. Don't expose it to the public internet. Review the risks separately before handling sensitive data.
+> **Experimental.** [Rattle's authors advise against production use](https://github.com/anthropics/rattle#security-considerations) because of known issues in Rattle and AnTT. Keep the Hum server private, with trusted users, code and build caches. A browser export is public code and data, not a place for credentials or access control. Hum is independent of Anthropic.
+
+## Build your first app
+
+You'll need Bash, `tar`, Node.js 22 or later, and Docker with `linux/amd64`, AVX2 and at least 8 GiB of memory. The first build downloads the pinned toolchain image and Bazel dependencies. No npm install is needed to run an app.
+
+```sh
+git clone https://github.com/Hardt-LLC/hum.git
+./hum/hum new score
+cd score
+./hum dev
+```
+
+Open [127.0.0.1:4317](http://127.0.0.1:4317/). Edit `app/src/main.rt` to [make a click worth two points](https://hardt-llc.github.io/hum/docs/first-app.html#score), then restart `./hum dev`. The generated directory is independent of the checkout. The starter download contains the same files.
+
+### Publish static files
+
+```sh
+./hum export
+python3 -m http.server 8080 --bind 127.0.0.1 --directory .hum/export/app
+```
+
+Preview on [127.0.0.1:8080](http://127.0.0.1:8080/) or publish the contents of `.hum/export/app/` to a static host. No app server is needed. The export includes the original x86-64 Linux binary, a dedicated Web Worker and [elf-in-browser](https://github.com/mikamika06/elf-in-browser), an x86 emulator written in Rust and compiled to WebAssembly. The CLI downloads it at export time and checks its SHA-256, including on cache hits.
+
+Use this for small, self-contained apps. Each tab starts a new model. The worker reserves 320 MiB of guest memory, and not all Linux programs run. See [browser requirements and limits](https://hardt-llc.github.io/hum/docs/browser.html#limits).
 
 ## Overview and docs
 
@@ -22,25 +48,18 @@ To run the live app at [127.0.0.1:4321](http://127.0.0.1:4321/), use `./hum dev 
 
 Try the **Update** tab or press `/` in the guide and search for `reset_on_submit`. The browser sends a Hum event, and Rattle updates the model and renders the next frame. The [guide component](site/src/docs.rt) reads [Markdown chapters](site/src/book/) embedded at compile time. [The counter listing](site/src/counter.txt) links to the actual example source. Rebuild after editing either one.
 
-`npm run docs:build` runs the same native app in export mode. Publish only the contents of `.hum/site/` on a static host with directory indexes enabled. Relative links work under a path prefix. Static pages have no sessions: a browser script switches pre-rendered panels and filters the embedded search index, without contacting a Hum server. The site includes a downloadable `hum.tar.gz` with the framework, examples, tests and site sources. Review the file list in [the exporter](site/build.mjs) before publishing. Never publish the development server.
+From the framework checkout, `npm run docs:build` renders the overview and guide, packages the two interactive examples and builds the source and starter downloads. Publish only `.hum/site/` on a static host with directory indexes enabled. A small script switches pre-rendered panels and filters the search index. Only the two demos load the emulator. Review the file list in [the exporter](site/build.mjs) before publishing.
 
 For a private instance with live events, `./hum release site hum-site:local` packages the site worker, routes, assets and source archive. Set `HUM_IMAGE=hum-site:local` and follow [Run on a private network](#run-on-a-private-network). For a public site, use the static export instead.
 
-## Try it
+## Run the examples
 
-You'll need Bash, `tar`, Node.js 22 or later, and Docker with `linux/amd64` and AVX2 support. Allow at least 8 GiB of memory for Docker. The first build downloads the pinned toolchain image and Bazel dependencies.
-
-```sh
-git clone https://github.com/Hardt-LLC/hum.git
-cd hum
-```
+From the framework checkout, not the starter:
 
 ```sh
 ./hum dev                         # Release checklist at http://127.0.0.1:4317
 ./hum dev examples/counter 4318   # A smaller example on a second port
 ```
-
-In the checklist, edit a task and click **Reverse order** before saving. The draft moves with the task. Watch the state inspector: the server knows which task you're editing, but it hasn't seen the new title yet.
 
 `./hum dev` builds and serves the app. To run those steps separately:
 
@@ -56,17 +75,19 @@ The development server listens on loopback without authentication. Don't put it 
 ### Tests
 
 ```sh
-./hum test                        # Build both examples and the site, then run Rattle and host tests
+./hum test                        # Build examples and site, then run Rattle, CLI and host tests
+node site/build.mjs               # Render the site and both examples from those binaries
 npm ci                            # Only the browser and release tests need Playwright
 HUM_BROWSER=chrome npm run test:browser
 HUM_BROWSER=chrome npm run test:site
+HUM_BROWSER=chrome npm run test:export
 ```
 
 If you don't have Chrome, run `npx playwright install chromium` and omit `HUM_BROWSER=chrome`.
 
 ## Write an app
 
-Copy [the counter](examples/counter/src/main.rt) with `cp -R examples/counter myapp`. In `myapp/BUILD.bazel`, change the `rattle_binary` name to `myapp` to match the directory. Run `./hum dev myapp`. Hum serves `app.css` from the same directory if present.
+Start with [the counter](examples/counter/src/main.rt). In a starter, `app/BUILD.bazel` declares the binary, `app/src/main.rt` is the entire app, and `app/app.css` is optional. `./hum new` refuses to overwrite an existing destination.
 
 For an existing package, add `deps = ["//lib/hum", "@rattle//library/std"]` to the binary target. Import `hum::{App, Data, View, run}`, implement `App` for your model, and call `run(model)`.
 
@@ -103,7 +124,7 @@ A key identifies a DOM node across renders. Use the item's ID rather than its po
 
 File uploads aren't supported. With `.reset_on_submit()`, Hum resets only fields that haven't changed since submission. **An accepted event can still fail your app's validation.** Leave off automatic reset if you need to keep invalid input for correction.
 
-The browser sends one HTTP request at a time and coalesces consecutive queued `input` events for the same control. Each response contains a full HTML fragment. The browser matches keys and tags and patches the existing DOM. Listen for `hum:render` on `#hum-root` to inspect `{revision, kind, slot}` in the event's `detail`.
+The browser sends one event at a time over HTTP or to the local worker. It coalesces consecutive queued `input` events for the same control. Each response contains a full HTML fragment. The browser matches keys and tags and patches the existing DOM. Listen for `hum:render` on `#hum-root` to inspect `{revision, kind, slot}` in the event's `detail`.
 
 To use a different transport, create a [session](lib/hum/src/lib.rt) with `Session::new(model)`. Read `html()` and `revision()`, then call `dispatch(revision, slot, event, &data)`. If it returns `false`, send back the current frame without replaying the action.
 
@@ -122,7 +143,7 @@ bazel build --override_module=rattle="$RATTLE_HOME" --config=recheck //examples/
 node host/server.mjs --css examples/desk/app.css -- bazel-bin/examples/desk/desk
 ```
 
-[Rattle's trust assumptions](https://github.com/anthropics/rattle/blob/main/rattle/docs/THREAT_MODEL.md) still apply. The dispatch proof doesn't establish application correctness, HTML safety, or the correctness of the [Node host](host/server.mjs) or [browser runtime](web/hum.js).
+[Rattle's trust assumptions](https://github.com/anthropics/rattle/blob/main/rattle/docs/THREAT_MODEL.md) still apply. The dispatch proof doesn't establish application correctness, HTML safety, or the correctness of the [Node host](host/server.mjs), [browser runtime](web/hum.js) or [emulator](web/machine.js).
 
 ## Run on a private network
 
@@ -140,7 +161,7 @@ HUM_BROWSER=chrome npm run test:release
 
 The release command runs the library tests and requires the app's `.verdict` before packaging it. The image contains the native app, Node host, browser script, and CSS. It needs neither the compiler nor a Docker socket at runtime. The host and app share a container and UID. They aren't sandboxed from each other.
 
-The release test uses the checklist image, a separate Compose project, and temporary accounts. For your own app, run `./hum release myapp hum-myapp:v1` and `export HUM_IMAGE=hum-myapp:v1`. Builds stay local. To deploy elsewhere, use a trusted registry and pin the image by digest.
+The release test uses the checklist image, a separate Compose project, and temporary accounts. In a starter, run `./hum release app hum-score:v1` and `export HUM_IMAGE=hum-score:v1`. Builds stay local. To deploy elsewhere, use a trusted registry and pin the image by digest.
 
 ### Set up the proxy
 
@@ -212,4 +233,4 @@ The distinction between a key and a slot matters. A key follows a row across ren
 
 ## License
 
-Hum is released under the [MIT License](LICENSE). It is independent of Anthropic. The site bundles [Geist](site/assets/geist-license.txt) and [Newsreader](site/assets/newsreader-license.txt) under the SIL Open Font License 1.1 and [Phosphor icons](site/assets/phosphor-license.txt) under the MIT License.
+Hum is released under the [MIT License](LICENSE). Browser exports include [elf-in-browser](web/elf-license.txt) under the MIT License and the Rattle distribution notices in `rattle-licenses.tar.gz`. Keep these files with your app. The site bundles [Geist](site/assets/geist-license.txt) and [Newsreader](site/assets/newsreader-license.txt) under the SIL Open Font License 1.1 and [Phosphor icons](site/assets/phosphor-license.txt) under the MIT License.

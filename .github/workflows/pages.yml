@@ -1,7 +1,9 @@
-name: Publish Hum to GitHub Pages
+name: Check Hum and publish to GitHub Pages
 
 on:
   push:
+    branches: [main]
+  pull_request:
     branches: [main]
   workflow_dispatch:
 
@@ -9,11 +11,13 @@ permissions:
   contents: read
 
 concurrency:
-  group: pages
-  cancel-in-progress: false
+  group: pages-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   build:
+    # The experimental Rattle toolchain is for trusted sources only.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -24,9 +28,27 @@ jobs:
         with:
           node-version: 24
           package-manager-cache: false
-      - name: Compile the Rattle app and render the static site
-        run: npm run docs:build
+      - name: Check Rattle verdicts, library, CLI and host
+        run: ./hum test
+      - name: Render the guide and export the tested binaries
+        run: node site/build.mjs
+      - name: Exercise the HTTP host, guide and static apps in Chrome
+        env:
+          HUM_BROWSER: chrome
+        run: |
+          npm ci --ignore-scripts
+          npm run test:browser
+          npm run test:site
+          npm run test:export
+      - name: Build the starter as a standalone project
+        run: |
+          mkdir "$RUNNER_TEMP/starter"
+          tar -xzf .hum/site/hum-starter.tar.gz -C "$RUNNER_TEMP/starter"
+          cd "$RUNNER_TEMP/starter"
+          ./hum export
+          cmp .hum/bin/app/app .hum/export/app/app.elf
       - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+        if: github.ref == 'refs/heads/main'
         with:
           path: .hum/site
 

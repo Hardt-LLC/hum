@@ -105,10 +105,8 @@ a:hover, button:hover, summary:hover { color: var(--copper); }
 .actions > * { border-radius: 7px; min-height: 3.25rem; padding: 0 1.25rem; gap: 1rem; white-space: nowrap; }
 .primary { color: var(--paper); background: var(--ink); font-size: 1.0625rem; }
 .primary:hover { color: var(--paper); background: #3b3c35; }
-.command { border: 1px solid #cfcec4; font-size: .9375rem; }
-.command code::before { content: '$ '; color: var(--muted); }
-.command:hover, .open-search:hover { background: var(--panel); border-color: #aaa99d; }
-.command::after { font-size: 1.1rem; }
+.start { display: inline-flex; align-items: center; font-weight: 520; border: 1px solid #cfcec4; }
+.start:hover, .open-search:hover { background: var(--panel); border-color: #aaa99d; }
 .actions > :active, .copy:active { transform: translateY(1px); }
 
 .example, .proof { padding-block: clamp(4rem, 6.25vw, 5.25rem); }
@@ -118,7 +116,7 @@ a:hover, button:hover, summary:hover { color: var(--copper); }
 [role=tab] { min-height: 3rem; color: var(--muted); font-weight: 525; font-size: 1.0625rem; border-bottom: 2px solid transparent; margin-bottom: -1px; }
 [role=tab][aria-selected=true] { color: var(--copper); border-color: currentColor; }
 .step p, .claims p { margin-top: 1.4rem; font-size: 1.1rem; line-height: 1.6; color: var(--muted); text-wrap: pretty; }
-.step a { margin-top: 1.75rem; }
+.step p + a { margin-top: 1.5rem; }
 .claims { grid-template-columns: 1fr 1fr; gap: 6%; margin: 3rem 0 2.4rem; }
 .claims h3 { font-weight: 530; font-size: clamp(1.375rem, 2.1vw, 1.65rem); letter-spacing: -.035em; line-height: 1.25; }
 .claims p { margin-top: 1rem; max-width: 30em; }
@@ -220,14 +218,14 @@ dialog nav:has(a:focus-visible) a:first-child:not(:focus) { background: none; co
   .actions { gap: .67rem; }
   .actions > * { min-height: 3rem; padding: 0 .98rem; gap: .7rem; }
   .primary { font-size: 1rem; }
-  .command { font-size: .885rem; }
+  .start { font-size: .975rem; }
   .example, .proof { padding-block: 3.4rem; }
   .example, .claims { gap: 1.8rem; }
   .step { padding: 0; }
   .step h2, .proof h2 { font-size: clamp(2.15rem, 8.9vw, 2.6rem); }
   [role=tablist] { margin-top: 1rem; gap: 2rem; }
   .step p, .claims p { font-size: 1.03rem; margin-top: 1rem; }
-  .step a { margin-top: .8rem; }
+  .step p + a { margin-top: .8rem; }
   .sample .source { min-height: 0; }
   .source pre, .sample pre { font-size: .8175rem; padding: 1rem .8rem; }
   .filename { font-size: .76rem; padding: .65rem 3.5rem .65rem .95rem; }

@@ -54,7 +54,7 @@ impl Desk {
         self.add("Submit a task with Enter", false);
         self.add("Check the cursor during IME input", false);
         self.add("Keep unsaved edits when rows move", false);
-        self.add("Render the first view on the server", true);
+        self.add("Render the first view in Rattle", true);
         self.add("Reject events from an old revision", true);
     }
 

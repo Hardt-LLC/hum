@@ -10,7 +10,7 @@ At revision 7, slot 3 means `Remove(12)`. The list changes. At revision 8, the s
 {"revision":"7","slot":3,"kind":"click","fields":[]}
 ```
 
-The resolver rejects the old revision before interpreting the slot. Neither task is deleted. The host returns `409 Conflict` with the current frame. The browser clears its queue and asks the user to review the page.
+The resolver rejects the old revision before interpreting the slot. Neither task is deleted. The HTTP host returns `409 Conflict` with the current frame. A browser worker returns a `stale` frame instead. In either case, the browser clears its queue and asks the user to review the page.
 
 ## The dispatch contract {#contract}
 

@@ -7,8 +7,8 @@ pub fn render(ui: &mut Ui, mut rest: &str) {
     while !rest.is_empty() {
         if let Some(fence) = rest.strip_prefix("```") {
             let (label, next) = fence.split_once('\n').unwrap();
-            if label == "include examples/counter/src/main.rt" {
-                listing::code(ui, listing::COUNTER_PATH, listing::counter());
+            if label == "include app/src/main.rt" {
+                listing::code(ui, "app/src/main.rt", listing::counter());
                 rest = next.strip_prefix("```").unwrap().trim_start();
             } else {
                 let (source, after) = next.split_once("\n```").unwrap();

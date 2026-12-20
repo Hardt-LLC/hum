@@ -13,7 +13,7 @@ pub trait App {
 }
 ```
 
-`run(model)` starts the standard input/output loop and returns `std::io::Result<()>`. Keep stdout free for the protocol. The Node host starts one worker for each open document.
+`run(model)` starts the standard input/output loop and returns `std::io::Result<()>`. Keep stdout free for the protocol. The Node host starts one native worker per document. A [browser export](browser.html) runs that same loop in a Web Worker instead.
 
 ## Embed a session {#session}
 

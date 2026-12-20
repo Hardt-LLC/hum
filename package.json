@@ -9,7 +9,8 @@
   "scripts": {
     "dev": "./hum dev",
     "docs": "./hum dev site",
-    "docs:build": "./hum build site && node site/build.mjs",
+    "docs:build": "./hum export site",
+    "test:export": "node --test tests/export.test.mjs",
     "test:site": "node --test tests/site.test.mjs",
     "test": "./hum test",
     "test:browser": "node --test tests/browser.test.mjs",

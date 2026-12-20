@@ -23,6 +23,7 @@ pub fn chapters() -> Vec<Chapter> {
     vec![
         chapter("index", start, include_str!("book/index.md")),
         chapter("first-app", start, include_str!("book/first-app.md")),
+        chapter("browser", start, include_str!("book/browser.md")),
         chapter("model", build, include_str!("book/model.md")),
         chapter("views", build, include_str!("book/views.md")),
         chapter("events", build, include_str!("book/events.md")),

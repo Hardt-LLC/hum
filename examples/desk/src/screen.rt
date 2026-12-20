@@ -7,11 +7,11 @@ pub fn page(ui: &mut Ui, desk: &Desk) {
     ui.el(Header).class("mast").with(|ui| {
         ui.el(Div).class("brand").with(|ui| {
             ui.el(Span).class("mark").attr(Attr::AriaHidden, "true").empty();
-            ui.el(Strong).text("Hum");
+            ui.el(A).href("https://hardt-llc.github.io/hum/").with(|ui| ui.el(Strong).text("Hum"));
             ui.el(Span).class("example").text("Playground");
         });
-        ui.el(A).href("https://github.com/anthropics/rattle/blob/main/rattle/docs/GUIDE.md")
-            .text("Rattle guide ↗");
+        ui.el(A).href("https://github.com/Hardt-LLC/hum/tree/main/examples/desk/src")
+            .text("View source ↗");
     });
     let done = desk.tasks.iter().filter(|task| task.done).count();
     ui.el(Main).with(|ui| {
@@ -140,7 +140,7 @@ fn inspector(ui: &mut Ui, desk: &Desk, done: usize) {
         });
         ui.el(Details).with(|ui| {
             ui.el(Summary).text("How does this work?");
-            ui.el(P).text("Rattle renders the first page on the server. When you click a button, Hum checks the page revision, looks up the message, and passes it to update.");
+            ui.el(P).text("When you click a button, Hum checks the page revision and passes the bound message to update. The inspector shows the last four messages handled by the Rattle app.");
             ui.el(P).text("Try editing a task, then reverse the list before saving. Hum matches rows by task ID, so your draft moves with the row.");
         });
     });
