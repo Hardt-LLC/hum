@@ -8,7 +8,7 @@ const invalid = () => error(500, 'Invalid channel response.');
 const unavailable = () => error(503, 'Channels unavailable.');
 const deny = () => error(403, 'Channel access denied.');
 const sseHeaders = {'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-store', 'X-Accel-Buffering': 'no'};
-const handshakeHeaders = ['X-Request-ID', 'Server-Timing', 'Cache-Control', 'Referrer-Policy', 'Content-Security-Policy',
+const handshakeHeaders = ['X-Request-ID', 'traceparent', 'Server-Timing', 'Cache-Control', 'Referrer-Policy', 'Content-Security-Policy',
   'X-Content-Type-Options', 'X-Frame-Options', 'Cross-Origin-Opener-Policy', 'Cross-Origin-Resource-Policy', 'Permissions-Policy'];
 
 // An auth check can also throw (for example when a credential is revoked).

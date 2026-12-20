@@ -129,6 +129,8 @@ By default each worker owns one connection for both reads and writes. To use few
 
 A checked response below `400` can commit only if the transaction is active and no SQL call failed. A confirmed serialization, deadlock or lock conflict returns `409`. Loss of synchronization discards the connection and returns `503`. A deferred constraint rejection with a confirmed rollback returns `500` and leaves the session usable. Only a **later request that uses SQL** may reconnect. Routes such as the compiled stylesheet keep working without a connection. A missing reply or connection loss during commit does not tell you whether the write succeeded. Read the current state before acting again; Hum never replays the write.
 
+Each PostgreSQL session keeps up to 64 named application statements. A plan belongs to one operation, SQL text and parameter type sequence: a 32-bit integer, a larger integer and inferred text do not share a slot. Every execution validates and binds fresh values. Extra shapes and SQL with quoted literals use unnamed statements, so a timestamp literal such as `'now'` is parsed afresh. If PostgreSQL rejects a cached result type after a schema change, that request fails without replay. A later request can prepare the statement again. Reconnecting starts with an empty cache. The cache never stores rows or changes transaction boundaries.
+
 ## Share PostgreSQL sessions {#pool}
 
 With the private socket volume from the [local example](#postgres), start four HTTP workers sharing two database sessions:

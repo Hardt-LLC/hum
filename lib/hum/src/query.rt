@@ -2,7 +2,8 @@
 use crate::Json;
 
 mod model;
-pub use model::{Group, Model, ModelField, ModelRow};
+pub use model::{Aggregate, Group, GroupValue, Model, ModelField, ModelRow};
+use model::Grouping;
 pub(crate) use model::insert as insert_model_stmt;
 
 /// An unquoted, lower-case SQL identifier chosen by the application.
@@ -136,8 +137,8 @@ impl Column {
     pub const fn optional(self) -> Definition { Definition { column: self, constraint: Constraint::Optional } }
     pub fn add_nullable(self) -> AddedColumn<'static> { AddedColumn(self, Value::Null) }
     pub const fn primary_key(self) -> Definition { Definition { column: self, constraint: Constraint::PrimaryKey } }
-    pub fn is_null(self) -> Predicate<'static> { Predicate { column: self, op: " IS NULL", value: None } }
-    pub fn is_not_null(self) -> Predicate<'static> { Predicate { column: self, op: " IS NOT NULL", value: None } }
+    pub fn is_null(self) -> Predicate<'static> { Predicate(Condition::Test(self, " IS NULL", None)) }
+    pub fn is_not_null(self) -> Predicate<'static> { Predicate(Condition::Test(self, " IS NOT NULL", None)) }
     pub fn clear(self) -> Assignment<'static> { Assignment { column: self, value: Value::Null, subtract: false } }
 }
 
@@ -183,7 +184,40 @@ impl<'a> Value<'a> {
 }
 
 pub struct Assignment<'a> { column: Column, value: Value<'a>, subtract: bool }
-pub struct Predicate<'a> { column: Column, op: &'static str, value: Option<Value<'a>> }
+pub struct Predicate<'a>(Condition<'a>);
+
+enum Condition<'a> {
+    Test(Column, &'static str, Option<Value<'a>>),
+    Group(&'a [Predicate<'a>], &'static str),
+}
+
+impl<'a> Predicate<'a> {
+    /// Parenthesized disjunction. Empty groups are invalid, including in writes.
+    pub fn any(terms: &'a [Self]) -> Self { Self(Condition::Group(terms, " OR ")) }
+    pub fn all(terms: &'a [Self]) -> Self { Self(Condition::Group(terms, " AND ")) }
+
+    fn write(&self, stmt: &mut Statement, owns: &impl Fn(Column) -> bool, leaves: &mut usize, depth: u8) -> Option<()> {
+        match &self.0 {
+            Condition::Test(c, op, value) => {
+                if *leaves == 64 || !owns(*c) { return None; }
+                *leaves += 1;
+                c.qualified(&mut stmt.sql);
+                stmt.sql.push_str(op);
+                if let Some(v) = value { v.bind(&mut stmt.params)?; }
+            }
+            Condition::Group(terms, separator) => {
+                if terms.is_empty() || terms.len() > 64 || depth == 16 { return None; }
+                stmt.sql.push('(');
+                for (i, term) in terms.iter().enumerate() {
+                    if i != 0 { stmt.sql.push_str(separator); }
+                    term.write(stmt, owns, leaves, depth + 1)?;
+                }
+                stmt.sql.push(')');
+            }
+        }
+        Some(())
+    }
+}
 
 impl Integer {
     pub const fn column(self) -> Column { self.0 }
@@ -197,7 +231,7 @@ impl Integer {
         Assignment { column: self.0, value: Value::Integer(n), subtract: true }
     }
     fn compare(self, op: &'static str, n: i64) -> Predicate<'static> {
-        Predicate { column: self.0, op, value: Some(Value::Integer(n)) }
+        Predicate(Condition::Test(self.0, op, Some(Value::Integer(n))))
     }
     pub fn eq(self, n: i64) -> Predicate<'static> { self.compare(" = ?", n) }
     pub fn lt(self, n: i64) -> Predicate<'static> { self.compare(" < ?", n) }
@@ -214,7 +248,7 @@ impl Text {
         Assignment { column: self.0, value: Value::Text(s), subtract: false }
     }
     pub fn eq<'a>(self, s: &'a str) -> Predicate<'a> {
-        Predicate { column: self.0, op: " = ?", value: Some(Value::Text(s)) }
+        Predicate(Condition::Test(self.0, " = ?", Some(Value::Text(s))))
     }
 }
 
@@ -224,22 +258,23 @@ impl Statement {
     fn new(prefix: &str) -> Self { Self { sql: prefix.to_string(), params: Vec::new() } }
     fn filters(&mut self, filters: Vec<Predicate<'_>>, owns: impl Fn(Column) -> bool) -> Option<()> {
         if filters.len() > 64 { return None; }
-        for (i, p) in filters.into_iter().enumerate() {
-            if !owns(p.column) { return None; }
+        let mut leaves = 0;
+        for (i, p) in filters.iter().enumerate() {
             self.sql.push_str(if i == 0 { " WHERE " } else { " AND " });
-            p.column.qualified(&mut self.sql);
-            self.sql.push_str(p.op);
-            if let Some(value) = p.value { value.bind(&mut self.params)?; }
+            p.write(self, &owns, &mut leaves, 0)?;
         }
-        Some(())
+        (self.sql.len() <= 8192).then_some(())
     }
 }
 
 impl Relation {
+    fn valid(self) -> bool {
+        self.left.valid() && self.right.valid() && self.left.name != self.right.name &&
+            self.keys.0.belongs(self.left) && self.keys.1.belongs(self.right)
+    }
+
     fn write_from(self, sql: &mut String) -> Option<()> {
-        let JoinKey(left, right) = self.keys;
-        if !self.left.valid() || !self.right.valid() || self.left.name == self.right.name ||
-            !left.belongs(self.left) || !right.belongs(self.right) { return None; }
+        if !self.valid() { return None; }
         sql.push_str(" FROM "); sql.push_str(self.left.name);
         self.write_join(sql);
         Some(())
@@ -262,24 +297,33 @@ impl Relation {
 enum Source<'a> {
     Single(Table, &'a [Column]), Joined(Relation, &'a [(Column, &'static str)]),
     Model(Table, &'static [Column]), Related(Relation, &'static [Column], &'static [Column]),
-    Grouped(Column, Integer), Collection(model::CollectionPage),
+    Grouped(Column, Grouping), Collection(model::CollectionPage),
     Invalid,
 }
 
 impl Source<'_> {
-    fn owns(self, c: Column) -> bool {
+    fn contains_table(self, table: Table, joins: &[Relation]) -> bool {
+        (match self {
+            Self::Single(t, _) => t.name == table.name,
+            Self::Joined(r, _) => r.left.name == table.name || r.right.name == table.name,
+            Self::Grouped(key, _) => key.table.name == table.name,
+            _ => return false,
+        }) || joins.iter().any(|r| r.right.name == table.name)
+    }
+
+    fn owns(self, c: Column, joins: &[Relation]) -> bool {
         match self {
-            Self::Single(t, _) => c.belongs(t),
-            Self::Joined(r, _) => c.belongs(r.left) || c.belongs(r.right),
             Self::Model(_, fields) => model::declared(fields, c),
             Self::Related(_, left, right) => model::declared(left, c) || model::declared(right, c),
-            Self::Grouped(key, value) => c.belongs(key.table) && (c.name != key.name || c.integer == key.integer) &&
-                (c.name != value.0.name || c.integer),
-            Self::Collection(_) | Self::Invalid => false,
+            Self::Grouped(key, grouping) => {
+                let conflicts = |other: Column| other.table.name == c.table.name && other.name == c.name && other.integer != c.integer;
+                !conflicts(key) && !grouping.measure().map_or(false, conflicts) && identifier(c.name) && self.contains_table(c.table, joins)
+            }
+            _ => identifier(c.name) && self.contains_table(c.table, joins),
         }
     }
 
-    fn write(self, sql: &mut String) -> Option<()> {
+    fn write(self, sql: &mut String, joins: &[Relation]) -> Option<()> {
         match self {
             Self::Single(t, columns) => {
                 if !t.columns(columns, |c| *c) { return None; }
@@ -293,7 +337,7 @@ impl Source<'_> {
             Self::Joined(r, fields) => {
                 if fields.is_empty() || fields.len() > 64 { return None; }
                 for (i, &(c, label)) in fields.iter().enumerate() {
-                    if !self.owns(c) || !identifier(label) || fields[..i].iter().any(|&(prev, name)|
+                    if !self.owns(c, joins) || !identifier(label) || fields[..i].iter().any(|&(prev, name)|
                         name == label || (prev.table.name == c.table.name && prev.name == c.name)) { return None; }
                     if i != 0 { sql.push(','); }
                     c.qualified(sql);
@@ -314,9 +358,14 @@ impl Source<'_> {
                 model::project(sql, right, left.len());
                 r.write_from(sql)?;
             }
-            Self::Grouped(key, value) => model::group_projection(sql, key, value)?,
+            Self::Grouped(key, grouping) => {
+                if !key.table.valid() || !self.owns(key, joins) || grouping.measure().map_or(false, |c| !self.owns(c, joins)) { return None; }
+                grouping.project(sql, key);
+                sql.push_str(" FROM "); sql.push_str(key.table.name);
+            }
             Self::Collection(_) | Self::Invalid => return None,
         }
+        for join in joins { join.write_join(sql); }
         Some(())
     }
 }
@@ -328,7 +377,8 @@ impl Order {
 pub struct Select<'a, T = Json> {
     source: Source<'a>, filters: Vec<Predicate<'a>>,
     decoder: fn(Source<'a>, Vec<Json>) -> Option<Vec<T>>,
-    order: Option<(Column, Order)>, limit: Option<u32>, page: Option<(Keyset, Order, u32)>,
+    joins: Vec<Relation>, order: Option<(Column, Order)>, ties: Vec<(Column, Order)>,
+    minimum_count: Option<u32>, limit: Option<u32>, page: Option<(Keyset, Order, u32)>,
 }
 
 impl<'a> Select<'a> {
@@ -337,7 +387,8 @@ impl<'a> Select<'a> {
 
 impl<'a, T> Select<'a, T> {
     fn typed(source: Source<'a>, decoder: fn(Source<'a>, Vec<Json>) -> Option<Vec<T>>) -> Self {
-        Self { source, decoder, filters: Vec::new(), order: None, limit: None, page: None }
+        Self { source, decoder, filters: Vec::new(), joins: Vec::new(), order: None, ties: Vec::new(),
+            minimum_count: None, limit: None, page: None }
     }
     pub(crate) fn run(self, read: impl FnOnce(Statement) -> Option<Vec<Json>>) -> Option<Vec<T>> {
         let source = self.source;
@@ -348,8 +399,33 @@ impl<'a, T> Select<'a, T> {
         self.page = Some((keys, direction, size)); self
     }
     pub fn filter(mut self, predicate: Predicate<'a>) -> Self { self.filters.push(predicate); self }
-    pub fn order_by(mut self, column: Column, direction: Order) -> Self { self.order = Some((column, direction)); self }
+    pub fn order_by(mut self, column: Column, direction: Order) -> Self {
+        self.order = Some((column, direction)); self.ties.clear(); self
+    }
+    /// Append a secondary sort key. Include a unique final key for deterministic ties.
+    pub fn then_by(mut self, column: Column, direction: Order) -> Self {
+        if self.order.is_none() || self.ties.len() == 63 { self.source = Source::Invalid; }
+        else { self.ties.push((column, direction)); }
+        self
+    }
+    /// Extend a table, aliased projection or grouped report with another distinct table.
+    pub fn inner_join(self, right: Table, keys: JoinKey) -> Self { self.join(right, keys, false) }
+    pub fn left_join(self, right: Table, keys: JoinKey) -> Self { self.join(right, keys, true) }
+    fn join(mut self, right: Table, keys: JoinKey, outer: bool) -> Self {
+        let edge = Relation { left: keys.0.table, right, keys, outer };
+        let initial = if matches!(self.source, Source::Joined(_, _)) { 2 } else { 1 };
+        if self.joins.len() + initial >= 64 || !edge.valid() || !self.source.contains_table(edge.left, &self.joins) ||
+            self.source.contains_table(right, &self.joins) { self.source = Source::Invalid; }
+        else { self.joins.push(edge); }
+        self
+    }
     pub fn limit(mut self, count: u32) -> Self { self.limit = Some(count); self }
+    /// Require at least this many non-null measures (or rows for Aggregate::Rows) in each group.
+    pub fn having_count_at_least(mut self, minimum: u32) -> Self {
+        if matches!(self.source, Source::Grouped(_, _)) { self.minimum_count = Some(minimum); }
+        else { self.source = Source::Invalid; }
+        self
+    }
 
     pub(crate) fn build(self) -> Option<Statement> {
         if let Source::Collection(page) = self.source {
@@ -359,18 +435,25 @@ impl<'a, T> Select<'a, T> {
         }
         let mut stmt = Statement::new("SELECT ");
         let source = self.source;
-        source.write(&mut stmt.sql)?;
+        source.write(&mut stmt.sql, &self.joins)?;
+        let owns = |c| source.owns(c, &self.joins);
         let filtered = !self.filters.is_empty();
-        stmt.filters(self.filters, |c| source.owns(c))?;
+        stmt.filters(self.filters, owns)?;
         let mut limit = self.limit;
-        if let Source::Grouped(key, _) = source {
-            if self.page.is_some() { return None; }
+        if let Source::Grouped(key, grouping) = source {
+            if self.page.is_some() || !self.ties.is_empty() { return None; }
             let direction = match self.order {
                 Some((c, direction)) if model::same_column(c, key) => direction,
                 Some(_) => return None,
                 None => Order::Asc,
             };
             stmt.sql.push_str(" GROUP BY "); key.qualified(&mut stmt.sql);
+            if let Some(n) = self.minimum_count {
+                stmt.sql.push_str(" HAVING COUNT(");
+                match grouping.measure() { Some(c) => c.qualified(&mut stmt.sql), None => stmt.sql.push('*') }
+                stmt.sql.push_str(") >= ?");
+                Value::Integer(i64::from(n)).bind(&mut stmt.params)?;
+            }
             stmt.sql.push_str(" ORDER BY "); key.qualified(&mut stmt.sql);
             stmt.sql.push_str(direction.sql()); stmt.sql.push_str(" NULLS FIRST");
         } else if let Some((keys, direction, size)) = self.page {
@@ -379,9 +462,9 @@ impl<'a, T> Select<'a, T> {
                 Keyset::Id(id, after) => (id.column(), None, after.map(|n| (n, None))),
                 Keyset::Pair(key, id, after) => (key.column(), Some(id.column()), after.map(|(n, t)| (n, Some(t)))),
             };
-            if !source.owns(first) { return None; }
+            if !owns(first) { return None; }
             if let Some(t) = tie {
-                if !source.owns(t) || (first.table.name == t.table.name && first.name == t.name) { return None; }
+                if !owns(t) || (first.table.name == t.table.name && first.name == t.name) { return None; }
             }
             if let Some((n, last)) = cursor {
                 stmt.sql.push_str(if filtered { " AND " } else { " WHERE " });
@@ -401,10 +484,16 @@ impl<'a, T> Select<'a, T> {
             if let Some(t) = tie { stmt.sql.push(','); t.qualified(&mut stmt.sql); stmt.sql.push_str(direction.sql()); }
             limit = Some(size);
         } else if let Some((c, direction)) = self.order {
-            if !source.owns(c) { return None; }
+            if !owns(c) { return None; }
             stmt.sql.push_str(" ORDER BY ");
             c.qualified(&mut stmt.sql);
             stmt.sql.push_str(direction.sql());
+            if !self.ties.is_empty() { stmt.sql.push_str(" NULLS FIRST"); }
+            for (i, &(key, dir)) in self.ties.iter().enumerate() {
+                let duplicate = |other: Column| other.table.name == key.table.name && other.name == key.name;
+                if !owns(key) || duplicate(c) || self.ties[..i].iter().any(|&(prev, _)| duplicate(prev)) { return None; }
+                stmt.sql.push(','); key.qualified(&mut stmt.sql); stmt.sql.push_str(dir.sql()); stmt.sql.push_str(" NULLS FIRST");
+            }
         }
         if let Some(n) = limit {
             if n > 256 { return None; }
@@ -567,6 +656,46 @@ mod tests {
         assert!(q().page(Keyset::Pair(ID, ID, None), Order::Asc, 1).build().is_none());
         assert!(q().page(Keyset::Id(OTHER.integer("id"), None), Order::Asc, 1).build().is_none());
         assert!(q().page(Keyset::Id(ID, Some(9007199254740992i64)), Order::Asc, 1).build().is_none());
+    }
+
+    #[test]
+    fn nested_filters_bind_in_order_and_cannot_hide_an_empty_or_foreign_condition() {
+        let some = [BODY.eq("?;雪'"), ID.lt(2)];
+        let all = [Predicate::any(&some), ID.gt(-1)];
+        let stmt = NOTES.update_stmt(vec![BODY.set("new")], vec![Predicate::all(&all)]).unwrap();
+        assert_eq!(stmt.sql, "UPDATE notes SET body = ? WHERE ((notes.body = ? OR notes.id < ?) AND notes.id > ?)");
+        assert_eq!(Json::Array(stmt.params).encode(), "[\"new\",\"?;雪'\",2,-1]");
+        assert!(NOTES.delete_stmt(vec![Predicate::any(&[])]).is_none());
+        assert!(NOTES.delete_stmt(vec![Predicate::all(&[ID.eq(1), Predicate::any(&[])])]).is_none());
+        assert!(NOTES.delete_stmt(vec![Predicate::any(&[ID.eq(1), OTHER.integer("id").eq(1)])]).is_none());
+        let large: Vec<_> = (0..64).map(|_| ID.column().is_null()).collect();
+        assert!(NOTES.delete_stmt(vec![Predicate::any(&large)]).is_some());
+        assert!(NOTES.delete_stmt(vec![Predicate::any(&large), ID.column().is_null()]).is_none());
+        fn nested(depth: u8, term: Predicate<'_>) -> bool {
+            if depth == 0 { NOTES.delete_stmt(vec![term]).is_some() }
+            else { nested(depth - 1, Predicate::all(&[term])) }
+        }
+        assert!(nested(16, ID.eq(1)));
+        assert!(!nested(17, ID.eq(1)));
+    }
+
+    #[test]
+    fn additional_joins_require_a_new_table_and_a_key_already_in_scope() {
+        let b = OTHER.integer("id");
+        let third = Table::new("third");
+        let c = third.integer("id");
+        let fields = [(ID.column(), "a"), (c.column(), "c")];
+        let q = || NOTES.inner_join(OTHER, ID.matches(b)).select(&fields);
+        assert!(q().left_join(third, b.matches(c)).build().is_some());
+        assert!(q().inner_join(third, ID.matches(c)).build().is_some());
+        assert!(q().left_join(third, c.matches(b)).build().is_none());
+        assert!(q().inner_join(third, Table::new("fourth").integer("id").matches(c)).build().is_none());
+        assert!(q().inner_join(third, b.matches(c)).left_join(NOTES, c.matches(ID)).build().is_none());
+        assert!(q().inner_join(third, b.matches(c)).order_by(b.column(), Order::Asc)
+            .then_by(Table::new("fourth").text("tag").column(), Order::Desc).build().is_none());
+        assert!(q().inner_join(third, b.matches(c)).order_by(c.column(), Order::Desc)
+            .then_by(c.column(), Order::Asc).build().is_none());
+        assert!(q().inner_join(third, b.matches(c)).then_by(b.column(), Order::Asc).build().is_none());
     }
 
     #[test]

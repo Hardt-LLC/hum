@@ -137,6 +137,42 @@ pub fn next_revision(current: u32, expected: u32) -> Option<u32>
     Some(current + 1)
 }
 
+/// Move a positive amount between two accounts with the same inclusive ceiling.
+/// Returns the replacement source and destination; it does not mutate either.
+#[total]
+pub fn bounded_transfer(source: u32, destination: u32, amount: u32, ceiling: u32) -> Option<(u32, u32)>
+    ensures accepted {
+        (left right : ℕ) → result ≡ Some (left, right) →
+        specs.CanTransfer source destination amount ceiling × (left + amount ≡ source) ×
+        (right ≡ destination + amount) × (left + right ≡ source + destination)
+    }
+    ensures complete {
+        specs.CanTransfer source destination amount ceiling →
+        result ≡ Some (source - amount, destination + amount)
+    }
+{
+    if amount == 0 || amount > source || source > ceiling || destination > ceiling { return None; }
+    if amount > ceiling - destination { return None; }
+    Some((source - amount, destination + amount))
+}
+
+#[test]
+fn transfer_accepts_exact_limits_without_summing_the_accounts() {
+    assert!(matches!(bounded_transfer(9, 6, 3, 9), Some((6, 9))));
+    assert!(matches!(bounded_transfer(4294967295, 0, 4294967295, 4294967295), Some((0, 4294967295))));
+    assert!(matches!(bounded_transfer(4294967295, 4294967294, 1, 4294967295), Some((4294967294, 4294967295))));
+}
+
+#[test]
+fn transfer_rejects_overdraft_overflow_and_invalid_opening_balances() {
+    assert!(matches!(bounded_transfer(9, 6, 0, 9), None));
+    assert!(matches!(bounded_transfer(3, 2, 4, 10), None));
+    assert!(matches!(bounded_transfer(10, 8, 3, 10), None));
+    assert!(matches!(bounded_transfer(11, 0, 1, 10), None));
+    assert!(matches!(bounded_transfer(10, 11, 1, 10), None));
+    assert!(matches!(bounded_transfer(1, 4294967295, 1, 4294967295), None));
+}
+
 /// Publication consumes an observed draft revision. Reserve room to advance
 /// it by one in both SQLite and PostgreSQL's signed INTEGER column.
 #[total]

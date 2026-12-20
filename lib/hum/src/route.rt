@@ -66,6 +66,10 @@ enum Component { Path, Query, Form }
 
 fn decode_component(raw: &str, part: Component) -> Option<String> {
     let path = matches!(part, Component::Path);
+    // Plain ASCII paths need neither a decoding buffer nor UTF-8 revalidation.
+    if path && raw.bytes().all(|b| b.is_ascii_graphic() && !matches!(b, b'%' | b'\\')) {
+        return Some(raw.to_string());
+    }
     let mut out = Vec::with_capacity(raw.len());
     let mut bytes = raw.bytes();
     while let Some(byte) = bytes.next() {
@@ -125,7 +129,8 @@ impl Route {
                 }
             }
         }
-        Some(Route { path, query: fields(raw_query, Component::Query)? })
+        let query = if raw_query.is_empty() { Data::new() } else { fields(raw_query, Component::Query)? };
+        Some(Route { path, query })
     }
 
     pub fn path(&self) -> &str {

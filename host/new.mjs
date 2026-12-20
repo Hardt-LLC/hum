@@ -42,9 +42,9 @@ function appFiles(example) {
 }
 // The installed generator reads the same regular files as a checkout. Never package a whole directory.
 export const cliFiles = [...template, ...Array.from(examples).flatMap(appFiles)]
-  .flatMap(([dir, files]) => files.map(file => join(dir, file))).concat('host/new.mjs', 'host/ci.yml', 'package-lock.json');
+  .flatMap(([dir, files]) => files.map(file => join(dir, file))).concat('host/new.mjs', 'host/generate.mjs', 'host/ci.yml', 'package-lock.json');
 
-export function createProject(destination, example = 'counter', ci = false) {
+export function createProject(destination, example = 'counter', ci = false, customize) {
   if (!examples.has(example)) throw new Error('Unknown starter.');
   const project = resolve(destination);
   const filesets = [...template, ...appFiles(example)];
@@ -88,6 +88,7 @@ export function createProject(destination, example = 'counter', ci = false) {
     for (const [key, pkg] of Object.entries(lock.packages)) if (pkg.dev) delete lock.packages[key];
     writeFileSync(join(project, 'host/runtime-lock.json'), JSON.stringify(lock, null, 2) + '\n');
     if (example === 'relay') writeAdapterPins(join(project, 'host'), ['websocket'], lock);
+    customize?.(project);
     chmodSync(project, 0o755 & allowed);
   } catch (error) {
     rmSync(project, { recursive: true, force: true });

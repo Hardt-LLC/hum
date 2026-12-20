@@ -13,6 +13,10 @@ const SMALL_OBJECT: usize = 8;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct JsonNumber(String);
 
+impl JsonNumber {
+    pub(crate) fn as_str(&self) -> &str { &self.0 }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Json {
     Null,
@@ -46,9 +50,31 @@ impl Json {
     /// only once, using the same first-field-wins policy as `object` and `get`.
     pub fn encode(&self) -> String {
         let mut out = match self {
+            Self::Null => return "null".to_string(),
+            Self::Bool(value) => return if *value { "true".to_string() } else { "false".to_string() },
+            Self::Number(number) => return number.0.clone(),
             Self::String(text) => String::with_capacity(text.len() + 2),
-            Self::Array(values) if !values.is_empty() => String::with_capacity(2 + values.len().min(256) * 16),
-            _ => String::new(),
+            Self::Array(values) => {
+                // Sample one row, not the whole tree. Bound speculation when a
+                // single large first record is followed by many small values.
+                let width = match values.first() {
+                    Some(Self::Object(fields)) => {
+                        let mut bytes = 2;
+                        for (key, value) in fields.iter().take(SMALL_OBJECT) {
+                            bytes += key.len() + 4 + match value {
+                                Self::String(text) => text.len() + 2,
+                                Self::Number(n) => n.0.len(),
+                                _ => 4,
+                            };
+                        }
+                        bytes
+                    },
+                    Some(Self::String(text)) => text.len() + 2,
+                    _ => 4,
+                };
+                String::with_capacity(2 + values.len().min(256) * (width + 1).min(256))
+            },
+            Self::Object(fields) => String::with_capacity(2 + fields.len().min(256) * 16),
         };
         self.write_to(&mut out);
         out
@@ -60,31 +86,8 @@ impl Json {
             Self::Bool(value) => out.push_str(if *value { "true" } else { "false" }),
             Self::Number(number) => out.push_str(&number.0),
             Self::String(text) => write_string(out, text),
-            Self::Array(values) => {
-                out.push('[');
-                for (index, value) in values.iter().enumerate() {
-                    if index != 0 { out.push(','); }
-                    value.write_to(out);
-                }
-                out.push(']');
-            }
-            Self::Object(fields) => {
-                out.push('{');
-                let mut seen = if fields.len() > SMALL_OBJECT { Some(HashSet::with_capacity(fields.len())) } else { None };
-                for (i, (key, value)) in fields.iter().enumerate() {
-                    let unique = match &mut seen {
-                        None => !fields[..i].iter().any(|(previous, _)| previous == key),
-                        Some(set) => set.insert(key.as_str()),
-                    };
-                    if unique {
-                        if i != 0 { out.push(','); }
-                        write_string(out, key);
-                        out.push(':');
-                        value.write_to(out);
-                    }
-                }
-                out.push('}');
-            }
+            Self::Array(values) => write_array(out, values),
+            Self::Object(fields) => write_object(out, fields),
         }
     }
 
@@ -130,14 +133,62 @@ impl Json {
     }
 }
 
+fn write_array(out: &mut String, values: &[Json]) {
+    out.push('[');
+    for (i, value) in values.iter().enumerate() {
+        if i != 0 { out.push(','); }
+        value.write_to(out);
+    }
+    out.push(']');
+}
+
+fn write_object(out: &mut String, fields: &[(String, Json)]) {
+    out.push('{');
+    if fields.len() <= SMALL_OBJECT {
+        for (i, (key, value)) in fields.iter().enumerate() {
+            if i != 0 {
+                if fields[..i].iter().any(|(previous, _)| previous == key) { continue; }
+                out.push(',');
+            }
+            write_string(out, key);
+            out.push(':');
+            value.write_to(out);
+        }
+    } else { write_large_object(out, fields); }
+    out.push('}');
+}
+
+// Keep the hash table and its cleanup out of the recursive scalar path.
+fn write_large_object(out: &mut String, fields: &[(String, Json)]) {
+    let mut seen = HashSet::with_capacity(fields.len());
+    for (i, (key, value)) in fields.iter().enumerate() {
+        if !seen.insert(key.as_str()) { continue; }
+        if i != 0 { out.push(','); }
+        write_string(out, key);
+        out.push(':');
+        value.write_to(out);
+    }
+}
+
+// A single lookup recognizes the same delimiters on input and output.
+const fn delimiters() -> [bool; 256] {
+    let mut table = [false; 256];
+    let mut i = 0;
+    while i < 32 { table[i] = true; i += 1; }
+    table[b'"' as usize] = true;
+    table[b'\\' as usize] = true;
+    table
+}
+const DELIMITER: [bool; 256] = delimiters();
+
 pub(crate) fn write_string(out: &mut String, value: &str) {
     let hex = b"0123456789abcdef";
     out.push('"');
     // Only ASCII bytes need escaping, so each cut is a UTF-8 boundary.
     let mut start = 0;
     for (i, byte) in value.bytes().enumerate() {
-        if byte >= b' ' && byte != b'"' && byte != b'\\' { continue; }
-        out.push_str(&value[start..i]);
+        if !DELIMITER[byte as usize] { continue; }
+        if start != i { out.push_str(&value[start..i]); }
         start = i + 1;
         match byte {
             b'"' => out.push_str("\\\""),
@@ -154,7 +205,7 @@ pub(crate) fn write_string(out: &mut String, value: &str) {
             }
         }
     }
-    out.push_str(&value[start..]);
+    if start != value.len() { out.push_str(&value[start..]); }
     out.push('"');
 }
 
@@ -239,7 +290,7 @@ impl<'a> Reader<'a> {
         if !self.take("\"") { return None; }
         let mut out = String::new();
         loop {
-            let end = self.rest.bytes().position(|byte| byte == b'"' || byte == b'\\' || byte < b' ')?;
+            let end = self.rest.bytes().position(|byte| DELIMITER[byte as usize])?;
             // The delimiter is ASCII, so the whole run can be copied in one go.
             let run = &self.rest[..end];
             let delimiter = self.rest.as_bytes()[end];

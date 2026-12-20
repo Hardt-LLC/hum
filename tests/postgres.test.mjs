@@ -62,8 +62,22 @@ test('PostgreSQL router on a dedicated disposable database', {skip:!target && 's
       }
       assert.deepEqual(await call(observer, 'query', "SELECT repeat('x', ?) AS body, ? AS wide FROM notes JOIN (SELECT 1 AS id) AS q ON notes.id=q.id", [3, 4294967295]),
         [{body:'xxx', wide:4294967295}]);
+      assert.deepEqual(await call(observer, 'query', 'SELECT CAST(1.25 AS REAL) AS one, CAST(2.5 AS DOUBLE PRECISION) AS two'),
+        [{one:1.25, two:2.5}]);
+      assert.deepEqual(await call(observer, 'query', 'SELECT body FROM notes WHERE id = ?', [99]), []);
       assert.equal(await write(observer, 9, 'blocked'), null);
       assert.equal(await observer.finish(true), false);
+      // A late encoding failure must invalidate the entire result and drain
+      // through ReadyForQuery. The prepared plan is usable on the next request.
+      const varied = 'SELECT id, CASE WHEN id = 2 THEN repeat(?, ?) ELSE body END AS body FROM notes ORDER BY id';
+      const prefix = '雪\n"';
+      const width = Math.floor((65536 - Buffer.byteLength(JSON.stringify([{id:1,body:'first'}, {id:2,body:''}]))) / 7);
+      for (const n of [width, width + 1, 1]) {
+        await observer.begin(true);
+        const rows = await call(observer, 'query', varied, [prefix, n]);
+        assert.deepEqual(rows, n > width ? null : [{id:1,body:'first'}, {id:2,body:prefix.repeat(n)}]);
+        assert.equal(await observer.finish(true), n <= width);
+      }
       for (const [mode, sql, args] of [
         ['query','SELECT ?1',[2]], ['query','SELECT $1',[2]], ['query','SELECT 1; SELECT 2'],
         ['query','SELECT ? AS value',[]], ['query','SELECT ? AS value',[1, 2]],
@@ -72,7 +86,7 @@ test('PostgreSQL router on a dedicated disposable database', {skip:!target && 's
         ['query','SELECT 1 INTO transient'], ['query',"SELECT set_config('search_path','pg_catalog',false)"],
         ['execute','DELETE FROM hum_migrations'], ['execute','DELETE FROM notes RETURNING id'],
         ['query','SELECT 1 AS id, 2 AS id WHERE FALSE'], ['query','SELECT CAST(9007199254740992 AS BIGINT) AS n'],
-        ['query','SELECT CAST(0.1 AS NUMERIC) AS n'], ['query','SELECT TRUE AS n'],
+        ['query','SELECT CAST(0.1 AS NUMERIC) AS n'], ['query','SELECT TRUE AS n'], ['query','SELECT TRUE AS n WHERE FALSE'],
         ['query','SELECT CAST(\'NaN\' AS DOUBLE PRECISION) AS n'], ['query',"SELECT repeat('a',65536) AS body"],
         ['query','SELECT ? AS a',[true]], ['query','SELECT ? AS a',["a\0b"]],
       ]) {
@@ -101,6 +115,28 @@ test('PostgreSQL router on a dedicated disposable database', {skip:!target && 's
         assert.deepEqual(await list(db), [{id:1,body:'first'}, {id:2,body:memo}]);
         assert.equal(await db.finish(true), true);
       }
+      // A typed 'now' literal is resolved at Parse, not Execute. It must
+      // follow the current transaction even on a long-lived connection.
+      for (let i = 0; i < 2; i++) {
+        await db.begin(true);
+        const [stamp] = await call(db, 'query', "SELECT CAST(CAST('now' AS TIMESTAMP) AS TEXT) AS parsed, CAST(CAST(CURRENT_TIMESTAMP AS TIMESTAMP) AS TEXT) AS actual");
+        assert.equal(stamp.parsed, stamp.actual);
+        assert.equal(await db.finish(true), true);
+      }
+      const all = 'SELECT * FROM notes WHERE id = 1', byId = 'SELECT * FROM notes WHERE id = ?';
+      await observer.begin(true);
+      assert.deepEqual(await call(observer, 'query', all), [{id:1,body:'first'}]);
+      assert.deepEqual(await call(observer, 'query', byId, [2]), [{id:2,body:memo}]);
+      assert.equal(await observer.finish(true), true);
+      await admin.query('ALTER TABLE notes ADD COLUMN extra INTEGER DEFAULT 7');
+      await observer.begin(true);
+      assert.equal(await call(observer, 'query', all), null);
+      assert.equal(await observer.finish(true), false);
+      await observer.begin(true);
+      assert.deepEqual(await call(observer, 'query', all), [{id:1,body:'first',extra:7}]);
+      assert.deepEqual(await call(observer, 'query', byId, [2]), [{id:2,body:memo,extra:7}]);
+      assert.equal(await observer.finish(true), true);
+      await admin.query('ALTER TABLE notes DROP COLUMN extra');
       // Write skew is detected at COMMIT even though both UPDATEs succeeded.
       await db.begin(false);
       await observer.begin(false);

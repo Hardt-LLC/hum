@@ -49,7 +49,7 @@ jq -r 'select(.type == "native-sql") | [.round,.scenario,.requests_per_second,.p
 
 ## Compare two Hum revisions {#paired}
 
-The release workflow builds the current service and the same app from [alpha.11](https://github.com/Hardt-LLC/hum/tree/364ff745fd050ff06051330757e19b28d4dcf9e0). In addition to the ordinary trials, it runs both versions on the same machine and PostgreSQL cluster with fresh databases, switching which revision goes first by round. Each pair uses the same client, workload, installed dependencies, CPU placement and durability checks. The script verifies that the dependency locks agree except for the new S3 signer, unused by both SQL services. Compare hosted to hosted, and native to native. These rows are not additional Gin or Axum trials.
+The benchmark workflow checks out the shipped [alpha.12 revision](https://github.com/Hardt-LLC/hum/tree/9f2994eb5501d2cdd3130180899be1142ef72e28) and builds the same SQL app and codec probe at both revisions. It measures both versions on the same machine and PostgreSQL cluster with fresh databases, switching which revision goes first by round. Each pair uses the same client, workload, installed dependencies, CPU placement and durability checks. Compare hosted to hosted, and native to native. These rows are not additional Gin or Axum trials, and the baseline is not a set of old timings from another VM.
 
 To reproduce, build `bench/service/app` in both trusted checkouts and pass the absolute path of the older checkout in `HUM_BENCH_BASELINE` when running the current script. The `baseline` record identifies its commit and executable digest. The `paired` rows record the version, transport, position, throughput and latency for each of CRUD, the JSON list and the HTML board.
 
@@ -57,6 +57,18 @@ To reproduce, build `bench/service/app` in both trusted checkouts and pass the a
 HUM_BENCH_BASELINE="$HOME/hum-prior" bench/service/bench.sh run > .hum/paired.jsonl
 jq -r 'select(.type == "paired") | [.framework,.scenario,.round,.revision,.requests_per_second,.p95_us] | @tsv' .hum/paired.jsonl
 ```
+
+## Read the regression verdict {#regression}
+
+On pushes to `main` that change measured code, the job summary compares each scenario and deployment separately. For each matched pair it computes `100 × (candidate − baseline) / baseline`. A throughput drop of **at least 10%**, or a p95 increase of **at least 10%**, triggers a warning only when the same metric crosses its limit in at least **two of three** rounds. Codec decode and encode use the same rule for increases in nanoseconds per operation. SQLite query time needs **six of ten** matched batches. The threshold is inclusive and uses unrounded values. The table shows the median **of the paired changes**, not the change between independent medians. One outlier cannot trigger a warning. This is a review signal, not a statistical guarantee; inspect the raw pairs and rerun close calls.
+
+A normal measurement warns without blocking. To use the verdict as a release gate, choose **enforce** when dispatching `measure`:
+
+```
+gh workflow run benchmark.yml --ref BRANCH -f profile=measure -f enforce=true
+```
+
+A smoke run checks evidence completeness but never gives a performance verdict, even with enforcement enabled. A failed producer, missing pair, wrong baseline, malformed timing or incomplete workload fails either profile and invalidates the comparison. The workflow still publishes its report and available raw files. The separate native counter job is not a revision comparison.
 
 ## Read service evidence {#service-results}
 
@@ -81,7 +93,9 @@ gh run download RUN_ID -n service-benchmark -D results/service
 gh run download RUN_ID -n http-benchmark -D results/native
 ```
 
-`results/service/` contains `service-bench.jsonl` and `runner.txt` (revision, run URL, kernel, CPU, memory and storage). `results/native/` contains `http-bench.jsonl` and its own `runner.txt`. These are separate jobs and may use different VMs. No service timings are claimed without a completed measurement and its raw artifact.
+`results/service/` contains `service-bench.jsonl`, `codec.txt`, `runner.txt` (revision, run URL, kernel, CPU, memory and storage), `regression.md` (the job summary) and `regression.json` (verdict, revisions, policy, per-pair values and deltas, warnings or evidence errors). Only a successful measurement produces `completed.sha256`, the checksums of the three raw files. Attach the reports, checksums and raw evidence to a release. `results/native/` contains `http-bench.jsonl` and its own `runner.txt`. The jobs may use different VMs.
+
+To re-evaluate a **completed** service artifact locally, run `node bench/service/regression.mjs measure results/service --enforce` (substitute `smoke` for a smoke artifact). This rewrites the two reports, not the raw evidence. Exit status is `0` for valid evidence with no enforced regression, `1` for an enforced regression and `2` for invalid evidence. When using release assets, copy `service-runner.txt` to `runner.txt` in the service directory first. A missing completion file or mismatched checksum invalidates the evidence even when every row parses. No service timings are claimed without a completed measurement and its raw artifact.
 
 ## Run the native counter baseline {#run}
 

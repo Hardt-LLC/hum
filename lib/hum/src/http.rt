@@ -52,8 +52,22 @@ impl Context {
     }
 }
 
+/// An authorization requirement on the host-authenticated principal. Multiple
+/// requirements compose by intersection, in middleware registration order.
+#[derive(Clone, Copy)]
+pub enum Policy {
+    User,
+    Session,
+    AnyRole(&'static [&'static str]),
+    AllRoles(&'static [&'static str]),
+}
+
+fn valid_role(role: &str) -> bool {
+    !role.is_empty() && role.len() <= 48 && role.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
 pub struct Request {
-    method: String,
+    method: &'static str,
     route: Route,
     params: Data,
     user: String,
@@ -65,7 +79,7 @@ pub struct Request {
 }
 
 impl Request {
-    pub fn method(&self) -> &str { &self.method }
+    pub fn method(&self) -> &str { self.method }
     pub fn path(&self) -> &str { self.route.path() }
     pub fn params(&self) -> &Data { &self.params }
     pub fn query(&self) -> &Data { self.route.query() }
@@ -79,6 +93,17 @@ impl Request {
     /// Roles are assigned by the host's account mapping, never by form fields or token claims.
     pub fn has_role(&self, name: &str) -> bool {
         self.roles.split(',').enumerate().any(|(index, role)| dispatch::grants(self.user.len(), index, role, name))
+    }
+
+    fn authorize(&self, policy: Policy) -> Option<Response> {
+        if self.user().is_none() { return Some(Response::error(401, "Authentication required")); }
+        let allowed = match policy {
+            Policy::User => true,
+            Policy::Session => self.has_session(),
+            Policy::AnyRole(roles) => roles.iter().any(|role| self.has_role(role)),
+            Policy::AllRoles(roles) => roles.iter().all(|role| self.has_role(role)),
+        };
+        if allowed { None } else { Some(Response::error(403, "Forbidden")) }
     }
 
     /// Check the stored owner or an application-selected role, never a submitted user ID.
@@ -280,6 +305,7 @@ type Provider<S> = fn(&S, &Request) -> Result<ContextValue, Response>;
 
 enum Layer<S> {
     Check(Guard<S>, Option<After<S>>),
+    Require(Policy),
     Provide(&'static str, Provider<S>),
 }
 
@@ -287,6 +313,7 @@ impl<S> Clone for Layer<S> {
     fn clone(&self) -> Self {
         match self {
             Self::Check(before, after) => Self::Check(*before, *after),
+            Self::Require(policy) => Self::Require(*policy),
             Self::Provide(key, derive) => Self::Provide(*key, *derive),
         }
     }
@@ -408,6 +435,15 @@ impl<S> Router<S> {
     pub fn provide(&mut self, key: &'static str, derive: Provider<S>) {
         assert!(!key.is_empty() && key.len() <= 64, "expected a context key of 1 to 64 bytes");
         self.layer(Layer::Provide(key, derive));
+    }
+
+    /// Require a trusted user, a cookie session, or mapped roles. At the root
+    /// this covers every endpoint; inside a scope it covers subsequent registrations.
+    pub fn require(&mut self, policy: Policy) {
+        if let Policy::AnyRole(roles) | Policy::AllRoles(roles) = policy {
+            assert!(!roles.is_empty() && roles.iter().all(|name| valid_role(name)), "expected a nonempty list of valid policy roles");
+        }
+        self.layer(Layer::Require(policy));
     }
 
     /// Root guards apply to all routes. In a group, register guards before its routes.
@@ -560,7 +596,10 @@ impl<S> Routes<S> {
             _ if body.is_empty() => Body::None,
             _ => return Response::error(415, "Unsupported media type"),
         };
-        let mut request = Request { method: method.to_string(), route, params, user: user.to_string(), roles: roles.to_string(),
+        // Selection already resolved the verb. HEAD borrows its GET handler,
+        // but guards and handlers must still observe the original method.
+        let method = if method == "HEAD" { "HEAD" } else { METHODS[endpoint.method as usize] };
+        let mut request = Request { method, route, params, user: user.to_string(), roles: roles.to_string(),
             session, request_id: id.to_string(), body, context: Context { values: Vec::new() } };
         let mut response = match &endpoint.action {
             Action::Read(action) => state.read(|s| endpoint.invoke(&self.global, Call::Read(s, action), &mut request)),
@@ -583,6 +622,7 @@ impl<S> Endpoint<S> {
             remaining -= 1;
             denied = match layer {
                 Layer::Check(before, _) => before(call.state(), request),
+                Layer::Require(policy) => request.authorize(*policy),
                 Layer::Provide(key, derive) => match derive(call.state(), request) {
                     Ok(value) => request.context.insert(*key, value),
                     Err(response) => Some(response),
@@ -615,8 +655,7 @@ impl<S> Router<S> {
             !user.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.@+-".contains(&b)) { return None; }
         if let Some(value) = assigned {
             for (index, role) in value.split(',').enumerate() {
-                if index >= 16 || role.is_empty() || role.len() > 48 ||
-                    !role.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') { return None; }
+                if index >= 16 || !valid_role(role) { return None; }
             }
             last = Some(parts.next()?);
         }
@@ -628,7 +667,7 @@ impl<S> Router<S> {
             },
             None => "",
         };
-        Some(self.dispatch(&method, &target, &user, session, roles, id, &content_type, &body))
+        Some(self.dispatch(method.as_ref(), target.as_ref(), user.as_ref(), session, roles, id, content_type.as_ref(), body.as_ref()))
     }
 
     /// Reserve stdout for the host protocol. Each input line gets exactly one reply.

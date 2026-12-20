@@ -1,16 +1,14 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { appendFileSync, existsSync, readFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
-import { callbackEndpoint, createIdentity, maxTransactions } from './identity.mjs';
+import { callbackEndpoint, createIdentity, maxTransactions, sessionHost } from './identity.mjs';
 import { accountForm, openAccounts } from './accounts.mjs';
 import { principal } from './policy.mjs';
 import { error } from './worker.mjs';
 
 export const endpoint = '/_hum/session';
-export { callbackEndpoint };
+export { callbackEndpoint, sessionHost };
 const noRoles = Object.freeze([]);
-// Cookie scope is a hostname, not an origin. Keep sessions off shared localhost and 127.0.0.1.
-export const sessionHost = port => `hum-${port}.localhost:${port}`;
 const token = () => randomBytes(32).toString('base64url');
 const digest = key => createHash('sha256').update(key).digest('hex');
 const configError = () => new Error('Invalid Hum access key file.');

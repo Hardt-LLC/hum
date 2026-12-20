@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { randomBytes, scryptSync } from 'node:crypto';
 import { once } from 'node:events';
 import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, watch, writeFileSync } from 'node:fs';
@@ -434,6 +434,26 @@ test('a mail spool must be private, dedicated and paired with local accounts', a
   await refuse({accounts: join(mailDir, 'nested', 'accounts.sqlite')});
   assert.deepEqual(readdirSync(mailDir), []);
   assert.throws(() => statSync(accounts), {code:'ENOENT'});
+});
+
+test('identity preflight fails safely in a standalone installation without its optional adapters', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'hum-bare-'));
+  t.after(() => rmSync(dir, {recursive: true, force: true}));
+  // Resolve the real host modules from this installation, not the checkout's node_modules.
+  for (const part of ['host', 'web']) symlinkSync(resolve(part), join(dir, part), 'dir');
+  const path = join(dir, 'PRIVATE-FILE');
+  const check = () => spawnSync(process.execPath, ['--preserve-symlinks', '--preserve-symlinks-main', 'host/identity.mjs', 'check', path],
+    {cwd: dir, encoding: 'utf8'});
+  const verify = (result, message) => {
+    assert.equal(result.status, 1); assert.equal(result.stdout, '');
+    assert.match(result.stderr, message); assert.doesNotMatch(result.stderr, /PRIVATE|at file:/);
+  };
+  verify(check(), /read.*file/i);
+  writeFileSync(path, '{"PRIVATE-INVALID":');
+  verify(check(), /JSON/);
+  writeFileSync(path, JSON.stringify({issuer:'https://one.invalid', jwksUri:'https://one.invalid/keys',
+    audience:'PRIVATE-API', accounts:[{subject:'PRIVATE-SUB', user:'PRIVATE-USER', roles:[]}]}));
+  verify(check(), /hum add identity/);
 });
 
 test('malformed or missing access key configuration never starts an anonymous server', t => {

@@ -1,7 +1,12 @@
-from Prim.Native.Nat use ℕ, ◌<◌
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
 from std.Path use ◌≡◌
 
 -- A frame number is never reused, even at the end of the u32 range.
 abbrev pub Current : ℕ → ℕ → ℕ → ℕ → Type 0
 Current revision seen slot count =
   (seen ≡ revision) × (revision < 4294967295) × (slot < count)
+
+-- Bounds apply to each account, not to their mathematical sum.
+abbrev pub CanTransfer : ℕ → ℕ → ℕ → ℕ → Type 0
+CanTransfer source destination amount ceiling =
+  (0 < amount) × (amount ≤ source) × (source ≤ ceiling) × (destination + amount ≤ ceiling)

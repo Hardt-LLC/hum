@@ -76,6 +76,21 @@ HUM_KEYS="$keys" ./hum serve
 
 Save the printed key. The file contains only account IDs and key digests. Visit the local address for a sign-in form, or use a Bearer key for API calls. [State and access](https://hardt-llc.github.io/hum/docs/state.html) covers the dedicated browser hostname, session lifetime, revocation and database backups. The [server starter](https://hardt-llc.github.io/hum/hum-server.tar.gz) requires a server, not a static host.
 
+### Generate a resource API
+
+With the [installed CLI](https://hardt-llc.github.io/hum/docs/deployment.html#install), create an independent project in a new directory:
+
+```sh
+hum generate resource tickets title:text priority:integer active:bool --ci --dry-run
+hum generate resource tickets title:text priority:integer active:bool --ci
+cd tickets
+./hum test
+./hum openapi > openapi.json
+./hum watch
+```
+
+[Create and edit tickets](https://hardt-llc.github.io/hum/docs/first-app.html#generate-resource) over HTTP. The generated code includes a SQL migration, typed validation, cursor pagination and revision checks. Concurrent edits to the same revision cannot both succeed. The generated app has no sign-in policy by default. Before sharing it, [protect routes](https://hardt-llc.github.io/hum/docs/identity.html) with `Router::require` and check provider settings offline with `./hum identity check /private/identity.json --origin https://app.example`.
+
 ### Build a versioned JSON API
 
 ```sh
@@ -168,7 +183,7 @@ From the framework checkout, run one example at a time on port 4317:
 ./hum dev examples/ledger
 ```
 
-The [ledger](examples/ledger/src/main.rt) starts with 10,000 cents. `curl --json '{"memo":"Paper","cents":750}' http://127.0.0.1:4317/entries` records a purchase. A second purchase over the balance returns `409` and rolls back the new entry. Use [SQL routers](https://hardt-llc.github.io/hum/docs/sql.html) for tables, migrations and bound statements, and keep their database separate from the snapshot file.
+The [ledger](examples/ledger/src/main.rt) starts with 10,000 cents. `curl --json '{"memo":"Paper","cents":750}' http://127.0.0.1:4317/entries` records a purchase. A second purchase over the balance returns `409` and rolls back the new entry. [Refund an expense](https://hardt-llc.github.io/hum/docs/state.html#refunds) by posting a quote from `GET /entries/:id` to `POST /entries/:id/refunds`. A stale balance rolls back the entire operation. Use [SQL routers](https://hardt-llc.github.io/hum/docs/sql.html) for tables, migrations and bound statements, and keep their database separate from the snapshot file.
 
 Run `./hum dev examples/catalog` to [import a shipment](https://hardt-llc.github.io/hum/docs/sql.html#batches) in one bound statement. The [catalog](examples/catalog/src/main.rt) uses [declared models](https://hardt-llc.github.io/hum/docs/sql.html#models). `GET /brands/items` pages brands before joining [their collections](https://hardt-llc.github.io/hum/docs/sql.html#collections), including brands without items, in one query. The original schema upgrades through additive column and index migrations. With `HUM_LOG=1`, [request logs](https://hardt-llc.github.io/hum/docs/operations.html#timing) distinguish queue, worker, SQL and commit or rollback time without recording the statement or bindings.
 
@@ -351,6 +366,8 @@ The [event resolver](lib/hum/src/dispatch.rt) is a `#[total]` function. Its two 
 For HTTP routes, `extend` checks each bit appended to a path rank without overflow, and `prefer` accepts a candidate if and only if the method matches and the rank is strictly higher. For a stored write, `commit_size` accepts exactly a 200–399 response and a nonempty snapshot of at most 64 KiB that fits beside its reply in a 2 MiB frame. These [total functions](https://hardt-llc.github.io/hum/docs/dispatch.html) do not prove URL decoding, handler behavior, SQL transactions, disk durability or authorization.
 
 The [access and transaction contracts](https://hardt-llc.github.io/hum/docs/dispatch.html#access) reject session or role metadata without a principal, require an exact role match in a bounded slot, and prevent a failed SQL transaction from returning a commit-eligible status. `manage` requires an authenticated owner or an elevated grant. `publish` requires authorization, a draft and a matching positive revision with space to advance. `statement` limits SQL work and denies writes during reads. `commit_sql` gates native commits, and `next_revision` rejects stale or overflowing increments. These predicates do not verify the credential source, the application's choice of permissions or the database engine.
+
+`bounded_transfer` checks that a positive amount can move between two bounded balances and that their sum is unchanged, even when the sum would overflow a `u32`. The [ledger](examples/ledger/src/main.rt) uses the checked arithmetic for purchases and refunds. Conditional SQL updates and rollback, not the arithmetic proof, protect against replay of an accepted refund.
 
 The `hum` script pins an [unofficial toolchain image](https://github.com/martinshane/rattle-toolchain) by digest, based on [upstream revision 3237c1496](https://github.com/anthropics/rattle/tree/3237c1496bb7566637d2bacf51c67d8c984d4e56). The default `checked=take` trusts prechecked upstream logic and standard library results. The build checks this project's contracts and proofs locally.
 

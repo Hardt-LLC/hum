@@ -2,7 +2,7 @@
 #![dialect(Rust)]
 
 use hum::{Bind, Database, Fields, Invalid, Json, Request, Response, Router};
-use hum::query::{Assignment, Integer, Keyset, Migration, Model, Order, Table, Text};
+use hum::query::{Aggregate, Assignment, Integer, Keyset, Migration, Model, Order, Predicate, Select, Table, Text};
 
 const ITEMS: Table = Table::new("catalog_items");
 const ID: Integer = ITEMS.integer("id");
@@ -184,23 +184,77 @@ fn feature(db: &mut Database, req: &Request) -> Response {
     }))
 }
 
-struct Stats { min: Option<i64>, size: u32 }
+struct Board<'a> { term: Option<&'a str>, min: Option<i64>, size: u32 }
+impl<'a> Bind<'a> for Board<'a> {
+    fn bind(f: Fields<'a>) -> Result<Self, Invalid> {
+        f.only(&["match", "min_rank", "size"])?;
+        Ok(Self { term: if f.has("match") { Some(f.text("match", 120)?) } else { None },
+            min: if f.has("min_rank") { Some(cursor(&f, "min_rank")?) } else { None },
+            size: if f.has("size") { f.u32("size", 1, 32)? } else { 32 } })
+    }
+}
+
+fn feature_board(db: &Database, req: &Request) -> Response {
+    let args = match req.bind_query::<Board>() { Ok(v) => v, Err(e) => return e };
+    let fields = [(BRAND_ID.column(), "brand_id"), (BRAND_NAME.column(), "brand"), (ID.column(), "item_id"),
+                  (NAME.column(), "name"), (RANK.column(), "rank")];
+    let mut query = BRANDS.inner_join(FEATURES, BRAND_ID.matches(FEATURE_BRAND)).select(&fields)
+        .inner_join(ITEMS, FEATURE_ITEM.matches(ID)).order_by(RANK.column(), Order::Desc)
+        .then_by(BRAND_ID.column(), Order::Asc).then_by(ID.column(), Order::Asc).limit(args.size);
+    let terms;
+    if let Some(term) = args.term {
+        terms = [BRAND_NAME.eq(term), NAME.eq(term)];
+        query = query.filter(Predicate::any(&terms));
+    }
+    if let Some(min) = args.min { query = query.filter(RANK.ge(min)); }
+    match db.select(query) { Ok(rows) => Response::json(200, Json::Array(rows)), Err(e) => e }
+}
+
+struct Stats { min: Option<i64>, min_items: Option<u32>, metric: Option<Aggregate>, size: u32 }
 impl<'a> Bind<'a> for Stats {
     fn bind(f: Fields<'a>) -> Result<Self, Invalid> {
-        f.only(&["min_rank", "size"])?;
-        Ok(Self { min: if f.has("min_rank") { Some(i64::from(f.u32("min_rank", 0, u32::MAX)?)) } else { None },
+        f.only(&["min_rank", "min_items", "metric", "size"])?;
+        let metric = if f.has("metric") { Some(match f.text("metric", 5)? {
+            "count" => Aggregate::Count(RANK.column()), "min" => Aggregate::Min(RANK),
+            "max" => Aggregate::Max(RANK), "sum" => Aggregate::Sum(RANK),
+            _ => return Err(Invalid::new("metric", "Use count, min, max or sum")),
+        }) } else { None };
+        Ok(Self { metric, min: if f.has("min_rank") { Some(i64::from(f.u32("min_rank", 0, u32::MAX)?)) } else { None },
+            min_items: if f.has("min_items") { Some(f.u32("min_items", 0, u32::MAX)?) } else { None },
             size: if f.has("size") { f.u32("size", 1, 256)? } else { 32 } })
+    }
+}
+
+impl Stats {
+    fn report<'a, T>(&self, mut query: Select<'a, T>, featured: bool) -> Select<'a, T> {
+        if featured {
+            query = query.left_join(FEATURES, BRAND_ID.matches(FEATURE_BRAND)).left_join(ITEMS, FEATURE_ITEM.matches(ID));
+        }
+        if let Some(min) = self.min { query = query.filter(RANK.ge(min)); }
+        if let Some(n) = self.min_items { query = query.having_count_at_least(n); }
+        query.limit(self.size)
     }
 }
 
 fn stats(db: &Database, req: &Request) -> Response {
     let args = match req.bind_query::<Stats>() { Ok(v) => v, Err(e) => return e };
-    let mut query = ITEM_BRAND.group_stats(RANK).limit(args.size);
-    if let Some(min) = args.min { query = query.filter(RANK.ge(min)); }
-    match db.select(query) {
-        Ok(rows) => Response::json(200, Json::Array(rows.into_iter().map(|g| Json::object(vec![
-            ("brand_id", number(g.key)), ("items", Json::i64(g.rows)), ("ranked", Json::i64(g.count)),
-            ("min", number(g.min)), ("max", number(g.max)), ("total", number(g.total))])).collect())), Err(e) => e,
+    let featured = req.path() == "/brands/feature-stats";
+    let key = if featured { BRAND_ID } else { ITEM_BRAND };
+    if let Some(metric) = args.metric {
+        return match db.select(args.report(key.group_value(metric), featured)) {
+            Ok(rows) => Response::json(200, Json::Array(rows.into_iter().map(|g| Json::object(vec![
+                ("brand_id", number(g.key)), ("value", number(g.value))])).collect())), Err(e) => e,
+        };
+    }
+    match db.select(args.report(key.group_stats(RANK), featured)) {
+        Ok(rows) => Response::json(200, Json::Array(rows.into_iter().map(|g| {
+            let mut fields = Vec::with_capacity(6);
+            fields.push(("brand_id", number(g.key)));
+            if featured { fields.push(("featured", Json::i64(g.count))); }
+            else { fields.push(("items", Json::i64(g.rows))); fields.push(("ranked", Json::i64(g.count))); }
+            fields.extend([("min", number(g.min)), ("max", number(g.max)), ("total", number(g.total))]);
+            Json::object(fields)
+        }).collect())), Err(e) => e,
     }
 }
 
@@ -214,6 +268,8 @@ fn main() -> std::io::Result<()> {
     app.read("/brands", brands);
     app.read("/brands/items", brand_items);
     app.read("/brands/featured", brand_items);
+    app.read("/brands/feature-board", feature_board);
+    app.read("/brands/feature-stats", stats);
     app.post("/brands", add_brand);
     app.post("/brands/featured", feature);
     app.post("/items", import);

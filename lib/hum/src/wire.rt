@@ -1,6 +1,7 @@
 //! One line per frame. Text and attribute values are escaped by the renderer;
 //! application messages stay in the process, indexed by (revision, slot, event).
 use crate::{App, Event, Session};
+use std::borrow::CowStr;
 use std::io::{self, Write};
 
 /// Ordered string fields; repeated form names are not collapsed into a map.
@@ -32,23 +33,28 @@ impl Data {
     }
 }
 
-pub(crate) fn unescape(field: &str) -> Option<String> {
-    let mut out = String::with_capacity(field.len());
-    let mut chars = field.chars();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '%' => out.push(match (chars.next()?, chars.next()?) {
-                ('0', '9') => '\t',
-                ('0', 'A') => '\n',
-                ('0', 'D') => '\r',
-                ('2', '5') => '%',
-                _ => return None,
-            }),
-            '\0' | '\r' | '\n' => return None,
-            _ => out.push(ch),
+// HTTP dispatch borrows plain fields straight from the line. Only event data
+// needs to own a field beyond decoding, or a percent escape needs a new buffer.
+pub(crate) fn unescape(field: &str) -> Option<CowStr<'_>> {
+    let mut start = 0;
+    let mut out = String::new();
+    for (i, byte) in field.bytes().enumerate() {
+        match byte {
+            b'%' => {
+                if start == 0 { out.reserve(field.len()); }
+                out.push_str(&field[start..i]);
+                out.push(match field.as_bytes().get(i + 1..i + 3)? {
+                    b"09" => '\t', b"0A" => '\n', b"0D" => '\r', b"25" => '%', _ => return None,
+                });
+                start = i + 3;
+            },
+            0 | b'\r' | b'\n' => return None,
+            _ => {},
         }
     }
-    Some(out)
+    if start == 0 { return Some(field.into()); }
+    out.push_str(&field[start..]);
+    Some(out.into())
 }
 
 pub(crate) fn decode(line: &str) -> Option<(u32, u32, Event, Data)> {
@@ -68,7 +74,7 @@ pub(crate) fn decode(line: &str) -> Option<(u32, u32, Event, Data)> {
         if data.pairs.len() == 64 {
             return None;
         }
-        data.push(unescape(name)?, unescape(parts.next()?)?);
+        data.push(unescape(name)?.into_owned(), unescape(parts.next()?)?.into_owned());
     }
     Some((revision, slot, kind, data))
 }

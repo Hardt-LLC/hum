@@ -68,6 +68,14 @@ test('a client cannot forge a host upload from a private media type', async t =>
   assert.equal(invalid.status, 415);
 });
 
+test('public gateway clients cannot read or publish staff announcements by naming a role', async t => {
+  const base = await serve(t, 'gateway');
+  for (const method of ['GET', 'HEAD', 'POST']) {
+    const reply = await fetch(base + '/staff/events?roles=editor,publisher&session=true', {method,
+      headers: {'X-Hum-User': 'editor', 'X-Hum-Roles': 'editor,publisher'}, body: method === 'POST' ? 'notice' : undefined});
+    assert.equal(reply.status, 401);
+  }
+});
 test('invalid socket messages return validation errors rather than publishing', async t => {
   const base = await serve(t, 'gateway');
   for (const [type, body] of [['application/json', '{"message":"hello"}'], ['text/plain', ''],

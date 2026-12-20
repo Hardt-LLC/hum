@@ -138,6 +138,17 @@ jobs:
           cd "$RUNNER_TEMP/reports"
           ./hum build
           ./hum migrate
+      - name: Generate and exercise an independent resource API
+        run: |
+          cd "$RUNNER_TEMP"
+          cli="$RUNNER_TEMP/installer/.local/bin/hum"
+          "$cli" generate resource tickets title:text priority:integer active:bool --dry-run --ci
+          test ! -e tickets
+          "$cli" generate resource tickets title:text priority:integer active:bool --ci
+          cd tickets
+          ./hum test
+          ./hum openapi > schema.json
+          jq -e '.paths["/tickets"].post and .paths["/tickets"].get' schema.json
       - name: Build and test the installed records API with its local library
         run: |
           "$RUNNER_TEMP/installer/.local/bin/hum" new --api --ci "$RUNNER_TEMP/records"

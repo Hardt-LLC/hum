@@ -11,7 +11,7 @@ import { cliFiles, createProject } from '../host/new.mjs';
 const generator = fileURLToPath(new URL('../host/new.mjs', import.meta.url));
 const installer = fileURLToPath(new URL('../install-hum.py', import.meta.url));
 const root = fileURLToPath(new URL('../', import.meta.url));
-const version = 'v0.1.0-alpha.12';
+const version = 'v0.1.0-alpha.13';
 
 function archive(dir, base, files) {
   const file = join(dir, 'hum-cli.tar.gz');
@@ -46,6 +46,25 @@ test('a verified offline CLI creates a jobs app outside the install prefix', t =
   assert.equal(readFileSync(join(project, 'app/src/main.rt'), 'utf8'), readFileSync(join(root, 'examples/jobs/src/main.rt'), 'utf8'));
   assert.equal(existsSync(join(project, 'app/app.css')), false);
   assert.equal(JSON.parse(readFileSync(join(project, 'host/runtime-lock.json'))).packages[''].devDependencies, undefined);
+});
+
+test('installed resource generation keeps the caller directory and never runs its launcher', t => {
+  const home = workspace(t);
+  install(home, archive(home, root, cliFiles));
+  const cwd = join(home, 'work space');
+  mkdirSync(cwd);
+  writeFileSync(join(cwd, 'hum'), '#!/bin/sh\nexit 42\n', {mode: 0o755});
+  const cli = join(home, '.local/bin/hum');
+  const args = ['generate', 'resource', 'tickets', 'title:text', 'active:bool', '--ci'];
+  execFileSync(cli, [...args, '--dry-run'], {cwd});
+  assert.equal(existsSync(join(cwd, 'tickets')), false);
+  execFileSync(cli, args, {cwd});
+  const project = join(cwd, 'tickets');
+  accessSync(join(project, 'hum'), constants.X_OK);
+  accessSync(join(project, '.github/workflows/hum.yml'));
+  accessSync(join(project, 'tests/resource.test.mjs'));
+  assert.equal(existsSync(join(project, 'tests/records.test.mjs')), false);
+  assert.throws(() => execFileSync(cli, args, {cwd, stdio:'pipe'}), /already exists/i);
 });
 
 test('a Triage starter restores pinned libraries after the installed generator is gone', t => {

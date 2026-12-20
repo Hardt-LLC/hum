@@ -44,6 +44,14 @@ fn attributes_and_text_cannot_inject_markup_or_worker_frames() {
 }
 
 #[test]
+fn escaping_preserves_unicode_runs_and_replaces_nul_at_the_edges() {
+    let mut ui = View::<u8>::new();
+    ui.text("\0雪与𐀀'\"&<>\t\r\nπ\0");
+    ui.text("unchanged café");
+    assert_eq!(ui.html(), "\u{fffd}雪与𐀀&#39;&quot;&amp;&lt;&gt;&#9;&#13;&#10;π\u{fffd}unchanged café");
+}
+
+#[test]
 fn local_links_and_images_stay_relative_and_escape_their_attributes() {
     let mut ui = View::<u8>::new();
     ui.el(Tag::A).href("../docs/?a=1&b=2").text("Guide");
@@ -78,4 +86,9 @@ fn field_escapes_are_decoded_once_and_names_can_repeat() {
     assert!(decode("2\t0\tsubmit\tmissing-value").is_none());
     assert!(decode("2\t0\tunknown").is_none());
     assert!(decode("2\t4294967296\tclick").is_none());
+    for field in ["é%", "%0", "%0a", "a%20", "é\0b", "%25\r", "\n", "%é7"] {
+        assert!(decode(&format!("1\t0\tinput\tname\t{}", field)).is_none());
+    }
+    let (_, _, _, fields) = decode("1\t0\tinput\tname\t%25雪%0D%0Aπ").unwrap();
+    assert_eq!(fields.get("name"), Some("%雪\r\nπ"));
 }

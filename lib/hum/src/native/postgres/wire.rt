@@ -18,6 +18,7 @@ pub(crate) struct Connection {
     socket: BufReader<UnixStream>,
     input: Vec<u8>,
     output: Vec<u8>,
+    plans: Plans,
     // I: idle, T: in transaction, E: aborted transaction, 0: unsynchronized.
     pub(super) state: u8,
     pub(super) conflict: bool,
@@ -50,7 +51,21 @@ impl<'a> Frame<'a> {
     }
 }
 
-fn description(mut f: Frame<'_>) -> Option<Vec<(String, u32)>> {
+struct Columns {
+    fields: Vec<(String, u32)>,
+    overhead: usize,
+}
+
+impl Columns {
+    fn new(fields: Vec<(String, u32)>) -> Self {
+        // Braces, separators and the escaped keys are identical for every row.
+        let mut overhead = 2 + fields.len().saturating_sub(1);
+        for (name, _) in &fields { overhead += quoted_size(name) + 1; }
+        Self { fields, overhead }
+    }
+}
+
+fn description(mut f: Frame<'_>) -> Option<Columns> {
     let count = f.word()? as usize;
     if count > 256 { return None; }
     let mut fields: Vec<(String, u32)> = Vec::with_capacity(count);
@@ -64,7 +79,7 @@ fn description(mut f: Frame<'_>) -> Option<Vec<(String, u32)>> {
         fields.push((name.to_string(), oid));
     }
     if !f.bytes.is_empty() { return None; }
-    Some(fields)
+    Some(Columns::new(fields))
 }
 
 // Bound the same escaped representation as the hosted driver, without
@@ -77,13 +92,12 @@ pub(super) fn quoted_size(text: &str) -> usize {
     size
 }
 
-fn row(mut f: Frame<'_>, fields: &[(String, u32)], size: &mut usize) -> Option<Json> {
-    if f.word()? as usize != fields.len() { return None; }
-    *size += 2;
-    let mut values = Vec::with_capacity(fields.len());
-    for (name, oid) in fields {
-        if !values.is_empty() { *size += 1; }
-        *size += quoted_size(name) + 1;
+fn row(mut f: Frame<'_>, columns: &Columns, size: &mut usize) -> Option<Json> {
+    if f.word()? as usize != columns.fields.len() { return None; }
+    *size += columns.overhead;
+    if *size > LIMIT { return None; }
+    let mut values = Vec::with_capacity(columns.fields.len());
+    for (name, oid) in &columns.fields {
         let len = f.int()?;
         let value = if len == u32::MAX {
             *size += 4;
@@ -107,13 +121,13 @@ fn row(mut f: Frame<'_>, fields: &[(String, u32)], size: &mut usize) -> Option<J
     Some(Json::Object(values))
 }
 
-fn conflict(mut f: Frame<'_>) -> Option<bool> {
-    let mut rejected = false;
+fn error_code<'a>(mut f: Frame<'a>) -> Option<&'a str> {
+    let mut code = None;
     loop {
         let tag = f.take(1)?[0];
-        if tag == 0 { return Some(rejected); }
+        if tag == 0 { return code; }
         let value = f.string()?;
-        if tag == b'C' { rejected = matches!(value, "40001" | "40P01" | "55P03"); }
+        if tag == b'C' { code = Some(value); }
     }
 }
 
@@ -134,16 +148,17 @@ fn string(out: &mut Vec<u8>, text: &str) {
     out.push(0);
 }
 
-// The statement text contains only application SQL and positional slots.
-// Integers get explicit parameter OIDs; PostgreSQL infers text and NULL.
-fn packet(out: &mut Vec<u8>, sql: &str, params: &[Json]) -> Option<()> {
-    if sql.contains('\0') || params.len() > 64 { return None; }
-    let start = begin(out, b'P');
-    out.push(0);
-    string(out, sql);
-    out.extend_from_slice(&(params.len() as u16).to_be_bytes());
-    for value in params {
-        let oid: u32 = match value {
+// Plans belong to this backend session, not a worker or a request. Retain
+// up to 64 names; further shapes use the unnamed statement as before.
+struct Plan { query: bool, source: String, types: Vec<u8>, name: String }
+// Retiring a plan must not recycle a name still reserved on the server.
+struct Plans { active: Vec<Plan>, next_name: usize }
+enum Preparation { Unnamed, New(Plan), Reuse }
+
+fn signature<'a>(params: &[Json], buffer: &'a mut [u8; 64]) -> Option<&'a [u8]> {
+    if params.len() > buffer.len() { return None; }
+    for (index, value) in params.iter().enumerate() {
+        buffer[index] = match value {
             Json::String(text) if text.len() <= LIMIT && !text.contains('\0') => 0,
             Json::Null => 0,
             Json::Number(_) => {
@@ -153,26 +168,66 @@ fn packet(out: &mut Vec<u8>, sql: &str, params: &[Json]) -> Option<()> {
             },
             _ => return None,
         };
-        out.extend_from_slice(&oid.to_be_bytes());
     }
+    Some(&buffer[..params.len()])
+}
+
+fn parse(out: &mut Vec<u8>, name: &str, sql: &str, types: &[u8]) -> Option<()> {
+    if sql.contains('\0') { return None; }
+    let start = begin(out, b'P');
+    string(out, name);
+    string(out, sql);
+    out.extend_from_slice(&(types.len() as u16).to_be_bytes());
+    for &oid in types { out.extend_from_slice(&(oid as u32).to_be_bytes()); }
     end(out, start);
+    Some(())
+}
+
+fn bind(out: &mut Vec<u8>, name: &str, params: &[Json]) -> Option<()> {
     let start = begin(out, b'B');
-    out.extend_from_slice(&[0; 4]); // unnamed portal, unnamed statement, text formats
+    out.push(0); // unnamed portal
+    string(out, name);
+    out.extend_from_slice(&[0; 2]); // text formats
     out.extend_from_slice(&(params.len() as u16).to_be_bytes());
     for value in params {
-        if matches!(value, Json::Null) { out.extend_from_slice(&[255; 4]); }
-        else {
-            let number;
-            let text = if let Some(text) = value.as_str() { text } else { number = value.encode(); &number };
-            out.extend_from_slice(&(text.len() as u32).to_be_bytes());
-            out.extend_from_slice(text.as_bytes());
-        }
+        let text = match value {
+            Json::Null => { out.extend_from_slice(&[255; 4]); continue; },
+            Json::String(s) => s.as_str(),
+            Json::Number(n) => n.as_str(),
+            _ => return None,
+        };
+        out.extend_from_slice(&(text.len() as u32).to_be_bytes());
+        out.extend_from_slice(text.as_bytes());
     }
     out.extend_from_slice(&[0; 2]);
     end(out, start);
     // The whole batch shares a single Sync, appended by send().
     out.extend_from_slice(b"D\0\0\0\x06P\0E\0\0\0\x09\0\0\0\0\0");
     Some(())
+}
+
+fn packet(out: &mut Vec<u8>, sql: &str, params: &[Json]) -> Option<()> {
+    parse(out, "", sql, signature(params, &mut [0; 64])?)?;
+    bind(out, "", params)
+}
+
+fn prepare(out: &mut Vec<u8>, plans: &Plans, op: &str, sql: &str, params: &[Json]) -> Option<Preparation> {
+    let query = match op { "query" => true, "execute" => false, _ => return None };
+    let mut buffer = [0; 64];
+    let types = signature(params, &mut buffer)?;
+    for plan in &plans.active {
+        if query == plan.query && plan.source == sql && plan.types.as_slice() == types {
+            bind(out, &plan.name, params)?;
+            return Some(Preparation::Reuse);
+        }
+    }
+    let program = super::statement(op, sql, params.len())?;
+    // PostgreSQL can turn a literal such as 'now' into a constant at Parse.
+    let name = if plans.next_name < 64 && !sql.contains('\'') { plans.next_name.to_string() } else { String::new() };
+    parse(out, &name, &program, types)?;
+    bind(out, &name, params)?;
+    if name.is_empty() { return Some(Preparation::Unnamed); }
+    Some(Preparation::New(Plan { query, source: sql.to_string(), types: types.to_vec(), name }))
 }
 
 impl Connection {
@@ -193,7 +248,8 @@ impl Connection {
         let socket = UnixStream::connect("/pg/.s.PGSQL.5432").ok()?;
         socket.set_read_timeout(Some(Duration::from_secs(7))).ok()?;
         socket.set_write_timeout(Some(Duration::from_secs(2))).ok()?;
-        let mut conn = Self { socket: BufReader::new(socket), input: Vec::new(), output: Vec::new(), state: 0, conflict: false };
+        let plans = Plans { active: Vec::new(), next_name: 0 };
+        let mut conn = Self { socket: BufReader::new(socket), input: Vec::new(), output: Vec::new(), plans, state: 0, conflict: false };
         let out = &mut conn.output;
         let start = begin(out, 0);
         out.extend_from_slice(&196608u32.to_be_bytes());
@@ -216,59 +272,84 @@ impl Connection {
         None
     }
 
-    pub(super) fn statement(&mut self, read: bool, sql: &str, params: &[Json]) -> Option<ResultSet> {
-        if self.state == b'T' { return self.exchange(sql, params); }
-        if self.state != b'I' { return None; }
-        let isolation = if read { "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY" } else { "BEGIN ISOLATION LEVEL SERIALIZABLE" };
-        self.send(Some(isolation), sql, params)
+    pub(super) fn statement(&mut self, read: bool, op: &str, sql: &str, params: &[Json]) -> Option<ResultSet> {
+        if !matches!(self.state, b'I' | b'T') { return None; }
+        self.output.clear();
+        let opening = self.state == b'I';
+        if opening {
+            let isolation = if read { "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY" } else { "BEGIN ISOLATION LEVEL SERIALIZABLE" };
+            packet(&mut self.output, isolation, &[])?;
+        }
+        let prepared = prepare(&mut self.output, &self.plans, op, sql, params)?;
+        self.send(opening, prepared)
     }
 
     pub(super) fn exchange(&mut self, sql: &str, params: &[Json]) -> Option<ResultSet> {
-        self.send(None, sql, params)
+        self.output.clear();
+        packet(&mut self.output, sql, params)?;
+        self.send(false, Preparation::Unnamed)
     }
 
     // Never Sync between BEGIN and its dependent statement. On error the
     // server skips the remaining messages instead of autocommitting a write.
-    fn send(&mut self, start: Option<&str>, sql: &str, params: &[Json]) -> Option<ResultSet> {
-        self.output.clear();
-        if let Some(begin) = start { packet(&mut self.output, begin, &[])?; }
-        packet(&mut self.output, sql, params)?;
+    fn send(&mut self, mut opening: bool, prepared: Preparation) -> Option<ResultSet> {
         self.output.extend_from_slice(b"S\0\0\0\x04");
         self.state = 0;
         self.socket.get_mut().write_all(&self.output).ok()?;
-        let mut fields = Vec::new();
+        let mut fields = None;
         let mut result = ResultSet { command: String::new(), rows: Vec::new(), columns: false };
         let mut rejected = false;
         let mut size = 2;
         // Each statement produces ParseComplete, BindComplete, a description,
         // rows and a tag. Only the final Sync produces ReadyForQuery.
-        let mut opening = start.is_some();
-        let mut step = 0;
+        let first = if matches!(prepared, Preparation::Reuse) { 1 } else { 0 };
+        let mut pending = match prepared { Preparation::New(plan) => Some(plan), _ => None };
+        let mut step = if opening { 0 } else { first };
         for _ in 0..384 {
             let tag = self.receive()?;
             let mut frame = Frame { bytes: &self.input };
             match tag {
                 b'N' | b'S' => {},
-                b'1' if step == 0 => step = 1,
+                b'1' if step == 0 => {
+                    // Only ParseComplete installs a name. Bind or Execute can
+                    // still fail, but rolling back does not deallocate a plan.
+                    if !opening {
+                        if let Some(plan) = pending.take() {
+                            self.plans.next_name += 1;
+                            self.plans.active.push(plan);
+                        }
+                    }
+                    step = 1;
+                },
                 b'2' if step == 1 => step = 2,
                 b'n' if step == 2 => step = 3,
                 b'T' if step == 2 && !opening => {
-                    fields = description(frame)?;
+                    fields = Some(description(frame)?);
                     result.columns = true;
                     step = 3;
                 },
                 b'D' if step == 3 && result.columns => {
                     if result.rows.len() >= 256 { return None; }
                     if !result.rows.is_empty() { size += 1; }
-                    result.rows.push(row(frame, &fields, &mut size)?);
+                    result.rows.push(row(frame, fields.as_ref()?, &mut size)?);
                 },
                 b'C' if step == 3 && opening => {
                     if frame.bytes != b"BEGIN\0" { return None; }
                     opening = false;
-                    step = 0;
+                    step = first;
                 },
                 b'C' if step == 3 => { result.command = frame.string()?.to_string(); step = 4; },
-                b'E' => { self.conflict |= conflict(frame)?; rejected = true; step = 4; },
+                b'E' => {
+                    match error_code(frame)? {
+                        "40001" | "40P01" | "55P03" => self.conflict = true,
+                        // DDL can invalidate multiple projections. Roll back
+                        // normally and parse afresh only on a later request.
+                        "0A000" | "26000" if !opening => self.plans.active.clear(),
+                        _ => {},
+                    }
+                    rejected = true;
+                    step = 4;
+                },
                 b'Z' if step == 4 && matches!(frame.bytes, b"I" | b"T" | b"E") => {
                     self.state = frame.bytes[0];
                     return if rejected { None } else { Some(result) };
@@ -283,13 +364,53 @@ impl Connection {
 #[cfg(test)]
 #[test]
 fn invalid_types_and_incomplete_frames_never_yield_rows() {
-    let fields = [("id".to_string(), 20)];
+    let fields = Columns { fields: vec![("id".to_string(), 20)], overhead: 7 };
     let mut size = 2;
     for bytes in [b"\0\x01\0\0\0\x101234".as_slice(), b"\0\x01\0\0\0\x109007199254740992", b"\0\x01\0\0\0\x011x"] {
         assert!(row(Frame { bytes }, &fields, &mut size).is_none());
     }
     assert!(packet(&mut Vec::new(), "SELECT $1", &[Json::Bool(true)]).is_none());
     assert!(packet(&mut Vec::new(), "SELECT $1", &[Json::i64(9007199254740992)]).is_none());
-    assert!(conflict(Frame { bytes: b"SERROR\0C40001\0\0" }).unwrap());
-    assert!(!conflict(Frame { bytes: b"M40001\0C23505\0\0" }).unwrap());
+    assert_eq!(error_code(Frame { bytes: b"SERROR\0C40001\0\0" }), Some("40001"));
+    assert_eq!(error_code(Frame { bytes: b"M40001\0C23505\0\0" }), Some("23505"));
+}
+
+#[cfg(test)]
+#[test]
+fn prepared_names_never_cross_parameter_types_or_bypass_checks() {
+    let sql = "SELECT ? AS n";
+    let mut out = Vec::new();
+    let mut plans = Plans { active: Vec::new(), next_name: 0 };
+    let Preparation::New(plan) = prepare(&mut out, &plans, "query", sql, &[Json::u32(7)]).unwrap() else { panic!("missing plan"); };
+    plans.active.push(plan);
+    plans.next_name = 1;
+    out.clear();
+    assert!(matches!(prepare(&mut out, &plans, "query", sql, &[Json::i64(-23)]), Some(Preparation::Reuse)));
+    assert_eq!(out[0], b'B');
+    assert!(out.windows(3).any(|s| s == b"-23"));
+    for other in [Json::i64(2147483648), Json::Null, Json::string("7")] {
+        assert!(matches!(prepare(&mut out, &plans, "query", sql, &[other]), Some(Preparation::New(_))));
+    }
+    for bad in [Json::i64(9007199254740992), Json::Bool(true), Json::string("bad\0text")] {
+        assert!(prepare(&mut out, &plans, "query", sql, &[bad]).is_none());
+    }
+    assert!(prepare(&mut out, &plans, "query", sql, &[]).is_none());
+    assert!(prepare(&mut out, &plans, "execute", sql, &[Json::u32(7)]).is_none());
+    let audit = "INSERT INTO audit(created_at) VALUES ('now')";
+    assert!(matches!(prepare(&mut out, &plans, "execute", audit, &[]), Some(Preparation::Unnamed)));
+    plans.active.clear();
+    plans.next_name = 64;
+    assert!(matches!(prepare(&mut out, &plans, "query", sql, &[Json::u32(7)]), Some(Preparation::Unnamed)));
+}
+
+#[cfg(test)]
+#[test]
+fn row_budget_includes_escaped_names_empty_rows_and_nulls() {
+    let fields = Columns::new(vec![("a\"".to_string(), 25), ("雪".to_string(), 23)]);
+    let bytes = b"\0\x02\0\0\0\x02\n\t\xff\xff\xff\xff";
+    let expected = r#"{"a\"":"\n\t","雪":null}"#;
+    let mut size = LIMIT - expected.len();
+    assert_eq!(row(Frame { bytes }, &fields, &mut size).unwrap().encode(), expected);
+    assert_eq!(size, LIMIT);
+    assert!(row(Frame { bytes: b"\0\0" }, &Columns::new(Vec::new()), &mut size).is_none());
 }

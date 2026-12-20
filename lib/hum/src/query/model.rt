@@ -62,7 +62,7 @@ impl ModelField for String {
 }
 
 // SQL has one NULL, not distinct nested absence states.
-trait Scalar: ModelField {}
+trait Scalar: ModelField + 'static {}
 impl Scalar for i64 {}
 impl Scalar for String {}
 
@@ -277,16 +277,73 @@ impl Relation {
 /// means NULL extrema and total, not zero. Integers must survive both drivers.
 pub struct Group<K> { pub key: Option<K>, pub rows: i64, pub count: i64, pub min: Option<i64>, pub max: Option<i64>, pub total: Option<i64> }
 
-pub(super) fn group_projection(sql: &mut String, key: Column, value: Integer) -> Option<()> {
-    if !key.table.valid() || !key.belongs(key.table) || !value.0.belongs(key.table) ||
-        key.name == value.0.name && !key.integer { return None; }
-    key.qualified(sql);
-    let measure = format!("{}.{}", value.0.table.name, value.0.name);
-    // PostgreSQL returns numeric for SUM(bigint); bigint is a supported wire
-    // type. A loose SQLite table can contain fractional measures even if its
-    // extrema and sum are integers: check every non-NULL measure before casting.
-    write!(sql, " AS c0,COUNT(*) AS c1,COUNT({0}) AS c2,MIN({0}) AS c3,MAX({0}) AS c4,CASE WHEN COUNT({0}) = COUNT(CASE WHEN {0} = CAST({0} AS BIGINT) THEN 1 END) THEN CAST(hum_sum({0}) AS BIGINT) END AS c5 FROM {1}", measure, key.table.name).unwrap();
-    Some(())
+/// Choose one aggregate without evaluating unrelated totals. Count accepts either column kind.
+#[derive(Clone, Copy)]
+pub enum Aggregate { Rows, Count(Column), Min(Integer), Max(Integer), Sum(Integer) }
+
+pub struct GroupValue<K> { pub key: Option<K>, pub value: Option<i64> }
+
+#[derive(Clone, Copy)]
+pub(super) enum Grouping { Stats(Integer), One(Aggregate) }
+
+impl Grouping {
+    pub(super) fn measure(self) -> Option<Column> {
+        match self {
+            Self::One(Aggregate::Rows) => None,
+            Self::One(Aggregate::Count(c)) => Some(c),
+            Self::Stats(i) | Self::One(Aggregate::Min(i) | Aggregate::Max(i) | Aggregate::Sum(i)) => Some(i.0),
+        }
+    }
+
+    pub(super) fn project(self, sql: &mut String, key: Column) {
+        key.qualified(sql); sql.push_str(" AS c0,");
+        match self {
+            Self::One(Aggregate::Rows) => sql.push_str("COUNT(*) AS c1"),
+            Self::One(Aggregate::Count(c)) => { sql.push_str("COUNT("); c.qualified(sql); sql.push_str(") AS c1"); }
+            Self::Stats(i) | Self::One(Aggregate::Min(i) | Aggregate::Max(i) | Aggregate::Sum(i)) => {
+                let m = format!("{}.{}", i.0.table.name, i.0.name);
+                if matches!(self, Self::Stats(_)) {
+                    write!(sql, "COUNT(*) AS c1,COUNT({0}) AS c2,MIN({0}) AS c3,MAX({0}) AS c4,", m).unwrap();
+                }
+                // Fail closed on a loose SQLite table even if invalid measures do not win an extremum.
+                write!(sql, "CASE WHEN COUNT({0}) = COUNT(CASE WHEN {0} = CAST({0} AS BIGINT)", m).unwrap();
+                // The full summary already decodes and range-checks both extrema.
+                if !matches!(self, Self::Stats(_)) { write!(sql, " AND {} BETWEEN -9007199254740991 AND 9007199254740991", m).unwrap(); }
+                sql.push_str(" THEN 1 END) THEN ");
+                match self {
+                    Self::One(Aggregate::Min(_)) => write!(sql, "MIN({})", m).unwrap(),
+                    Self::One(Aggregate::Max(_)) => write!(sql, "MAX({})", m).unwrap(),
+                    // PostgreSQL SUM(bigint) returns numeric; bigint is a supported wire type.
+                    _ => write!(sql, "CAST(hum_sum({}) AS BIGINT)", m).unwrap(),
+                }
+                if matches!(self, Self::Stats(_)) { sql.push_str(" END AS c5"); }
+                else { write!(sql, " END AS c1,COUNT({}) AS c2", m).unwrap(); }
+            }
+        }
+    }
+}
+
+fn group_values<K: Scalar>(metric: Aggregate, rows: Vec<Json>) -> Option<Vec<GroupValue<K>>> {
+    let counted = matches!(metric, Aggregate::Rows | Aggregate::Count(_));
+    rows.into_iter().map(|row| {
+        let mut cells = fields(row, if counted { 2 } else { 3 })?.into_iter();
+        let key = Option::<K>::decode(cells.next()?.1)?;
+        let value = Option::<i64>::decode(cells.next()?.1)?;
+        if counted {
+            let n = value?;
+            if n < 0 || n == 0 && matches!(metric, Aggregate::Rows) { return None; }
+        } else {
+            let count = i64::decode(cells.next()?.1)?;
+            if count < 0 || (count == 0) != value.is_none() { return None; }
+        }
+        Some(GroupValue { key, value })
+    }).collect()
+}
+
+fn group_value<'a, K: Scalar>(key: Column, metric: Aggregate) -> Select<'a, GroupValue<K>> {
+    Select::typed(Source::Grouped(key, Grouping::One(metric)), |source, rows| match source {
+        Source::Grouped(_, Grouping::One(metric)) => group_values::<K>(metric, rows), _ => None,
+    })
 }
 
 fn groups<K: Scalar>(rows: Vec<Json>, key: K::Column, value: Integer) -> Option<Vec<Group<K>>> {
@@ -303,17 +360,19 @@ fn groups<K: Scalar>(rows: Vec<Json>, key: K::Column, value: Integer) -> Option<
 }
 
 impl Integer {
+    pub fn group_value<'a>(self, metric: Aggregate) -> Select<'a, GroupValue<i64>> { group_value(self.0, metric) }
     pub fn group_stats<'a>(self, value: Integer) -> Select<'a, Group<i64>> {
-        Select::typed(Source::Grouped(self.0, value), |source, rows| match source {
-            Source::Grouped(key, value) => groups::<i64>(rows, Integer(key), value), _ => None,
+        Select::typed(Source::Grouped(self.0, Grouping::Stats(value)), |source, rows| match source {
+            Source::Grouped(key, Grouping::Stats(value)) => groups::<i64>(rows, Integer(key), value), _ => None,
         })
     }
 }
 
 impl Text {
+    pub fn group_value<'a>(self, metric: Aggregate) -> Select<'a, GroupValue<String>> { group_value(self.0, metric) }
     pub fn group_stats<'a>(self, value: Integer) -> Select<'a, Group<String>> {
-        Select::typed(Source::Grouped(self.0, value), |source, rows| match source {
-            Source::Grouped(key, value) => groups::<String>(rows, Text(key), value), _ => None,
+        Select::typed(Source::Grouped(self.0, Grouping::Stats(value)), |source, rows| match source {
+            Source::Grouped(key, Grouping::Stats(value)) => groups::<String>(rows, Text(key), value), _ => None,
         })
     }
 }
@@ -430,6 +489,26 @@ mod tests {
         assert!(NAME.group_stats(FK).build().is_none());
         assert!(NAME.group_stats(ID).order_by(ID.column(), Order::Desc).build().is_none());
         assert!(NAME.group_stats(ID).page(Keyset::Id(ID, None), Order::Asc, 2).build().is_none());
+    }
+
+    #[test]
+    fn single_aggregates_distinguish_all_null_from_invalid_measures() {
+        let result = |metric, json: &str| group_values::<String>(metric, vec![Json::parse(json).unwrap()]);
+        assert_eq!(result(Aggregate::Rows, r#"{"c0":"Paper","c1":2}"#).unwrap()[0].value, Some(2));
+        assert_eq!(result(Aggregate::Count(NAME.column()), r#"{"c0":null,"c1":0}"#).unwrap()[0].value, Some(0));
+        assert!(result(Aggregate::Rows, r#"{"c0":null,"c1":0}"#).is_none());
+        for metric in [Aggregate::Min(ID), Aggregate::Max(ID), Aggregate::Sum(ID)] {
+            assert_eq!(result(metric, r#"{"c0":null,"c1":null,"c2":0}"#).unwrap()[0].value, None);
+            assert!(result(metric, r#"{"c0":null,"c1":null,"c2":1}"#).is_none());
+            assert!(result(metric, r#"{"c0":null,"c1":9007199254740992,"c2":1}"#).is_none());
+            assert!(result(metric, r#"{"c0":null,"c1":1.5,"c2":1}"#).is_none());
+        }
+        assert!(NAME.group_value(Aggregate::Sum(FK)).build().is_none());
+        assert!(NAME.group_value(Aggregate::Rows).order_by(ID.column(), Order::Asc).build().is_none());
+        assert!(Brand::select().having_count_at_least(1).build().is_none());
+        let mut q = NAME.group_value(Aggregate::Rows).having_count_at_least(1);
+        for _ in 0..63 { q = q.filter(ID.gt(0)); }
+        assert!(q.limit(1).build().is_none());
     }
 
     #[test]

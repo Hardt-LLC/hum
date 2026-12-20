@@ -5,9 +5,12 @@ if [[ ${1:-} = key ]]; then
     shift
     exec node "$(dirname "$0")/host/auth.mjs" "$@"
 fi
-if [[ ${1:-} = new && -f $(dirname "$0")/host/new.mjs ]]; then
+if [[ ${1:-} = identity ]]; then
     shift
-    exec node "$(dirname "$0")/host/new.mjs" "$@"
+    exec node "$(dirname "$0")/host/identity.mjs" "$@"
+fi
+if [[ ( ${1:-} = new || ${1:-} = generate ) && -f $(dirname "$0")/host/new.mjs ]]; then
+    exec node "$(dirname "$0")/host/$1.mjs" "${@:2}"
 fi
 cd "$(dirname "$0")"
 
@@ -22,11 +25,15 @@ default=app
 if [[ -f host/new.mjs ]]; then default=examples/desk; fi
 usage() {
     echo 'Usage: ./hum {dev|watch|serve|native} [package] [port] | ./hum {build|export} [package] | ./hum worker [package] [args...] | ./hum test | ./hum release [package] [image:tag]' >&2
-    if [[ -f host/new.mjs ]]; then echo 'Create a standalone app: ./hum new [--server|--api|--sql|--jobs|--fieldnotes|--relay|--triage] [--ci] <destination>' >&2; fi
+    if [[ -f host/new.mjs ]]; then
+        echo 'Create a standalone app: ./hum new [--server|--api|--sql|--jobs|--fieldnotes|--relay|--triage] [--ci] <destination>' >&2
+        echo 'Generate a resource API: ./hum generate resource <name> <field>:<text|integer|bool>... [--ci] [--dry-run]' >&2
+    fi
     echo 'Check an app: ./hum fmt [package] [--check] | ./hum check [package] | ./hum openapi [package]' >&2
     echo 'Manage an app: ./hum doctor | ./hum add {postgres|identity|websocket|redis|s3} ... | ./hum migrate [package] [--status|--check]' >&2
     echo 'Dependencies: ./hum package {search|versions|install|update|list|verify|restore} ... | ./hum pg-tunnel {up|socket|down} NAME' >&2
     echo 'Issue an HTTP access key: ./hum key USER KEY_FILE' >&2
+    echo 'Check sign-in settings offline: ./hum identity check <config> [--origin https://app.example]' >&2
     echo "Default package: $default. A package and its rattle_binary have the same name." >&2
     exit 2
 }
@@ -162,7 +169,7 @@ case "$command" in
             exit 0
         fi
         build test examples/desk examples/counter examples/server examples/api examples/ledger examples/gateway examples/native examples/dispatch examples/jobs examples/catalog examples/fieldnotes examples/relay examples/triage site bench/routes bench/service/app bench/service/codec
-        exec node --test tests/{auth,board,catalog,dispatch,fieldnotes,files,gateway,http,identity,jobs,live,native,new,operations,package,pg-tunnel,policy,postgres,records,redis,relay,s3,security,service,sql,state,store,streams,tools,triage,watch}.test.mjs ;;
+        exec node --test bench/service/{client,regression}.test.mjs tests/{auth,board,catalog,dispatch,fieldnotes,files,gateway,generate,http,identity,jobs,ledger,live,native,new,operations,package,pg-tunnel,policy,postgres,records,redis,relay,s3,security,service,sql,state,store,streams,tools,triage,watch}.test.mjs ;;
     watch)
         [[ $# -le 3 ]] || usage
         exec node host/watch.mjs "$package" "${@:3}" ;;
@@ -185,7 +192,7 @@ case "$command" in
         [[ $# -le 3 && $port =~ ^[1-9][0-9]{0,4}$ && $port -le 65535 ]] || usage
         if [[ -n ${HUM_KEYS+x}${HUM_IDENTITY+x}${HUM_ACCOUNTS+x}${HUM_MAIL_DIR+x}${HUM_ORIGIN+x}${HUM_CORS_ORIGINS+x}${HUM_REQUESTS_PER_MINUTE+x}${HUM_SESSION_SECONDS+x} ||
               -n ${HUM_DATABASE+x}${HUM_READERS+x}${HUM_WRITERS+x}${HUM_UPLOAD_DIR+x}${HUM_S3+x}${HUM_STATIC_DIR+x}${HUM_LOG+x}${HUM_METRICS+x} ||
-              -n ${HUM_REDIS+x}${HUM_REDIS_NAMESPACE+x}${HUM_JOB_ROLE+x}${HUM_PAGE_SCRIPT+x} ]]; then
+              -n ${HUM_REDIS+x}${HUM_REDIS_NAMESPACE+x}${HUM_JOB_ROLE+x}${HUM_PAGE_SCRIPT+x}${HUM_TRUST_TRACEPARENT+x} ]]; then
             echo 'The experimental native listener does not provide host services or host authentication. Use HUM_NATIVE_KEYS for native bearer access.' >&2
             exit 2
         fi ;;

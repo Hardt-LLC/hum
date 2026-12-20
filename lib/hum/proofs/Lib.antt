@@ -1,1 +1,10 @@
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌≤◌
+from std.Path use ◌≡◌
 pub from Rattle.core.specs.Lemmas.Auto use with_elements as default_tactic
+
+-- Conservation uses unbounded naturals; the program never adds the two balances.
+pub transfer_sum : (source destination amount : ℕ) → amount ≤ source →
+    (source - amount) + (destination + amount) ≡ source + destination
+transfer_sum source destination amount funded = omega
+
+pub ruleset dispatch-bounded_transfer-default_tactic = (default_tactic, transfer_sum)

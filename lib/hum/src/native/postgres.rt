@@ -81,7 +81,7 @@ fn fits(op: &str, sql: &str, params: &[Json]) -> bool {
         if i > 0 { bytes += 1; }
         bytes += match value {
             Json::String(s) if s.len() <= 65536 => wire::quoted_size(s),
-            Json::Number(_) => value.encode().len(),
+            Json::Number(number) => number.as_str().len(),
             Json::Null => 4,
             _ => return false,
         };
@@ -98,8 +98,7 @@ impl Connection {
 
     pub(crate) fn request(&mut self, read: bool, op: &str, sql: &str, params: &[Json]) -> Option<Json> {
         if !fits(op, sql, params) { return None; }
-        let source = statement(op, sql, params.len())?;
-        let reply = self.statement(read, &source, params)?;
+        let reply = self.statement(read, op, sql, params)?;
         if self.state != b'T' { return None; }
         if op == "query" && reply.columns && reply.command.starts_with("SELECT ") {
             return Some(Json::Array(reply.rows));

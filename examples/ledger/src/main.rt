@@ -1,9 +1,10 @@
 //! A shared expense ledger with a 10,000-cent opening balance.
 #![dialect(Rust)]
 
-use hum::{Bind, Database, Fields, Invalid, Json, Request, Response, Router};
+use hum::{bounded_transfer, Bind, Database, Fields, Invalid, Json, Request, Response, Router};
 use hum::query::{Column, Integer, Migration, Order, Table, Text};
 
+const OPENING: u32 = 10000;
 const ENTRIES: Table = Table::new("entries");
 const ID: Integer = ENTRIES.integer("id");
 const MEMO: Text = ENTRIES.text("memo");
@@ -17,6 +18,7 @@ const MIGRATIONS: &[(&str, &str)] = &[
     ("entries", "CREATE TABLE entries(id INTEGER PRIMARY KEY, memo TEXT NOT NULL, cents INTEGER NOT NULL CHECK(cents > 0)) STRICT"),
     ("budget", "CREATE TABLE budget(id INTEGER PRIMARY KEY CHECK(id = 1), remaining INTEGER NOT NULL CHECK(remaining >= 0)) STRICT"),
     ("opening-balance", "INSERT INTO budget(id,remaining) VALUES (1,10000)"),
+    ("refunded-cents", "ALTER TABLE entries ADD COLUMN refunded INTEGER NOT NULL DEFAULT 0 CHECK(refunded >= 0 AND refunded <= cents)"),
 ];
 
 struct Expense<'a> { memo: &'a str, cents: u32 }
@@ -24,7 +26,7 @@ struct Expense<'a> { memo: &'a str, cents: u32 }
 impl<'a> Bind<'a> for Expense<'a> {
     fn bind(fields: Fields<'a>) -> Result<Self, Invalid> {
         fields.only(&["memo", "cents"])?;
-        Ok(Self { memo: fields.text("memo", 120)?, cents: fields.u32("cents", 1, 10000)? })
+        Ok(Self { memo: fields.text("memo", 120)?, cents: fields.u32("cents", 1, OPENING)? })
     }
 }
 
@@ -35,28 +37,76 @@ fn list(db: &Database, _: &Request) -> Response {
     }
 }
 
-fn debit(db: &mut Database, req: &Request) -> Result<Response, Response> {
-    let expense = req.bind_json::<Expense>()?;
-    let cents = i64::from(expense.cents);
-    db.insert(ENTRIES, vec![MEMO.set(expense.memo), CENTS.set(cents)])?;
-    let changed = db.update(BUDGET, vec![REMAINING.subtract(cents)],
-                            vec![BUDGET_ID.eq(1), REMAINING.ge(cents)])?;
-    if changed != 1 { return Err(Response::error(409, "Expense exceeds the remaining balance")); }
-    let mut row = db.query("SELECT id,memo,cents FROM entries WHERE id = last_insert_rowid()", vec![])?;
-    match row.pop() {
-        Some(value) => Ok(Response::json(201, value)),
-        None => Err(Response::error(500, "Could not read the new expense")),
+struct EntryId(i64);
+
+impl<'a> Bind<'a> for EntryId {
+    fn bind(fields: Fields<'a>) -> Result<Self, Invalid> {
+        Ok(Self(fields.i64("id", 1, 9007199254740991)?))
     }
 }
 
-fn create(db: &mut Database, req: &Request) -> Response {
-    match debit(db, req) { Ok(response) | Err(response) => response }
+struct Refund { outstanding: u32, remaining: u32, cents: u32 }
+
+impl<'a> Bind<'a> for Refund {
+    fn bind(fields: Fields<'a>) -> Result<Self, Invalid> {
+        fields.only(&["outstanding", "remaining", "cents"])?;
+        Ok(Self { outstanding: fields.u32("outstanding", 0, OPENING)?,
+                  remaining: fields.u32("remaining", 0, OPENING)?, cents: fields.u32("cents", 1, OPENING)? })
+    }
+}
+
+fn quote(db: &Database, req: &Request) -> Result<Response, Response> {
+    let id = req.bind_params::<EntryId>()?.0;
+    let row = db.query("SELECT entries.id,memo,cents,cents - refunded AS outstanding,remaining FROM entries CROSS JOIN budget WHERE entries.id = ? AND budget.id = 1", vec![Json::i64(id)])?
+        .pop().ok_or_else(|| Response::error(404, "Expense not found"))?;
+    Ok(Response::json(200, row))
+}
+
+fn replace_balance(db: &mut Database, observed: u32, next: u32) -> Result<(), Response> {
+    let changed = db.update(BUDGET, vec![REMAINING.set(i64::from(next))],
+                            vec![BUDGET_ID.eq(1), REMAINING.eq(i64::from(observed))])?;
+    if changed != 1 { return Err(Response::error(409, "Balance changed")); }
+    Ok(())
+}
+
+fn debit(db: &mut Database, req: &Request) -> Result<Response, Response> {
+    let expense = req.bind_json::<Expense>()?;
+    db.transaction(|tx| {
+        tx.insert(ENTRIES, vec![MEMO.set(expense.memo), CENTS.set(i64::from(expense.cents))])?;
+        // Read the generated ID and opening balance in one statement on the inserting connection.
+        let row = tx.query("SELECT last_insert_rowid() AS id,remaining FROM budget WHERE id = 1", vec![])?
+            .pop().ok_or_else(|| Response::error(500, "Missing budget"))?;
+        let id = row.get("id").and_then(Json::as_i64).ok_or_else(|| Response::error(500, "Invalid expense ID"))?;
+        let remaining = row.get("remaining").and_then(Json::as_u32).ok_or_else(|| Response::error(500, "Invalid balance"))?;
+        let (next, charged) = bounded_transfer(remaining, 0, expense.cents, OPENING)
+            .ok_or_else(|| Response::error(409, "Expense exceeds the remaining balance"))?;
+        replace_balance(tx, remaining, next)?;
+        Ok(Response::json(201, Json::object(vec![("id", Json::i64(id)), ("memo", Json::string(expense.memo)), ("cents", Json::u32(charged))])))
+    })
+}
+
+fn refund(db: &mut Database, req: &Request) -> Result<Response, Response> {
+    let id = req.bind_params::<EntryId>()?.0;
+    let change = req.bind_json::<Refund>()?;
+    let (outstanding, remaining) = bounded_transfer(change.outstanding, change.remaining, change.cents, OPENING)
+        .ok_or_else(|| Response::error(409, "Refund exceeds the expense or budget limit"))?;
+    db.transaction(|tx| {
+        // Persist the quoted transfer only if both sides still match. The expense's
+        // outstanding amount strictly decreases, even if the budget later cycles back.
+        let changed = tx.execute("UPDATE entries SET refunded = cents - ? WHERE id = ? AND cents - refunded = ?",
+                                 vec![Json::u32(outstanding), Json::i64(id), Json::u32(change.outstanding)])?;
+        if changed != 1 { return Err(Response::error(409, "Expense changed or no longer exists")); }
+        replace_balance(tx, change.remaining, remaining)?;
+        Ok(Response::json(200, Json::object(vec![("outstanding", Json::u32(outstanding)), ("remaining", Json::u32(remaining))])))
+    })
 }
 
 fn main() -> std::io::Result<()> {
     let mut app = Router::new(Database::new());
     app.read("/", list);
     app.read("/entries", list);
-    app.post("/entries", create);
+    app.try_read("/entries/:id", quote);
+    app.try_post("/entries", debit);
+    app.try_post("/entries/:id/refunds", refund);
     app.run_schema(&[Migration::History(MIGRATIONS)])
 }
