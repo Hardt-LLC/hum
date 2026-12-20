@@ -1,0 +1,104 @@
+//! Import a shipment and browse catalog items in display order, with optional brand details.
+#![dialect(Rust)]
+
+use hum::{Bind, Database, Fields, Invalid, Json, Request, Response, Router};
+use hum::query::{Assignment, Column, Integer, Keyset, Migration, Order, Table, Text};
+
+const ITEMS: Table = Table::new("catalog_items");
+const ID: Integer = ITEMS.integer("id");
+const NAME: Text = ITEMS.text("name");
+const RANK: Integer = ITEMS.integer("display_rank");
+const ITEM_BRAND: Integer = ITEMS.integer("brand_id");
+const BRANDS: Table = Table::new("catalog_brands");
+const BRAND_ID: Integer = BRANDS.integer("id");
+const BRAND_NAME: Text = BRANDS.text("name");
+
+const LIST: &[(Column, &str)] = &[(ID.column(), "id"), (NAME.column(), "name"), (RANK.column(), "rank"),
+    (BRAND_ID.column(), "brand_id"), (BRAND_NAME.column(), "brand_name")];
+
+struct Browse { after: Option<(i64, i64)>, order: Order, size: u32 }
+
+impl<'a> Bind<'a> for Browse {
+    fn bind(f: Fields<'a>) -> Result<Self, Invalid> {
+        f.only(&["after_rank", "after_id", "order", "size"])?;
+        let after = if f.has("after_rank") || f.has("after_id") {
+            Some((i64::from(f.u32("after_rank", 0, u32::MAX)?), i64::from(f.u32("after_id", 1, u32::MAX)?)))
+        } else { None };
+        let order = if f.has("order") {
+            match f.text("order", 4)? {
+                "asc" => Order::Asc, "desc" => Order::Desc, _ => return Err(Invalid::new("order", "Use asc or desc")),
+            }
+        } else { Order::Asc };
+        Ok(Self { after, order, size: if f.has("size") { f.u32("size", 1, 256)? } else { 32 } })
+    }
+}
+
+fn list(db: &Database, req: &Request) -> Response {
+    let args = match req.bind_query::<Browse>() { Ok(value) => value, Err(error) => return error };
+    let key = ITEM_BRAND.matches(BRAND_ID);
+    let relation = if req.path() == "/items/branded" { ITEMS.inner_join(BRANDS, key) } else { ITEMS.left_join(BRANDS, key) };
+    // A name can cost 120 * 6 bytes after JSON escaping. Keep each SQL reply
+    // below 64 KiB and continue in the same read-only snapshot for large pages.
+    let mut after = args.after;
+    let mut rows = Vec::new();
+    while rows.len() < args.size as usize {
+        let limit = (args.size - rows.len() as u32).min(64);
+        let select = relation.select(LIST).page(Keyset::Pair(RANK, ID, after), args.order, limit);
+        let mut chunk = match db.select(select) { Ok(chunk) => chunk, Err(error) => return error };
+        let end = chunk.len() < limit as usize;
+        if rows.is_empty() { rows = chunk; } else { rows.append(&mut chunk); }
+        if end || rows.len() == args.size as usize { break; }
+        let last = rows.last().unwrap();
+        let rank = last.get("rank").and_then(Json::as_u32);
+        let id = last.get("id").and_then(Json::as_u32);
+        let (Some(rank), Some(id)) = (rank, id) else { return Response::error(500, "Invalid catalog key"); };
+        after = Some((i64::from(rank), i64::from(id)));
+    }
+    Response::json(200, Json::Array(rows))
+}
+
+fn item(value: &Json) -> Option<Vec<Assignment<'_>>> {
+    let Json::Object(fields) = value else { return None; };
+    if fields.len() != 4 { return None; }
+    let id = value.get("id")?.as_u32()?;
+    let name = value.get("name")?.as_str()?.trim();
+    let rank = value.get("rank")?.as_u32()?;
+    if id == 0 || name.is_empty() || name.chars().nth(120).is_some() || name.contains('\0') { return None; }
+    let brand = match value.get("brand_id")? {
+        Json::Null => ITEM_BRAND.column().clear(),
+        n => ITEM_BRAND.set(i64::from(n.as_u32().filter(|id| *id > 0)?)),
+    };
+    Some(vec![ID.set(i64::from(id)), NAME.set(name), RANK.set(i64::from(rank)), brand])
+}
+
+fn import(db: &mut Database, req: &Request) -> Response {
+    let batch = match req.json() {
+        Some(Json::Array(items)) if !items.is_empty() && items.len() <= 16 => items,
+        Some(_) => return Response::error(422, "Send an array of 1 to 16 catalog items"),
+        None => return Response::error(415, "Expected a JSON shipment"),
+    };
+    let mut rows = Vec::with_capacity(batch.len());
+    for entry in batch {
+        match item(entry) {
+            Some(row) => rows.push(row),
+            None => return Response::error(422, "Each item needs an id, name, rank and nullable brand_id"),
+        }
+    }
+    match db.insert_many(ITEMS, rows) {
+        Ok(count) => Response::json(201, Json::object(vec![("inserted", Json::u32(count))])), Err(error) => error,
+    }
+}
+
+fn main() -> std::io::Result<()> {
+    let mut app = Router::new(Database::new());
+    app.read("/", list);
+    app.read("/items", list);
+    app.read("/items/branded", list);
+    app.post("/items", import);
+    app.run_schema(&[
+        Migration::Create("brands", BRANDS, &[BRAND_ID.column().primary_key(), BRAND_NAME.column().required()]),
+        Migration::Sql("items", "CREATE TABLE catalog_items(id BIGINT PRIMARY KEY NOT NULL, name TEXT NOT NULL, display_rank BIGINT NOT NULL, brand_id BIGINT REFERENCES catalog_brands(id))"),
+        Migration::Sql("browse-index", "CREATE INDEX catalog_display ON catalog_items(display_rank,id)"),
+        Migration::Sql("first-brand", "INSERT INTO catalog_brands(id,name) VALUES (1,'Field Press')"),
+    ])
+}

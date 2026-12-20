@@ -56,6 +56,8 @@ test('PostgreSQL router on a dedicated disposable database', {skip:!target && 's
       assert.equal(await observer.finish(true), false);
       for (const [mode, sql, args] of [
         ['query','SELECT ?1',[2]], ['query','SELECT $1',[2]], ['query','SELECT 1; SELECT 2'],
+        ['query','SELECT ? AS value',[]], ['query','SELECT ? AS value',[1, 2]],
+        ['execute','SELECT ? AS value',[1]], ['query','INSERT INTO notes(id,body) VALUES (?,?)',[4,'mismatch']],
         ['query',"SELECT E'escaped'"], ['query','SELECT 1 /* comment */'], ['query','SELECT * FROM hum_migrations'],
         ['query','SELECT 1 INTO transient'], ['query',"SELECT set_config('search_path','pg_catalog',false)"],
         ['execute','DELETE FROM hum_migrations'], ['execute','DELETE FROM notes RETURNING id'],

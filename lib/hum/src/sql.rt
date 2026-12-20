@@ -27,7 +27,14 @@ impl Database {
         // reply, unsupported binding, I/O failure, or unexpected result type.
         self.blocked.set(true);
         if sql.len() > 8192 || params.len() > 64 { return None; }
-        let payload = Json::Array(vec![Json::string(op), Json::string(sql), Json::Array(params)]).encode();
+        let mut payload = String::with_capacity(sql.len() + 24);
+        payload.push('[');
+        crate::json::write_string(&mut payload, op);
+        payload.push(',');
+        crate::json::write_string(&mut payload, sql);
+        payload.push(',');
+        Json::Array(params).write_to(&mut payload);
+        payload.push(']');
         if payload.len() > MAX_BYTES { return None; }
         {
             let mut out = io::stdout().lock();
@@ -79,6 +86,11 @@ impl Database {
 
     pub fn insert(&mut self, table: Table, values: Vec<Assignment<'_>>) -> Result<u32, Response> {
         self.change(table.insert_stmt(values))
+    }
+
+    /// Insert identically shaped rows with at most 64 total bindings in one statement.
+    pub fn insert_many(&mut self, table: Table, rows: Vec<Vec<Assignment<'_>>>) -> Result<u32, Response> {
+        self.change(table.insert_rows(&rows))
     }
 
     /// Conditions are joined with AND. An empty condition list is rejected.
@@ -210,6 +222,27 @@ fn ignored_invalid_builder_call_poisoning_is_request_scoped() {
     router.post("/next", |_, _| Response::empty(204));
     assert_eq!(router.sql_request("POST\t/delete\t\t\t", None).status(), 500);
     assert_eq!(router.sql_request("POST\t/next\t\t\t", None).status(), 204);
+}
+
+#[cfg(test)]
+#[test]
+fn rejected_join_and_batch_prevent_success_even_when_handled_locally() {
+    let mut router = Router::new(Database::new());
+    router.post("/batch", |db, _| {
+        let table = Table::new("notes");
+        assert!(db.insert_many(table, vec![vec![table.integer("id").set(1)], vec![]]).is_err());
+        Response::empty(204)
+    });
+    router.read("/join", |db, _| {
+        let left = Table::new("notes");
+        let right = Table::new("other");
+        let id = left.integer("id");
+        let rel = left.inner_join(right, id.matches(right.integer("id")));
+        assert!(db.select(rel.select(&[(id.column(), "bad alias")])).is_err());
+        Response::empty(204)
+    });
+    assert_eq!(router.sql_request("POST\t/batch\t\t\t", None).status(), 500);
+    assert_eq!(router.sql_request("GET\t/join\t\t\t", None).status(), 500);
 }
 
 #[cfg(test)]

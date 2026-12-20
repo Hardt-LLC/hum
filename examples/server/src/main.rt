@@ -1,11 +1,12 @@
-//! A native HTML form and a JSON API sharing one durable release list.
+//! HTML forms and a JSON API sharing one release list, hosted or native.
 #![dialect(Rust)]
 
-use hum::{Attr, Json, Request, Response, Router, Snapshot, Tag::*};
+use hum::{Attr, Json, Native, Request, Response, Router, Snapshot, Tag::*};
 use hum::{ApiError, ApiInput, ApiMethod, ApiObject, ApiOperation, ApiValue};
 
 fn main() -> std::io::Result<()> {
-    let mut app = Router::new(Board::new());
+    let native = Native::from_args()?;
+    let mut app = Router::new(Board::new(native.is_some()));
     app.read("/", home);
     app.post("/tasks", submit);
     app.post("/tasks/:id", set_status);
@@ -17,7 +18,10 @@ fn main() -> std::io::Result<()> {
         tasks.delete("/:id", remove);
     });
     app.openapi("Release tasks", "1.0", operations());
-    app.run_stored()
+    match native {
+        Some(native) => native.stylesheet(include_str!("app.css")).serve(app),
+        None => app.run_stored(),
+    }
 }
 
 fn operations() -> Vec<ApiOperation> {
@@ -75,6 +79,7 @@ struct Task {
 }
 
 struct Board {
+    native: bool,
     tasks: Vec<Task>,
     next_id: u32,
 }
@@ -104,7 +109,7 @@ impl Snapshot for Board {
             last = id;
         }
         if next_id <= last { return None; }
-        Some(Board { tasks, next_id })
+        Some(Board { tasks, next_id, native: false })
     }
 }
 
@@ -113,8 +118,8 @@ fn valid_title(title: &str) -> bool {
 }
 
 impl Board {
-    fn new() -> Self {
-        Board { next_id: 3, tasks: vec![
+    fn new(native: bool) -> Self {
+        Board { native, next_id: 3, tasks: vec![
             Task { id: 1, title: "Check the release notes".to_string(), done: false },
             Task { id: 2, title: "Run the library tests".to_string(), done: true },
         ] }
@@ -249,7 +254,8 @@ fn page(board: &Board, req: &Request, draft: &str, error: Option<&str>) -> Respo
                 }
             });
             ui.el(Footer).with(|ui| {
-                ui.text("Everyone on this server shares the same list. Changes are saved in SQLite.");
+                ui.text(if board.native { "This list is shared in memory. Changes reset when the native server restarts." }
+                        else { "Everyone on this server shares the same list. Changes are saved in SQLite." });
                 ui.el(A).href("https://hardt-llc.github.io/hum/docs/http.html").text("Read the HTTP guide");
             });
         });

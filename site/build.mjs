@@ -27,7 +27,7 @@ function archive(chapters, output) {
   const source = [
     ...template.flatMap(([dir, files]) => files.map(file => join(dir, file))),
     'README.md', 'package.json', 'package-lock.json', 'host/new.mjs', 'install-hum.py',
-    ...['counter', 'desk', 'server', 'gateway', 'ledger', 'native', 'jobs', 'dispatch'].flatMap(app =>
+    ...['counter', 'desk', 'server', 'gateway', 'ledger', 'native', 'jobs', 'dispatch', 'catalog'].flatMap(app =>
       ['BUILD.bazel', 'src/main.rt'].map(file => `examples/${app}/${file}`)),
     ...['counter', 'desk', 'server', 'gateway', 'dispatch'].map(app => `examples/${app}/app.css`),
     ...['Dockerfile', '.dockerignore', 'bench.sh', 'client/main.go', 'client/main_test.go', 'gin/go.mod', 'gin/go.sum',
@@ -35,7 +35,8 @@ function archive(chapters, output) {
     ...['Dockerfile', 'bench.sh', 'client.mjs', 'client.test.mjs', 'app/BUILD.bazel', 'app/src/main.rt', 'gin/go.mod',
       'gin/go.sum', 'gin/main.go', 'axum/Cargo.toml', 'axum/Cargo.lock', 'axum/src/main.rs'].map(file => `bench/service/${file}`),
     'examples/desk/src/screen.rt', 'bench/routes/BUILD.bazel', 'bench/routes/src/main.rt', 'tests/serve.mjs',
-    ...['auth', 'browser', 'export', 'files', 'gateway', 'http', 'live', 'new', 'operations', 'policy', 'release', 'security',
+    'bench/service/codec/BUILD.bazel', 'bench/service/codec/src/main.rt',
+    ...['auth', 'board', 'browser', 'catalog', 'export', 'files', 'gateway', 'http', 'live', 'new', 'operations', 'policy', 'release', 'security',
       'service', 'site', 'sql', 'state', 'store', 'streams', 'watch', 'dispatch', 'identity', 'jobs', 'native', 'postgres', 'redis'].map(name => `tests/${name}.test.mjs`),
     'site/build.mjs', 'site/demo.mjs', 'site/dispatch.js', 'site/dispatch-worker.js', 'site/BUILD.bazel', ...assets.map(file => `site/assets/${file}`),
     ...['main', 'home', 'docs', 'book', 'prose', 'listing'].map(name => `site/src/${name}.rt`),
@@ -44,10 +45,13 @@ function archive(chapters, output) {
   for (const file of source) {
     if (!lstatSync(join(root, file)).isFile()) throw new Error(`Expected a regular file: ${file}`);
   }
-  for (const name of ['counter', 'server']) {
-    const example = `site/src/${name}.txt`;
-    if (readlinkSync(join(root, example)) !== `../../examples/${name}/src/main.rt`) throw new Error(`Unexpected ${name} source link`);
-    source.push(example);
+  for (const [file, target] of [
+    ['site/src/counter.txt', '../../examples/counter/src/main.rt'],
+    ['site/src/server.txt', '../../examples/server/src/main.rt'],
+    ['examples/server/src/app.css', '../app.css'],
+  ]) {
+    if (readlinkSync(join(root, file)) !== target) throw new Error(`Unexpected source link: ${file}`);
+    source.push(file);
   }
   const env = { ...process.env, COPYFILE_DISABLE: '1' };
   execFileSync('tar', ['-czf', join(output, 'hum.tar.gz'), ...source], {cwd: root, env});

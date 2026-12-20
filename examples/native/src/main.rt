@@ -1,7 +1,7 @@
 //! The same route table can run as a host worker or as a native TCP server.
 #![dialect(Rust)]
 
-use hum::{Json, Request, Response, Router, Tag};
+use hum::{Json, Native, Request, Response, Router, Tag};
 use std::io;
 
 fn home(count: &u32, _: &Request) -> Response {
@@ -26,10 +26,5 @@ fn main() -> io::Result<()> {
     app.read("/", home);
     app.read("/api/count", count);
     app.post("/api/count", increment);
-    let mut args = std::env::args().skip(1);
-    if args.next().as_deref() != Some("--hum-native") { return app.run(); }
-    let Some(count) = args.next() else { return app.run_native(); };
-    if args.next().is_some() { return Err(io::Error::new(io::ErrorKind::InvalidInput, "Expected --hum-native [N]")); }
-    let workers = count.parse::<usize>().map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "Expected 1 to 8 native workers"))?;
-    app.run_native_workers(workers)
+    match Native::from_args()? { Some(native) => native.serve(app), None => app.run() }
 }

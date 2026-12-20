@@ -1,6 +1,6 @@
 # SQL databases
 
-Use a SQL router when your application needs tables, joins or atomic updates across rows. Write single-table operations with typed columns, or use static SQL for more complex statements. Both paths bind values through the same host connection and commit the request before reporting success.
+Use a SQL router when your application needs tables, joins or atomic updates across rows. Use typed columns for reads, joins and writes, or static SQL for more complex statements. Both paths bind values through the same host connection and commit the request before reporting success.
 
 ## Run the ledger {#ledger}
 
@@ -86,15 +86,64 @@ let changed = db.update(NOTES, vec![BODY.set(replacement)], vec![ID.eq(id)])?;
 let removed = db.delete(NOTES, vec![ID.eq(id)])?;
 ```
 
-`select` takes `&Database` and returns named JSON rows. Repeated `filter` calls mean `AND`; `order_by` and `limit` each set one option. Writes return the number of changed rows. Both column types support `set` and `eq`. Integer columns also support `lt`, `le`, `gt`, `ge`, and `subtract(n)` as an atomic update assignment. Use `column().clear()` to bind null, and `column().is_null()` or `is_not_null()` to test for null. The database enforces constraints, including non-nullability. For joins, aggregates, or more complex conditions, use `db.query` and `db.execute`.
+`select` takes `&Database` and returns named JSON rows. Repeated `filter` calls mean `AND`; `order_by` and `limit` each set one option. Writes return the number of changed rows. Both column types support `set` and `eq`. Integer columns also support `lt`, `le`, `gt`, `ge`, and `subtract(n)` as an atomic update assignment. Use `column().clear()` to bind null, and `column().is_null()` or `is_not_null()` to test for null. The database enforces constraints, including non-nullability. For aggregates, self-joins, joins across more than two tables, or more complex conditions, use static SQL.
 
 Names must be unquoted lower-case ASCII identifiers of at most 63 bytes: start with a letter or underscore, then use letters, digits or underscores. Avoid SQL keywords on both engines. The portable builder also excludes system names, `pg_`, `sqlite_` and `regproc` prefixes, and database control words such as `owner`, `schema`, `trigger` and `rule`. Use a name like `owner_id` instead.
 
 The builder rejects foreign columns, duplicate projections or assignments, empty projections and writes without assignments where required. Updates and deletes require at least one predicate; an intentional whole-table operation needs a reviewed static statement. A builder accepts up to 64 columns or predicates per list and the usual per-call limits below. A rejected call fails the request even if the handler ignores its result.
 
+## Read a relation and page through ties {#relations}
+
+Suppose `catalog_items.brand_id` references `catalog_brands.id`. Use `inner_join` for items with a matching brand. Use `left_join` to keep unbranded items, with JSON `null` in the selected brand fields. Build the join key with `left_column.matches(right_column)`: both must be `Integer`, or both `Text`. Each must belong to its declared side. The tables must be distinct.
+
+```rt Using the catalog declarations
+use hum::query::Keyset;
+
+let relation = ITEMS.left_join(BRANDS, ITEM_BRAND.matches(BRAND_ID));
+let fields = [(ID.column(), "id"), (NAME.column(), "name"), (RANK.column(), "rank"),
+              (BRAND_ID.column(), "brand_id"), (BRAND_NAME.column(), "brand_name")];
+let rows = db.select(relation.select(&fields)
+    .page(Keyset::Pair(RANK, ID, after), Order::Asc, 20))?;
+```
+
+Each `(column, name)` gives one qualified source column and its output name. This keeps `catalog_items.name` and `catalog_brands.name` distinct in JSON. Names are checked like other identifiers; repeated labels, repeated source columns and columns from a third table fail the request. Filters and ordering can use either joined table. Filters apply **after** the join: filtering a right-side value for equality removes unmatched rows, even in a left join.
+
+For a non-null, unique integer key, use `.page(Keyset::Id(ID, after_id), Order::Asc, size)`. For non-unique display ranks, use `Keyset::Pair(RANK, ID, after)`: equal ranks are ordered by ID, not by insertion order. Start with `None`. For the next page pass `Some(last_id)` or `Some((last_rank, last_id))` from the last row returned. `Desc` reverses **both** keys and the exclusive cursor comparison. Keep the same order and filters for subsequent requests; an empty page means there are no further matches.
+
+`page` supplies the order and limit; do not combine it with `order_by` or `limit`. Page sizes are 1–256 and the bound limit and cursor values count toward the 64-parameter maximum. Use non-null, immutable key columns with a unique final ID **in the result**, not just in one input table. For example, page a one-to-many join by the child ID, not the repeated parent ID. The builder checks ownership but cannot inspect a live uniqueness constraint. Index the ordering columns. Pages are separate requests, not one frozen snapshot: new rows before a cursor do not shift a later page, but changes to key values can move rows across it.
+
+## Import a shipment atomically {#batches}
+
+`insert_many` takes a table and a vector of rows. Put the same typed assignments, in the same order, in every row. For a missing value bind null explicitly with `column().clear()` rather than omitting the assignment. The entire batch goes into **one** `INSERT` with bound values; it is not split or retried. The result is the total number inserted.
+
+```rt Inside a catalog write handler
+let inserted = db.insert_many(ITEMS, vec![
+    vec![ID.set(4), NAME.set("Loose leaf"), RANK.set(1), ITEM_BRAND.column().clear()],
+    vec![ID.set(17), NAME.set("Almanac"), RANK.set(1), ITEM_BRAND.set(1)],
+])?;
+```
+
+A batch must have at least one row and one assignment per row. The 64-binding limit applies to the **whole** statement: four columns allow up to 16 rows. An empty or mismatched row, a duplicate or foreign column, an update-only assignment such as `subtract`, or an oversized batch fails the request without writing a prefix. A database constraint failure rolls back the request too.
+
+Try the catalog with its own fresh database. It includes brand 1, **Field Press**. The import endpoint accepts a JSON array; each item has a positive `id`, a `name`, a nonnegative display `rank` and a positive or null `brand_id`.
+
+```
+HUM_DATABASE=.hum/data/catalog.sqlite ./hum dev examples/catalog
+```
+
+```
+curl -i http://127.0.0.1:4317/items -H 'Content-Type: application/json' \
+  -d '[{"id":4,"name":"Loose leaf","rank":1,"brand_id":null},{"id":17,"name":"Almanac","rank":1,"brand_id":1}]'
+curl 'http://127.0.0.1:4317/items?size=1'
+curl 'http://127.0.0.1:4317/items?size=1&after_rank=1&after_id=4'
+curl 'http://127.0.0.1:4317/items/branded?order=desc'
+```
+
+The first page contains **Loose leaf** with a null `brand_name`; the next contains **Almanac** from Field Press. `/items/branded` excludes unbranded items. The example accepts pages up to 256 items, fetching at most 64 rows per call within the same read transaction so even fully escaped names fit the SQL reply limit. The same example and migration history run on [PostgreSQL](postgres.html).
+
 ## Bind values and read rows {#binding}
 
-`db.query(sql, params)` takes `&Database` and a static `SELECT`. It returns `Result<Vec<Json>, Response>`: one object per row, keyed by column name. Give columns in joins distinct aliases. No matches is an empty vector, not an error. `db.execute(sql, params)` takes `&mut Database` and one static `INSERT`, `UPDATE` or `DELETE`; its `u32` result counts directly changed rows. Zero is a valid result: for example, a conditional debit updated no account. Neither call opens a transaction by itself.
+`db.query(sql, params)` takes `&Database` and a static `SELECT`. It returns `Result<Vec<Json>, Response>`: one object per row, keyed by column name. Give columns in joins distinct aliases. No matches is an empty vector, not an error. `db.execute(sql, params)` takes `&mut Database` and one static `INSERT`, `UPDATE` or `DELETE`; its `u32` result counts directly changed rows. Zero is a valid result: for example, a conditional debit updated no account. The first SQL call starts the request transaction; subsequent calls reuse it.
 
 ```rt Inside a write handler returning Result<Response, Response>
 let changed = db.execute("UPDATE notes SET body = ? WHERE id = ?",
@@ -111,6 +160,6 @@ Keep SQL in the application source. Do not format request data into statements. 
 
 Register GET handlers with `read`, not `get`. With SQLite, one Rattle worker handles requests in order and the host sets the database to query-only for reads. A separate process owns the SQLite connection so that a slow statement cannot block the HTTP event loop. With PostgreSQL, you can add [parallel read connections](postgres.html#pool). A worker timeout retires the service; check for a possible commit before retrying.
 
-All statements from a write handler and its middleware share one transaction. A final status below `400` proposes a commit. An error response, a failed SQL call, or a refused host action rolls the transaction back. An ignored SQL error cannot turn a partial update into a successful response. A failed commit is not acknowledged. A lost connection after commit can still hide a successful write from the caller; check the ledger before retrying.
+Requests that do not reach SQL skip transaction setup entirely. SQLite reuses up to 64 prepared statements per connection, not result rows. All statements from a write handler and its middleware share one transaction. A final status below `400` proposes a commit. An error response, a failed SQL call, or a refused host action rolls the transaction back. An ignored SQL error cannot turn a partial update into a successful response. A failed commit is not acknowledged. A lost connection after commit can still hide a successful write from the caller; check the ledger before retrying.
 
 Each request may make 128 SQL calls. A statement fits in 8,192 UTF-8 bytes with at most 64 bindings. Each encoded call and reply fits in 65,536 bytes, and a query returns at most 256 rows; exceeding a bound fails the operation instead of truncating a result. Page large lists with an indexed key and `LIMIT`. These are protocol bounds, not a CPU or memory sandbox for SQL: review expensive joins and expressions before using them. Only SQL on this connection participates in rollback, not files or network calls. In-process `Router::handle()` and other router modes do not provide a live database connection.

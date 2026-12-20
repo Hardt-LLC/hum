@@ -103,6 +103,19 @@ export function openSql(path, migrations) {
     throw new Error('Could not open or migrate SQL database');
   }
   let active = false, readOnly = false, failed = false, calls = 0;
+  // DDL is finished and the authorizer is fixed for the rest of this connection.
+  // Check the operation and arity even on hits; bind every slot on every run.
+  const prepared = new Map();
+  function prepare(mode, sql, count) {
+    const cached = prepared.get(sql);
+    if (cached) {
+      if (cached.mode !== mode || cached.count !== count) throw invalid();
+      return cached.stmt;
+    }
+    const stmt = statement(db, mode, sql, count);
+    if (prepared.size < 64) prepared.set(sql, {mode, count, stmt});
+    return stmt;
+  }
   return {
     begin(read) {
       if (!db || active || typeof read !== 'boolean') throw invalid();
@@ -116,7 +129,7 @@ export function openSql(path, migrations) {
         if (++calls > maxCalls) throw invalid();
         const [mode, sql, params] = parseCall(payload);
         if (readOnly && mode === 'execute') throw invalid();
-        const stmt = statement(db, mode, sql, params.length);
+        const stmt = prepare(mode, sql, params.length);
         // Bind integers as SQLite INTEGER rather than REAL.
         for (let i = 0; i < params.length; i++) if (typeof params[i] === 'number') params[i] = BigInt(params[i]);
         return mode === 'query' ? query(stmt, params) : changes(stmt.run(...params).changes);

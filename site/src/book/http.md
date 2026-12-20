@@ -70,6 +70,32 @@ fn main() -> std::io::Result<()> {
 
 To dispatch a request without a listener, call `app.handle("GET", "/api/hello/Ada", "", "")` before `run`. The last two arguments are the bare media type and body. Inspect `status()`, `body()`, `allow()` and `location()` on the response. For HTML, `body()` is the page fragment before the host adds the document shell.
 
+## Test a running app {#testing}
+
+For an end-to-end test, run `./hum test` in a server starter. It builds the current app and runs `tests/board.test.mjs`. To rerun a test against the last build, use `node --test tests/board.test.mjs`. Change the tests when replacing the starter routes. Here is a second test you can save as `tests/validation.test.mjs`:
+
+```
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { testClient } from '../host/testing.mjs';
+
+test('duplicate titles do not create a task', async t => {
+  const client = await testClient(t);
+  const reply = await client.form('/tasks', [['title', 'A'], ['title', 'B']]);
+  assert.equal(reply.status, 422);
+  const created = await client.json('POST', '/api/tasks', {title: 'First new task'});
+  assert.equal(created.status, 201);
+  const task = await created.json();
+  assert.equal(task.id, 3);
+  const read = await client.request(`/api/tasks/${task.id}`);
+  assert.deepEqual(await read.json(), task);
+});
+```
+
+Each client starts a real worker on a private loopback port, uses a separate in-memory database by default and drains the host when the Node test ends. A successful form redirect returns a `303` response, not the destination. Inspect `headers.get('location')` and request the destination explicitly. The helpers return Fetch responses and do not retain cookies.
+
+`request(target, init)` accepts an encoded local target and Fetch options. `json(method, target, value, init)` sets the JSON type and body. `form(target, fields, init)` submits a POST with ordered URL-encoded fields. Use `client.origin` for browser tests. In a full checkout the default app is `examples/server`; pass `testClient(t, {pkg: 'examples/catalog'})` to use another build. A starter defaults to `app`. If you override `database`, choose a separate disposable database: the test runs real migrations and writes.
+
 ## Choose a route {#routes}
 
 Register `read`, `get`, `post`, `put`, `patch` or `delete` with a pattern and a handler. Both `get` and `read` register GET routes. Use `read` for read-only access and for every GET on a [stored router](state.html#readers). Use `/` for the root. A `:name` captures one nonempty path segment. Names contain ASCII letters, digits or underscores and must be unique within the pattern. Use at most 31 segments. There are no wildcards or automatic trailing-slash redirects.
@@ -187,7 +213,7 @@ Automatic OPTIONS, routing failures and malformed bodies bypass this chain. Auth
 
 ## Run the process {#process}
 
-An HTTP router can also [read and write SQL](sql.html), [send live updates](streams.html) and [trace requests](operations.html). Configure [browser origins and request limits](security.html) on the host. For an experimental HTTP/1.1 counter without the host, see the [native listener](native.html).
+An HTTP router can also [read and write SQL](sql.html), [send live updates](streams.html) and [trace requests](operations.html). Configure [browser origins and request limits](security.html) on the host. For a website and API without the host, see the [native task board](native.html#board).
 
 The Node host handles HTTP, authentication, database connections and timeouts. Rattle handles routing, validation and application state. By default one worker handles complete requests in sequence. Add parallel readers to a [snapshot router](state.html#readers) or a [PostgreSQL router](postgres.html#pool). Up to 32 requests can be in flight, including bodies still arriving. More get `503`. The host does not replay a request or silently replace a failed worker. Check readiness and restart explicitly.
 

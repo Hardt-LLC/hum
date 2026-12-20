@@ -11,7 +11,7 @@ import { cliFiles, createProject } from '../host/new.mjs';
 const generator = fileURLToPath(new URL('../host/new.mjs', import.meta.url));
 const installer = fileURLToPath(new URL('../install-hum.py', import.meta.url));
 const root = fileURLToPath(new URL('../', import.meta.url));
-const version = 'v0.1.0-alpha.7';
+const version = 'v0.1.0-alpha.8';
 
 function archive(dir, base, files) {
   const file = join(dir, 'hum-cli.tar.gz');
@@ -124,6 +124,16 @@ test('the CLI creates an independent starter relative to the caller', t => {
   for (const file of ['.git', '.github', '.hum', 'node_modules', 'tests', 'site', 'examples', 'host/new.mjs', 'package.json', 'README.md', 'web/emu.wasm']) {
     assert.throws(() => lstatSync(join(project, file)), { code: 'ENOENT' }, file);
   }
+});
+
+test('the installed server starter embeds edits to the hosted stylesheet', t => {
+  const home = workspace(t);
+  install(home, archive(home, root, cliFiles));
+  const project = join(home, 'board');
+  execFileSync(join(home, '.local/bin/hum'), ['new', '--server', project]);
+  const css = join(project, 'app/app.css');
+  writeFileSync(css, 'body { color: navy; }');
+  assert.equal(readFileSync(join(project, 'app/src/app.css'), 'utf8'), 'body { color: navy; }');
 });
 
 test('a SQL starter rejects unknown adapters without sending them to npm', t => {

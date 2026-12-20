@@ -42,6 +42,24 @@ pub(crate) fn prefer<H: Copy>(requested: u8, method: u8, best: u32, rank: u32, a
     Some(action)
 }
 
+/// After endpoint selection misses, only a matched path gets an Allow header.
+/// None is a 404; Some carries the status to send with the method set.
+#[total]
+pub(crate) fn method_miss(methods: u8, options: bool) -> Option<u16>
+    ensures absent { result ≡ None → methods ≡ 0 }
+    ensures not_found { methods ≡ 0 → result ≡ None }
+    ensures advertised {
+        (s : ℕ) → result ≡ Some s → (0 < methods) ×
+        (options ≡ true → s ≡ 204) × (options ≡ false → s ≡ 405)
+    }
+    ensures automatic { 0 < methods → options ≡ true → result ≡ Some 204 }
+    ensures denied { 0 < methods → options ≡ false → result ≡ Some 405 }
+{
+    if methods == 0 { return None; }
+    if options { return Some(204); }
+    Some(405)
+}
+
 /// Append exactly one path segment. A leading sentinel cannot be shifted
 /// out of the high bit, and captures contribute zero rather than one.
 #[total]
@@ -99,6 +117,27 @@ pub(crate) fn sql_status(status: u16, failed: bool) -> u16
 {
     if failed && status < 400 { return 500; }
     status
+}
+
+/// None: even an empty prefix would overflow. Some(false): reply without a
+/// replacement. Some(true): serialize and validate a candidate snapshot.
+#[total]
+pub(crate) fn snapshot_stage(write: bool, fits: bool, status: u16, reply: usize) -> Option<bool>
+    ensures overflow { result ≡ None → 2097151 < reply }
+    ensures no_room { 2097151 < reply → result ≡ None }
+    ensures candidate {
+        result ≡ Some true → (write ≡ true) × (fits ≡ true) ×
+        (199 < status) × (status < 400) × (reply < 2097152)
+    }
+    ensures complete {
+        write ≡ true → fits ≡ true → 199 < status → status < 400 →
+        reply < 2097152 → result ≡ Some true
+    }
+    ensures read_only { write ≡ false → reply < 2097152 → result ≡ Some false }
+{
+    if reply >= 2097152 { return None; }
+    if !write || !fits || status < 200 || status >= 400 { return Some(false); }
+    Some(true)
 }
 
 /// A proposed replacement must fit beside the full reply, including the

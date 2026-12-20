@@ -4,7 +4,7 @@ Build an app, check its behavior, and run a single instance on a private network
 
 ## Install the project generator {#install}
 
-On macOS or Linux, use Python 3.8+ to install the generator under your home directory. From the [pinned release](https://github.com/Hardt-LLC/hum/releases/tag/v0.1.0-alpha.7), save `install-hum.py` and `hum-cli.tar.gz.sha256` in a new directory. Inspect the installer before running it. The checksum file must come from the trusted release, not from the copy of the archive you want to check.
+On macOS or Linux, use Python 3.8+ to install the generator under your home directory. From the [pinned release](https://github.com/Hardt-LLC/hum/releases/tag/v0.1.0-alpha.8), save `install-hum.py` and `hum-cli.tar.gz.sha256` in a new directory. Inspect the installer before running it. The checksum file must come from the trusted release, not from the copy of the archive you want to check.
 
 ```
 python3 install-hum.py --sha256 "$(awk '{print $1}' hum-cli.tar.gz.sha256)"
@@ -24,7 +24,7 @@ For an offline install, save the same release archive alongside its trusted chec
 node --test tests/new.test.mjs
 ```
 
-Use `--prefix "$HOME/tools"` to choose a different prefix, and put that prefix's `bin` on PATH. Install directories must belong to you and must not be symlinks or writable by group or others. The installer refuses to replace an existing `bin/hum` or version directory. To uninstall, check the target with `readlink "$HOME/.local/bin/hum"`. If it points to this installation, remove just that link and `~/.local/share/hum/v0.1.0-alpha.7`. Substitute your prefix if you used one. Your generated projects are unaffected.
+Use `--prefix "$HOME/tools"` to choose a different prefix, and put that prefix's `bin` on PATH. Install directories must belong to you and must not be symlinks or writable by group or others. The installer refuses to replace an existing `bin/hum` or version directory. To uninstall, check the target with `readlink "$HOME/.local/bin/hum"`. If it points to this installation, remove just that link and `~/.local/share/hum/v0.1.0-alpha.8`. Substitute your prefix if you used one. Your generated projects are unaffected.
 
 On Linux the build container mounts the project read-only without permission overrides. The generated files respect your shell’s `umask`. If you use a private mask such as `077`, create a private parent directory, then generate the project inside it with `(umask 022; hum new --server board)`. Only `board` is mounted. Keep credentials outside that directory.
 
@@ -48,7 +48,7 @@ Run these commands from the project root. The default package is `app` in a star
 `./hum key USER KEY_FILE`
 : Add a generated [access key](state.html#keys) for an HTTP router. The file path is relative to the caller. Keep it outside the build workspace.
 `./hum watch [package] [port]`
-: Build, serve and recheck after saves in the package, `lib/`, the launcher or root Bazel settings. A failed build leaves the last checked app available. A successful check restarts an HTTP router and reopens any stored model. For a live document, refresh to start a new model. Stop with Ctrl+C.
+: Build, serve and recheck after saves in the package, `lib/`, the launcher or root Bazel settings. Watch groups nearby edits and skips idle saves that leave file contents unchanged. If a compiler input is rewritten during compilation, the candidate is discarded and watch checks the latest save. A successful check restarts an HTTP router and reopens any stored model. For a live document, refresh to start a new model. Stop with Ctrl+C.
 `./hum build [package]`
 : Compile into `.hum/bin/`. Set `HUM_BAZEL_CACHE` to choose a Docker volume for Bazel.
 `./hum serve [package] [port]`
@@ -58,11 +58,15 @@ Run these commands from the project root. The default package is `app` in a star
 `./hum worker [package] [args...]`
 : Run the binary over stdin and stdout without an HTTP server. Arguments after the package go to the binary.
 
-For example, `./hum watch examples/counter 4318` keeps existing tabs running while you edit the counter. Adding or removing `app.css` or changing the launcher restarts the server. `./hum watch site` uses port `4321` by default and restarts after each successful check to pick up the new pages and assets.
+For example, run `./hum watch examples/counter 4318`, edit `app.css`, then refresh. A stylesheet-only edit doesn't invoke the compiler or reset existing sessions. Adding or removing the stylesheet restarts the host so pages gain or lose their stylesheet link. Keep `app.css` inside the workspace. If the watched Rattle sources use file embedding such as `include_str!`, watch checks stylesheet changes too, so a native binary doesn't keep an older embedded style. Changing the launcher also restarts the server. `./hum watch site` uses port `4321` by default and restarts after each successful check to pick up matching pages and assets.
+
+If a check fails, look above the watch status line for the compiler's original error and file location, when provided. Before the first successful check no app is serving. After that, a failed or superseded check leaves the last checked binary and assets in place; even a new tab opens the checked app. Fix the reported error and save. Wait for the recovery message before refreshing. Diagnostics stay in the terminal rather than being served to browsers.
 
 ## Run the tests {#tests}
 
-In a starter, `./hum test` builds the app and runs the Rattle library tests. In a full checkout, use Python 3.8+ for the installer tests and Node 24.16+ LTS or 26.1+, and install the pinned adapters and browser dependencies first. The command builds the examples and [this site](index.html#site) and runs the Node tests. Render the site to exercise the browser examples:
+In a starter, `./hum test` builds the app, runs the Rattle library tests, then runs `tests/*.test.mjs` if present. The server starter includes a [test client example](http.html#testing) that submits a form and completes the new task over HTTP. Adapt this test when changing the example routes.
+
+In a full checkout, use Python 3.8+ for the installer tests and Node 24.16+ LTS or 26.1+, and install the pinned adapters and browser dependencies first. The command builds the examples and [this site](index.html#site) and runs the Node tests. Render the site to exercise the browser examples:
 
 ```
 npm ci --ignore-scripts

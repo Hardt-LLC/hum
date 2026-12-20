@@ -37,7 +37,7 @@ export function createOperations({metrics, log, sessions}) {
   const stats = metrics ? registry() : null;
   return {
     start(req, res, path, route) {
-      const trace = {requestId: randomBytes(16).toString('hex'), route, statements: 0};
+      const trace = {requestId: randomBytes(16).toString('hex'), route, statements: 0, measureSql: !!log};
       res.setHeader('X-Request-ID', trace.requestId);
       const measure = stats && path !== endpoint;
       if (log || measure) {
@@ -54,6 +54,8 @@ export function createOperations({metrics, log, sessions}) {
               entry.queueMs = milliseconds(trace.queueMs);
               entry.workerMs = milliseconds(trace.workerMs);
               entry.statements = trace.statements;
+              if (trace.sqlMs !== undefined) entry.sqlMs = milliseconds(trace.sqlMs);
+              if (trace.finishMs !== undefined) entry.finishMs = milliseconds(trace.finishMs);
             }
             log(entry);
           }

@@ -30,6 +30,10 @@ const groups = new Set(('all and any as by character check conflict decimal dist
 const name = '[a-z_][a-z_0-9]*';
 const targetList = new RegExp(`^(?:CREATE\\s+TABLE\\s+(?:IF\\s+NOT\\s+EXISTS\\s+)?|INSERT\\s+INTO\\s+|CREATE\\s+(?:UNIQUE\\s+)?INDEX\\s+(?:IF\\s+NOT\\s+EXISTS\\s+)?${name}\\s+ON\\s+)(?:public\\.)?${name}\\s*$`, 'i');
 const refList = new RegExp(`\\bREFERENCES\\s+(?:public\\.)?${name}\\s*$`, 'i');
+function binding(value) {
+  if (typeof value !== 'number') return 't';
+  return value >= -2147483648 && value <= 2147483647 ? 'i' : 'b';
+}
 function statement(mode, sql, params) {
   const {source} = staticStatement(mode, sql, params.length);
   const tokens = source.replace(/'(?:[^']|'')*'/g, '#');
@@ -49,7 +53,7 @@ function statement(mode, sql, params) {
     if (part !== '?') return part;
     const value = params[i++];
     if (typeof value !== 'number') return `$${i}`;
-    const type = value >= -2147483648 && value <= 2147483647 ? 'integer' : 'bigint';
+    const type = binding(value) === 'i' ? 'integer' : 'bigint';
     return `CAST($${i} AS ${type})`;
   });
 }
@@ -152,9 +156,19 @@ export async function openPostgres(database, migrations, disconnect) {
   // A plan belongs to one server session. The transformed SQL includes the
   // binding casts; never share a name between int4, int8 and inferred types.
   const plans = new Map(), results = new Map();
-  function plan(sql) {
-    if (!plans.has(sql) && plans.size < 64) plans.set(sql, `hum_${plans.size}`);
-    return plans.get(sql);
+  function plan(mode, sql, values) {
+    if (typeof sql !== 'string') throw invalid();
+    let shape = mode;
+    for (const value of values) shape += binding(value);
+    const key = shape + ':' + sql;
+    const cached = plans.get(key);
+    if (cached) return cached;
+    const plan = {source: statement(mode, sql, values)};
+    if (plans.size < 64) {
+      plan.name = `hum_${plans.size}`;
+      plans.set(key, plan);
+    }
+    return plan;
   }
   async function close() {
     if (phase === 'closed') return;
@@ -199,8 +213,7 @@ export async function openPostgres(database, migrations, disconnect) {
         if (cached !== undefined) return cached;
         const [mode, sql, values] = parseCall(payload);
         if (readOnly && mode !== 'query') throw invalid();
-        const source = statement(mode, sql, values);
-        const name = plan(source);
+        const {source, name} = plan(mode, sql, values);
         if (mode === 'query') {
           const rows = await queryRows(client, Query, source, values, name);
           if (readOnly && results.size < 8) results.set(payload, rows);

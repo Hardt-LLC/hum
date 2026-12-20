@@ -26,6 +26,7 @@ pub use files::Upload;
 pub use http::{Layout, Page, Request, Response, Router};
 pub use jobs::{Job, JOB_MIGRATIONS};
 pub use json::Json;
+pub use native::Native;
 pub use openapi::{ApiInputField, ApiMethod, ApiOperation, ApiProperty, ApiSchema, ApiValue};
 pub use route::Route;
 pub use sql::Database;

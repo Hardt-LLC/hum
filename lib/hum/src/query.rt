@@ -1,4 +1,4 @@
-//! Single-table SQL with static names and bound values.
+//! Portable table and relation queries with static names and bound values.
 use crate::Json;
 
 /// An unquoted, lower-case SQL identifier chosen by the application.
@@ -17,6 +17,17 @@ pub struct Text(Column);
 
 #[derive(Clone, Copy)]
 pub enum Order { Asc, Desc }
+
+/// A seek cursor for a non-null integer key, or a sort key and unique tiebreaker.
+/// The application schema must make the id unique in the result set.
+#[derive(Clone, Copy)]
+pub enum Keyset { Id(Integer, Option<i64>), Pair(Integer, Integer, Option<(i64, i64)>) }
+
+#[derive(Clone, Copy)]
+pub struct JoinKey(Column, Column);
+
+#[derive(Clone, Copy)]
+pub struct Relation { left: Table, right: Table, keys: JoinKey, outer: bool }
 
 #[derive(Clone, Copy)]
 enum Constraint { Required, Optional, PrimaryKey }
@@ -62,7 +73,15 @@ impl Table {
     }
 
     pub fn select<'a>(self, columns: &'a [Column]) -> Select<'a> {
-        Select { table: self, columns, filters: Vec::new(), order: None, limit: None }
+        Select::new(Source::Single(self, columns))
+    }
+
+    pub fn inner_join(self, right: Table, keys: JoinKey) -> Relation {
+        Relation { left: self, right, keys, outer: false }
+    }
+
+    pub fn left_join(self, right: Table, keys: JoinKey) -> Relation {
+        Relation { left: self, right, keys, outer: true }
     }
 
     pub(crate) fn create_sql(self, definitions: &[Definition]) -> Option<String> {
@@ -104,6 +123,7 @@ impl Column {
     pub fn clear(self) -> Assignment<'static> { Assignment { column: self, value: Value::Null, subtract: false } }
 }
 
+#[derive(Clone, Copy)]
 enum Value<'a> { Integer(i64), Text(&'a str), Null }
 
 impl<'a> Value<'a> {
@@ -124,6 +144,7 @@ pub struct Predicate<'a> { column: Column, op: &'static str, value: Option<Value
 
 impl Integer {
     pub const fn column(self) -> Column { self.0 }
+    pub fn matches(self, other: Integer) -> JoinKey { JoinKey(self.0, other.0) }
     pub fn set(self, n: i64) -> Assignment<'static> {
         Assignment { column: self.0, value: Value::Integer(n), subtract: false }
     }
@@ -143,6 +164,7 @@ impl Integer {
 
 impl Text {
     pub const fn column(self) -> Column { self.0 }
+    pub fn matches(self, other: Text) -> JoinKey { JoinKey(self.0, other.0) }
     pub fn set<'a>(self, s: &'a str) -> Assignment<'a> {
         Assignment { column: self.0, value: Value::Text(s), subtract: false }
     }
@@ -155,10 +177,10 @@ pub(crate) struct Statement { pub(crate) sql: String, pub(crate) params: Vec<Jso
 
 impl Statement {
     fn new(prefix: &str) -> Self { Self { sql: prefix.to_string(), params: Vec::new() } }
-    fn filters(&mut self, table: Table, filters: Vec<Predicate<'_>>) -> Option<()> {
+    fn filters(&mut self, filters: Vec<Predicate<'_>>, owns: impl Fn(Column) -> bool) -> Option<()> {
         if filters.len() > 64 { return None; }
         for (i, p) in filters.into_iter().enumerate() {
-            if !p.column.belongs(table) { return None; }
+            if !owns(p.column) { return None; }
             self.sql.push_str(if i == 0 { " WHERE " } else { " AND " });
             p.column.qualified(&mut self.sql);
             self.sql.push_str(p.op);
@@ -168,33 +190,120 @@ impl Statement {
     }
 }
 
+impl Relation {
+    /// Each selected column gets an explicit, unique JSON field name.
+    pub fn select<'a>(self, fields: &'a [(Column, &'static str)]) -> Select<'a> {
+        Select::new(Source::Joined(self, fields))
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Source<'a> { Single(Table, &'a [Column]), Joined(Relation, &'a [(Column, &'static str)]) }
+
+impl Source<'_> {
+    fn owns(self, c: Column) -> bool {
+        match self {
+            Self::Single(t, _) => c.belongs(t),
+            Self::Joined(r, _) => c.belongs(r.left) || c.belongs(r.right),
+        }
+    }
+
+    fn write(self, sql: &mut String) -> Option<()> {
+        match self {
+            Self::Single(t, columns) => {
+                if !t.columns(columns, |c| *c) { return None; }
+                for (i, c) in columns.iter().enumerate() {
+                    if i != 0 { sql.push(','); }
+                    c.qualified(sql);
+                }
+                sql.push_str(" FROM ");
+                sql.push_str(t.name);
+            }
+            Self::Joined(r, fields) => {
+                let JoinKey(left, right) = r.keys;
+                if !r.left.valid() || !r.right.valid() || r.left.name == r.right.name ||
+                    !left.belongs(r.left) || !right.belongs(r.right) || fields.is_empty() || fields.len() > 64 { return None; }
+                for (i, &(c, label)) in fields.iter().enumerate() {
+                    if !self.owns(c) || !identifier(label) || fields[..i].iter().any(|&(prev, name)|
+                        name == label || (prev.table.name == c.table.name && prev.name == c.name)) { return None; }
+                    if i != 0 { sql.push(','); }
+                    c.qualified(sql);
+                    sql.push_str(" AS ");
+                    sql.push_str(label);
+                }
+                sql.push_str(" FROM ");
+                sql.push_str(r.left.name);
+                sql.push_str(if r.outer { " LEFT JOIN " } else { " INNER JOIN " });
+                sql.push_str(r.right.name);
+                sql.push_str(" ON ");
+                left.qualified(sql);
+                sql.push_str(" = ");
+                right.qualified(sql);
+            }
+        }
+        Some(())
+    }
+}
+
+impl Order {
+    fn sql(self) -> &'static str { match self { Self::Asc => " ASC", Self::Desc => " DESC" } }
+}
+
 pub struct Select<'a> {
-    table: Table, columns: &'a [Column], filters: Vec<Predicate<'a>>,
-    order: Option<(Column, Order)>, limit: Option<u32>,
+    source: Source<'a>, filters: Vec<Predicate<'a>>,
+    order: Option<(Column, Order)>, limit: Option<u32>, page: Option<(Keyset, Order, u32)>,
 }
 
 impl<'a> Select<'a> {
+    fn new(source: Source<'a>) -> Self { Self { source, filters: Vec::new(), order: None, limit: None, page: None } }
+    pub fn page(mut self, keys: Keyset, direction: Order, size: u32) -> Self {
+        self.page = Some((keys, direction, size)); self
+    }
     pub fn filter(mut self, predicate: Predicate<'a>) -> Self { self.filters.push(predicate); self }
     pub fn order_by(mut self, column: Column, direction: Order) -> Self { self.order = Some((column, direction)); self }
     pub fn limit(mut self, count: u32) -> Self { self.limit = Some(count); self }
 
     pub(crate) fn build(self) -> Option<Statement> {
-        if !self.table.columns(self.columns, |c| *c) { return None; }
         let mut stmt = Statement::new("SELECT ");
-        for (i, c) in self.columns.iter().enumerate() {
-            if i != 0 { stmt.sql.push(','); }
-            c.qualified(&mut stmt.sql);
-        }
-        stmt.sql.push_str(" FROM ");
-        stmt.sql.push_str(self.table.name);
-        stmt.filters(self.table, self.filters)?;
-        if let Some((c, direction)) = self.order {
-            if !c.belongs(self.table) { return None; }
+        let source = self.source;
+        source.write(&mut stmt.sql)?;
+        let filtered = !self.filters.is_empty();
+        stmt.filters(self.filters, |c| source.owns(c))?;
+        let mut limit = self.limit;
+        if let Some((keys, direction, size)) = self.page {
+            if self.order.is_some() || limit.is_some() || !(1..=256).contains(&size) { return None; }
+            let (first, tie, cursor) = match keys {
+                Keyset::Id(id, after) => (id.column(), None, after.map(|n| (n, None))),
+                Keyset::Pair(key, id, after) => (key.column(), Some(id.column()), after.map(|(n, t)| (n, Some(t)))),
+            };
+            if !source.owns(first) { return None; }
+            if let Some(t) = tie {
+                if !source.owns(t) || (first.table.name == t.table.name && first.name == t.name) { return None; }
+            }
+            if let Some((n, last)) = cursor {
+                stmt.sql.push_str(if filtered { " AND " } else { " WHERE " });
+                if tie.is_some() { stmt.sql.push('('); }
+                first.qualified(&mut stmt.sql);
+                if let Some(t) = tie { stmt.sql.push(','); t.qualified(&mut stmt.sql); stmt.sql.push(')'); }
+                stmt.sql.push_str(match direction { Order::Asc => " > ", Order::Desc => " < " });
+                Value::Integer(n).bind(&mut stmt.params)?;
+                if let Some(value) = last {
+                    stmt.sql.push_str("(?,?)");
+                    Value::Integer(value).bind(&mut stmt.params)?;
+                } else { stmt.sql.push('?'); }
+            }
+            stmt.sql.push_str(" ORDER BY ");
+            first.qualified(&mut stmt.sql);
+            stmt.sql.push_str(direction.sql());
+            if let Some(t) = tie { stmt.sql.push(','); t.qualified(&mut stmt.sql); stmt.sql.push_str(direction.sql()); }
+            limit = Some(size);
+        } else if let Some((c, direction)) = self.order {
+            if !source.owns(c) { return None; }
             stmt.sql.push_str(" ORDER BY ");
             c.qualified(&mut stmt.sql);
-            stmt.sql.push_str(match direction { Order::Asc => " ASC", Order::Desc => " DESC" });
+            stmt.sql.push_str(direction.sql());
         }
-        if let Some(n) = self.limit {
+        if let Some(n) = limit {
             stmt.sql.push_str(" LIMIT ?");
             Value::Integer(i64::from(n)).bind(&mut stmt.params)?;
         }
@@ -204,20 +313,34 @@ impl<'a> Select<'a> {
 
 impl Table {
     pub(crate) fn insert_stmt(self, values: Vec<Assignment<'_>>) -> Option<Statement> {
-        if !self.columns(&values, |a| a.column) { return None; }
+        self.insert_rows(&[values])
+    }
+
+    pub(crate) fn insert_rows(self, rows: &[Vec<Assignment<'_>>]) -> Option<Statement> {
+        let shape = rows.first()?;
+        if !self.columns(shape, |a| a.column) || rows.len() > 64 / shape.len() { return None; }
         let mut stmt = Statement::new("INSERT INTO ");
         stmt.sql.push_str(self.name);
         stmt.sql.push('(');
-        let count = values.len();
-        for (i, a) in values.into_iter().enumerate() {
-            if a.subtract { return None; }
+        for (i, a) in shape.iter().enumerate() {
             if i != 0 { stmt.sql.push(','); }
             stmt.sql.push_str(a.column.name);
-            a.value.bind(&mut stmt.params)?;
         }
-        stmt.sql.push_str(") VALUES (?");
-        for _ in 1..count { stmt.sql.push_str(",?"); }
-        stmt.sql.push(')');
+        stmt.sql.push_str(") VALUES ");
+        for (i, row) in rows.iter().enumerate() {
+            if row.len() != shape.len() { return None; }
+            if i != 0 { stmt.sql.push(','); }
+            stmt.sql.push('(');
+            for (j, a) in row.iter().enumerate() {
+                let expected = shape[j].column;
+                if a.subtract || a.column.table.name != self.name || a.column.name != expected.name ||
+                    a.column.integer != expected.integer { return None; }
+                if j != 0 { stmt.sql.push(','); }
+                stmt.sql.push('?');
+                a.value.bind(&mut stmt.params)?;
+            }
+            stmt.sql.push(')');
+        }
         Some(stmt)
     }
 
@@ -234,7 +357,7 @@ impl Table {
             stmt.sql.push('?');
             a.value.bind(&mut stmt.params)?;
         }
-        stmt.filters(self, filters)?;
+        stmt.filters(filters, |c| c.belongs(self))?;
         Some(stmt)
     }
 
@@ -242,7 +365,7 @@ impl Table {
         if filters.is_empty() || !self.valid() { return None; }
         let mut stmt = Statement::new("DELETE FROM ");
         stmt.sql.push_str(self.name);
-        stmt.filters(self, filters)?;
+        stmt.filters(filters, |c| c.belongs(self))?;
         Some(stmt)
     }
 }
@@ -306,6 +429,60 @@ mod tests {
         let mut query = NOTES.select(&columns);
         for _ in 0..64 { query = query.filter(ID.le(9007199254740991i64)); }
         assert!(query.limit(0).build().is_none());
+    }
+
+    #[test]
+    fn joined_reads_reject_wrong_owners_and_colliding_row_keys() {
+        let right_id = OTHER.integer("id");
+        let rel = NOTES.inner_join(OTHER, ID.matches(right_id));
+        let fields = [(ID.column(), "note_id"), (right_id.column(), "other_id")];
+        assert!(rel.select(&fields).filter(right_id.gt(4)).build().is_some());
+        assert!(rel.select(&[(ID.column(), "id"), (right_id.column(), "id")]).build().is_none());
+        assert!(rel.select(&[(ID.column(), "bad.label")]).build().is_none());
+        let foreign = Table::new("third").integer("id");
+        assert!(rel.select(&[(foreign.column(), "id")]).build().is_none());
+        assert!(rel.select(&fields).filter(foreign.eq(1)).build().is_none());
+        assert!(NOTES.left_join(OTHER, right_id.matches(ID)).select(&fields).build().is_none());
+        assert!(NOTES.inner_join(NOTES, ID.matches(ID)).select(&fields).build().is_none());
+        let text_key = BODY.matches(OTHER.text("label"));
+        assert!(NOTES.left_join(OTHER, text_key).select(&fields).build().is_some());
+    }
+
+    #[test]
+    fn page_cursors_are_exclusive_bounded_and_cannot_disagree_with_order() {
+        let cols = [ID.column()];
+        let q = || NOTES.select(&cols);
+        let cursor = Keyset::Id(ID, Some(-4));
+        let s = q().filter(BODY.eq("?")).page(cursor, Order::Desc, 256).build().unwrap();
+        assert_eq!(s.sql, "SELECT notes.id FROM notes WHERE notes.body = ? AND notes.id < ? ORDER BY notes.id DESC LIMIT ?");
+        assert_eq!(Json::Array(s.params).encode(), "[\"?\",-4,256]");
+        assert!(q().page(cursor, Order::Asc, 0).build().is_none());
+        assert!(q().page(cursor, Order::Asc, 257).build().is_none());
+        assert!(q().limit(1).page(cursor, Order::Asc, 2).build().is_none());
+        assert!(q().page(cursor, Order::Asc, 2).order_by(ID.column(), Order::Desc).build().is_none());
+        assert!(q().page(Keyset::Pair(ID, ID, None), Order::Asc, 1).build().is_none());
+        assert!(q().page(Keyset::Id(OTHER.integer("id"), None), Order::Asc, 1).build().is_none());
+        assert!(q().page(Keyset::Id(ID, Some(9007199254740992i64)), Order::Asc, 1).build().is_none());
+    }
+
+    #[test]
+    fn batch_requires_one_ordered_typed_shape_and_fits_one_call() {
+        let first = || vec![ID.set(1), BODY.set("?'雪")];
+        let s = NOTES.insert_rows(&[first(), vec![ID.set(2), BODY.column().clear()]]).unwrap();
+        assert_eq!(s.sql, "INSERT INTO notes(id,body) VALUES (?,?),(?,?)");
+        assert_eq!(Json::Array(s.params).encode(), "[1,\"?'雪\",2,null]");
+        assert!(NOTES.insert_rows(&[]).is_none());
+        assert!(NOTES.insert_rows(&[vec![]]).is_none());
+        assert!(NOTES.insert_rows(&[first(), vec![ID.set(2)]]).is_none());
+        assert!(NOTES.insert_rows(&[first(), vec![BODY.set("q"), ID.set(2)]]).is_none());
+        assert!(NOTES.insert_rows(&[first(), vec![NOTES.text("id").set("x"), BODY.set("q")]]).is_none());
+        assert!(NOTES.insert_rows(&[first(), vec![OTHER.integer("id").set(2), BODY.set("q")]]).is_none());
+        assert!(NOTES.insert_rows(&[first(), vec![ID.subtract(2), BODY.set("q")]]).is_none());
+        let mut rows = Vec::new();
+        for _ in 0..32 { rows.push(first()); }
+        assert_eq!(NOTES.insert_rows(&rows).unwrap().params.len(), 64);
+        rows.push(first());
+        assert!(NOTES.insert_rows(&rows).is_none());
     }
 
     #[test]

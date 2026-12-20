@@ -1,0 +1,35 @@
+//! Isolate the Rattle half of converting sixteen SQL rows to a JSON response.
+#![dialect(Rust)]
+
+use hum::Json;
+use std::time::Instant;
+
+fn main() {
+    let mut rows = Vec::new();
+    for id in 1..=16 {
+        rows.push(Json::object(vec![
+            ("id", Json::u32(id)),
+            ("body", Json::String(format!("Shift {}: <north> & \"east's\" café", id))),
+        ]));
+    }
+    let value = Json::Array(rows);
+    let payload = value.encode();
+    assert_eq!(Json::parse(&payload).unwrap(), value);
+    const N: u64 = 100;
+    let mut decode = [0u64; 5];
+    let mut encode = [0u64; 5];
+    for round in 0..5 {
+        let start = Instant::now();
+        for _ in 0..N {
+            let Some(Json::Array(decoded)) = Json::parse(&payload) else { panic!("invalid row set"); };
+            assert_eq!(decoded.len(), 16);
+        }
+        decode[round] = start.elapsed().as_nanos() as u64 / N;
+        let start = Instant::now();
+        for _ in 0..N { assert_eq!(value.encode().len(), payload.len()); }
+        encode[round] = start.elapsed().as_nanos() as u64 / N;
+    }
+    decode.sort_unstable();
+    encode.sort_unstable();
+    println!("16 rows, {} bytes: {} ns/decode, {} ns/encode (median)", payload.len(), decode[2], encode[2]);
+}

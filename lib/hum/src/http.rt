@@ -1,6 +1,7 @@
 //! One router and one state per process. The host owns sockets, deadlines and
 //! authentication. Rattle owns the route table, decoded inputs and responses.
 use crate::{Data, Json, Route, View, dispatch, json, route, view, wire};
+use std::borrow::CowStr;
 use std::collections::HashMap;
 use std::io::{self, Write};
 use std::sync::RwLock;
@@ -81,7 +82,7 @@ pub trait Layout {
 pub struct Response {
     status: u16,
     kind: &'static str,
-    body: String,
+    body: CowStr<'static>,
     pub(crate) title: String,
     allow: String,
     location: String,
@@ -89,15 +90,15 @@ pub struct Response {
 }
 
 impl Response {
-    pub(crate) fn new(status: u16, kind: &'static str, body: String) -> Self {
+    pub(crate) fn new(status: u16, kind: &'static str, body: impl Into<CowStr<'static>>) -> Self {
         assert!((200..=599).contains(&status), "expected a final HTTP status");
-        Response { status, kind, body, title: String::new(), allow: String::new(), location: String::new(), pattern: String::new() }
+        Response { status, kind, body: body.into(), title: String::new(), allow: String::new(), location: String::new(), pattern: String::new() }
     }
 
     pub fn status(&self) -> u16 { self.status }
     pub fn kind(&self) -> &str { self.kind }
     pub fn title(&self) -> &str { &self.title }
-    pub fn body(&self) -> &str { &self.body }
+    pub fn body(&self) -> &str { self.body.as_ref() }
     pub fn allow(&self) -> &str { &self.allow }
     pub fn location(&self) -> &str { &self.location }
 
@@ -141,7 +142,7 @@ impl Response {
     // Retiring the worker over one large reply would also lose unrelated state.
     pub(crate) fn frame(&self, frame: &mut String) -> bool {
         const LIMIT: usize = 2 * 1024 * 1024;
-        if self.body.len() + self.title.len() < LIMIT {
+        if self.body().len() + self.title.len() < LIMIT {
             self.encode_frame(frame);
             if frame.len() <= LIMIT { return true; }
         }
@@ -153,7 +154,7 @@ impl Response {
         frame.clear();
         frame.push_str("{\"status\":");
         frame.push_str(&self.status.to_string());
-        for (key, value) in [("kind", self.kind), ("body", self.body.as_str()), ("title", self.title.as_str()),
+        for (key, value) in [("kind", self.kind), ("body", self.body()), ("title", self.title.as_str()),
                              ("allow", self.allow.as_str()), ("location", self.location.as_str())] {
             frame.push_str(",\"");
             frame.push_str(key);
@@ -350,7 +351,7 @@ impl<S> Router<S> {
     }
 
     pub(crate) fn document(&mut self, path: &str, response: Response) {
-        assert!(self.prefix.is_empty(), "register API documentation at the root");
+        assert!(self.prefix.is_empty(), "register documents at the root");
         self.add(0, path, Action::Document(Box::new(response)));
     }
 
@@ -387,8 +388,11 @@ impl<S> Routes<S> {
             }
         }
         if let Some((endpoint, pattern)) = selected { return Ok((endpoint, route.at(pattern).unwrap(), Some(pattern))); }
-        if methods == 0 { return Err(Response::error(404, "Not found")); }
-        let mut response = if method == "OPTIONS" { Response::empty(204) } else { Response::error(405, "Method not allowed") };
+        let mut response = match dispatch::method_miss(methods, method == "OPTIONS") {
+            None => return Err(Response::error(404, "Not found")),
+            Some(204) => Response::empty(204),
+            Some(status) => Response::error(status, "Method not allowed"),
+        };
         response.allow = allow(methods);
         Err(response)
     }

@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
+import { readFile } from 'node:fs/promises';
 import { createConnection, createServer } from 'node:net';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 
 const host = '127.0.0.1';
-const request = (method, fields = '') => `${method} /api/count HTTP/1.1\r\nHost: localhost\r\n${fields}\r\n`;
+const request = (method, fields = '', path = '/api/count') => `${method} ${path} HTTP/1.1\r\nHost: localhost\r\n${fields}\r\n`;
 const close = 'Connection: close\r\n';
 
 // Unlike fetch, this client cannot transparently reconnect for a second request.
@@ -54,10 +55,10 @@ async function connect(port, timeout = 3000) {
   };
 }
 
-async function exchange(port, method, fields = '', payload = '') {
+async function exchange(port, method, fields = '', payload = '', path = '/api/count') {
   const client = await connect(port);
   try {
-    client.socket.write(request(method, fields + close) + payload);
+    client.socket.write(request(method, fields + close, path) + payload);
     const reply = await client.response(method);
     assert.equal(reply.headers.get('connection')?.toLowerCase(), 'close');
     await client.eof();
@@ -65,7 +66,7 @@ async function exchange(port, method, fields = '', payload = '') {
   } finally { client.socket.destroy(); }
 }
 
-async function startNative(t, workers) {
+async function startNative(t, workers, example = 'native') {
   const reservation = createServer();
   reservation.listen(0, host);
   await once(reservation, 'listening');
@@ -74,7 +75,7 @@ async function startNative(t, workers) {
   // Host service settings must not change this native-only fixture. Preserve Docker's environment.
   const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith('HUM_')));
   if (workers !== undefined) env.HUM_NATIVE_WORKERS = String(workers);
-  const child = spawn('./hum', ['native', 'examples/native', String(port)], {env, stdio: ['ignore', 'ignore', 'pipe']});
+  const child = spawn('./hum', ['native', `examples/${example}`, String(port)], {env, stdio: ['ignore', 'ignore', 'pipe']});
   let log = '';
   child.stderr.setEncoding('utf8').on('data', chunk => { log = (log + chunk).slice(-4096); });
   const stopped = once(child, 'close');
@@ -85,9 +86,8 @@ async function startNative(t, workers) {
   const deadline = Date.now() + 20000;
   while (child.exitCode === null && child.signalCode === null && Date.now() < deadline) {
     try {
-      const {status, body} = await exchange(port, 'GET');
+      const {status} = await exchange(port, 'HEAD', '', '', '/');
       assert.equal(status, 200);
-      assert.equal(body, '0');
       return port;
     } catch (e) {
       // Docker may publish the port just before the app has bound its listener.
@@ -221,4 +221,62 @@ test('native workers serialize increments and publish them to every connected cl
     }
     assert.equal((await exchange(port, 'GET')).body, '40');
   } finally { for (const client of clients) client.socket.destroy(); }
+});
+
+test('native task board serves its compiled stylesheet, forms and API on four workers', {timeout: 35000}, async t => {
+  const port = await startNative(t, 4, 'server');
+  const get = path => exchange(port, 'GET', '', '', path);
+  const write = (method, path, media, body, origin = 'http://localhost') =>
+    exchange(port, method, `Origin: ${origin}\r\nContent-Type: ${media}\r\nContent-Length: ${Buffer.byteLength(body)}\r\n`, body, path);
+  const form = 'application/x-www-form-urlencoded', json = 'application/json';
+  const home = await get('/');
+  assert.match(home.body, /<link rel="stylesheet" href="\/app\.css">/);
+  assert.match(home.body, /reset.*restart/i);
+  assert.doesNotMatch(home.body, /saved in SQLite/i);
+  assert.match(home.headers.get('content-security-policy'), /style-src 'self';/);
+  assert.equal(home.headers.get('x-content-type-options'), 'nosniff');
+  const css = await get('/app.css?v=1');
+  assert.equal(css.status, 200);
+  assert.equal(css.body, await readFile(new URL('../examples/server/app.css', import.meta.url), 'utf8'));
+  assert.match(css.headers.get('content-type'), /^text\/css\b/);
+  const head = await exchange(port, 'HEAD', '', '', '/app.css');
+  assert.deepEqual([head.status, head.headers.get('content-type'), head.headers.get('content-length'), head.body],
+    [200, css.headers.get('content-type'), String(Buffer.byteLength(css.body)), '']);
+  const wrongMethod = await exchange(port, 'POST', '', '', '/app.css');
+  assert.equal(wrongMethod.status, 405);
+  assert.match(wrongMethod.headers.get('allow'), /HEAD/);
+  for (const [path, status] of [['/assets/app.css', 404], ['/foo/%2e%2e/app.css', 400], ['/app.css?x=%ff', 400]]) {
+    assert.equal((await get(path)).status, status);
+  }
+  assert.equal((await exchange(port, 'GET', 'Origin: http://other.test\r\n', '', '/app.css')).status, 403);
+  const docs = await get('/docs');
+  assert.equal(docs.status, 200);
+  assert.match(docs.body, /\/api\/tasks/);
+  assert.ok(JSON.parse((await get('/openapi.json')).body).paths['/api/tasks/{id}'].patch);
+
+  const [addedForm, addedJson] = await Promise.all([
+    write('POST', '/tasks', form, 'title=Review+%26+ship'),
+    write('POST', '/api/tasks', json, '{"title":"Check API"}'),
+  ]);
+  assert.deepEqual([addedForm.status, addedForm.headers.get('location')], [303, '/']);
+  assert.equal(addedJson.status, 201);
+  const apiTask = JSON.parse(addedJson.body);
+  const all = JSON.parse((await get('/api/tasks')).body);
+  const formTask = all.find(task => task.title === 'Review & ship');
+  assert.equal(formTask.done, false);
+  assert.notEqual(formTask.id, apiTask.id);
+  const [updatedForm, updatedJson] = await Promise.all([
+    write('POST', `/tasks/${apiTask.id}`, form, 'done=true'),
+    write('PATCH', `/api/tasks/${formTask.id}`, json, '{"done":true}'),
+  ]);
+  assert.deepEqual([updatedForm.status, updatedForm.headers.get('location')], [303, '/']);
+  assert.equal(updatedJson.status, 200);
+  assert.deepEqual(JSON.parse(updatedJson.body), {...formTask, done: true});
+  assert.equal((await write('PATCH', `/api/tasks/${apiTask.id}`, json, '{"done":false}', 'http://other.test')).status, 403);
+  assert.equal((await write('POST', '/tasks', form, 'title=+')).status, 422);
+  assert.equal((await write('POST', '/api/tasks', form, 'title=Wrong')).status, 415);
+  const done = JSON.parse((await get('/api/tasks?state=done')).body);
+  for (const task of [apiTask, formTask]) assert.deepEqual(done.find(row => row.id === task.id), {...task, done: true});
+  assert.deepEqual(JSON.parse((await get('/api/tasks')).body).map(task => task.id), all.map(task => task.id));
+  assert.match((await get('/')).body, /Review &amp; ship/);
 });

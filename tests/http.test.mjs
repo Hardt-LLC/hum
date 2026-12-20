@@ -5,14 +5,13 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { exportApp } from '../host/export.mjs';
-import { serve } from './serve.mjs';
+import { testClient } from '../host/testing.mjs';
 
 const json = 'application/json';
 const post = body => ({method: 'POST', headers: {'Content-Type': json}, body: JSON.stringify(body)});
 
 async function board(t) {
-  const base = await serve(t, 'server');
-  return (path, options) => fetch(base + path, {redirect: 'manual', ...options});
+  return (await testClient(t, {pkg: 'examples/server'})).request;
 }
 
 test('a clean server starter inspects the staged worker before any binary is published', t => {
@@ -100,6 +99,23 @@ test('HTTP semantics distinguish paths, methods, malformed inputs and size limit
     assert.equal(response.status, status, `${init.method ?? 'GET'} ${path.slice(0, 40)}: ${await response.text()}`);
   }
   assert.deepEqual(await (await request('/api/tasks')).json(), before);
+});
+
+test('test clients isolate boards, preserve form duplicates and never rewrite a mutation target', async t => {
+  const a = await testClient(t, {pkg: 'examples/server'});
+  const b = await testClient(t, {pkg: 'examples/server'});
+  const repeated = await a.form('/tasks', [['title', 'one'], ['title', 'two']]);
+  assert.equal(repeated.status, 422);
+  const title = 'A+B & %26';
+  const saved = await a.form('/tasks', {title});
+  assert.equal(saved.status, 303);
+  assert.equal(saved.headers.get('location'), '/');
+  assert.equal((await b.request('/api/tasks/3')).status, 404);
+  for (const path of ['//example.org', 'https://example.org/', '/ignored/%2E./api/tasks/3', '/api/tasks/3#anchor', '/\\other']) {
+    await assert.rejects(a.request(path, {method: 'DELETE'}), /local request target/);
+  }
+  const updated = await a.json('PATCH', '/api/tasks/3', {done: true});
+  assert.deepEqual(await updated.json(), {id: 3, title, done: true});
 });
 
 test('concurrent request bodies stay paired with their own replies', async t => {
