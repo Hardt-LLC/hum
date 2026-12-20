@@ -22,9 +22,10 @@ default=app
 if [[ -f host/new.mjs ]]; then default=examples/desk; fi
 usage() {
     echo 'Usage: ./hum {dev|watch|serve|native} [package] [port] | ./hum {build|export} [package] | ./hum worker [package] [args...] | ./hum test | ./hum release [package] [image:tag]' >&2
-    if [[ -f host/new.mjs ]]; then echo 'Create a standalone app: ./hum new [--server|--api|--sql|--jobs|--fieldnotes] [--ci] <destination>' >&2; fi
+    if [[ -f host/new.mjs ]]; then echo 'Create a standalone app: ./hum new [--server|--api|--sql|--jobs|--fieldnotes|--relay] [--ci] <destination>' >&2; fi
     echo 'Check an app: ./hum fmt [package] [--check] | ./hum check [package] | ./hum openapi [package]' >&2
-    echo 'Manage an app: ./hum doctor | ./hum add {postgres|identity|websocket|redis} ... | ./hum migrate [package]' >&2
+    echo 'Manage an app: ./hum doctor | ./hum add {postgres|identity|websocket|redis} ... | ./hum migrate [package] [--status|--check]' >&2
+    echo 'Dependencies: ./hum package {install|list|verify|restore} ... | ./hum pg-tunnel {up|socket|down} NAME' >&2
     echo 'Issue an HTTP access key: ./hum key USER KEY_FILE' >&2
     echo "Default package: $default. A package and its rattle_binary have the same name." >&2
     exit 2
@@ -32,6 +33,9 @@ usage() {
 
 build() (
     local stage package=$2 name
+    if [[ -e hum-packages.lock || -L hum-packages.lock || -e hum_packages || -L hum_packages ]]; then
+        node host/package.mjs verify >&2
+    fi
     if [[ -n ${HUM_WATCH_DIR:-} ]]; then
         container+=(--init --cidfile "$HUM_WATCH_DIR/build.cid")
     fi
@@ -89,6 +93,13 @@ release() (
     cp host/{server,worker,policy,security,http,engine,store,sql,sql-worker,database,postgres,redis,auth,accounts,identity,files,streams,operations}.mjs "$stage/host/"
     node host/adapters.mjs release "$stage/host"
     cp web/{hum.js,wire.mjs} "$out/rattle-licenses.tar.gz" LICENSE "$stage/web/"
+    if [[ -n ${HUM_PAGE_SCRIPT+x} ]]; then
+        if [[ $HUM_PAGE_SCRIPT != "$PWD/$package/app.js" || ! -f $HUM_PAGE_SCRIPT || -L $HUM_PAGE_SCRIPT ]]; then
+            echo 'Release modules must be the absolute path to a regular app.js in the selected package.' >&2
+            exit 2
+        fi
+        cp "$HUM_PAGE_SCRIPT" "$stage/web/app.js"
+    fi
     if [[ $package = site && -f site/build.mjs ]]; then node site/build.mjs --bundle "$stage/web"; fi
     cp "$binary" "$stage/app"
     if [[ -f $package/app.css ]]; then cp "$package/app.css" "$stage/app.css"; else : > "$stage/app.css"; fi
@@ -99,10 +110,20 @@ command=${1:-dev}
 case "$command" in
     doctor) [[ $# = 1 ]] || usage; exec node host/doctor.mjs "$image" ;;
     add) exec node host/adapters.mjs "$@" ;;
+    package) shift; exec node host/package.mjs "$@" ;;
+    pg-tunnel) shift; exec bash host/pg-tunnel.sh "$@" ;;
 esac
 package=${2:-$default}
 if [[ $command = native && $default != app ]]; then package=${2:-examples/native}; fi
 if [[ $command = openapi && $default != app ]]; then package=${2:-examples/server}; fi
+if [[ $command = migrate ]]; then
+    if [[ $package = --status || $package = --check ]]; then
+        [[ $# = 2 ]] || usage
+        set -- migrate "$default" "$package"
+        package=$default
+    fi
+    [[ $# -le 2 || ( $# = 3 && ( $3 = --status || $3 = --check ) ) ]] || usage
+fi
 if [[ $command = fmt ]]; then
     mode=write
     if [[ $package = --check ]]; then mode=check; package=${3:-$default};
@@ -133,8 +154,8 @@ case "$command" in
             if (( ${#tests[@]} )); then exec node --test "${tests[@]}"; fi
             exit 0
         fi
-        build test examples/desk examples/counter examples/server examples/api examples/ledger examples/gateway examples/native examples/dispatch examples/jobs examples/catalog examples/fieldnotes site bench/routes bench/service/app bench/service/codec
-        exec node --test tests/{auth,board,catalog,dispatch,fieldnotes,files,gateway,http,identity,jobs,live,native,new,operations,policy,postgres,records,redis,security,service,sql,state,store,streams,tools,watch}.test.mjs ;;
+        build test examples/desk examples/counter examples/server examples/api examples/ledger examples/gateway examples/native examples/dispatch examples/jobs examples/catalog examples/fieldnotes examples/relay site bench/routes bench/service/app bench/service/codec
+        exec node --test tests/{auth,board,catalog,dispatch,fieldnotes,files,gateway,http,identity,jobs,live,native,new,operations,package,pg-tunnel,policy,postgres,records,redis,relay,security,service,sql,state,store,streams,tools,watch}.test.mjs ;;
     watch)
         [[ $# -le 3 ]] || usage
         exec node host/watch.mjs "$package" "${@:3}" ;;
@@ -157,22 +178,25 @@ case "$command" in
         [[ $# -le 3 && $port =~ ^[1-9][0-9]{0,4}$ && $port -le 65535 ]] || usage
         if [[ -n ${HUM_KEYS+x}${HUM_IDENTITY+x}${HUM_ACCOUNTS+x}${HUM_MAIL_DIR+x}${HUM_ORIGIN+x}${HUM_CORS_ORIGINS+x}${HUM_REQUESTS_PER_MINUTE+x}${HUM_SESSION_SECONDS+x} ||
               -n ${HUM_DATABASE+x}${HUM_READERS+x}${HUM_WRITERS+x}${HUM_UPLOAD_DIR+x}${HUM_STATIC_DIR+x}${HUM_LOG+x}${HUM_METRICS+x} ||
-              -n ${HUM_REDIS+x}${HUM_REDIS_NAMESPACE+x}${HUM_JOB_ROLE+x} ]]; then
+              -n ${HUM_REDIS+x}${HUM_REDIS_NAMESPACE+x}${HUM_JOB_ROLE+x}${HUM_PAGE_SCRIPT+x} ]]; then
             echo 'The experimental native listener does not provide host services or authentication.' >&2
             exit 2
         fi ;;
-    migrate) [[ $# -le 2 ]] || usage ;;
-    serve|worker) ;;
+    migrate|serve|worker) ;;
     *) usage ;;
 esac
 if [[ ! -x $binary ]]; then echo "Build the app first: ./hum build $package" >&2; exit 1; fi
-if [[ $command = migrate ]]; then exec node host/migrate.mjs "$package"; fi
+if [[ $command = migrate ]]; then exec node host/migrate.mjs "$package" "${@:3}"; fi
 runtime=("${container[@]}" --init --read-only --pids-limit 32 -v "$binary:/app:ro")
 if [[ $command = native ]]; then
     echo "Experimental native HTTP on http://127.0.0.1:$port (no host authentication)" >&2
     workers=${HUM_NATIVE_WORKERS-1}
     [[ $workers =~ ^[1-8]$ ]] || { echo 'Expected HUM_NATIVE_WORKERS from 1 to 8.' >&2; exit 2; }
     native=(--hum-native "$workers")
+    if [[ -n ${HUM_NATIVE_PG_POOL+x} ]] && [[ -z ${HUM_NATIVE_PG_SOCKET:-} || ! $HUM_NATIVE_PG_POOL =~ ^[1-8]$ || $HUM_NATIVE_PG_POOL -gt $workers ]]; then
+        echo 'HUM_NATIVE_PG_POOL requires a PostgreSQL socket and a size from 1 to HUM_NATIVE_WORKERS.' >&2
+        exit 2
+    fi
     user=65534:65534
     if [[ -n ${HUM_NATIVE_PG_SOCKET+x} ]]; then
         if [[ -n ${HUM_NATIVE_STORE+x} || ! $HUM_NATIVE_PG_SOCKET =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]+$ ]] ||
@@ -182,6 +206,7 @@ if [[ $command = native ]]; then
         fi
         runtime+=(--mount "type=volume,src=$HUM_NATIVE_PG_SOCKET,dst=/pg,readonly,volume-nocopy")
         native+=(--postgres)
+        if [[ -n ${HUM_NATIVE_PG_POOL+x} ]]; then native+=("$HUM_NATIVE_PG_POOL"); fi
     elif [[ -n ${HUM_NATIVE_STORE+x} ]]; then
         # Docker normalizes '..' lexically. Resolve it against the physical
         # parent first; never validate one directory and mount a different one.

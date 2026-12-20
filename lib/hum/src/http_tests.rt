@@ -87,6 +87,77 @@ fn body_binding_uses_one_declared_source_and_never_retries_invalid_input() {
     assert_eq!(app.state, 3);
 }
 
+#[derive(crate::ApiInput)]
+struct Slot { slot: u32 }
+
+struct Full;
+impl From<Full> for Response {
+    fn from(_: Full) -> Response { Response::text(409, "full") }
+}
+
+fn save_at(total: &mut u32, slot: Slot, report: Report<'_>) -> crate::HttpResult<Full> {
+    if report.page > slot.slot { return Err(Full); }
+    *total += report.page;
+    Ok(Response::text(201, report.name))
+}
+
+fn read_at(total: &u32, req: &Request, slot: Slot) -> Response {
+    Response::text(200, &format!("{}:{}:{}", req.method(), slot.slot, total))
+}
+
+#[test]
+fn typed_handlers_validate_in_order_after_guards_and_preserve_read_dispatch() {
+    let mut app = Router::new(0u32);
+    app.group("/slots", |slots| {
+        slots.guard(guard);
+        slots.middleware(ok, inner);
+        slots.post("/:slot", crate::typed!(save_at; path, body));
+        slots.read("/:slot", crate::typed!(read_at; request, path));
+    });
+    let json = "application/json";
+    let form = "application/x-www-form-urlencoded";
+    let valid = r#"{"name":"ok","page":2}"#;
+    let path = "/slots/2?mode=write&page=1";
+    let denied = app.handle("POST", "/slots/no", json, "{}");
+    assert_eq!(denied.status(), 403);
+    assert!(!denied.body().contains("slot"));
+    let bad_path = app.handle("POST", "/slots/no?mode=write", json, "{}");
+    assert_eq!(bad_path.status(), 400);
+    assert!(bad_path.body().contains("\"field\":\"slot\""));
+    for (media, body, status) in [(json, r#"{"name":"ok","page":"2"}"#, 422), (json, "[]", 422),
+        (json, r#"{"name":"ok","page":1,"page":2}"#, 400), (form, "name=ok", 422),
+        (form, "name=ok&page=1&page=2", 422), ("text/plain", valid, 415)] {
+        assert_eq!(app.handle("POST", path, media, body).status(), status);
+    }
+    let conflict = app.handle("POST", "/slots/1?mode=write", json, valid);
+    assert_eq!(conflict.status(), 409);
+    assert_eq!(conflict.body(), "inner(full)");
+    assert_eq!(app.state, 0);
+    assert_eq!(app.handle("POST", path, json, valid).body(), "inner(ok)");
+    assert_eq!(app.handle("POST", path, form, "name=b&page=1").body(), "inner(b)");
+    assert_eq!(app.handle("HEAD", path, "", "").body(), "inner(HEAD:2:3)");
+    assert_eq!(app.handle("OPTIONS", path, "", "").allow(), "GET, HEAD, POST, OPTIONS");
+    assert!(app.reads_only());
+}
+
+fn save_form(total: &mut u32, slot: Slot, report: Report<'_>) -> Response {
+    *total += report.page;
+    Response::text(201, &format!("{}:{}", slot.slot, report.name))
+}
+
+#[test]
+fn typed_query_and_form_arguments_cannot_fill_each_others_missing_fields() {
+    let mut app = Router::new(0u32);
+    app.post("/reports", crate::typed!(save_form; query, form));
+    let form = "application/x-www-form-urlencoded";
+    assert_eq!(app.handle("POST", "/reports", form, "slot=3&name=ok&page=1").status(), 400);
+    assert_eq!(app.handle("POST", "/reports?slot=3&slot=4", form, "name=ok&page=1").status(), 400);
+    assert_eq!(app.handle("POST", "/reports?slot=3", "application/json", r#"{"name":"ok","page":1}"#).status(), 415);
+    assert_eq!(app.handle("POST", "/reports?slot=3", form, "name=ok&page=1&slot=3").status(), 422);
+    assert_eq!(app.handle("POST", "/reports?slot=3", form, "name=ok&page=1").body(), "3:ok");
+    assert_eq!(app.state, 1);
+}
+
 fn item(_state: &mut (), req: &Request) -> Response {
     Response::text(200, req.params().single("name").unwrap())
 }

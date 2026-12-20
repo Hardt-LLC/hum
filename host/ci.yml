@@ -24,5 +24,8 @@ jobs:
       - name: Restore optional runtime adapters
         if: hashFiles('host/package-lock.json') != ''
         run: npm ci --prefix host --ignore-scripts
+      - name: Restore locked Rattle libraries
+        if: hashFiles('hum-packages.lock') != ''
+        run: ./hum package restore
       - name: Verify the Rattle application and run its HTTP tests
         run: ./hum test

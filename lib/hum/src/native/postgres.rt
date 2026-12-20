@@ -7,8 +7,11 @@ use crate::{Database, Json, Response, Router, dispatch};
 use crate::http::Routes;
 use crate::query::Migration;
 use std::cell::Cell;
+use std::collections::VecDeque;
 use std::io;
 use std::rc::Rc;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 use wire::Connection;
 
 fn allowed(op: &str, tokens: &str) -> bool {
@@ -96,12 +99,7 @@ impl Connection {
     pub(crate) fn request(&mut self, read: bool, op: &str, sql: &str, params: &[Json]) -> Option<Json> {
         if !fits(op, sql, params) { return None; }
         let source = statement(op, sql, params.len())?;
-        if self.state == b'I' {
-            let begin = if read { "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY" } else { "BEGIN ISOLATION LEVEL SERIALIZABLE" };
-            self.control(begin, "BEGIN", b'T')?;
-        }
-        if self.state != b'T' { return None; }
-        let reply = self.exchange(&source, params)?;
+        let reply = self.statement(read, &source, params)?;
         if self.state != b'T' { return None; }
         if op == "query" && reply.columns && reply.command.starts_with("SELECT ") {
             return Some(Json::Array(reply.rows));
@@ -192,27 +190,100 @@ impl Config {
         migrate(&mut conn, self.steps)?;
         Some(conn)
     }
+
+    fn startup(&self) -> io::Result<Connection> {
+        self.connect().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "PostgreSQL connection or migration failed"))
+    }
 }
 
-pub(crate) enum Session { Ready(Connection), Reconnect(Config) }
+// Each entry is one permit. None is a vacant slot: its next owner may reconnect,
+// but it still counts against the limit while the handshake or migration is running.
+struct Available {
+    slots: VecDeque<Option<Connection>>,
+    waiters: Vec<usize>, // FIFO worker IDs; at most one pending request per worker
+}
+
+pub(crate) struct Pool {
+    config: Config,
+    available: Mutex<Available>,
+    changed: Condvar,
+}
+
+impl Pool {
+    fn take(&self, worker: usize, wait: Duration) -> Option<Option<Connection>> {
+        let mut state = self.available.lock().unwrap();
+        if state.waiters.is_empty() && !state.slots.is_empty() { return state.slots.pop_front(); }
+        state.waiters.push(worker);
+        let (mut state, timeout) = self.changed.wait_timeout_while(state, wait, |s| {
+            s.waiters[0] != worker || s.slots.is_empty()
+        }).unwrap();
+        let slot = if timeout.timed_out() {
+            let index = state.waiters.iter().position(|id| *id == worker).unwrap();
+            state.waiters.remove(index);
+            None
+        } else {
+            state.waiters.remove(0);
+            state.slots.pop_front()
+        };
+        if !state.slots.is_empty() && !state.waiters.is_empty() { self.changed.notify_all(); }
+        slot
+    }
+
+    fn release(&self, idle: Option<Connection>) {
+        let mut state = self.available.lock().unwrap();
+        state.slots.push_back(idle);
+        if !state.waiters.is_empty() { self.changed.notify_all(); }
+    }
+
+    fn checkout(&self, worker: usize) -> Option<Connection> {
+        if let Some(conn) = self.take(worker, Duration::from_secs(2))? { return Some(conn); }
+        let fresh = self.config.connect(); // No pool lock across any socket operation.
+        if fresh.is_none() { self.release(None); }
+        fresh
+    }
+}
+
+pub(crate) enum Session { Ready(Connection), Reconnect(Config), Checkout(Arc<Pool>, usize) }
 
 impl Session {
     pub(crate) fn connection(self) -> Option<Connection> {
-        match self { Self::Ready(conn) => Some(conn), Self::Reconnect(config) => config.connect() }
+        match self {
+            Self::Ready(conn) => Some(conn),
+            Self::Reconnect(config) => config.connect(),
+            Self::Checkout(pool, worker) => pool.checkout(worker),
+        }
+    }
+}
+
+enum Supply { Dedicated(Config, Option<Connection>), Shared(Arc<Pool>, usize) }
+
+impl Supply {
+    fn session(&mut self) -> Session {
+        match self {
+            Self::Dedicated(config, idle) => idle.take().map(Session::Ready).unwrap_or(Session::Reconnect(*config)),
+            Self::Shared(pool, worker) => Session::Checkout(pool.clone(), *worker),
+        }
+    }
+
+    fn release(&mut self, conn: Connection) {
+        let idle = if conn.state == b'I' { Some(conn) } else { drop(conn); None };
+        match self {
+            Self::Dedicated(_, slot) => *slot = idle,
+            Self::Shared(pool, _) => pool.release(idle),
+        }
     }
 }
 
 struct Lane<'a> {
     routes: &'a Routes<Database>,
-    config: Config,
-    connection: Option<Connection>,
+    supply: Supply,
 }
 
 impl Handler for Lane<'_> {
     fn response(&mut self, head: &Head<'_>, body: &str) -> Response {
         // A new request may reconnect on its first SQL call. Static routes do
         // not depend on recovery and an ambiguous write is never replayed.
-        let current = self.connection.take().map(Session::Ready).unwrap_or(Session::Reconnect(self.config));
+        let current = self.supply.session();
         let read = matches!(head.method, "GET" | "HEAD" | "OPTIONS");
         let session = Rc::new(Cell::new(Some(current)));
         let guard = Rc::new(Cell::new(false));
@@ -222,13 +293,13 @@ impl Handler for Lane<'_> {
         guard.set(true);
         match session.take() {
             None => Response::error(503, "PostgreSQL unavailable"),
-            Some(Session::Reconnect(_)) => {
+            Some(Session::Reconnect(_) | Session::Checkout(_, _)) => {
                 if dispatch::sql_status(response.status(), failed) != response.status() { Response::error(500, "Database operation failed") }
                 else { response }
             },
             Some(Session::Ready(mut connection)) => {
                 let reply = connection.finish(response, failed, read);
-                if connection.state == b'I' { self.connection = Some(connection); }
+                self.supply.release(connection);
                 reply
             },
         }
@@ -246,9 +317,14 @@ impl Native {
         let (_, routes) = app.into_parts();
         let config = Config { user, database, steps };
         let mut lanes = Vec::with_capacity(self.workers);
-        for _ in 0..self.workers {
-            let connection = config.connect().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "PostgreSQL connection or migration failed"))?;
-            lanes.push(Lane { routes: &routes, config, connection: Some(connection) });
+        if let Some(size) = self.pg_pool {
+            let mut slots = VecDeque::with_capacity(size);
+            for _ in 0..size { slots.push_back(Some(config.startup()?)); }
+            let pool = Arc::new(Pool { config, changed: Condvar::new(),
+                available: Mutex::new(Available { slots, waiters: Vec::with_capacity(self.workers) }) });
+            for worker in 0..self.workers { lanes.push(Lane { routes: &routes, supply: Supply::Shared(pool.clone(), worker) }); }
+        } else {
+            for _ in 0..self.workers { lanes.push(Lane { routes: &routes, supply: Supply::Dedicated(config, Some(config.startup()?)) }); }
         }
         self.workers(lanes)
     }

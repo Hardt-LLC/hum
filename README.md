@@ -2,7 +2,7 @@
 
 **Hum for Rattle** is an experimental web framework for [Rattle](https://github.com/anthropics/rattle). Serve HTML pages and JSON APIs from one `.rt` program. Or build a message-driven interface that runs on the server or in a browser tab.
 
-[Try Dispatch](https://hardt-llc.github.io/hum/try/dispatch/) · [Build a server](https://hardt-llc.github.io/hum/docs/http.html) · [Download the server starter](https://hardt-llc.github.io/hum/hum-server.tar.gz) · [Read the guide](https://hardt-llc.github.io/hum/docs/)
+[Try Dispatch](https://hardt-llc.github.io/hum/try/dispatch/) · [Build a server](https://hardt-llc.github.io/hum/docs/http.html) · [Explore 12 examples](https://hardt-llc.github.io/hum/#examples) · [Download the server starter](https://hardt-llc.github.io/hum/hum-server.tar.gz) · [Read the guide](https://hardt-llc.github.io/hum/docs/)
 
 ```rust
 let native = Native::from_args()?;
@@ -40,7 +40,7 @@ cd board
 ./hum dev
 ```
 
-Prefer not to clone the repository? [Install the project generator](https://hardt-llc.github.io/hum/docs/deployment.html#install) and run `hum new --server board`. Use `--api` for versioned records, `--sql` for a SQL-backed team board, `--fieldnotes` for a community journal, `--jobs` for a report queue, or omit the flag for an interactive counter. Each project includes its own `./hum`. Add `--ci` before the destination to run the project’s checks in GitHub Actions on pushes to `main`.
+Prefer not to clone the repository? [Install the project generator](https://hardt-llc.github.io/hum/docs/deployment.html#install) and run `hum new --server board`. Use `--api` for versioned records, `--sql` for a SQL-backed team board, `--fieldnotes` for a community journal, `--jobs` for a report queue, `--relay` for WebSocket updates, or omit the flag for an interactive counter. Each project includes its own `./hum`. Add `--ci` before the destination to run the project’s checks in GitHub Actions on pushes to `main`.
 
 Open [127.0.0.1:4317](http://127.0.0.1:4317/). In a second terminal, add a task and mark it complete on a fresh server:
 
@@ -96,7 +96,9 @@ curl -i -X PUT --json '{"body":"Stale","revision":1}' "$url"
 
 The first edit advances the revision. The second returns `409` without replacing the saved text. [The starter](https://hardt-llc.github.io/hum/hum-api.tar.gz) includes a [reusable route package](lib/hum_records/src/lib.rt), [HTTP tests](tests/records.test.mjs) and an [entry point](examples/api/src/main.rt) that mounts it under `/records`. Use `try_read` and `try_post` to propagate errors with `?`, `bind_body` for a shared JSON/form input and `guarded_group` to apply access checks before a whole group. See [routing and middleware](https://hardt-llc.github.io/hum/docs/http.html#guards).
 
-The records API and Dispatch can also [serve PostgreSQL directly from Rattle](https://hardt-llc.github.io/hum/docs/native.html#postgres). This experimental mode uses one private Unix-socket session per worker, validates migrations before listening and never replays a write. Choose the Node host for remote databases, sign-in, uploads and jobs.
+The records API registers `app.put("/:key", typed!(replace; path, json))`. The handler gets a validated key and edit, not a request to parse. Missing fields and unknown keys fail before any database call. [Pin a library](https://hardt-llc.github.io/hum/docs/packages.html) from a GitHub commit or a local snapshot with `./hum package install`; the build checks its sources against `hum-packages.lock` offline.
+
+Records and Dispatch can [serve PostgreSQL directly from Rattle](https://hardt-llc.github.io/hum/docs/native.html#postgres). Each worker has a private Unix-socket session by default. Set `HUM_NATIVE_PG_POOL=2` with four workers to [share two sessions](https://hardt-llc.github.io/hum/docs/native.html#pool). For remote databases, the optional [TLS connector](https://hardt-llc.github.io/hum/docs/postgres.html#native-tls) uses verified TLS and channel-bound SCRAM outside the Rattle process. This does not add HTTP authentication. Choose the Node host for sign-in, uploads and jobs.
 
 ### Build a SQL app
 
@@ -111,7 +113,7 @@ cd ../shift
 ./hum serve
 ```
 
-`./hum migrate` checks the compiled migration history and applies new steps without starting the server. Startup also runs migrations. The standalone project defaults to `.hum/data/app.sqlite`. To use [PostgreSQL](https://hardt-llc.github.io/hum/docs/postgres.html), run `./hum add postgres` and set `HUM_DATABASE` to the connection URL of a separate empty database before migrating and serving. No data is copied between engines.
+Inspect the last built app with `./hum migrate --status`. Use `./hum migrate --check` in CI: it exits 2 for pending steps and 1 for an invalid or unreadable history. Neither command applies changes. Plain `./hum migrate` and server startup apply the pending suffix. The standalone project defaults to `.hum/data/app.sqlite`. To use [PostgreSQL](https://hardt-llc.github.io/hum/docs/postgres.html), run `./hum add postgres` and set `HUM_DATABASE` to the connection URL of a separate empty database before migrating and serving. No data is copied between engines.
 
 The [walkthrough](https://hardt-llc.github.io/hum/docs/dispatch-app.html) covers reusable `Component` and `Layout` implementations, validation and per-row permissions. `./hum add identity` installs the [OpenID Connect and JWT adapters](https://hardt-llc.github.io/hum/docs/identity.html). An issuer identifies the user; the operator assigns local roles. For WebSockets, use `./hum add websocket`. Commit the generated manifest and lock under `host/`, not `node_modules`. Use `npm ci --prefix host --ignore-scripts` to restore installed adapters.
 
@@ -132,6 +134,17 @@ Open [the dedicated session host](http://hum-4317.localhost:4317/), create an ac
 
 Set `HUM_MAIL_DIR` to a separate private outbox to require [email verification and enable password recovery](https://hardt-llc.github.io/hum/docs/identity.html#local-mail). Hum writes `.eml` files; you supply the relay. Back up the account file before the first upgrade. For assigned roles, choose [one or more OpenID Connect providers](https://hardt-llc.github.io/hum/docs/identity.html#providers) instead of local accounts.
 
+### Run a live room
+
+```bash
+./hum new --relay ../team-wire
+cd ../team-wire
+./hum add websocket
+HUM_PAGE_SCRIPT="$PWD/app/app.js" ./hum dev
+```
+
+Open [the room](http://127.0.0.1:4317/) in two tabs. Post a decision, pause one tab and reconnect. [Relay](https://hardt-llc.github.io/hum/docs/streams.html#relay) recovers the newest 24 messages without resending an uncertain write. With scripts disabled you can still read the server-rendered history.
+
 ### Choose a service example
 
 From the framework checkout, run one example at a time on port 4317:
@@ -142,7 +155,7 @@ From the framework checkout, run one example at a time on port 4317:
 
 The [ledger](examples/ledger/src/main.rt) starts with 10,000 cents. `curl --json '{"memo":"Paper","cents":750}' http://127.0.0.1:4317/entries` records a purchase. A second purchase over the balance returns `409` and rolls back the new entry. Use [SQL routers](https://hardt-llc.github.io/hum/docs/sql.html) for tables, migrations and bound statements, and keep their database separate from the snapshot file.
 
-Run `./hum dev examples/catalog` to [import a shipment](https://hardt-llc.github.io/hum/docs/sql.html#batches) in one bound statement. The [catalog](examples/catalog/src/main.rt) uses [declared models](https://hardt-llc.github.io/hum/docs/sql.html#models), maps optional brands in one query, groups rank totals and pages through ties with an exclusive `(rank, id)` cursor. The original schema upgrades through additive column and index migrations. With `HUM_LOG=1`, [request logs](https://hardt-llc.github.io/hum/docs/operations.html#timing) distinguish queue, worker, SQL and commit or rollback time without recording the statement or bindings.
+Run `./hum dev examples/catalog` to [import a shipment](https://hardt-llc.github.io/hum/docs/sql.html#batches) in one bound statement. The [catalog](examples/catalog/src/main.rt) uses [declared models](https://hardt-llc.github.io/hum/docs/sql.html#models). `GET /brands/items` pages brands before joining [their collections](https://hardt-llc.github.io/hum/docs/sql.html#collections), including brands without items, in one query. The original schema upgrades through additive column and index migrations. With `HUM_LOG=1`, [request logs](https://hardt-llc.github.io/hum/docs/operations.html#timing) distinguish queue, worker, SQL and commit or rollback time without recording the statement or bindings.
 
 ```sh
 npm ci --ignore-scripts           # WebSockets need ws; plain HTTP and SSE do not
@@ -240,7 +253,7 @@ HUM_BROWSER=chrome npm run test:export
 
 If you don't have Chrome, run `npx playwright install chromium` and omit `HUM_BROWSER=chrome`.
 
-Set `HUM_BROWSER=chrome` on `./hum test` for browser-based OIDC. For the full integration run, use **five separate empty disposable PostgreSQL databases** (`HUM_TEST_POSTGRES`, `HUM_TEST_DISPATCH`, `HUM_TEST_CATALOG`, `HUM_TEST_FIELDNOTES`, `HUM_TEST_JOBS`) and a disposable Redis server (`HUM_TEST_REDIS`). Supply connection URLs, never application databases: the tests create and drop tables and write expiring Redis keys. Omit a variable to skip its integration checks. Set `HUM_TEST_NATIVE_PG=1` to exercise the native driver in its own disposable Docker cluster. CI enables this check and supplies all six URLs and Chrome.
+Set `HUM_BROWSER=chrome` on `./hum test` for browser-based OIDC. For the full integration run, use **five separate empty disposable PostgreSQL databases** (`HUM_TEST_POSTGRES`, `HUM_TEST_DISPATCH`, `HUM_TEST_CATALOG`, `HUM_TEST_FIELDNOTES`, `HUM_TEST_JOBS`) and a disposable Redis server (`HUM_TEST_REDIS`). Supply connection URLs, never application databases: the tests create and drop tables and write expiring Redis keys. Set `HUM_TEST_NATIVE_PG=1` and `HUM_TEST_NATIVE_TLS=1` for isolated local and TLS Docker clusters. CI enables both and supplies all six URLs and Chrome. Set `HUM_TEST_PACKAGE_GITHUB=1` to also check a pinned public GitHub dependency.
 
 After `./hum test`, run `./hum worker bench/routes` for a [routing microbenchmark](bench/routes/src/main.rt). It times `Router::handle` over five batches of 500 GETs after warmup, with one or 64 literal paths and one overlapping capture. The median includes target parsing and an empty response, not sockets, worker startup, authentication or SQLite. It does not measure HTTP throughput.
 

@@ -137,6 +137,19 @@ fn brands(db: &Database, req: &Request) -> Response {
     }
 }
 
+fn brand_items(db: &Database, req: &Request) -> Response {
+    let args = match req.bind_query::<BrandPage>() { Ok(v) => v, Err(e) => return e };
+    let relation = BRANDS.left_join(ITEMS, BRAND_ID.matches(ITEM_BRAND));
+    match db.select(relation.collection::<Brand, Item>(ID, args.after, args.size)) {
+        Ok(groups) => Response::json(200, Json::Array(groups.into_iter().map(|(brand, items)| {
+            let items = items.into_iter().map(|item| Json::object(vec![("id", Json::i64(item.id)),
+                ("name", Json::String(item.name)), ("rank", Json::i64(item.rank)), ("brand_id", number(item.brand_id))])).collect();
+            Json::object(vec![("brand", brand.json()), ("items", Json::Array(items))])
+        }).collect())),
+        Err(error) => error,
+    }
+}
+
 struct Stats { min: Option<i64>, size: u32 }
 impl<'a> Bind<'a> for Stats {
     fn bind(f: Fields<'a>) -> Result<Self, Invalid> {
@@ -165,6 +178,7 @@ fn main() -> std::io::Result<()> {
     app.read("/items/related", list);
     app.read("/items/stats", stats);
     app.read("/brands", brands);
+    app.read("/brands/items", brand_items);
     app.post("/brands", add_brand);
     app.post("/items", import);
     app.run_schema(&[
@@ -174,5 +188,6 @@ fn main() -> std::io::Result<()> {
         Migration::Sql("first-brand", "INSERT INTO catalog_brands(id,name) VALUES (1,'Field Press')"),
         Migration::AddColumn("brand-imprint", BRANDS, IMPRINT.add_default("Independent")),
         Migration::Index("brand-rank-index", "catalog_brand_rank", ITEMS, &[ITEM_BRAND.column(), RANK.column()]),
+        Migration::Index("brand-item-index", "catalog_brand_item", ITEMS, &[ITEM_BRAND.column(), ID.column()]),
     ])
 }

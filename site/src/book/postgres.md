@@ -4,7 +4,7 @@ A SQL router can use a dedicated PostgreSQL database instead of a SQLite file. I
 
 ## Connect an application {#configure}
 
-This chapter covers the Node host. For a private local socket without Node, use [native PostgreSQL](native.html#postgres).
+This section covers the Node host. Without Node, use [a private local socket](native.html#postgres) or [the native TLS connector](#native-tls) below.
 
 In a standalone project, run `./hum add postgres`. In a framework checkout, run `npm ci --ignore-scripts`. SQLite-only applications do not need the `pg` driver. Use a supported PostgreSQL server and a dedicated database owned by an application role, not a superuser or an account shared with other apps. For example, as an administrator in `psql`:
 
@@ -20,6 +20,26 @@ GRANT USAGE, CREATE ON SCHEMA public TO hum_app;
 Set `HUM_DATABASE` to a `postgres://` or `postgresql://` URL with a host and database name. For example, the shape for a local server is `postgresql://hum_app@127.0.0.1:5432/hum_app`. Supply a password in the URL when the server requires one; percent-encode reserved characters in credentials. Inject the complete URL as a secret. Do not paste passwords into a command line, commit them or print them in startup logs. With the environment set, start your SQL application as usual.
 
 Off loopback the connection requires TLS with certificate and hostname verification. `sslmode=verify-full` and `sslmode=require` both require verification; there is no fallback to plaintext. Loopback (`localhost`, an IPv4 loopback literal or `::1`) allows plaintext by default; specify `sslmode=verify-full` to require verified TLS there too. Hum accepts no other URL settings except `sslmode=disable` on loopback. Use the server's certificate hostname and a trusted issuing CA. Do not disable certificate checks to resolve a trust error.
+
+## Connect native SQL over TLS {#native-tls}
+
+The optional connector exposes **only a Unix socket** to the Rattle app and opens one verified PostgreSQL TLS session per native SQL connection. It uses Go and the pinned pgx driver, not Node, a SQL translator or a second connection pool. The connector requires a trusted CA, a matching certificate DNS name (or IPv4 SAN), and channel-bound SCRAM-SHA-256 authentication. Plaintext, trust, MD5 and cleartext password authentication are not fallbacks. This protects the **database** link; it does not add HTTPS or user authentication to the native HTTP listener.
+
+1. On the upstream server, enable TLS and use a `hostssl` rule requiring `scram-sha-256` for the application role, database and connector network. Disallow unintended non-TLS access in `pg_hba.conf`. Set `password_encryption` to `scram-sha-256` before setting the password with `\password`. Use a dedicated empty database and non-superuser role as [above](#configure). The role and database must match `serve_postgres`: both are `hum` for the records example. No untrusted role should be able to create objects in `public`.
+2. Provision a **regular file outside the project** containing only the password, optionally followed by one LF (no CR, maximum 4096 bytes). Never put the password in a URL, environment variable, command argument or Dockerfile. The connector runs as container UID 65534. Grant that UID read access; for example, on a local Docker host, keep the password file mode `0444` **inside an operator-owned `0700` directory**, with no other ACLs granting access. Alternatively use mode `0400` owned by the mapped connector UID. Supply the issuing CA as a separate readable PEM file. Both files are mounted read-only in the connector only.
+3. Build the application once, then start the connector and listener. Use absolute file paths on the Docker daemon host. `HUM_PG_PORT` defaults to `5432`; `HUM_PG_NETWORK` defaults to `bridge`. To reach a database container by DNS alias, set it to the name of an existing user-defined bridge network.
+
+```
+./hum build examples/api
+export HUM_PG_HOST=db.example.org HUM_PG_USER=hum HUM_PG_DATABASE=hum
+export HUM_PG_CA_FILE="$HOME/secrets/db-ca.pem" HUM_PG_PASSWORD_FILE="$HOME/secrets/hum.password"
+socket=$(./hum pg-tunnel up records) || exit 1
+HUM_NATIVE_PG_SOCKET="$socket" ./hum native examples/api 4317
+```
+
+`up` builds only the connector from pinned inputs and prints a fresh private Docker volume name **after** a real verified login. Only one connector may own a given instance name. The app mounts its socket volume read-only at `/pg` and receives neither certificate material nor credentials. Treat access to the socket like access to the database role: never share the volume with other apps. Only the configured role/database and Hum's native startup parameters are accepted. UTF8, `application_name=hum-native`, `search_path=public`, standard-conforming strings, a five-second statement timeout and a two-second lock timeout apply from startup, including migrations. Established sessions forward the PostgreSQL wire stream; the connector never retries a query or a commit.
+
+Use `./hum pg-tunnel socket records` to recover the volume name. Stop the app first, then run `./hum pg-tunnel down records` to remove the connector and its socket volume (not the upstream database). To rotate secrets or the CA, run `down` and repeat `up` with the replacement files, then restart the app with the **new** volume. To exercise the verified path and its rejection cases from a checkout, build `examples/api` and run `HUM_TEST_NATIVE_TLS=1 node --test tests/pg-tunnel.test.mjs` with Docker and OpenSSL available. The test creates its own CA, network and disposable database; it never needs production credentials.
 
 ## Size the connection pool {#pool}
 
@@ -66,7 +86,7 @@ Queries return named objects with null, `text`/`varchar`/`char`, safe `smallint`
 
 Start with an empty database and no other application schemas. Hum records migrations in `public.hum_migrations`; never edit it or give untrusted roles schema creation or table access. Concurrent router startups serialize migration checks on a transaction-scoped database lock. Every existing step must match its original position, ID and SQL, including whitespace. A new suffix and its history commit together or not at all. New migrations must work on each database engine you intend to deploy. Back up the database through PostgreSQL's backup tools before applying changes in production.
 
-The first SQL call starts a repeatable-read, read-only transaction for reads or a serializable transaction for writes. Hum waits for the database to confirm the start before executing that statement. A request that does not issue SQL skips the transaction. A rejected statement poisons the whole request, even if the handler ignores it. An error response rolls back earlier writes. A constraint error or serialization conflict at commit is never reported as success. Hum does not automatically run the handler again: it might also have performed external work. Treat a dropped connection during commit as an unknown outcome; check an application idempotency key before retrying.
+The first SQL call starts a repeatable-read, read-only transaction for reads or a serializable transaction for writes. Hum sends `BEGIN` and the first statement in one [extended-protocol batch](https://www.postgresql.org/docs/17/protocol-flow.html#PROTOCOL-FLOW-PIPELINING) with a single trailing `Sync`. PostgreSQL executes them in order and skips the dependent statement if `BEGIN` fails. A request that does not issue SQL skips the transaction. A rejected statement poisons the whole request, even if the handler ignores it. An error response rolls back earlier writes. A constraint error or serialization conflict at commit is never reported as success. Hum does not automatically run the handler again: it might also have performed external work. Treat a dropped connection during commit as an unknown outcome; check an application idempotency key before retrying.
 
 The same public limits apply to both drivers: 128 migration steps, 128 SQL calls per request, 8,192 UTF-8 bytes per statement, 64 bindings, 256 rows per query and 65,536 bytes per migration declaration, call or reply. Excess rows are rejected, not truncated. Use indexed predicates, bounded fields and `LIMIT` for pagination. A single PostgreSQL protocol message larger than 256 KiB, including a row before conversion to JSON, causes the host to retire the connection and withdraw readiness rather than buffer an unbounded result. These are wire limits, not a cap on database memory or execution cost. The PostgreSQL connection uses a five-second connection/lock timeout and a 30-second statement timeout; the host request deadline can expire first.
 

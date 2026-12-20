@@ -241,10 +241,15 @@ impl Relation {
         if !self.left.valid() || !self.right.valid() || self.left.name == self.right.name ||
             !left.belongs(self.left) || !right.belongs(self.right) { return None; }
         sql.push_str(" FROM "); sql.push_str(self.left.name);
+        self.write_join(sql);
+        Some(())
+    }
+
+    fn write_join(self, sql: &mut String) {
+        let JoinKey(left, right) = self.keys;
         sql.push_str(if self.outer { " LEFT JOIN " } else { " INNER JOIN " });
         sql.push_str(self.right.name); sql.push_str(" ON ");
         left.qualified(sql); sql.push_str(" = "); right.qualified(sql);
-        Some(())
     }
 
     /// Each selected column gets an explicit, unique JSON field name.
@@ -257,7 +262,7 @@ impl Relation {
 enum Source<'a> {
     Single(Table, &'a [Column]), Joined(Relation, &'a [(Column, &'static str)]),
     Model(Table, &'static [Column]), Related(Relation, &'static [Column], &'static [Column]),
-    Grouped(Column, Integer),
+    Grouped(Column, Integer), Collection(model::CollectionPage),
     Invalid,
 }
 
@@ -270,7 +275,7 @@ impl Source<'_> {
             Self::Related(_, left, right) => model::declared(left, c) || model::declared(right, c),
             Self::Grouped(key, value) => c.belongs(key.table) && (c.name != key.name || c.integer == key.integer) &&
                 (c.name != value.0.name || c.integer),
-            Self::Invalid => false,
+            Self::Collection(_) | Self::Invalid => false,
         }
     }
 
@@ -310,7 +315,7 @@ impl Source<'_> {
                 r.write_from(sql)?;
             }
             Self::Grouped(key, value) => model::group_projection(sql, key, value)?,
-            Self::Invalid => return None,
+            Self::Collection(_) | Self::Invalid => return None,
         }
         Some(())
     }
@@ -347,6 +352,11 @@ impl<'a, T> Select<'a, T> {
     pub fn limit(mut self, count: u32) -> Self { self.limit = Some(count); self }
 
     pub(crate) fn build(self) -> Option<Statement> {
+        if let Source::Collection(page) = self.source {
+            // An outer limit or predicate could silently cut off a collection.
+            if !self.filters.is_empty() || self.order.is_some() || self.limit.is_some() || self.page.is_some() { return None; }
+            return page.build();
+        }
         let mut stmt = Statement::new("SELECT ");
         let source = self.source;
         source.write(&mut stmt.sql)?;

@@ -98,6 +98,16 @@ IDs are 1–64 ASCII letters, digits, hyphens or underscores. Up to 128 steps fi
 
 Use `./hum build examples/ledger` followed by `./hum migrate examples/ledger` to check the compiled migration history and apply any pending steps before serving. The command opens the same database as `./hum serve` and exits without starting a listener. The ledger uses SQLite syntax. For an example that runs on SQLite and [PostgreSQL](postgres.html), see [Dispatch](dispatch-app.html).
 
+To inspect the compiled plan without changing anything, stop any SQLite owner and run:
+
+```
+./hum build examples/ledger
+./hum migrate examples/ledger --status
+./hum migrate examples/ledger --check
+```
+
+Both commands validate that the stored position, ID and SQL of each applied step match the compiled prefix. A missing SQLite file stays missing; an empty PostgreSQL database gets no tables. `--status` lists the applied and pending IDs. `--check` also exits `2` when changes are pending, `0` when current and `1` on an inspection failure. Neither command executes the pending SQL or predicts whether it will succeed. Rebuild after editing the migration list. A new deployment may change the history after inspection; startup always checks again.
+
 ## Define typed columns and schema {#schema}
 
 Declare each table and column once in application code. The SQL and jobs starters set `const_eval = True` in the `rattle_binary` rule in `app/BUILD.bazel`. Include it in your own rule to call Hum constructors in constants. Integer columns bind `i64` values within the safe integer range below; use `i64::from(n)` for a `u32` field. Text columns bind `&str`. The declaration describes the database; it does not inspect the live schema.
@@ -233,6 +243,20 @@ let groups = db.select(ITEM_BRAND.group_stats(RANK).filter(RANK.ge(1)).limit(32)
 The join returns one `(Item, Option<Brand>)` per SQL row in a single query. Both models must include their join keys. A missing right-hand key means `None` on a left join; a nullable attribute alone never does.
 
 Group on an integer or text column. Each group has `key`, `rows`, `count`, `min`, `max` and `total`. `rows` counts all rows; `count` counts non-null measures. A group with no measures has null extrema and total. Null keys sort first. Totals accumulate exactly before the final safe-integer check. Filter before grouping, order by the group key and use `limit`, not a row cursor.
+
+## Page parents with their children {#collections}
+
+`GET /brands/items?size=1` returns one brand **and all its items**, ordered by item ID. A brand without items has `"items":[]`; an exhausted parent page is `[]`. Pass the last `brand.id` as `after_id` to continue. For example, after importing the shipment above, `/brands/items` returns Field Press with Almanac, not the unbranded Loose leaf.
+
+```rt Inside a catalog handler returning Result<_, Response>
+let relation = BRANDS.left_join(ITEMS, BRAND_ID.matches(ITEM_BRAND));
+let groups = db.select(relation.collection::<Brand, Item>(ID, after_id, size))?;
+// Each entry is (Brand, Vec<Item>).
+```
+
+The single SQL statement first selects the next `size` parents in ascending ID order, then left-joins their children. The parent join key must be a unique non-null integer; the child foreign key may be nullable. Give each child a non-null integer ID unique within its parent, and index `(foreign_key, child_id)`. Include these columns in the corresponding models. The cursor is exclusive and starts at `None`.
+
+`size` counts parents, not joined rows (1–256 in the builder, 1–64 on this endpoint). Do not add `filter`, `order_by`, `page` or `limit` to a collection. If the join exceeds 256 rows or the 65,536-byte SQL reply limit, the request fails rather than returning partial children. Use a smaller parent page; if one parent alone is too large, page the children separately.
 
 ## Bind values and read rows {#binding}
 

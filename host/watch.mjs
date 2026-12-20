@@ -4,13 +4,15 @@ import { once } from 'node:events';
 import { closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync,
   readlinkSync, readSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { constants } from 'node:os';
-import { basename, join, sep } from 'node:path';
+import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 
 // Poll paths, not inodes: editors replace files and Docker mounts may not emit
 // events. Cache fingerprints by stat identity; most polls need no file reads.
 function observe(pkg) {
   const stylesheet = join(pkg, 'app.css');
+  const pageScript = process.env.HUM_PAGE_SCRIPT;
+  const modulePath = pageScript && isAbsolute(pageScript) ? relative('.', pageScript) : undefined;
   const workspace = realpathSync('.') + sep;
   const options = {bigint: true, throwIfNoEntry: false};
   const buffer = Buffer.allocUnsafe(64 * 1024);
@@ -18,6 +20,7 @@ function observe(pkg) {
 
   function fingerprint(path, linked) {
     const link = linked ? lstatSync(path, options) : undefined;
+    if (path === modulePath && !link?.isFile()) return;
     const stat = statSync(path, options);
     if (!stat?.isFile() && !link?.isSymbolicLink()) return;
     const stamp = `${stat?.dev}:${stat?.ino}:${stat?.size}:${stat?.mtimeNs}:${stat?.ctimeNs}/${link?.ino}:${link?.ctimeNs}`;
@@ -30,15 +33,15 @@ function observe(pkg) {
     }
     if (!stat?.isFile()) return {stamp, id: `link:${target}`};
     const resolved = realpathSync(path);
-    // Do not open files outside the project, even through a linked parent.
-    if (!resolved.startsWith(workspace)) return {stamp, id: `outside:${stamp}`, unavailable: true};
+    // Only an explicitly configured page module may live outside the project.
+    if (path !== modulePath && !resolved.startsWith(workspace)) return {stamp, id: `outside:${stamp}`, unavailable: true};
     const hash = createHash('sha256');
     let bytes, embeds = false;
-    if (path === stylesheet || path.endsWith('.rt')) {
+    if (path === stylesheet || path === modulePath || path.endsWith('.rt')) {
       const contents = readFileSync(resolved);
       hash.update(contents);
-      if (path === stylesheet) bytes = contents;
-      else embeds = contents.includes('include_str') || contents.includes('include_bytes');
+      if (path === stylesheet || path === modulePath) bytes = contents;
+      if (path.endsWith('.rt')) embeds = contents.includes('include_str') || contents.includes('include_bytes');
     } else {
       // Included data and site assets need not fit into memory.
       const fd = openSync(resolved, 'r');
@@ -78,30 +81,47 @@ function observe(pkg) {
       if (pkg === 'site' && path === 'site/build.mjs') site = true;
       return item.id;
     }
-    function tree(dir) {
+    function tree(dir, vendored = false) {
       let children;
-      try { children = readdirSync(dir, {withFileTypes: true}); }
+      try {
+        // Package verification includes empty directories and unexpected
+        // entries. Never follow or ignore links in the vendored tree.
+        if (vendored) {
+          const stat = lstatSync(dir, options);
+          if (!stat) return;
+          const type = stat.isDirectory() ? 'directory' : 'invalid';
+          record(dir, {id: type, stamp: type});
+          if (!stat.isDirectory()) return;
+        }
+        children = readdirSync(dir, {withFileTypes: true});
+      }
       catch (err) {
         if (err.code === 'ENOENT' || err.code === 'ENOTDIR') return;
         return inaccessible(err, dir);
       }
       for (const child of children) {
-        if (child.name === '.hum' || child.name === '.git' || child.name === 'node_modules') continue;
+        if (!vendored && (child.name === '.hum' || child.name === '.git' || child.name === 'node_modules')) continue;
         const path = join(dir, child.name);
-        if (child.isDirectory()) tree(path);
-        else file(path, child.isSymbolicLink()); // Follow file links, never descend directory links.
+        if (child.isDirectory()) tree(path, vendored);
+        else if (vendored && !child.isFile()) record(path, {id: 'invalid', stamp: 'invalid'});
+        else file(path, child.isSymbolicLink() || path === modulePath);
       }
     }
     if (pkg !== 'lib' && !pkg.startsWith('lib/')) tree(pkg);
     tree('lib');
+    tree('hum_packages', true);
+    file('hum-packages.lock', true);
     for (const path of ['.bazelrc', '.bazelversion', 'MODULE.bazel', 'BUILD', 'BUILD.bazel']) file(path);
     const cli = file('hum');
+    if (modulePath && !seen.has(modulePath)) file(modulePath, true);
+    const script = seen.get(modulePath);
+    if (pageScript !== undefined && !script?.bytes) problem = 'Expected an absolute, readable, regular page module.';
     // An embedded stylesheet is compiler input, not just a host asset. Be
     // conservative rather than attempting to parse includes or expand macros.
-    if (css && (site || embeds)) record(stylesheet, css);
+    if (css && (site || embeds || script === css)) record(stylesheet, css);
     cache = seen;
     if (css?.unavailable) problem = 'Cannot serve app.css from outside the workspace.';
-    return {build: entries.sort().join('\0'), revision: stamps.sort().join('\0'), css, site, cli, problem};
+    return {build: entries.sort().join('\0'), revision: stamps.sort().join('\0'), css, script, site, cli, problem};
   };
 }
 
@@ -120,9 +140,9 @@ async function nextSave(snapshot, handled, signal) {
 // ./hum is a POSIX shell script: a build owns a shell, Docker CLI and tar
 // pipeline. Signalling just the shell would leave its children running.
 function launch(args, signal, dir) {
-  const child = spawn('./hum', args, {
-    stdio: 'inherit', detached: true, env: {...process.env, HUM_WATCH_DIR: dir},
-  });
+  const env = {...process.env, HUM_WATCH_DIR: dir};
+  if (args[0] === 'serve' && env.HUM_PAGE_SCRIPT !== undefined) env.HUM_PAGE_SCRIPT = resolve(dir, 'app.js');
+  const child = spawn('./hum', args, {stdio: 'inherit', detached: true, env});
   let deadline, forced = false;
   function killGroup(name) {
     if (!child.pid) return false;
@@ -227,6 +247,15 @@ async function watch(pkg, port) {
       if (compile) {
         mode = inputs.site ? 'site' : readFileSync(join(candidate, 'mode'), 'utf8');
         if (!['live', 'http', 'site'].includes(mode)) throw new Error(`Invalid checked app mode for ${pkg}.`);
+        if (current.script) {
+          if (mode !== 'http') {
+            failure('A page module requires an HTTP router.');
+            return current;
+          }
+          // Stage before drain. A save during shutdown can then restart
+          // the old executable with its own module, not the worktree copy.
+          writeFileSync(join(candidate, 'app.js'), current.script.bytes);
+        }
       }
       const restart = !server || (compile && (mode !== 'live' || checked.mode !== 'live' || current.cli !== checked.cli)) ||
         !!current.css?.bytes !== !!checked.css?.bytes;

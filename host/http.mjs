@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import { error, readBody } from './worker.mjs';
 import { startEngine } from './engine.mjs';
 import { createFiles } from './files.mjs';
@@ -219,13 +220,17 @@ export async function httpApplication(worker, render, pageCsp, options) {
         if (reply.kind === 'redirect') res.setHeader('Location', reply.location);
         const mime = responseTypes.get(reply.kind);
         if (mime) res.setHeader('Content-Type', `${mime}; charset=utf-8`);
+        // Only worker-rendered pages can opt in. Account, upload and host
+        // error pages retain script-src 'none', even when the app has a module.
+        let nonce;
         if (reply.kind === 'html') {
-          res.setHeader('Content-Security-Policy', pageCsp);
+          if (options.pageScript) nonce = randomBytes(18).toString('base64');
+          res.setHeader('Content-Security-Policy', nonce ? pageCsp.replace("script-src 'none'", `script-src 'nonce-${nonce}'`) : pageCsp);
           res.setHeader('Referrer-Policy', 'same-origin'); // Native same-origin POSTs must retain their Origin.
         }
         res.writeHead(reply.status);
         if (!mime || req.method === 'HEAD' || [204, 205, 304].includes(reply.status)) res.end();
-        else res.end(reply.kind === 'html' ? render(reply) : reply.body);
+        else res.end(reply.kind === 'html' ? render(reply, nonce) : reply.body);
       } catch (cause) {
         // Browser-native file forms can fail in the parser or the pre-commit
         // save, before a Rattle page can be returned. Keep API errors as JSON.

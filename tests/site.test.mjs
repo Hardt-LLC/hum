@@ -19,7 +19,7 @@ test('a relative guide bundle includes a standalone starter even when tar change
 });
 
 test('the live-only guide cannot silently ignore an authentication configuration', () => {
-  for (const key of ['HUM_KEYS', 'HUM_IDENTITY', 'HUM_ACCOUNTS', 'HUM_MAIL_DIR', 'HUM_REDIS', 'HUM_JOB_ROLE', 'HUM_WRITERS']) {
+  for (const key of ['HUM_KEYS', 'HUM_IDENTITY', 'HUM_ACCOUNTS', 'HUM_MAIL_DIR', 'HUM_REDIS', 'HUM_JOB_ROLE', 'HUM_WRITERS', 'HUM_PAGE_SCRIPT']) {
     assert.throws(() => execFileSync('./hum', ['serve', 'site', '0'], {
       env: {...process.env, [key]: 'missing'}, timeout: 3000, stdio: 'pipe',
     }), {status: 1});
@@ -53,10 +53,54 @@ test('the overview and guide are independent Hum sessions, including a delayed s
   const root = page.locator('#hum-root');
   const home = await root.getAttribute('data-hum-session');
   assert.ok(home);
+  const gallery = page.getByRole('region', {name: 'Example gallery'});
+  const article = name => gallery.getByRole('article', {name, exact: true});
+  const searchExamples = gallery.getByRole('searchbox', {name: 'Search examples'});
+  const demos = gallery.getByRole('button', {name: 'Browser demos'});
+  await demos.press('Enter');
+  assert.deepEqual(await gallery.getByRole('heading', {level: 3}).allTextContents(), ['Dispatch', 'Counter', 'Release checklist']);
+  await searchExamples.fill('  WEBsocket  ');
+  await gallery.getByText('No matching examples.').waitFor();
+  await gallery.getByRole('button', {name: 'Local starters'}).click();
+  await article('Relay').getByRole('link', {name: 'Guide'}).waitFor();
+  assert.equal(await gallery.getByRole('article').count(), 1);
+  assert.equal(await article('Relay').getByRole('link', {name: 'Browser demo'}).count(), 0);
   await page.getByRole('tab', {name: 'Model'}).press('ArrowRight');
   await page.getByRole('tab', {name: 'Update', selected: true}).waitFor();
   assert.match(await page.getByRole('tabpanel').innerText(), /saturating_add/);
   assert.equal(await root.getAttribute('data-hum-revision'), '1');
+  assert.equal(await searchExamples.inputValue(), '  WEBsocket  ');
+  assert.equal(await gallery.getByRole('article').count(), 1);
+  await gallery.getByRole('button', {name: 'Reset filters'}).click();
+  assert.ok(await searchExamples.evaluate(el => el === document.activeElement));
+  await article('Records API').waitFor();
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+
+  const plain = await browser.newPage({javaScriptEnabled: false});
+  await plain.goto(`${base}/#examples`);
+  const catalog = plain.getByRole('region', {name: 'Example gallery'});
+  assert.equal(await catalog.getByRole('searchbox').count(), 0);
+  assert.deepEqual(await catalog.getByRole('link', {name: 'Browser demo'}).evaluateAll(links => links.map(a => a.href)),
+    ['dispatch', 'counter', 'desk'].map(app => `https://hardt-llc.github.io/hum/try/${app}/`));
+  const projects = await mkdtemp(join(fileURLToPath(new URL('../.hum/', import.meta.url)), 'gallery-'));
+  t.after(() => rm(projects, {recursive: true, force: true}));
+  for (const entry of await catalog.getByRole('article').all()) {
+    const starter = entry.getByRole('link', {name: 'Download starter'});
+    if (!await starter.count()) continue;
+    const [cli, verb, ...args] = (await entry.locator('code').innerText()).split(' ');
+    assert.equal(cli, 'hum');
+    assert.equal(verb, 'new');
+    assert.match(args.at(-1), /^[a-z][a-z-]*$/);
+    execFileSync(fileURLToPath(new URL('../hum', import.meta.url)), [verb, ...args], {cwd: projects});
+    const archive = await plain.request.get(new URL(await starter.getAttribute('href'), base).href);
+    assert.equal(archive.status(), 200);
+    const packed = execFileSync('tar', ['-xzOf', '-', './app/src/main.rt'], {input: await archive.body()});
+    assert.deepEqual(packed, await readFile(join(projects, args.at(-1), 'app/src/main.rt')));
+  }
+  await catalog.getByRole('article', {name: 'Relay', exact: true}).getByRole('link', {name: 'Guide'}).click();
+  await plain.waitForURL(`${base}/docs/streams.html#relay`);
+  assert.equal(await plain.locator('#relay').count(), 1);
+  await plain.close();
 
   await page.getByRole('navigation', {name: 'Main'}).getByRole('link', {name: 'Docs'}).click();
   await page.getByRole('heading', {name: 'Quickstart'}).waitFor();

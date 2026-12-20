@@ -61,6 +61,7 @@ test('credentialless CORS preflight and actual request use an exact origin, not 
   assert.equal(actual.headers['access-control-allow-credentials'], undefined);
   assert.match(actual.headers['access-control-expose-headers'], /retry-after/i);
   assert.equal((await send('GET')).headers['access-control-allow-origin'], undefined);
+  assert.equal((await send('GET', cross, '/app.js')).headers['access-control-allow-origin'], client);
   for (const overrides of [{Host: 'elsewhere.example', 'X-Forwarded-Host': 'board.example'},
     {'X-Hum-Proxy': undefined}, {'X-Hum-User': undefined, 'X-Forwarded-User': 'Alice'}]) {
     for (const method of ['OPTIONS', 'GET']) {

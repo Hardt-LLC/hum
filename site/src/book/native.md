@@ -61,7 +61,7 @@ Use a local filesystem with file locking, atomic rename and file and directory s
 
 ## Connect to local PostgreSQL {#postgres}
 
-Run the [records API](sql.html#records) or [Dispatch](dispatch-app.html) without a Node server, SQL helper process or npm driver. The Rattle binary speaks PostgreSQL’s extended query protocol over a Unix socket. For a remote database, password authentication, TLS, jobs, user accounts or uploads, use [the hosted driver](postgres.html#configure) instead.
+Run the [records API](sql.html#records) or [Dispatch](dispatch-app.html) against a local database without a Node server, SQL helper process or npm driver. The Rattle binary speaks PostgreSQL’s extended query protocol over a Unix socket. For a remote database with password authentication and certificate verification, use the [native TLS connector](postgres.html#native-tls). Jobs, user accounts and uploads still require the [hosted server](http.html).
 
 This example creates a disposable PostgreSQL 17 cluster with **no network**. Only the server and Hum should mount its private socket volume. The image permits trusted local connections, so access to that volume can grant database administrator access, even from a read-only mount. Never use it for a shared or production cluster.
 
@@ -95,9 +95,21 @@ match Native::from_args()? {
 
 The strings are the role and database, in that order. Use static strings and a static migration list: the listener retains them for reconnection. The launcher takes an existing Docker volume **name**, not a host path or SQL URL. It mounts only the socket directory at `/pg`, read-only. The driver expects `.s.PGSQL.5432`, never answers password challenges and never falls back to TCP. The launcher rejects `HUM_DATABASE` and `HUM_NATIVE_STORE` in this mode.
 
-Each worker owns one connection for both reads and writes. Startup checks the same append-only migration ledger as the hosted driver before binding HTTP. The first statement starts a repeatable-read, read-only transaction for reads or a serializable transaction for writes. Use trusted static SQL with `?` bindings for text, safe integers and null. Select distinct column names and return text or integer columns. Floating point, arbitrary PostgreSQL types and the full hosted query dialect are not supported. A request has [statement and result limits](sql.html#transactions); each statement has a five-second timeout and a two-second lock timeout. A waiting database call blocks that worker, not just one client.
+By default each worker owns one connection for both reads and writes. To use fewer connections than workers, configure a [session pool](#pool). Startup checks the same append-only migration ledger as the hosted driver before binding HTTP. The first statement starts a repeatable-read, read-only transaction for reads or a serializable transaction for writes. Use trusted static SQL with `?` bindings for text, safe integers and null. Select distinct column names and return text or integer columns. Floating point, arbitrary PostgreSQL types and the full hosted query dialect are not supported. A request has [statement and result limits](sql.html#transactions); each statement has a five-second timeout and a two-second lock timeout. A waiting database call blocks that worker, not just one client.
 
 A checked response below `400` can commit only if the transaction is active and no SQL call failed. A confirmed serialization, deadlock or lock conflict returns `409`. Loss of synchronization discards the connection and returns `503`. A deferred constraint rejection with a confirmed rollback returns `500` and leaves the session usable. Only a **later request that uses SQL** may reconnect. Routes such as the compiled stylesheet keep working without a connection. A missing reply or connection loss during commit does not tell you whether the write succeeded. Read the current state before acting again; Hum never replays the write.
+
+## Share PostgreSQL sessions {#pool}
+
+With the private socket volume from the [local example](#postgres), start four HTTP workers sharing two database sessions:
+
+```
+HUM_NATIVE_WORKERS=4 HUM_NATIVE_PG_SOCKET="$socket" HUM_NATIVE_PG_POOL=2 ./hum native examples/api 4317
+```
+
+`HUM_NATIVE_PG_POOL` is optional. Set it to a single digit from `1` through the worker count. The launcher passes `--hum-native 4 --postgres 2` for this example; omit the pool size to keep one dedicated session per worker. Pooling limits database connections, not accepted HTTP sockets.
+
+The first SQL call checks out a session. Every statement in that request, including the final `COMMIT` or `ROLLBACK`, uses the same session. Once PostgreSQL confirms it is idle, another worker can reuse it, even while the first client is still receiving its response. Requests that do not call SQL need no lease. When all sessions are leased, workers queue in arrival order for up to two seconds; a checkout timeout returns `503` without issuing SQL. A lost session leaves a vacant slot that a later SQL request can reconnect and validate against the migration history. A failed reconnect leaves that slot available for another request; no failed or uncertain write is replayed.
 
 ## Use an existing router {#router}
 
@@ -148,4 +160,4 @@ The request head is limited to 8,192 bytes including its terminator, 32 headers,
 
 An idle socket closes silently after five seconds. Once reading a request starts, the whole head and body share a five-second budget; sending another byte does not renew it. A partial request that expires receives `408` and closes. Each response gets a separate two-second write budget. A disconnect or missed write deadline discards that client’s pending output, not the router’s state.
 
-Native responses support JSON, text, rendered HTML, redirects, empty replies and one optional compiled stylesheet. A stylesheet larger than 2 MiB is rejected before the listener binds. An application body larger than 2 MiB or a title larger than 4,096 bytes is replaced with an error. SQLite, remote PostgreSQL, static directories, uploads, downloads, SSE, WebSockets, host diagnostics and production deployment features require the [hosted server](http.html); the native listener does not provide them.
+Native responses support JSON, text, rendered HTML, redirects, empty replies and one optional compiled stylesheet. A stylesheet larger than 2 MiB is rejected before the listener binds. An application body larger than 2 MiB or a title larger than 4,096 bytes is replaced with an error. SQLite, static directories, uploads, downloads, SSE, WebSockets, host diagnostics and production deployment features require the [hosted server](http.html); the native listener does not provide them.

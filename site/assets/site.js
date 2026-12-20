@@ -46,6 +46,43 @@ if (tablist) {
   });
 }
 
+const gallery = root.querySelector('#examples');
+if (gallery) {
+  const tools = gallery.querySelector('.gallery-tools');
+  const search = tools.querySelector('input');
+  const modes = tools.querySelectorAll('.gallery-modes button');
+  const status = tools.querySelector('[role=status]');
+  const reset = tools.querySelector('.gallery-reset');
+  const entries = Array.from(gallery.querySelectorAll('article'), card => ({
+    card, text: card.textContent.toLowerCase(),
+    demo: !!card.querySelector('.gallery-demo'), starter: !!card.querySelector('[download]'),
+  }));
+  let mode = 'all', query = search.value;
+  function filterExamples() {
+    const words = query.trim().toLowerCase().split(/\s+/);
+    let count = 0;
+    for (const entry of entries) {
+      entry.card.hidden = !(mode === 'all' || entry[mode]) || !words.every(word => entry.text.includes(word));
+      if (!entry.card.hidden) count++;
+    }
+    for (const button of modes) button.setAttribute('aria-pressed', String(button.value === mode));
+    status.textContent = count ? `${count} ${count === 1 ? 'example' : 'examples'}` : 'No matching examples.';
+    reset.hidden = mode === 'all' && query === '';
+    tools.hidden = false;
+  }
+  search.addEventListener('input', () => { query = search.value; filterExamples(); });
+  for (const button of modes) button.addEventListener('click', () => { mode = button.value; filterExamples(); });
+  reset.addEventListener('click', () => {
+    mode = 'all';
+    search.value = query = '';
+    filterExamples();
+    search.focus();
+  });
+  // A live counter step reapplies the original Rattle markup, including visibility.
+  root.addEventListener('hum:render', () => { search.value = query; filterExamples(); });
+  filterExamples();
+}
+
 const dialog = root.querySelector('dialog');
 if (dialog) {
   const sidebar = root.querySelector('.sidebar details');

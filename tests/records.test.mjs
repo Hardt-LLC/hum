@@ -22,6 +22,28 @@ test('competing editors cannot silently replace, delete or resurrect a newer rec
   assert.equal((await json('POST', path, {body: 'resurrect'})).status, 409);
 });
 
+test('record writes require exact path keys and a closed JSON object', async t => {
+  const {json, form, request} = await testClient(t, {pkg});
+  const path = '/records/story';
+  assert.equal((await form(path, {body: 'not JSON'})).status, 415);
+  const missing = await json('POST', `${path}?body=from-query`, {});
+  assert.equal(missing.status, 422);
+  assert.equal((await missing.json()).field, 'body');
+  assert.equal((await request(path)).status, 404);
+  assert.equal((await json('POST', path, {body: 'draft'})).status, 201);
+  for (const revision of [null, '1', false, 0, 2147483648]) {
+    const reply = await json('PUT', path, {body: 'wrong', revision});
+    assert.equal(reply.status, 422);
+    assert.equal((await reply.json()).field, 'revision');
+  }
+  for (const [target, field] of [['/records/%20story', 'key'], [`${path}/move/copied%20`, 'target']]) {
+    const reply = await json('POST', target, field === 'key' ? {body: 'shadow'} : {revision: 1});
+    assert.equal(reply.status, 400);
+    assert.equal((await reply.json()).field, field);
+  }
+  assert.deepEqual(await (await request(path)).json(), {key: 'story', body: 'draft', revision: 1});
+});
+
 test('moving to an occupied key rolls back removal of the original', async t => {
   const {json, request} = await testClient(t, {pkg});
   const path = '/records/one';

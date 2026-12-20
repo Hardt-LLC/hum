@@ -52,6 +52,7 @@ jobs:
         env:
           HUM_BROWSER: chrome
           HUM_TEST_NATIVE_PG: '1'
+          HUM_TEST_NATIVE_TLS: '1'
           HUM_TEST_POSTGRES: postgres://postgres:hum-ci-only@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/hum_test
           HUM_TEST_DISPATCH: postgres://postgres:hum-ci-only@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/hum_dispatch
           HUM_TEST_CATALOG: postgres://postgres:hum-ci-only@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/hum_catalog
@@ -109,7 +110,12 @@ jobs:
           node host/adapters.mjs release "$RUNNER_TEMP/release/host"
           (cd "$RUNNER_TEMP/stage/host" && node --input-type=module -e 'import "pg"; import "jose"; import "oauth4webapi"; import "ws"; import "ioredis";')
           ./hum build
+          ./hum migrate --status | grep -q pending
+          test ! -e .hum/data/app.sqlite
+          code=0; ./hum migrate --check || code=$?
+          test "$code" = 2
           ./hum migrate
+          ./hum migrate app --check
           ./hum migrate
           HUM_DATABASE=postgres://postgres:hum-ci-only@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/hum_dispatch ./hum migrate
       - name: Install the packaged CLI and build the jobs starter
@@ -127,6 +133,21 @@ jobs:
           "$RUNNER_TEMP/installer/.local/bin/hum" new --api --ci "$RUNNER_TEMP/records"
           cd "$RUNNER_TEMP/records"
           test -s .github/workflows/hum.yml
+          ./hum test
+      - name: Restore and compile a locked dependency without the bundled copy
+        run: |
+          cd "$RUNNER_TEMP/records"
+          ./hum package install hum_records local lib/hum_records
+          sed -i 's|//lib/hum_records|//hum_packages/hum_records|' app/BUILD.bazel
+          mv hum_packages "$RUNNER_TEMP/installed"
+          ./hum package restore
+          mv lib/hum_records "$RUNNER_TEMP/bundled"
+          ./hum test
+      - name: Exercise the installed WebSocket room with its optional adapter
+        run: |
+          "$RUNNER_TEMP/installer/.local/bin/hum" new --relay --ci "$RUNNER_TEMP/relay"
+          cd "$RUNNER_TEMP/relay"
+          npm ci --prefix host --ignore-scripts
           ./hum test
       - name: Check the standalone journal and export the board contract
         run: |

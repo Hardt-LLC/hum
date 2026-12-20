@@ -1,0 +1,74 @@
+:root {
+  color-scheme: light;
+  --ink: #202720;
+  --muted: #505c52;
+  --forest: #135541;
+  --paper: #fafbf6;
+  --mint: #e9f0e5;
+  --line: #bac6b8;
+  --mono: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font: 100%/1.55 system-ui, sans-serif;
+  color: var(--ink);
+  background: var(--paper);
+}
+* { box-sizing: border-box; }
+body { margin: 0; }
+header, main, footer { width: min(72rem, calc(100% - clamp(2rem, 8vw, 7rem))); margin-inline: auto; }
+h1, h2, p, ol { margin: 0; }
+h1, h2, .wordmark { line-height: 1.12; letter-spacing: -.045em; }
+h1 { font-size: clamp(2.8rem, 7.5vw, 6rem); font-weight: 630; }
+h2 { font-size: clamp(1.45rem, 3vw, 2rem); font-weight: 640; }
+.mast, footer, .feed-head, .entry-line { display: flex; align-items: center; justify-content: space-between; gap: .75rem; }
+.mast { min-height: 4.5rem; border-bottom: 2px solid var(--ink); }
+.wordmark { display: inline-flex; gap: .65rem; align-items: center; font-size: 1.55rem; }
+.wordmark::before {
+  content: ''; width: 1.35rem; height: 1.25rem; transform: skew(-16deg);
+  background: repeating-linear-gradient(90deg, var(--forest) 0 .28rem, transparent .28rem .46rem);
+}
+#status, .kind, .entry-line small, #budget, footer { font-family: var(--mono); }
+#status { display: inline-flex; align-items: center; gap: .5rem; font-size: .84rem; color: var(--muted); }
+#status::before { content: ''; width: .5rem; height: .5rem; border: 1px solid currentColor; border-radius: 50%; }
+#status.live { color: var(--forest); }
+#status.live::before { background: currentColor; }
+.intro { padding-block: clamp(1.75rem, 5vw, 4.5rem) clamp(1.5rem, 4vw, 3rem); }
+.intro p { margin-top: .75rem; max-width: 45ch; color: var(--muted); font-size: clamp(1rem, 1.8vw, 1.25rem); }
+.workspace { display: grid; grid-template-columns: minmax(16rem, .78fr) minmax(0, 1.25fr); align-items: start; gap: clamp(1.5rem, 5vw, 4.5rem); }
+.composer { padding: clamp(1.25rem, 3.6vw, 2.5rem); background: var(--mint); border-top: .3rem solid var(--forest); }
+.sub { color: var(--muted); margin-top: .55rem; }
+form { display: grid; margin-top: 1.35rem; }
+label { font-size: .9rem; font-weight: 650; margin-bottom: .35rem; }
+select, textarea, button { font: inherit; border-radius: .25rem; }
+select, textarea { color: var(--ink); border: 1px solid #788679; background: var(--paper); width: 100%; padding: .6rem .75rem; }
+select { margin-bottom: 1rem; min-height: 2.75rem; }
+textarea { resize: vertical; min-height: 5.5rem; }
+textarea::placeholder { color: #616c62; }
+textarea[aria-invalid=true] { border-color: #95351e; }
+textarea[aria-invalid=true] + #budget { color: #812b17; }
+#budget { margin: .4rem 0 1rem; font-size: .78rem; color: var(--muted); }
+button { cursor: pointer; font-weight: 650; min-height: 2.75rem; line-height: 1.2; }
+#send { background: var(--forest); color: white; border: 2px solid transparent; padding: .7rem 1rem; }
+#send:not(:disabled):hover { background: #0c4030; }
+#send:disabled { background: #c9d5c9; color: #475448; cursor: not-allowed; }
+#feedback { margin-top: .75rem; font-size: .9rem; white-space: pre-wrap; overflow-wrap: anywhere; }
+#feedback:empty { margin: 0; }
+.feed { border-top: .3rem solid var(--ink); padding-top: 1.25rem; min-width: 0; }
+.feed-head { flex-wrap: wrap; }
+#connection { font-size: .85rem; color: var(--forest); background: transparent; border: 1px solid #788679; padding: .45rem .7rem; }
+#connection:hover { background: var(--mint); }
+#empty { padding: 2rem 1.2rem; margin-top: 1.25rem; border: 1px dashed var(--line); color: var(--muted); }
+#entries { list-style: none; padding: 0; margin-top: 1.25rem; }
+#entries li { border-top: 1px solid var(--line); padding-block: 1rem 1.3rem; }
+.entry-line { font-size: .8rem; }
+.entry-line small { color: var(--muted); font-size: inherit; }
+.kind { font-weight: 650; color: var(--forest); }
+#entries p { white-space: pre-wrap; overflow-wrap: anywhere; margin-top: .3rem; line-height: 1.5; }
+footer { margin-top: clamp(2rem, 6vw, 5rem); padding: 1rem 0; flex-wrap: wrap; border-top: 1px solid var(--line); color: var(--muted); font-size: .8rem; }
+a { color: var(--forest); text-underline-offset: .22em; }
+footer a { display: inline-flex; align-items: center; min-height: 2.75rem; }
+:focus-visible { outline: 3px solid #215d94; outline-offset: 3px; }
+@media (max-width: 46rem) {
+  .workspace { grid-template-columns: 1fr; }
+  .mast { min-height: 3.75rem; }
+  .intro { padding-top: 1.6rem; }
+  .feed { padding-top: 1rem; }
+}

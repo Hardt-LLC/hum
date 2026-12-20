@@ -101,6 +101,13 @@ pub struct Response {
     pub(crate) conflict: Option<String>,
 }
 
+/// A fallible HTTP handler. Map a domain error into a client-safe response.
+pub type HttpResult<E = Response> = Result<Response, E>;
+
+impl<E: Into<Response>> From<Result<Response, E>> for Response {
+    fn from(result: Result<Response, E>) -> Self { result.unwrap_or_else(|error| error.into()) }
+}
+
 impl Response {
     pub(crate) fn new(status: u16, kind: &'static str, body: impl Into<CowStr<'static>>) -> Self {
         assert!((200..=599).contains(&status), "expected a final HTTP status");

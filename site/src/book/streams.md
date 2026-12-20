@@ -2,6 +2,33 @@
 
 Subscribe once to receive the next message without polling. A Rattle route chooses the channel; a separate write route decides what may be published. WebSocket clients can send and receive text. Server-sent event (SSE) clients receive the same updates over an ordinary HTTP response.
 
+## Run the Relay room {#relay}
+
+Relay is a shared team wire for notes, decisions and questions. To create a standalone room, run:
+
+```
+./hum new --relay team-wire
+cd team-wire
+./hum add websocket
+HUM_PAGE_SCRIPT="$PWD/app/app.js" ./hum dev
+```
+
+Or, from a Hum checkout after running `npm ci --ignore-scripts`:
+
+```
+HUM_PAGE_SCRIPT="$PWD/examples/relay/app.js" ./hum dev examples/relay
+```
+
+Open `http://127.0.0.1:4317` in two tabs. When both say **Live**, post a decision in one and watch it appear in the other. Pause live updates in the second tab, post again from the first, then reconnect: the second tab catches up without discarding a draft. Without the trusted script, the page still shows a Rattle-rendered snapshot; reload it to read new posts. Only point `HUM_PAGE_SCRIPT` at an operator-reviewed local module, never an upload.
+
+Relay stores the latest 24 updates, each with a server-issued number and at most 320 UTF-8 bytes of message text. Posts do not carry a byline. Anyone admitted to this room can read and post; configure [access keys or browser sessions](state.html#keys) before sharing a private room. The browser subscribes to `/socket` **before** fetching `/history`, then merges by number so updates arriving during that read are neither lost nor duplicated. Older posts beyond the retained window cannot be replayed. If a write loses its confirmation, check the feed before sending again: Relay never automatically reposts a draft.
+
+To write another client, send a WebSocket text frame containing JSON with exactly three fields: `kind` (`Note`, `Decision` or `Question`), `body` (message text), and `tag` (32 lowercase hexadecimal digits). Generate a fresh random tag for each send. A successful broadcast contains the same `tag` and an `entry` with `id`, `kind` and `body`. The tag correlates a send with its echo; it does not identify a person or prevent duplicate submissions. `GET /history` returns retained entries oldest first, without tags.
+
+`HUM_PAGE_SCRIPT` opts a hosted HTTP app into one operator-provided JavaScript module. It must be an absolute path to a regular file. The host reads it at startup, serves it at `/app.js` and grants only the script tag it creates a fresh nonce for each HTML response. Bundle dependencies into that file. Account forms and host errors stay script-free. Without this setting the browser cannot run scripts on ordinary HTTP pages.
+
+To include the reviewed module in a [private release image](deployment.html#release), run `HUM_PAGE_SCRIPT="$PWD/app/app.js" ./hum release app hum-relay:local` in the starter. Only `app.js` from that package is accepted at build time. Changing the module requires a new image. Do not put secrets in a browser module.
+
 ## Subscribe and publish {#subscribe}
 
 Start a private gateway from a Hum checkout after `npm ci --ignore-scripts`. In a standalone app, install WebSocket support with `./hum add websocket`. The key command prints a new access key once. Keep it private.

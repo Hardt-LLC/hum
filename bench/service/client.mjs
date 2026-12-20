@@ -137,10 +137,10 @@ async function batch(scenario, units, clients, measure, offset = 0) {
 
 async function trial() {
   const {Client} = await import('pg');
-  const [framework, roundText, positionText, clientsText, warmText, unitsText, writerText] = process.argv.slice(2);
+  const [framework, roundText, positionText, clientsText, warmText, unitsText, writerText, revision, pair] = process.argv.slice(2);
   const [round, clients, warm, units] = [roundText, clientsText, warmText, unitsText].map(Number);
   const native = framework === 'hum-native';
-  const position = native ? 'after-pool' : Number(positionText);
+  const position = revision ? Number(pair) : native ? 'after-pool' : Number(positionText);
   const db = new Client({connectionString: process.env.HUM_DATABASE});
   await db.connect();
   try {
@@ -183,12 +183,13 @@ async function trial() {
         WHERE datname=current_database() AND application_name='hum-native'`);
       assert.deepEqual(sessions.rows, [{local: true}]);
     }
-    const scenarios = ['postgres-crud', 'postgres-list', 'postgres-ssr'];
+    const scenarios = revision ? ['postgres-crud'] : ['postgres-crud', 'postgres-list', 'postgres-ssr'];
     for (let i = 0; i < scenarios.length; i++) {
       const scenario = scenarios[(round - 1 + i) % scenarios.length];
       await batch(scenario, warm, clients, false); await verify();
       const m = await batch(scenario, units, clients, true); await verify();
-      console.log(JSON.stringify({type: native ? 'native-sql' : 'trial', framework, scenario, round, position, scenario_position: i + 1,
+      console.log(JSON.stringify({type: revision ? 'paired' : native ? 'native-sql' : 'trial', revision: revision || undefined,
+        framework, scenario, round, position, scenario_position: i + 1,
         database, clients, warmup_units: warm, measured_units: units, ...m}));
     }
   } finally { await db.end(); }

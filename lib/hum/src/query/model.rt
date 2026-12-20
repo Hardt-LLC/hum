@@ -159,6 +159,96 @@ impl Relation {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct CollectionPage {
+    relation: Relation, parents: &'static [Column], children: &'static [Column], child_id: Integer,
+    after: Option<i64>, size: u32,
+}
+
+impl CollectionPage {
+    pub(super) fn build(self) -> Option<Statement> {
+        let r = self.relation;
+        let (pk, fk) = (r.keys.0, r.keys.1);
+        if !r.outer || r.left.name == r.right.name || !pk.integer || !fk.integer || !(1..=256).contains(&self.size) ||
+            !r.left.columns(self.parents, |c| *c) || !r.right.columns(self.children, |c| *c) ||
+            self.parents.len() + self.children.len() > 64 || !declared(self.parents, pk) ||
+            !declared(self.children, fk) || !declared(self.children, self.child_id.0) { return None; }
+        let mut stmt = Statement::new("SELECT ");
+        project(&mut stmt.sql, self.parents, 0);
+        project(&mut stmt.sql, self.children, self.parents.len());
+        stmt.sql.push_str(" FROM (SELECT ");
+        for (i, c) in self.parents.iter().enumerate() {
+            if i != 0 { stmt.sql.push(','); }
+            stmt.sql.push_str(c.name);
+        }
+        write!(stmt.sql, " FROM {}", r.left.name).unwrap();
+        if let Some(after) = self.after {
+            write!(stmt.sql, " WHERE {} > ?", pk.name).unwrap();
+            super::Value::Integer(after).bind(&mut stmt.params)?;
+        }
+        write!(stmt.sql, " ORDER BY {} ASC LIMIT ?) AS {}", pk.name, r.left.name).unwrap();
+        super::Value::Integer(i64::from(self.size)).bind(&mut stmt.params)?;
+        r.write_join(&mut stmt.sql);
+        stmt.sql.push_str(" ORDER BY "); pk.qualified(&mut stmt.sql);
+        stmt.sql.push_str(" ASC,"); self.child_id.0.qualified(&mut stmt.sql); stmt.sql.push_str(" ASC");
+        if stmt.sql.len() > 8192 { None } else { Some(stmt) }
+    }
+
+    fn groups<P: Model, C: Model>(self, rows: Vec<Json>) -> Option<Vec<(P, Vec<C>)>> {
+        let (pk, fk) = (self.relation.keys.0, self.relation.keys.1);
+        let p = self.parents.iter().position(|&c| same_column(c, pk))?;
+        let f = self.children.iter().position(|&c| same_column(c, fk))?;
+        let k = self.children.iter().position(|&c| same_column(c, self.child_id.0))?;
+        let mut groups = Vec::new();
+        let mut parent_cells = Vec::new();
+        let mut children = Vec::new();
+        let mut previous = self.after;
+        let mut last_child = None;
+        for row in rows {
+            let mut cells = fields(row, self.parents.len() + self.children.len())?;
+            let (a, b) = cells.split_at_mut(self.parents.len());
+            let id = a[p].1.as_i64().filter(|n| safe_integer(*n))?;
+            let same = !parent_cells.is_empty() && previous == Some(id);
+            if same {
+                if a != parent_cells.as_slice() || last_child.is_none() { return None; }
+            } else {
+                if previous.map_or(false, |prev| id <= prev) { return None; }
+                if !parent_cells.is_empty() {
+                    groups.push((decode::<P>(&mut parent_cells)?, std::mem::take(&mut children)));
+                }
+                if groups.len() >= self.size as usize { return None; }
+                previous = Some(id);
+                last_child = None;
+            }
+            if matches!(b[f].1, Json::Null) {
+                if same || !b.iter().all(|cell| matches!(cell.1, Json::Null)) { return None; }
+            } else {
+                if b[f].1.as_i64() != Some(id) { return None; }
+                let child = b[k].1.as_i64().filter(|n| safe_integer(*n))?;
+                if last_child.map_or(false, |prev| child <= prev) { return None; }
+                last_child = Some(child);
+                children.push(decode::<C>(b)?);
+            }
+            if !same { cells.truncate(self.parents.len()); parent_cells = cells; }
+        }
+        if !parent_cells.is_empty() { groups.push((decode::<P>(&mut parent_cells)?, children)); }
+        Some(groups)
+    }
+}
+
+impl Relation {
+    /// Page by a unique non-null integer parent key; order children by their unique integer ID.
+    /// Requires a left join from parent to child. An oversized result fails, never truncates.
+    pub fn collection<'a, P: Model, C: Model>(self, child_id: Integer, after: Option<i64>, size: u32) -> Select<'a, (P, Vec<C>)> {
+        let source = if self.left.name == P::TABLE.name && self.right.name == C::TABLE.name {
+            Source::Collection(CollectionPage { relation: self, parents: P::COLUMNS, children: C::COLUMNS, child_id, after, size })
+        } else { Source::Invalid };
+        Select::typed(source, |source, rows| match source {
+            Source::Collection(page) => page.groups::<P, C>(rows), _ => None,
+        })
+    }
+}
+
 /// COUNT(*) and COUNT(value) differ for NULL measures. No non-NULL measure
 /// means NULL extrema and total, not zero. Integers must survive both drivers.
 pub struct Group<K> { pub key: Option<K>, pub rows: i64, pub count: i64, pub min: Option<i64>, pub max: Option<i64>, pub total: Option<i64> }
@@ -251,6 +341,30 @@ mod tests {
         assert!(left.models::<Brand, Article>().build().is_none());
         let inner = A.inner_join(B, FK.matches(ID));
         assert!(inner.models::<Article, Brand>().run(|_| Some(vec![Json::parse(r#"{"c0":1,"c1":null,"c2":null}"#).unwrap()])).is_none());
+    }
+
+    #[test]
+    fn collections_reject_incomplete_or_inconsistent_groups() {
+        const ARTICLE_ID: Integer = A.integer("id");
+        crate::model! { struct Entry(A) { brand: Option<i64> => FK, id: i64 => ARTICLE_ID } }
+        let rel = B.left_join(A, ID.matches(FK));
+        let query = || rel.collection::<Brand, Entry>(ARTICLE_ID, Some(0), 1);
+        let run = |rows: &[&str]| query().run(|_| Some(rows.iter().map(|s| Json::parse(s).unwrap()).collect()));
+        let one = r#"{"c0":1,"c1":null,"c2":1,"c3":2}"#;
+        let empty = r#"{"c0":1,"c1":null,"c2":null,"c3":null}"#;
+        for row in [r#"{"c0":1,"c1":null,"c2":1}"#, r#"{"c0":1,"c1":null,"c2":null,"c3":2}"#,
+                    r#"{"c0":1,"c1":null,"c2":9,"c3":2}"#, r#"{"c0":0,"c1":null,"c2":null,"c3":null}"#] {
+            assert!(run(&[row]).is_none());
+        }
+        assert!(run(&[one, one]).is_none());
+        assert!(run(&[empty, one]).is_none());
+        assert!(run(&[one, empty]).is_none());
+        assert!(run(&[one, r#"{"c0":1,"c1":"changed","c2":1,"c3":3}"#]).is_none());
+        assert!(run(&[one, r#"{"c0":2,"c1":null,"c2":null,"c3":null}"#]).is_none());
+        assert!(query().limit(1).build().is_none());
+        assert!(query().filter(FK.eq(2)).build().is_none());
+        assert!(rel.collection::<Brand, Entry>(ID, None, 1).build().is_none());
+        assert!(rel.collection::<Brand, Entry>(ARTICLE_ID, None, 257).build().is_none());
     }
 
     #[test]

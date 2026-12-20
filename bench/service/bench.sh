@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-image=hum-service-bench:alpha10
+image=hum-service-bench:alpha11
 postgres=postgres:17.12-alpine@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325
 usage() { echo 'Usage: bench/service/bench.sh {build|run|smoke|clean}' >&2; exit 2; }
 [[ $# == 1 ]] || usage
@@ -22,6 +22,17 @@ if [[ $1 == build ]]; then
 fi
 app=$PWD/.hum/bin/bench/service/app/app
 [[ -x $app ]] || { echo 'First run: ./hum build bench/service/app' >&2; exit 1; }
+baseline=${HUM_BENCH_BASELINE:-}
+if [[ -n $baseline ]]; then
+  # A trusted, separately checked out release. Change only the app and host;
+  # never import another dependency tree or give it the Docker socket.
+  prior=$baseline/.hum/bin/bench/service/app/app
+  [[ $baseline = /* && -x $prior && -f $baseline/host/server.mjs ]]
+  cmp package-lock.json "$baseline/package-lock.json"
+  cmp bench/service/app/src/main.rt "$baseline/bench/service/app/src/main.rt"
+  printf '{"type":"baseline","revision":"%s","app_sha256":"%s"}\n' \
+    "$(git -C "$baseline" rev-parse HEAD)" "$(sha256sum "$prior" | cut -d' ' -f1)"
+fi
 id=$(docker image inspect --format '{{.Id}}' "$image")
 rounds=3 clients=8 warm=256 units=2048
 if [[ $1 == smoke ]]; then rounds=1 clients=2 warm=2 units=4; fi
@@ -75,7 +86,7 @@ for ((r=0; r<rounds; r++)); do
       args=("/bench/$name")
     fi
     measure() {
-      local url=$1 writers=$2 position=$3
+      local url=$1 writers=$2 position=$3 revision=${4:-} pair=${5:-} worker=$app
       local shared=("${common[@]}" --network "container:$pg")
       local runtime=(-e HUM_DATABASE="$url" -e HUM_READERS=2 -e HUM_WRITERS="${writers:-1}") label=$name
       if [[ $position == native ]]; then
@@ -84,9 +95,13 @@ for ((r=0; r<rounds; r++)); do
         runtime=(--mount "type=volume,src=$socket,dst=/pg,readonly,volume-nocopy")
         label=hum-native
       fi
-      server=$(docker run -d "${shared[@]}" --cpuset-cpus 0 -v "$app:/bench/app:ro" "${runtime[@]}" "$id" "${args[@]}")
+      if [[ $revision = baseline ]]; then
+        worker=$prior
+        runtime+=(-v "$baseline/host:/bench/host:ro")
+      fi
+      server=$(docker run -d "${shared[@]}" --cpuset-cpus 0 -v "$worker:/bench/app:ro" "${runtime[@]}" "$id" "${args[@]}")
       if ! docker run --rm "${shared[@]}" --cpuset-cpus 1 -e HUM_DATABASE="$url" "$id" node client.mjs \
-        "$label" "$((r+1))" "$position" "$clients" "$warm" "$units" "$writers"; then
+        "$label" "$((r+1))" "$position" "$clients" "$warm" "$units" "$writers" "$revision" "$pair"; then
         docker logs "$server" >&2; docker logs "$pg" >&2; exit 1
       fi
       if [[ $(docker inspect --format '{{.State.Running}}' "$server") != true ]]; then
@@ -109,6 +124,25 @@ for ((r=0; r<rounds; r++)); do
       "${sql[@]}" -c 'CREATE DATABASE native OWNER bench' >&2
       args=(/bench/app --hum-native 1 --postgres)
       measure "${dsn/service/native}" '' native
+      if [[ -n $baseline ]]; then
+        # Matched CRUD pairs on the same runner. The native app has a fixed
+        # database name, so rename each finished database out of the way.
+        versions=(baseline candidate)
+        for transport in hosted native; do
+          for ((j=0; j<2; j++)); do
+            version=${versions[(j+r)%2]}
+            if [[ $transport = native ]]; then
+              "${sql[@]}" -c "ALTER DATABASE native RENAME TO completed$j" -c 'CREATE DATABASE native OWNER bench' >&2
+              args=(/bench/app --hum-native 1 --postgres)
+              measure "${dsn/service/native}" '' native "$version" "$((j+1))"
+            else
+              "${sql[@]}" -c "CREATE DATABASE paired$j OWNER bench" >&2
+              args=(node host/server.mjs --port 4317 -- /bench/app)
+              measure "${dsn/service/paired$j}" '' hosted "$version" "$((j+1))"
+            fi
+          done
+        done
+      fi
     fi
     docker rm -fv "$pg" >/dev/null; pg=''
   done
