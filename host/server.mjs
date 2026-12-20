@@ -259,6 +259,6 @@ async function main(argv) {
   });
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (process.argv[1] && import.meta.url === import.meta.resolve(pathToFileURL(process.argv[1]).href)) {
   main(process.argv.slice(2)).catch(err => { console.error(err.message); process.exitCode = 1; });
 }

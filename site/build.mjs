@@ -95,7 +95,7 @@ export function siteServer() {
   return createServer({command, args, manifest: build(join(root, '.hum/site-live'))});
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (process.argv[1] && import.meta.url === import.meta.resolve(pathToFileURL(process.argv[1]).href)) {
   if (process.argv[2] === '--bundle' && process.argv[3]) {
     build(process.argv[3]);
   } else if (process.argv[2] === '--serve') {

@@ -60,6 +60,6 @@ export async function exportApp(pkg, demo) {
   console.log(`Exported ${pkg} to ${relative(root, output)}/. Serve this directory over HTTP.`);
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (process.argv[1] && import.meta.url === import.meta.resolve(pathToFileURL(process.argv[1]).href)) {
   await exportApp(process.argv[2]);
 }

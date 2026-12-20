@@ -30,6 +30,16 @@ test('the CLI creates an independent starter relative to the caller', t => {
   }
 });
 
+test('a symlinked checkout runs the generator instead of silently exiting', t => {
+  const cwd = workspace(t);
+  const checkout = join(cwd, 'Hum checkout');
+  symlinkSync(fileURLToPath(new URL('../', import.meta.url)), checkout, 'dir');
+  execFileSync(join(checkout, 'hum'), ['new', 'score'], { cwd });
+  accessSync(join(cwd, 'score/hum'), constants.X_OK);
+  assert.equal(readFileSync(join(cwd, 'score/app/src/main.rt'), 'utf8'),
+    readFileSync(join(checkout, 'examples/counter/src/main.rt'), 'utf8'));
+});
+
 test('existing directories, files and links are left untouched', t => {
   const cwd = workspace(t);
   const dir = join(cwd, 'existing');
