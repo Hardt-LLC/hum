@@ -7,11 +7,11 @@ const root = fileURLToPath(new URL('../', import.meta.url));
 const template = [
   ['.', ['.bazelrc', '.bazelversion', '.gitignore', 'MODULE.bazel', 'LICENSE', 'hum']],
   ['lib/hum', ['BUILD.bazel']],
-  ['lib/hum/src', ['lib.rt', 'dispatch.rt', 'wire.rt', 'view.rt', 'tests.rt']],
+  ['lib/hum/src', ['lib.rt', 'dispatch.rt', 'route.rt', 'wire.rt', 'view.rt', 'tests.rt']],
   ['lib/hum/proofs', ['Lib.antt']],
   ['lib/hum/specs', ['Lib.antt']],
   ['deploy', ['Caddyfile', 'compose.yaml', 'Dockerfile']],
-  ['host', ['worker.mjs', 'policy.mjs', 'server.mjs', 'export.mjs']],
+  ['host', ['worker.mjs', 'policy.mjs', 'server.mjs', 'export.mjs', 'watch.mjs']],
   ['web', ['hum.js', 'wire.mjs', 'local.js', 'machine.js', 'elf-license.txt']],
   ['examples/counter', ['BUILD.bazel', 'app.css'], 'app'],
   ['examples/counter/src', ['main.rt'], 'app/src'],
@@ -55,7 +55,7 @@ if (process.argv[1] && import.meta.url === import.meta.resolve(pathToFileURL(pro
     process.exitCode = 1;
   } else {
     try {
-      console.log(`Created Hum project at ${createProject(process.argv[2])}\nRun ./hum dev there, then edit app/src/main.rt.`);
+      console.log(`Created Hum project at ${createProject(process.argv[2])}\nRun ./hum watch there, then edit app/src/main.rt and refresh after the build.`);
     } catch (error) {
       console.error(error.code === 'EEXIST' ? `Destination already exists: ${process.argv[2]}` : `Could not create project: ${error.message}`);
       process.exitCode = 1;

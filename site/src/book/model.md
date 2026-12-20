@@ -4,7 +4,7 @@ Keep the data in the model. Give each action a small, typed message that says wh
 
 ## Choose the state {#state}
 
-The counter only needs a `u32`. The checklist needs a collection of tasks, a filter, and the ID of the task being edited. Both are ordinary Rattle values.
+The counter only needs a `u32`. The checklist keeps a collection of tasks, the [current page](routing.html), and the ID of the task being edited in its model. These are ordinary Rattle values.
 
 ```rt examples/desk/src/main.rt
 struct Task {

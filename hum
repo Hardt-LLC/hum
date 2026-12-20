@@ -17,14 +17,17 @@ container=(docker run --rm --platform linux/amd64 --cap-drop ALL --security-opt 
 default=app
 if [[ -f host/new.mjs ]]; then default=examples/desk; fi
 usage() {
-    echo 'Usage: ./hum {dev|serve} [package] [port] | ./hum {build|export} [package] | ./hum worker [package] [args...] | ./hum test | ./hum release [package] [image:tag]' >&2
+    echo 'Usage: ./hum {dev|watch|serve} [package] [port] | ./hum {build|export} [package] | ./hum worker [package] [args...] | ./hum test | ./hum release [package] [image:tag]' >&2
     if [[ -f host/new.mjs ]]; then echo 'Create a standalone app: ./hum new <destination>' >&2; fi
     echo "Default package: $default. A package and its rattle_binary have the same name." >&2
     exit 2
 }
 
 build() (
-    local stage package name
+    local stage package=$2 name
+    if [[ -n ${HUM_WATCH_DIR:-} ]]; then
+        container+=(--init --cidfile "$HUM_WATCH_DIR/build.cid")
+    fi
     mkdir -p "$out"
     stage=$(mktemp -d "$out/.build.XXXXXXXX")
     trap 'rm -rf -- "$stage"' EXIT
@@ -48,6 +51,16 @@ build() (
         tar -czf /tmp/rattle-licenses.tar.gz -C /opt/licenses/runtime upstream
         tar -chf - "${binaries[@]}" -C /tmp rattle-licenses.tar.gz
     ' hum "$@" | tar -xf - -C "$stage"
+    # The guide needs a matching route manifest. Render it with the candidate
+    # executable before publishing either half of a watched build.
+    if [[ -n ${HUM_WATCH_DIR:-} ]]; then
+        if [[ $package = site && -f host/new.mjs ]]; then
+            HUM_SITE_CANDIDATE="$stage/site/site" node site/build.mjs --bundle "$HUM_WATCH_DIR"
+        elif [[ -f $package/app.css ]]; then
+            cp "$package/app.css" "$stage/app.css"
+            mv -f "$stage/app.css" "$HUM_WATCH_DIR/"
+        fi
+    fi
     mv -f "$stage/rattle-licenses.tar.gz" "$out/"
     shift
     for package in "$@"; do
@@ -75,11 +88,15 @@ command=${1:-dev}
 package=${2:-$default}
 [[ $package =~ ^[a-zA-Z_][a-zA-Z0-9_]*(/[a-zA-Z_][a-zA-Z0-9_]*)*$ ]] || usage
 binary="$out/$package/${package##*/}"
+if [[ $command = worker && $package = site && -n ${HUM_SITE_CANDIDATE:-} ]]; then binary=$HUM_SITE_CANDIDATE; fi
 case "$command" in
     test)
         if [[ $default = app ]]; then build test app; exit; fi
         build test examples/desk examples/counter site
-        exec node --test tests/{live,new,policy,service}.test.mjs ;;
+        exec node --test tests/{live,new,policy,service,watch}.test.mjs ;;
+    watch)
+        [[ $# -le 3 ]] || usage
+        exec node host/watch.mjs "$package" "${@:3}" ;;
     export)
         [[ $# -le 2 ]] || usage
         if [[ $package = site && -f site/build.mjs ]]; then
@@ -103,5 +120,6 @@ worker=("${container[@]}" -i --network none --read-only --pids-limit 32 --user 6
 if [[ $command = worker ]]; then exec "${worker[@]}" "${@:3}"; fi
 if [[ $package = site && -f site/build.mjs ]]; then exec node site/build.mjs --serve "${3:-4321}"; fi
 options=(--port "${3:-4317}")
-if [[ -f $package/app.css ]]; then options+=(--css "$package/app.css"); fi
+css=${HUM_WATCH_DIR:-$package}/app.css
+if [[ -f $css ]]; then options+=(--css "$css"); fi
 exec node host/server.mjs "${options[@]}" -- "${worker[@]}"

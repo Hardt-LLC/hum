@@ -54,10 +54,10 @@ The overview and this guide are a Hum app. From the [source download](../hum.tar
 
 Open `http://127.0.0.1:4321/` and choose **Update** in the counter example. The browser sends a click to `Site::update` in `site/src/main.rt`. The model stores the selected step, and `site/src/home.rt` renders the new panel. Open **Docs** and press `/` to try the same loop with an input event.
 
-`site/src/docs.rt` renders the chapters in `site/src/book/`. The Rattle compiler includes the Markdown and the actual counter source in the binary. Rebuild after changing either one.
+`site/src/docs.rt` renders the chapters in `site/src/book/`. The Rattle compiler includes the Markdown and the actual counter source in the binary. Use `./hum watch site` instead of `./hum dev site` to rebuild and restart the guide when either changes.
 
 For static hosting, run `npm run docs:build` and publish the contents of `.hum/site/`. The same views render at build time. A small script switches the pre-rendered panels and filters the embedded index. Only the two example pages load the emulator.
 
 ## Next steps {#next}
 
-[Change the counter](first-app.html) or try the [release checklist](keys.html#checklist) to see what happens to an unsaved edit when a row moves.
+[Change the counter](first-app.html), [link to a task](routing.html), or try the [release checklist](keys.html#checklist) to see what happens to an unsaved edit when a row moves.

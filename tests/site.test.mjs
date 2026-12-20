@@ -1,9 +1,22 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { once } from 'node:events';
-import { readFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { join, relative } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright';
 import { siteServer } from '../site/build.mjs';
+
+test('a relative guide bundle includes a standalone starter even when tar changes directories', async t => {
+  const root = fileURLToPath(new URL('../', import.meta.url));
+  const dir = await mkdtemp(join(root, '.hum/guide-'));
+  t.after(() => rm(dir, {recursive: true, force: true}));
+  execFileSync(process.execPath, ['site/build.mjs', '--bundle', relative(root, dir)], {cwd: root});
+  execFileSync('tar', ['-xzf', 'hum-starter.tar.gz'], {cwd: dir});
+  const result = await readFile(join(dir, 'app/src/main.rt'), 'utf8');
+  assert.equal(result, await readFile(join(root, 'examples/counter/src/main.rt'), 'utf8'));
+});
 
 // Hold one request on its way to the real worker, not the response.
 async function holdSearch(page, input, query) {

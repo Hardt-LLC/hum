@@ -103,6 +103,17 @@ impl<M: Copy> View<M> {
         image.attribute("alt", alt)
     }
 
+    /// A real same-document link. Bind Event::Navigate once on a stable element.
+    pub fn link(&mut self, url: &str) -> Element<'_, M> {
+        let link = self.el(Tag::A);
+        if url.starts_with('/') && !url.starts_with("//") && !url.contains('#') {
+            link.ui.html.push_str(" href=\"#");
+            escape(&mut link.ui.html, url);
+            link.ui.html.push('"');
+        }
+        link
+    }
+
     pub fn button(&mut self, message: M) -> Element<'_, M> {
         self.el(Tag::Button).attr(Attr::Type, "button").on(Event::Click, message)
     }
@@ -175,6 +186,7 @@ impl<'a, M: Copy> Element<'a, M> {
             Event::Input => "data-hum-input",
             Event::Change => "data-hum-change",
             Event::Submit => "data-hum-submit",
+            Event::Navigate => "data-hum-navigate",
         };
         self.attribute(attribute, &slot.to_string())
     }

@@ -1,7 +1,7 @@
 import {decodeFrame, encodeEvent, frameLimit} from './wire.mjs';
 
-// One dedicated worker owns one Linux process. No URL parameters, host file
-// access, network imports, or JIT. Only stdout is part of the Hum protocol.
+// One dedicated worker owns one Linux process. No host file access, network
+// imports or JIT. Navigation arrives through stdin, never as process arguments.
 const encoder = new TextEncoder();
 let machine;
 let output = new Uint8Array(4096);

@@ -60,7 +60,7 @@ test('real Hum exports under a deployment prefix', async t => {
   const workerDownloads = new Set();
   t.after(() => browser.close());
 
-  async function open(t, demo, clock = false) {
+  async function open(t, demo, { clock = false, hash = '' } = {}) {
     const context = await browser.newContext({
       viewport: { width: 375, height: 812 }, isMobile: true,
       proxy: { server: site.origin, bypass: new URL(site.origin).host },
@@ -82,7 +82,7 @@ test('real Hum exports under a deployment prefix', async t => {
     const page = await context.newPage();
     page.setDefaultTimeout(8000);
     if (clock) await page.clock.install();
-    await page.goto(`${site.origin}${prefix}${demo}/`);
+    await page.goto(`${site.origin}${prefix}${demo}/${hash}`);
     return page;
   }
 
@@ -131,6 +131,32 @@ test('real Hum exports under a deployment prefix', async t => {
     assert.ok(await page.evaluate(() => innerWidth === 375 && document.documentElement.scrollWidth <= innerWidth));
   });
 
+  await t.test('a deep link can be edited offline and reached again through history', async t => {
+    const page = await open(t, 'desk', { hash: '#/tasks/2' });
+    await page.getByRole('heading', { name: 'Task #2' }).waitFor();
+    await page.context().setOffline(true);
+    await page.getByRole('button', { name: /^Edit / }).click();
+    const field = page.getByRole('textbox', { name: 'Edit task title' });
+    await field.fill('x'.repeat(101));
+    await field.press('Enter');
+    await page.locator('.edit [role=alert]').waitFor();
+    assert.equal(await field.inputValue(), 'x'.repeat(101));
+    await field.fill('Still local');
+    await field.press('Enter');
+    await page.getByText('Still local', { exact: true }).waitFor();
+    await page.getByRole('link', { name: /^All/ }).click();
+    await page.locator('nav a[href="#/"][aria-current]').waitFor();
+    assert.equal(await page.locator('.tasks label').count(), 5);
+    await page.goBack();
+    await page.getByRole('heading', { name: 'Task #2' }).waitFor();
+    assert.deepEqual(await page.locator('.tasks label').allTextContents(), ['Still local']);
+    await page.getByRole('button', { name: 'Delete Still local' }).click();
+    await page.getByText('Task not found', { exact: true }).waitFor();
+    await page.getByRole('link', { name: 'Show all tasks' }).click();
+    await page.locator('nav a[href="#/"][aria-current]').waitFor();
+    assert.equal(await page.locator('.tasks label').count(), 4);
+  });
+
   await t.test('a rejected form can be corrected without losing the model', async t => {
     const page = await open(t, 'desk');
     const field = page.getByRole('textbox', { name: 'New task' });
@@ -153,7 +179,7 @@ test('real Hum exports under a deployment prefix', async t => {
     const started = Promise.withResolvers(), resume = Promise.withResolvers();
     site.hold = () => { started.resolve(); return resume.promise; };
     t.after(() => { site.hold = null; resume.resolve(); });
-    const page = await open(t, 'counter', true);
+    const page = await open(t, 'counter', { clock: true });
     await started.promise;
     await page.clock.fastForward(31_000);
     resume.resolve();

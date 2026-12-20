@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { chromium } from 'playwright';
 import { serve } from './serve.mjs';
 
-async function desk(t, log) {
+async function desk(t, log, hash = '') {
   const browser = await chromium.launch({ channel: process.env.HUM_BROWSER });
   t.after(() => browser.close());
   const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
@@ -11,8 +11,8 @@ async function desk(t, log) {
   const errors = [];
   page.on('pageerror', e => errors.push(e.message));
   t.after(() => assert.deepEqual(errors, []));
-  await page.goto(await serve(t, 'desk', log));
-  await page.getByRole('heading', { name: 'Release checklist' }).waitFor();
+  await page.goto(`${await serve(t, 'desk', log)}/${hash}`);
+  await page.getByRole('heading', { level: 1 }).waitFor();
   return page;
 }
 
@@ -53,6 +53,98 @@ test('a delayed submit cannot erase the next draft or interpret text as markup',
   assert.equal(await field.inputValue(), 'Next draft');
   assert.ok(await field.evaluate(el => el === document.activeElement));
   assert.equal(await page.locator('.tasks b').count(), 0);
+});
+
+test('history changes the visible tasks, not the document or its edits', async t => {
+  const page = await desk(t);
+  const root = page.locator('#hum-root');
+  const token = await root.getAttribute('data-hum-session');
+  const field = page.getByRole('textbox', { name: 'New task' });
+  await field.fill('Keep across history');
+  await field.press('Enter');
+  await page.getByText('Keep across history', { exact: true }).waitFor();
+  await page.getByRole('link', { name: /^Done/ }).click();
+  await page.locator('nav a[aria-current="page"][href="#/?state=done"]').waitFor();
+  assert.equal(new URL(page.url()).hash, '#/?state=done');
+  assert.equal(await page.locator('.tasks label').count(), 2);
+  await page.getByRole('link', { name: 'Open task 4', exact: true }).click();
+  await page.getByRole('heading', { name: 'Task #4' }).waitFor();
+  assert.equal(new URL(page.url()).hash, '#/tasks/4');
+  assert.deepEqual(await page.locator('.tasks label').allTextContents(), ['Render the first view in Rattle']);
+  await page.goBack();
+  await page.locator('nav a[href="#/?state=done"][aria-current]').waitFor();
+  await page.goBack();
+  await page.getByText('Keep across history', { exact: true }).waitFor();
+  assert.equal(new URL(page.url()).hash, '');
+  await page.goForward();
+  await page.locator('nav a[href="#/?state=done"][aria-current]').waitFor();
+  assert.equal(await root.getAttribute('data-hum-session'), token);
+});
+
+test('an initial route is applied once; ordinary anchors never reach the worker', async t => {
+  const page = await desk(t, undefined, '#/tasks/%32');
+  await page.getByRole('heading', { name: 'Task #2' }).waitFor();
+  const sent = [];
+  page.on('request', request => {
+    if (request.url().endsWith('/_hum')) sent.push(request.postDataJSON());
+  });
+  const url = page.url().split('#')[0];
+  await page.goto(url + '#notes');
+  await page.goto(url + '#');
+  await page.getByRole('link', { name: /^Open\s*3/ }).click();
+  await page.locator('nav a[href="#/?state=open"][aria-current]').waitFor();
+  assert.deepEqual(sent.map(({revision, kind, fields}) => ({revision, kind, fields})), [
+    {revision: '1', kind: 'navigate', fields: [['url', '/?state=open']]},
+  ]);
+});
+
+test('an unreachable host restores the displayed route so the same link works again', async t => {
+  const page = await desk(t, undefined, '#/tasks/2');
+  await page.getByRole('heading', { name: 'Task #2' }).waitFor();
+  const done = page.getByRole('link', { name: /^Done/ });
+  await page.context().setOffline(true);
+  await done.click();
+  await page.getByRole('button', { name: 'Reload' }).waitFor();
+  assert.equal(new URL(page.url()).hash, '#/tasks/2');
+  assert.equal(await page.locator('h1').textContent(), 'Task #2');
+  await page.context().setOffline(false);
+  await done.focus();
+  await done.press('Enter');
+  await page.locator('nav a[href="#/?state=done"][aria-current]').waitFor();
+  assert.equal(new URL(page.url()).hash, '#/?state=done');
+  assert.equal(await page.locator('#hum-root').getAttribute('data-hum-revision'), '2');
+  assert.ok(await done.evaluate(link => link === document.activeElement));
+});
+
+test('a filter follows an in-flight edit and cannot replay it', async t => {
+  const page = await desk(t);
+  const release = await holdEvent(page);
+  const input = page.locator('.add input');
+  await input.fill('One submission');
+  await Promise.all([page.waitForRequest('**/_hum'), input.press('Enter')]);
+  await page.getByRole('link', { name: /^Open\s*3/ }).click();
+  await page.waitForURL('**/#/?state=open');
+  release();
+  await page.locator('nav a[href="#/?state=open"][aria-current]').waitFor();
+  assert.equal(await page.getByText('One submission', { exact: true }).count(), 1);
+  assert.equal(await page.locator('#hum-root').getAttribute('data-hum-revision'), '2');
+});
+
+test('validation keeps an invalid draft and resets only the corrected submission', async t => {
+  const page = await desk(t);
+  const field = page.locator('.add input');
+  await field.fill('   ');
+  await page.getByRole('button', { name: '+ Add' }).click();
+  await page.locator('.add [role=alert]').waitFor();
+  assert.equal(await field.inputValue(), '   ');
+  assert.equal(await field.getAttribute('aria-invalid'), 'true');
+  assert.equal(await field.getAttribute('aria-describedby'), await page.locator('.add [role=alert]').getAttribute('id'));
+  await field.fill('  Corrected  ');
+  await field.press('Enter');
+  await page.getByText('Corrected', { exact: true }).waitFor();
+  assert.equal(await field.inputValue(), '');
+  assert.equal(await field.getAttribute('aria-invalid'), null);
+  assert.equal(await page.getByRole('alert').count(), 0);
 });
 
 test('a queued delete follows its keyed row, not the old slot number', async t => {

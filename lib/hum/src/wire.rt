@@ -60,6 +60,7 @@ pub(crate) fn decode(line: &str) -> Option<(u32, u32, Event, Data)> {
         "input" => Event::Input,
         "change" => Event::Change,
         "submit" => Event::Submit,
+        "navigate" => Event::Navigate,
         _ => return None,
     };
     let mut data = Data::new();

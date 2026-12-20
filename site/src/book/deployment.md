@@ -13,12 +13,16 @@ Run these commands from the project root. The default package is `app` in a star
 
 `./hum dev [package] [port]`
 : Build and serve the package on loopback, without authentication.
+`./hum watch [package] [port]`
+: Build, serve and recheck after saves in the package, `lib/`, the launcher or root Bazel settings. A failed build leaves the last checked app available. Refresh after a successful check to start a new model. Stop with Ctrl+C.
 `./hum build [package]`
 : Compile into `.hum/bin/`. Set `HUM_BAZEL_CACHE` to choose a Docker volume for Bazel.
 `./hum serve [package] [port]`
 : Serve the existing binary with the package’s `app.css`, if present.
 `./hum worker [package] [args...]`
 : Run the binary over stdin and stdout without an HTTP server. Arguments after the package go to the binary.
+
+For example, `./hum watch examples/counter 4318` keeps existing tabs running while you edit the counter. Adding or removing `app.css` or changing the launcher restarts the server. `./hum watch site` uses port `4321` by default and restarts after each successful check to pick up the new pages and assets.
 
 ## Run the tests {#tests}
 
