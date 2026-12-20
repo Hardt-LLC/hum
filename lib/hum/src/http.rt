@@ -1,0 +1,284 @@
+//! One router and one state per process. The host owns sockets, deadlines and
+//! authentication. Rattle owns the route table, decoded inputs and responses.
+use crate::{Data, Json, Route, View, dispatch, json, route, view, wire};
+use std::io::{self, Write};
+
+const METHODS: [&str; 5] = ["GET", "POST", "PUT", "PATCH", "DELETE"];
+
+enum Body {
+    None,
+    Form(Data),
+    Json(Json),
+    Text(String),
+}
+
+pub struct Request {
+    method: String,
+    route: Route,
+    params: Data,
+    user: String,
+    body: Body,
+}
+
+impl Request {
+    pub fn method(&self) -> &str { &self.method }
+    pub fn path(&self) -> &str { self.route.path() }
+    pub fn params(&self) -> &Data { &self.params }
+    pub fn query(&self) -> &Data { self.route.query() }
+
+    /// Only the host can supply an authenticated principal. None on loopback.
+    pub fn user(&self) -> Option<&str> {
+        if self.user.is_empty() { None } else { Some(&self.user) }
+    }
+
+    pub fn form(&self) -> Option<&Data> {
+        match &self.body { Body::Form(data) => Some(data), _ => None }
+    }
+
+    pub fn json(&self) -> Option<&Json> {
+        match &self.body { Body::Json(value) => Some(value), _ => None }
+    }
+
+    pub fn text(&self) -> Option<&str> {
+        match &self.body { Body::Text(value) => Some(value), _ => None }
+    }
+}
+
+/// A page has no browser-side event bindings. Use links and native forms.
+#[derive(Clone, Copy)]
+pub enum NoMessage {}
+pub type Page = View<NoMessage>;
+
+pub struct Response {
+    status: u16,
+    kind: &'static str,
+    body: String,
+    title: String,
+    allow: String,
+    location: String,
+}
+
+impl Response {
+    fn new(status: u16, kind: &'static str, body: String) -> Self {
+        assert!((200..=599).contains(&status), "expected a final HTTP status");
+        Response { status, kind, body, title: String::new(), allow: String::new(), location: String::new() }
+    }
+
+    pub fn status(&self) -> u16 { self.status }
+    pub fn body(&self) -> &str { &self.body }
+    pub fn allow(&self) -> &str { &self.allow }
+    pub fn location(&self) -> &str { &self.location }
+
+    pub fn text(status: u16, text: &str) -> Self {
+        Self::new(status, "text", text.to_string())
+    }
+
+    pub fn json(status: u16, value: Json) -> Self {
+        Self::new(status, "json", value.encode())
+    }
+
+    pub fn error(status: u16, message: &str) -> Self {
+        Self::json(status, Json::object(vec![("error", Json::string(message))]))
+    }
+
+    pub fn html(status: u16, title: &str, render: impl FnOnce(&mut Page)) -> Self {
+        let mut page = Page::new();
+        render(&mut page);
+        let mut response = Self::new(status, "html", page.into_html());
+        response.title = title.to_string();
+        response
+    }
+
+    pub fn empty(status: u16) -> Self { Self::new(status, "empty", String::new()) }
+
+    /// Post/Redirect/Get. Never emit a network-path reference or header control.
+    pub fn redirect(location: &str) -> Self {
+        if location.len() > 4096 || !view::local(location) || !location.bytes().all(|b| b.is_ascii_graphic()) {
+            return Self::error(400, "Expected a local redirect");
+        }
+        let mut response = Self::new(303, "redirect", String::new());
+        response.location = location.to_string();
+        response
+    }
+
+    // The wire limit includes the JSON envelope, escaping and final newline.
+    // Retiring the worker over one large reply would also lose unrelated state.
+    pub(crate) fn frame(&self, frame: &mut String) {
+        const LIMIT: usize = 2 * 1024 * 1024;
+        if self.body.len() + self.title.len() < LIMIT {
+            self.encode_frame(frame);
+            if frame.len() <= LIMIT { return; }
+        }
+        Self::error(500, "Response too large").encode_frame(frame);
+    }
+
+    fn encode_frame(&self, frame: &mut String) {
+        frame.clear();
+        frame.push_str("{\"status\":");
+        frame.push_str(&self.status.to_string());
+        for (key, value) in [("kind", self.kind), ("body", self.body.as_str()), ("title", self.title.as_str()),
+                             ("allow", self.allow.as_str()), ("location", self.location.as_str())] {
+            frame.push_str(",\"");
+            frame.push_str(key);
+            frame.push_str("\":");
+            json::write_string(frame, value);
+        }
+        frame.push_str("}\n");
+    }
+}
+
+type Handler<S> = fn(&mut S, &Request) -> Response;
+type Guard<S> = fn(&S, &Request) -> Option<Response>;
+
+struct Endpoint<S> {
+    pattern: &'static str,
+    rank: u32,
+    method: u8,
+    handler: Handler<S>,
+}
+
+pub struct Router<S> {
+    state: S,
+    routes: Vec<Endpoint<S>>,
+    guards: Vec<Guard<S>>,
+}
+
+// A leading 1 followed by one bit per segment (literal = 1). Only routes of
+// equal depth can match a path. The first differing segment breaks the tie.
+pub(crate) fn pattern_rank(pattern: &str) -> Option<u32> {
+    if pattern == "/" { return Some(1); }
+    if pattern.len() > 4096 { return None; }
+    let mut names = Vec::new();
+    let mut rank = 1u32;
+    for part in pattern.strip_prefix('/')?.split('/') {
+        rank = rank.checked_mul(2)?;
+        if let Some(name) = part.strip_prefix(':') {
+            if name.is_empty() || names.contains(&name) || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                return None;
+            }
+            names.push(name);
+        } else {
+            if matches!(part, "" | "." | "..") || part.chars().any(|c| c.is_control() || matches!(c, '#' | '?' | '%' | '\\' | '*')) {
+                return None;
+            }
+            rank += 1;
+        }
+    }
+    Some(rank)
+}
+
+fn allow(methods: u8) -> String {
+    let mut out = String::new();
+    for (index, method) in METHODS.iter().enumerate() {
+        if methods & (1 << index) != 0 {
+            out.push_str(method);
+            out.push_str(", ");
+            if index == 0 { out.push_str("HEAD, "); }
+        }
+    }
+    out.push_str("OPTIONS");
+    out
+}
+
+impl<S> Router<S> {
+    pub fn new(state: S) -> Self { Router { state, routes: Vec::new(), guards: Vec::new() } }
+
+    /// Guards run in registration order after parsing, before any handler borrows mutable state.
+    pub fn guard(&mut self, guard: Guard<S>) { self.guards.push(guard); }
+
+    fn add(&mut self, method: u8, pattern: &'static str, handler: Handler<S>) {
+        let rank = pattern_rank(pattern).expect("invalid HTTP route pattern");
+        for route in &self.routes {
+            if method == route.method && rank == route.rank {
+                let same = pattern.split('/').zip(route.pattern.split('/')).all(|(a, b)| a.starts_with(':') || a == b);
+                assert!(!same, "duplicate HTTP route");
+            }
+        }
+        self.routes.push(Endpoint { pattern, rank, method, handler });
+    }
+
+    pub fn get(&mut self, pattern: &'static str, handler: Handler<S>) { self.add(0, pattern, handler); }
+    pub fn post(&mut self, pattern: &'static str, handler: Handler<S>) { self.add(1, pattern, handler); }
+    pub fn put(&mut self, pattern: &'static str, handler: Handler<S>) { self.add(2, pattern, handler); }
+    pub fn patch(&mut self, pattern: &'static str, handler: Handler<S>) { self.add(3, pattern, handler); }
+    pub fn delete(&mut self, pattern: &'static str, handler: Handler<S>) { self.add(4, pattern, handler); }
+
+    /// Dispatch without a socket. Supply the bare media type, not its charset parameters.
+    pub fn handle(&mut self, method: &str, target: &str, content_type: &str, body: &str) -> Response {
+        self.dispatch(method, target, "", content_type, body)
+    }
+
+    fn dispatch(&mut self, method: &str, target: &str, user: &str, content_type: &str, body: &str) -> Response {
+        if target.len() > 4096 { return Response::error(414, "Target too long"); }
+        let bodyless = matches!(method, "GET" | "HEAD" | "OPTIONS");
+        if body.contains('\0') || (bodyless && !body.is_empty()) { return Response::error(400, "Unexpected body"); }
+        if body.len() > 65536 { return Response::error(413, "Body too large"); }
+        let Some(route) = Route::parse(target) else { return Response::error(400, "Invalid request target"); };
+        let requested = if method == "HEAD" { 0 } else {
+            METHODS.iter().position(|m| *m == method).unwrap_or(METHODS.len()) as u8
+        };
+        let mut methods = 0u8;
+        let mut best = 0;
+        let mut selected = None;
+        for candidate in &self.routes {
+            if route.match_path(candidate.pattern, false).is_none() { continue; }
+            methods |= 1 << candidate.method;
+            if let Some(winner) = dispatch::prefer(requested, candidate.method, best, candidate.rank, candidate) {
+                selected = Some(winner);
+                best = candidate.rank;
+            }
+        }
+        let Some(endpoint) = selected else {
+            if methods == 0 { return Response::error(404, "Not found"); }
+            let mut response = if method == "OPTIONS" { Response::empty(204) } else { Response::error(405, "Method not allowed") };
+            response.allow = allow(methods);
+            return response;
+        };
+        let body = match content_type {
+            _ if bodyless => Body::None,
+            "application/json" => match Json::parse(body) {
+                Some(value) => Body::Json(value),
+                None => return Response::error(400, "Invalid JSON"),
+            },
+            "application/x-www-form-urlencoded" => match route::form_fields(body) {
+                Some(data) => Body::Form(data),
+                None => return Response::error(400, "Invalid form"),
+            },
+            "text/plain" => Body::Text(body.to_string()),
+            _ if body.is_empty() => Body::None,
+            _ => return Response::error(415, "Unsupported media type"),
+        };
+        let params = route.at(endpoint.pattern).unwrap();
+        let request = Request { method: method.to_string(), route, params, user: user.to_string(), body };
+        for guard in &self.guards {
+            if let Some(denied) = guard(&self.state, &request) { return denied; }
+        }
+        (endpoint.handler)(&mut self.state, &request)
+    }
+
+    fn receive(&mut self, line: &str) -> Option<Response> {
+        let mut parts = line.split('\t');
+        let method = wire::unescape(parts.next()?)?;
+        let target = wire::unescape(parts.next()?)?;
+        let user = wire::unescape(parts.next()?)?;
+        let content_type = wire::unescape(parts.next()?)?;
+        let body = wire::unescape(parts.next()?)?;
+        if parts.next().is_some() { return None; }
+        Some(self.dispatch(&method, &target, &user, &content_type, &body))
+    }
+
+    /// Reserve stdout for the host protocol. Each input line gets exactly one reply.
+    pub fn run(mut self) -> io::Result<()> {
+        let mut frame = String::new();
+        let mut out = io::stdout().lock();
+        writeln!(out, "http\t1")?;
+        out.flush()?;
+        for line in io::stdin().lines() {
+            let response = self.receive(&line?).unwrap_or_else(|| Response::error(400, "Invalid request frame"));
+            response.frame(&mut frame);
+            out.write_all(frame.as_bytes())?;
+            out.flush()?;
+        }
+        Ok(())
+    }
+}

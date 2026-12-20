@@ -7,8 +7,9 @@ export async function serve(t, example, log) {
     log,
     command: resolve('hum'), args: ['worker', `examples/${example}`], css: `examples/${example}/app.css`,
   });
+  t.after(() => server.drain());
+  if (example === 'server') await server.probe();
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
-  t.after(() => new Promise(done => server.close(done)));
   return `http://127.0.0.1:${server.address().port}`;
 }

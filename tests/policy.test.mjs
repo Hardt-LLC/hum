@@ -74,10 +74,14 @@ test('even identical repeated or comma-joined security headers are ambiguous', a
   }
 });
 
-test('POST needs an Origin, and a conflicting origin or cross-site fetch is rejected on either method', async t => {
+test('unsafe methods need an Origin; a conflicting origin or cross-site fetch is always rejected', async t => {
   const send = await boundary(t);
-  assert.equal(await send('POST'), 'null');
-  for (const method of ['GET', 'POST']) {
+  for (const method of ['POST', 'PUT', 'PATCH', 'DELETE']) {
+    assert.equal(await send(method), 'null');
+    assert.equal(await send(method, {Origin: origin}), JSON.stringify(principal));
+  }
+  for (const method of ['GET', 'OPTIONS']) assert.equal(await send(method), JSON.stringify(principal));
+  for (const method of ['GET', 'POST', 'PATCH']) {
     for (const value of ['', 'null', origin + '/', 'https://hum.example', 'https://another.example:8443']) {
       assert.equal(await send(method, { Origin: value }), 'null');
     }

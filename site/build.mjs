@@ -26,13 +26,13 @@ function archive(chapters, output) {
   const source = [
     '.bazelrc', '.bazelversion', '.gitignore', 'MODULE.bazel', 'LICENSE', 'README.md', 'hum', 'package.json', 'package-lock.json',
     'lib/hum/BUILD.bazel', 'lib/hum/proofs/Lib.antt', 'lib/hum/specs/Lib.antt',
-    ...['lib', 'dispatch', 'route', 'wire', 'view', 'tests'].map(name => `lib/hum/src/${name}.rt`),
-    'host/policy.mjs', 'host/server.mjs', 'host/worker.mjs', 'host/export.mjs', 'host/new.mjs', 'host/watch.mjs',
+    ...['lib', 'dispatch', 'route', 'wire', 'view', 'http', 'json', 'http_tests', 'tests'].map(name => `lib/hum/src/${name}.rt`),
+    ...['policy', 'server', 'worker', 'http', 'inspect', 'export', 'new', 'watch'].map(name => `host/${name}.mjs`),
     'web/hum.js', 'web/local.js', 'web/machine.js', 'web/wire.mjs', 'web/elf-license.txt',
     'deploy/Caddyfile', 'deploy/compose.yaml', 'deploy/Dockerfile',
-    ...['counter', 'desk'].flatMap(app => ['BUILD.bazel', 'app.css', 'src/main.rt'].map(file => `examples/${app}/${file}`)),
+    ...['counter', 'desk', 'server'].flatMap(app => ['BUILD.bazel', 'app.css', 'src/main.rt'].map(file => `examples/${app}/${file}`)),
     'examples/desk/src/screen.rt', 'tests/serve.mjs',
-    ...['browser', 'export', 'live', 'new', 'policy', 'release', 'service', 'site', 'watch'].map(name => `tests/${name}.test.mjs`),
+    ...['browser', 'export', 'http', 'live', 'new', 'policy', 'release', 'service', 'site', 'watch'].map(name => `tests/${name}.test.mjs`),
     'site/build.mjs', 'site/BUILD.bazel', ...assets.map(file => `site/assets/${file}`),
     ...['main', 'home', 'docs', 'book', 'prose', 'listing'].map(name => `site/src/${name}.rt`),
     ...chapters.map(slug => `site/src/book/${slug}.md`),
@@ -40,14 +40,19 @@ function archive(chapters, output) {
   for (const file of source) {
     if (!lstatSync(join(root, file)).isFile()) throw new Error(`Expected a regular file: ${file}`);
   }
-  const example = 'site/src/counter.txt';
-  if (readlinkSync(join(root, example)) !== '../../examples/counter/src/main.rt') throw new Error('Unexpected counter source link');
+  for (const name of ['counter', 'server']) {
+    const example = `site/src/${name}.txt`;
+    if (readlinkSync(join(root, example)) !== `../../examples/${name}/src/main.rt`) throw new Error(`Unexpected ${name} source link`);
+    source.push(example);
+  }
   const env = { ...process.env, COPYFILE_DISABLE: '1' };
-  execFileSync('tar', ['-czf', join(output, 'hum.tar.gz'), ...source, example], {cwd: root, env});
+  execFileSync('tar', ['-czf', join(output, 'hum.tar.gz'), ...source], {cwd: root, env});
   const temp = mkdtempSync(join(tmpdir(), 'hum-download-'));
   try {
-    const cwd = createProject(join(temp, 'starter'));
-    execFileSync('tar', ['-czf', join(output, 'hum-starter.tar.gz'), '.'], {cwd, env});
+    for (const name of ['starter', 'server']) {
+      const cwd = createProject(join(temp, name), {server: name === 'server'});
+      execFileSync('tar', ['-czf', join(output, `hum-${name}.tar.gz`), '.'], {cwd, env});
+    }
   } finally {
     rmSync(temp, {recursive: true, force: true});
   }
@@ -86,7 +91,7 @@ function build(bundleDir) {
     console.log(`Rendered the Hum overview and ${chapters.length} guides in .hum/site/`);
     return;
   }
-  const files = [...assets.map(name => '/assets/' + name), '/hum.tar.gz', '/hum-starter.tar.gz'];
+  const files = [...assets.map(name => '/assets/' + name), '/hum.tar.gz', '/hum-starter.tar.gz', '/hum-server.tar.gz'];
   const manifest = pathToFileURL(join(output, 'routes.json'));
   writeFileSync(manifest, JSON.stringify({pages: [...pages], assets: files.map(path => [path, types[extname(path)]])}));
   return manifest;

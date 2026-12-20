@@ -1,0 +1,344 @@
+//! UTF-8 JSON for HTTP bodies. Parsing accepts one complete value, at most
+//! 65,536 input bytes and 32 nested arrays/objects. Duplicate decoded names
+//! are invalid. Encoding is compact, preserves object order, and has no size cap.
+use std::collections::HashSet;
+
+const MAX_INPUT_BYTES: usize = 65536;
+const MAX_DEPTH: usize = 32;
+
+/// The original spelling of a JSON number; only validated text gets stored.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JsonNumber(String);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Json {
+    Null,
+    Bool(bool),
+    Number(JsonNumber),
+    String(String),
+    Array(Vec<Json>),
+    Object(Vec<(String, Json)>),
+}
+
+impl Json {
+    /// Parses exactly one document; malformed or over-limit input returns `None`.
+    pub fn parse(input: &str) -> Option<Self> {
+        if input.len() > MAX_INPUT_BYTES {
+            return None;
+        }
+        let mut reader = Reader { rest: input };
+        let value = reader.value(0)?;
+        reader.whitespace();
+        if reader.rest.is_empty() { Some(value) } else { None }
+    }
+
+    /// Writes compact JSON. Even a manually assembled `Object` emits each name
+    /// only once, using the same first-field-wins policy as `object` and `get`.
+    pub fn encode(&self) -> String {
+        let mut out = String::new();
+        self.write_to(&mut out);
+        out
+    }
+
+    fn write_to(&self, out: &mut String) {
+        match self {
+            Self::Null => out.push_str("null"),
+            Self::Bool(value) => out.push_str(if *value { "true" } else { "false" }),
+            Self::Number(number) => out.push_str(&number.0),
+            Self::String(text) => write_string(out, text),
+            Self::Array(values) => {
+                out.push('[');
+                for (index, value) in values.iter().enumerate() {
+                    if index != 0 { out.push(','); }
+                    value.write_to(out);
+                }
+                out.push(']');
+            }
+            Self::Object(fields) => {
+                out.push('{');
+                let mut seen = HashSet::new();
+                for (key, value) in fields {
+                    if seen.insert(key.as_str()) {
+                        if seen.len() > 1 { out.push(','); }
+                        write_string(out, key);
+                        out.push(':');
+                        value.write_to(out);
+                    }
+                }
+                out.push('}');
+            }
+        }
+    }
+
+    pub fn get(&self, name: &str) -> Option<&Json> {
+        if let Self::Object(fields) = self {
+            for (key, value) in fields {
+                if key == name { return Some(value); }
+            }
+        }
+        None
+    }
+
+    pub fn as_str(&self) -> Option<&str> {
+        match self { Self::String(text) => Some(text.as_str()), _ => None }
+    }
+
+    /// Returns only nonnegative integer literals that fit in a `u32`.
+    /// Signs (even `-0`), fractions and exponent notation do not coerce.
+    pub fn as_u32(&self) -> Option<u32> {
+        match self { Self::Number(number) => number.0.parse::<u32>().ok(), _ => None }
+    }
+
+    pub fn as_bool(&self) -> Option<bool> {
+        match self { Self::Bool(value) => Some(*value), _ => None }
+    }
+
+    pub fn string(value: &str) -> Self { Self::String(value.to_string()) }
+
+    pub fn u32(value: u32) -> Self { Self::Number(JsonNumber(value.to_string())) }
+
+    /// Keeps the first occurrence of each key, in insertion order.
+    pub fn object(fields: Vec<(&str, Json)>) -> Self {
+        let mut seen = HashSet::new();
+        let mut out = Vec::with_capacity(fields.len());
+        for (key, value) in fields {
+            if seen.insert(key) { out.push((key.to_string(), value)); }
+        }
+        Self::Object(out)
+    }
+}
+
+pub(crate) fn write_string(out: &mut String, value: &str) {
+    let hex = b"0123456789abcdef";
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\x08' => out.push_str("\\b"),
+            '\x0c' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\0'..='\x1f' => {
+                let code = ch as usize;
+                out.push_str("\\u00");
+                out.push(hex[code >> 4] as char);
+                out.push(hex[code & 15] as char);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out.push('"');
+}
+
+struct Reader<'a> {
+    rest: &'a str,
+}
+
+impl<'a> Reader<'a> {
+    fn whitespace(&mut self) {
+        self.rest = self.rest.trim_start_matches(|ch| matches!(ch, ' ' | '\t' | '\r' | '\n'));
+    }
+
+    fn take(&mut self, token: &str) -> bool {
+        if let Some(rest) = self.rest.strip_prefix(token) {
+            self.rest = rest;
+            return true;
+        }
+        false
+    }
+
+    fn value(&mut self, depth: usize) -> Option<Json> {
+        self.whitespace();
+        let byte = *self.rest.as_bytes().first()?;
+        match byte {
+            b'n' if self.take("null") => Some(Json::Null),
+            b't' if self.take("true") => Some(Json::Bool(true)),
+            b'f' if self.take("false") => Some(Json::Bool(false)),
+            b'"' => Some(Json::String(self.string()?)),
+            b'-' | b'0'..=b'9' => self.number(),
+            b'[' if depth < MAX_DEPTH => self.array(depth + 1),
+            b'{' if depth < MAX_DEPTH => self.object(depth + 1),
+            _ => None,
+        }
+    }
+
+    fn digits(&mut self) -> bool {
+        let len = self.rest.len();
+        self.rest = self.rest.trim_start_matches(|ch: char| ch.is_ascii_digit());
+        self.rest.len() != len
+    }
+
+    fn number(&mut self) -> Option<Json> {
+        let start = self.rest;
+        self.take("-");
+        if !self.take("0") && !self.digits() { return None; }
+        if self.take(".") && !self.digits() { return None; }
+        if self.take("e") || self.take("E") {
+            if !self.take("-") { self.take("+"); }
+            if !self.digits() { return None; }
+        }
+        let lexeme = &start[..start.len() - self.rest.len()];
+        Some(Json::Number(JsonNumber(lexeme.to_string())))
+    }
+
+    fn next_char(&mut self) -> Option<char> {
+        let mut chars = self.rest.chars();
+        let ch = chars.next()?;
+        self.rest = chars.as_str();
+        Some(ch)
+    }
+
+    fn code_unit(&mut self) -> Option<u32> {
+        let mut unit = 0;
+        for _ in 0..4 { unit = 16 * unit + self.next_char()?.to_digit(16)?; }
+        Some(unit)
+    }
+
+    fn unicode(&mut self) -> Option<char> {
+        let mut code = self.code_unit()?;
+        if (0xd800..=0xdbff).contains(&code) {
+            if !self.take("\\u") { return None; }
+            let low = self.code_unit()?;
+            if !(0xdc00..=0xdfff).contains(&low) { return None; }
+            code = 0x10000 + ((code - 0xd800) << 10) + (low - 0xdc00);
+        }
+        char::from_u32(code)
+    }
+
+    fn string(&mut self) -> Option<String> {
+        if !self.take("\"") { return None; }
+        let mut out = String::new();
+        loop {
+            let end = self.rest.find(|ch| ch == '"' || ch == '\\' || ch < ' ')?;
+            out.push_str(&self.rest[..end]);
+            self.rest = &self.rest[end..];
+            match self.next_char()? {
+                '"' => return Some(out),
+                '\\' => out.push(match self.next_char()? {
+                    '"' => '"', '\\' => '\\', '/' => '/', 'b' => '\x08', 'f' => '\x0c',
+                    'n' => '\n', 'r' => '\r', 't' => '\t', 'u' => self.unicode()?,
+                    _ => return None,
+                }),
+                _ => return None,
+            }
+        }
+    }
+
+    fn array(&mut self, depth: usize) -> Option<Json> {
+        self.rest = &self.rest[1..];
+        self.whitespace();
+        let mut values = Vec::new();
+        if !self.take("]") {
+            loop {
+                values.push(self.value(depth)?);
+                self.whitespace();
+                if self.take("]") { break; }
+                if !self.take(",") { return None; }
+            }
+        }
+        Some(Json::Array(values))
+    }
+
+    fn object(&mut self, depth: usize) -> Option<Json> {
+        self.rest = &self.rest[1..];
+        self.whitespace();
+        let mut fields = Vec::new();
+        if !self.take("}") {
+            loop {
+                let key = self.string()?;
+                self.whitespace();
+                if !self.take(":") { return None; }
+                fields.push((key, self.value(depth)?));
+                self.whitespace();
+                if self.take("}") { break; }
+                if !self.take(",") { return None; }
+                self.whitespace();
+            }
+        }
+        // Borrow keys after the vector stops growing: no cloned names or
+        // repeated linear searches over attacker-controlled field lists.
+        if fields.len() > 1 {
+            let mut seen = HashSet::with_capacity(fields.len());
+            for (key, _) in &fields {
+                if !seen.insert(key.as_str()) { return None; }
+            }
+        }
+        Some(Json::Object(fields))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Json;
+
+    #[test]
+    fn strings_decode_surrogate_pairs_and_escape_controls() {
+        let input = r#""\uD800\uDC00猫\uDBFF\uDFFF\/\\\"\b\f\n\r\t\u0000\u001F""#;
+        let value = Json::parse(input).unwrap();
+        assert_eq!(value.as_str(), Some("\u{10000}猫\u{10ffff}/\\\"\x08\x0c\n\r\t\0\x1f"));
+        let encoded = value.encode();
+        assert!(!encoded.chars().any(|ch| ch < ' '));
+        assert_eq!(Json::parse(&encoded).unwrap().as_str(), value.as_str());
+        for invalid in [r#""\uD800""#, r#""\uDC00""#, r#""\ud800\u0041""#, r#""\ud800\ud800""#,
+                        r#""\u123""#, r#""\u+041""#, r#""\u0é00""#, r#""\猫""#, r#""\x00""#,
+                        "\"unfinished\\", "\"a\0b\"", "\"a\nb\""] {
+            assert!(Json::parse(invalid).is_none(), "{:?}", invalid);
+        }
+    }
+
+    #[test]
+    fn number_spelling_is_lossless_and_unsigned_access_is_exact() {
+        for lexeme in ["-0", "0.000", "-900719925474099312345.001E+0009", "1e-999999", "4294967296"] {
+            let number = Json::parse(lexeme).unwrap();
+            assert_eq!(number.encode(), lexeme);
+            assert_eq!(number.as_u32(), None);
+        }
+        assert_eq!(Json::parse("4294967295").unwrap().as_u32(), Some(4294967295));
+        assert_eq!(Json::parse("0").unwrap().as_u32(), Some(0));
+        for invalid in ["-", "00", "-01", "+1", ".1", "1.", "1e", "2e+", "2E--1", "NaN", "Infinity", "１"] {
+            assert!(Json::parse(invalid).is_none(), "{}", invalid);
+        }
+    }
+
+    #[test]
+    fn only_complete_documents_and_unambiguous_members_are_accepted() {
+        for invalid in ["", " \t\r\n", "true false", "null\u{00a0}", "[1,]", "[,1]", "[1 2]", "[null",
+                        "{\"x\":false,}", "{\"x\" 2}", "{\"x\":}", "{1:2}", "{\"x\":1 \"y\":2}",
+                        r#"{"cat":1,"\u0063at":2}"#, r#"[{"𐀀":true,"\ud800\udc00":null}]"#] {
+            assert!(Json::parse(invalid).is_none(), "{:?}", invalid);
+        }
+        let value = Json::parse(" \n {\"a\": [null,{},[]], \"b\" : { \"a\" : false } }\r\t").unwrap();
+        assert_eq!(value.get("b").unwrap().get("a").unwrap().as_bool(), Some(false));
+        assert_eq!(value.encode(), r#"{"a":[null,{},[]],"b":{"a":false}}"#);
+    }
+
+    #[test]
+    fn constructed_duplicate_fields_keep_the_first_value() {
+        let value = Json::object(vec![("k", Json::u32(7)), ("k", Json::Null), ("v", Json::string("ok"))]);
+        assert_eq!(value.get("k").unwrap().as_u32(), Some(7));
+        assert_eq!(value.encode(), r#"{"k":7,"v":"ok"}"#);
+    }
+
+    #[test]
+    fn container_limit_counts_mixed_containers_even_when_empty() {
+        let prefix = "[{\"a\":".repeat(16);
+        let suffix = "}]".repeat(16);
+        assert!(Json::parse(&format!("{}0{}", prefix, suffix)).is_some());
+        for extra in ["[]", "{}"] {
+            assert!(Json::parse(&format!("{}{}{}", prefix, extra, suffix)).is_none());
+        }
+    }
+
+    #[test]
+    fn byte_limit_applies_to_the_whole_input_not_the_output() {
+        let value = Json::string(&"é".repeat(32767));
+        let mut body = value.encode();
+        assert!(Json::parse(&body).is_some());
+        body.push(' ');
+        assert!(Json::parse(&body).is_none());
+        let large = "猫".repeat(22000);
+        assert_eq!(Json::string(&large).encode(), format!("\"{}\"", large));
+    }
+}

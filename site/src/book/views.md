@@ -54,4 +54,4 @@ ui.el(Tag::Input)
     .empty();
 ```
 
-Hum escapes attribute values and keys. There is no raw HTML or inline script or style API. `.href()` emits a link only for strings beginning with `https://`, `#`, `./`, or `../`. Use `ui.image("./assets/logo.svg", "Home").empty()` for a local image.
+Hum escapes attribute values and keys. There is no raw HTML or inline script or style API. `.href()` accepts `https://`, `#`, `./`, `../` and local paths starting with one `/`. Use `ui.image("./assets/logo.svg", "Home").empty()` for a relative image. On an [HTTP page](http.html#responses), `ui.post("/tasks")` builds a native form.

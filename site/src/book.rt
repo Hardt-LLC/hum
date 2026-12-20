@@ -22,6 +22,7 @@ pub fn chapters() -> Vec<Chapter> {
     let reference = "Reference";
     vec![
         chapter("index", start, include_str!("book/index.md")),
+        chapter("http", start, include_str!("book/http.md")),
         chapter("first-app", start, include_str!("book/first-app.md")),
         chapter("browser", start, include_str!("book/browser.md")),
         chapter("model", build, include_str!("book/model.md")),

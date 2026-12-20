@@ -16,6 +16,29 @@ async function desk(t, log, hash = '') {
   return page;
 }
 
+test('native HTML forms edit the JSON API without JavaScript or a live document', async t => {
+  const base = await serve(t, 'server');
+  const browser = await chromium.launch({channel: process.env.HUM_BROWSER});
+  t.after(() => browser.close());
+  const page = await browser.newPage({javaScriptEnabled: false, viewport: {width: 375, height: 812}});
+  page.setDefaultTimeout(6000);
+  await page.goto(base);
+  const field = page.getByRole('textbox', {name: 'New task'});
+  await field.fill('   ');
+  await field.press('Enter');
+  await page.getByRole('alert').waitFor();
+  const title = 'Review <mark> & 100%' + '𐐷'.repeat(51);
+  await field.fill(title);
+  await field.press('Enter');
+  await page.getByText(title, {exact: true}).waitFor();
+  assert.equal(await page.locator('mark').count(), 0);
+  await page.getByRole('button', {name: `Complete ${title}`}).click();
+  await page.getByRole('button', {name: `Reopen ${title}`}).waitFor();
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  const tasks = await (await page.request.get(`${base}/api/tasks?state=done`)).json();
+  assert.deepEqual(tasks.at(-1), {id: 3, title, done: true});
+});
+
 // Hold only the first real request. Following clicks still use the old DOM.
 async function holdEvent(page) {
   const { promise, resolve } = Promise.withResolvers();

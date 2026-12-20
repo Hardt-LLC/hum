@@ -46,6 +46,10 @@ fn relative(url: &str) -> bool {
     url.starts_with("./") || url.starts_with("../")
 }
 
+pub(crate) fn local(url: &str) -> bool {
+    url.starts_with('/') && !url.starts_with("//") && !url.contains('\\') && !url.chars().any(char::is_control)
+}
+
 fn void(tag: Tag) -> bool {
     matches!(tag, Tag::Input | Tag::Img | Tag::Br)
 }
@@ -86,6 +90,10 @@ impl<M: Copy> View<M> {
         self.html.as_str()
     }
 
+    pub(crate) fn into_html(self) -> String {
+        self.html
+    }
+
     pub fn text(&mut self, value: &str) {
         escape(&mut self.html, value);
     }
@@ -120,6 +128,14 @@ impl<M: Copy> View<M> {
 
     pub fn form(&mut self, message: M) -> Element<'_, M> {
         self.el(Tag::Form).on(Event::Submit, message)
+    }
+
+    /// A native form, not a live event. A nonlocal target disables submission.
+    pub fn post(&mut self, action: &str) -> Element<'_, M> {
+        if !local(action) {
+            return self.el(Tag::Fieldset).attr(Attr::Disabled, "");
+        }
+        self.el(Tag::Form).attribute("method", "post").attribute("action", action)
     }
 }
 
@@ -167,7 +183,7 @@ impl<'a, M: Copy> Element<'a, M> {
 
     /// Explicit relative paths cannot be mistaken for schemes or network-path URLs.
     pub fn href(self, url: &str) -> Self {
-        if relative(url) || url.starts_with("https://") || url.starts_with('#') {
+        if relative(url) || local(url) || url.starts_with("https://") || url.starts_with('#') {
             self.attribute("href", url)
         } else {
             self

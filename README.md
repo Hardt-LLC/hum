@@ -1,8 +1,50 @@
 # Hum
 
-**Hum for Rattle** is an experimental web framework for [Rattle](https://github.com/anthropics/rattle). Write your model, messages, `update` and `view` in `.rt` files. Run the same executable on a server or in a browser tab.
+**Hum for Rattle** is an experimental web framework for [Rattle](https://github.com/anthropics/rattle). Serve HTML pages and JSON APIs from one `.rt` program. Or build a message-driven interface that runs on the server or in a browser tab.
 
-[Try the checklist](https://hardt-llc.github.io/hum/try/desk/) · [Run the counter](https://hardt-llc.github.io/hum/try/counter/) · [Download a starter](https://hardt-llc.github.io/hum/hum-starter.tar.gz) · [Read the guide](https://hardt-llc.github.io/hum/docs/)
+[Build a server](https://hardt-llc.github.io/hum/docs/http.html) · [Download the server starter](https://hardt-llc.github.io/hum/hum-server.tar.gz) · [Try the checklist](https://hardt-llc.github.io/hum/try/desk/) · [Read the guide](https://hardt-llc.github.io/hum/docs/)
+
+```rust
+let mut app = Router::new(Board::new());
+app.get("/", home);
+app.post("/tasks", submit);
+app.get("/api/tasks", list);
+app.post("/api/tasks", create);
+app.get("/api/tasks/:id", read);
+app.patch("/api/tasks/:id", update);
+app.delete("/api/tasks/:id", remove);
+app.run()
+```
+
+In the [task server](examples/server/src/main.rt), the form and the JSON API share one `Board`. Each handler takes `&mut Board` and `&Request` and returns a `Response`. The form works without JavaScript. The Node host owns the sockets; method selection, parameters, body parsing, application state and rendering live in Rattle.
+
+> **Experimental.** [Rattle's authors advise against production use](https://github.com/anthropics/rattle#security-considerations) because of known issues in Rattle and AnTT. Keep the Hum server private, with trusted users, code and build caches. A browser export is public code and data, not a place for credentials or access control. Hum is independent of Anthropic.
+
+## Serve a website and API
+
+You'll need Bash, `tar`, Node.js 22 or later, and Docker with `linux/amd64`, AVX2 and at least 8 GiB of memory. The first build downloads the pinned toolchain and Bazel dependencies. No npm install is needed to run an app.
+
+```sh
+git clone https://github.com/Hardt-LLC/hum.git
+./hum/hum new --server board
+cd board
+./hum dev
+```
+
+Open [127.0.0.1:4317](http://127.0.0.1:4317/). In a second terminal, add a task and mark it complete on a fresh server:
+
+```sh
+base=http://127.0.0.1:4317
+curl -i --json '{"title":"Check the links"}' "$base/api/tasks"
+curl -i -X PATCH --json '{"done":true}' "$base/api/tasks/3"
+curl -i "$base/api/tasks?state=done"
+```
+
+Refresh the page to see the same changes. Use `./hum watch` to rebuild on save. A successful rebuild restarts the router and clears the in-memory board. All users share this example's data. Use [guards and authorization checks](https://hardt-llc.github.io/hum/docs/http.html#guards) for private resources.
+
+The [HTTP guide](https://hardt-llc.github.io/hum/docs/http.html) covers routing, native forms, JSON, request limits and handler tests. The [server starter](https://hardt-llc.github.io/hum/hum-server.tar.gz) is a standalone project, not a static export.
+
+## Build an interactive app
 
 [Open task 2](https://hardt-llc.github.io/hum/try/desk/#/tasks/2). Edit the title, save it, click **All**, then press Back. Your edit is still there. The inspector shows which messages reached the model. This works even if you disconnect after the first render. The link identifies a view, not a saved copy of your list.
 
@@ -14,11 +56,7 @@ ui.button(Msg::Remove(task.id)).text("Delete");
 
 What if a different row now occupies the same slot? Each event carries a revision, slot and kind. Hum's [event resolver](lib/hum/src/dispatch.rt) rejects a stale revision before looking up the message. The [dispatch contract](https://hardt-llc.github.io/hum/docs/dispatch.html) states exactly when a lookup must succeed or fail.
 
-> **Experimental.** [Rattle's authors advise against production use](https://github.com/anthropics/rattle#security-considerations) because of known issues in Rattle and AnTT. Keep the Hum server private, with trusted users, code and build caches. A browser export is public code and data, not a place for credentials or access control. Hum is independent of Anthropic.
-
-## Build your first app
-
-You'll need Bash, `tar`, Node.js 22 or later, and Docker with `linux/amd64`, AVX2 and at least 8 GiB of memory. The first build downloads the pinned toolchain image and Bazel dependencies. No npm install is needed to run an app.
+Start with a [counter project](https://hardt-llc.github.io/hum/hum-starter.tar.gz) or generate one from the checkout:
 
 ```sh
 git clone https://github.com/Hardt-LLC/hum.git
@@ -57,7 +95,8 @@ For a private instance with live events, `./hum release site hum-site:local` pac
 From the framework checkout, not the starter:
 
 ```sh
-./hum dev                         # Release checklist at http://127.0.0.1:4317
+./hum dev examples/server        # Shared website and JSON API at http://127.0.0.1:4317
+./hum dev                         # Interactive checklist on the same default port, run separately
 ./hum dev examples/counter 4318   # A smaller example on a second port
 ```
 
@@ -87,7 +126,7 @@ HUM_BROWSER=chrome npm run test:export
 
 If you don't have Chrome, run `npx playwright install chromium` and omit `HUM_BROWSER=chrome`.
 
-## Write an app
+## Write an interactive view
 
 Start with [the counter](examples/counter/src/main.rt). In a starter, `app/BUILD.bazel` declares the binary, `app/src/main.rt` is the entire app, and `app/app.css` is optional. `./hum new` refuses to overwrite an existing destination.
 
@@ -112,7 +151,7 @@ The full example separates the [model and updates](examples/desk/src/main.rt) fr
 
 `ui.el(tag)` returns a [linear `Element`](lib/hum/src/view.rt). It borrows the view and has no `Drop` implementation. You have to finish it with `.with(...)`, `.text(...)`, or `.empty()`. Use `.empty()` for `Tag::Input`, `Tag::Img`, and `Tag::Br`.
 
-`Tag` and `Attr` are closed enums. Hum escapes text, keys, and attribute values. There is no raw HTML, inline script, or inline style API. `.href()` accepts `https://`, `#`, `./`, and `../` prefixes. `ui.image("./assets/mark.svg", "Hum").empty()` accepts only the two relative prefixes. Serve local assets from an explicit file list, as the [site host](site/build.mjs) does. You're responsible for valid nesting and unique keys among siblings.
+`Tag` and `Attr` are closed enums. Hum escapes text, keys, and attribute values. There is no raw HTML, inline script, or inline style API. `.href()` accepts `https://`, `#`, `./`, `../` and local paths beginning with one `/`. `ui.image("./assets/mark.svg", "Hum").empty()` accepts only the two relative prefixes. Serve local assets from an explicit file list, as the [site host](site/build.mjs) does. You're responsible for valid nesting and unique keys among siblings.
 
 A key identifies a DOM node across renders. Use the item's ID rather than its position if rows can move. For `Details`, `Attr::Open` sets the initial state. After that, the browser remembers the user's choice. Change the key to start over.
 
@@ -161,6 +200,8 @@ Rattle targets x86-64 Linux. Its [toolchain](https://github.com/anthropics/rattl
 
 The [event resolver](lib/hum/src/dispatch.rt) is a `#[total]` function. Its two postconditions and the [AnTT specification](lib/hum/specs/Lib.antt) describe both directions of the lookup: it returns the bound message and the next revision **if and only if** the revision matches, there's room to increment it, the slot exists, and the event kind matches. The last `u32` revision never wraps back to zero. On a rejected lookup, the HTTP host returns `409` with the current view. The browser displays it without retrying the event.
 
+For HTTP routes, the `#[total]` function `prefer` returns the candidate handler if and only if its method matches and its rank is strictly higher than the current best. This contract covers the selection step, not URL decoding, rank generation, JSON parsing or authorization.
+
 The `hum` script pins an [unofficial toolchain image](https://github.com/martinshane/rattle-toolchain) by digest, based on [upstream revision 3237c1496](https://github.com/anthropics/rattle/tree/3237c1496bb7566637d2bacf51c67d8c984d4e56). The default `checked=take` trusts prechecked upstream logic and standard library results. The build checks this project's contracts and proofs locally.
 
 To recheck the upstream dependencies too, use a local Rattle build on x86-64 Linux. Set `RATTLE_HOME` to the upstream `rattle/` directory containing `build/rattle` and `MODULE.bazel`:
@@ -174,7 +215,7 @@ node host/server.mjs --css examples/desk/app.css -- bazel-bin/examples/desk/desk
 
 ## Run on a private network
 
-Each open document owns a native worker and an in-memory model. Tabs don't share a model. Reloading the page or restarting the service creates a new one. There's no persistence or session migration between instances.
+An HTTP router owns one long-lived worker and shares its state across callers. An interactive `App` gives each document a separate worker and model. Reloading an interactive page creates a new document. Neither example persists state between instances.
 
 ### Build the image
 
@@ -189,6 +230,8 @@ HUM_BROWSER=chrome npm run test:release
 The release command runs the library tests and requires the app's `.verdict` before packaging it. The image contains the native app, Node host, browser script, and CSS. It needs neither the compiler nor a Docker socket at runtime. The host and app share a container and UID. They aren't sandboxed from each other.
 
 The release test uses the checklist image, a separate Compose project, and temporary accounts. In a starter, run `./hum release app hum-score:v1` and `export HUM_IMAGE=hum-score:v1`. Builds stay local. To deploy elsewhere, use a trusted registry and pin the image by digest.
+
+For the HTTP example, run `./hum release examples/server hum-server:local` and `export HUM_IMAGE=hum-server:local` before starting Compose. A server starter uses `./hum release app hum-server:local` instead.
 
 ### Set up the proxy
 
@@ -231,7 +274,7 @@ You can replace Caddy with an SSO proxy. Keep `app:4317` on a private network ac
 - `X-Hum-Proxy`: the 64 lowercase hex digits in `/run/secrets/hum_proxy`. Keep this value out of request and error logs.
 - `X-Hum-User`: a stable, case-sensitive ID of 1 to 128 ASCII letters, digits, or `_.@+-` characters.
 
-Every `POST` needs an `Origin`. Hum rejects conflicting origins, duplicate authentication headers, and cross-site requests. It doesn't infer identity or origin from forwarding headers. The browser sends a document token in `X-Hum-Session`. A different user can't use that token to edit or close the document. Your app still owns authorization for individual resources and any durable storage.
+Methods other than `GET`, `HEAD` and `OPTIONS` require an `Origin` matching `HUM_ORIGIN`. Hum rejects conflicting origins, duplicate authentication headers, and cross-site requests. It doesn't infer identity or origin from forwarding headers. An HTTP handler reads the authenticated ID with `req.user()`. Live documents use `X-Hum-Session`; another user can't use that token to edit or close the document. Your app owns authorization for individual resources and any durable storage.
 
 ### Limits and shutdown
 
@@ -239,15 +282,17 @@ Every `POST` needs an `Origin`. Hum rejects conflicting origins, duplicate authe
 | --- | ---: | --- |
 | `HUM_MAX_SESSIONS` | 32 | New documents get `503`. Existing sessions stay open. |
 | `HUM_MAX_PER_USER` | 6 | Additional documents for that user get `429`. |
-| `HUM_REQUESTS_PER_MINUTE` | 240 | Page opens and events share a 60-second window starting at the user's first request. Excess requests get `429` with `Retry-After`. |
-| `HUM_IDLE_TIMEOUT_MS` | 900000 | The idle worker exits. Further events get `410`. |
+| `HUM_REQUESTS_PER_MINUTE` | 240 | App requests share a 60-second window starting at the user's first request. Excess requests get `429` with `Retry-After`. |
+| `HUM_IDLE_TIMEOUT_MS` | 900000 | The idle document worker exits. Further events get `410`. |
 | `HUM_FRAME_TIMEOUT_MS` | 30000 | The host stops the unresponsive worker and returns `504`. |
+
+The session count and idle settings apply only to live documents. A router admits up to 32 requests, including bodies in transit, and handles completed requests one at a time. Overload returns `503`. A failed worker makes `/readyz` return `503` until restart; the host never replays writes or silently resets the application.
 
 The browser asks the host to close a document on navigation. If the document enters the back/forward cache or the request never arrives, the worker can live until the idle timeout.
 
 Events are limited to 64 KiB and 64 fields. Worker frames are limited to 2 MiB. The host tracks up to 4,096 user rate windows. Compose gives the app a read-only root filesystem and caps it at 2 CPUs, 768 MiB of memory, and 256 PIDs. Measure your own workload before changing these limits.
 
-- **Startup.** Before listening, the release host starts a worker, reads the first view, and checks that invalid input leaves it unchanged. `GET /healthz` and `GET /readyz` are loopback-only probes inside the container. Neither opens a session. Readiness doesn't imply spare capacity. Don't publish the probes.
+- **Startup.** Before listening, the host reads the worker greeting. It keeps a router alive or checks that invalid input leaves an initial live view unchanged. `GET /healthz` and `GET /readyz` are loopback-only probes inside the container. Neither opens a session. Readiness doesn't imply spare capacity. Don't publish the probes.
 - **Logs.** Watch `status`, `ms`, and `sessions` in the host's JSON logs. For `429` or `503`, check request rates and capacity. For `502` or `504`, check worker failures and latency. Logs omit user IDs, query strings, headers, and form values. Worker stdout is reserved for the protocol. Only the development host forwards worker stderr. Don't automatically retry actions with unknown outcomes.
 - **Shutdown.** `docker compose -f deploy/compose.yaml stop` sends `SIGTERM`. The host stops accepting connections, waits up to 15 seconds for in-flight requests, then closes remaining connections and workers. Compose allows 25 seconds. Warn users that replacing the instance interrupts service and resets their pages.
 - **Upgrades and rollback.** Keep the previous image digest, settings, and secrets. Set `HUM_IMAGE` to the new digest, run `docker compose -f deploy/compose.yaml up -d --wait`, then sign in and make an edit. To roll back, restore the previous values and run the same command. Don't use `down --volumes` on a deployment you intend to keep: it deletes the CA.
@@ -258,7 +303,7 @@ Events are limited to 64 KiB and 64 fields. Worker frames are limited to 2 MiB. 
 
 The distinction between a key and a slot matters. A key follows a row across renders, as in [Leptos](https://book.leptos.dev/view/04_iteration.html). A slot is valid for one revision. The browser protects local edits while a response is in flight, much as [Phoenix LiveView](https://hexdocs.pm/phoenix_live_view/syncing-changes.html) does, but Hum uses sequential HTTP requests rather than a WebSocket or server push.
 
-The `:id` syntax comes from [Gin's single-segment parameters](https://gin-gonic.com/en/docs/routing/param-in-path/). Gin selects an HTTP handler. Hum uses the capture to select a view in an existing model. Like [Leptos links](https://book.leptos.dev/router/19_a.html) and [LiveView patches](https://hexdocs.pm/phoenix_live_view/live-navigation.html), the checklist keeps navigation in browser history without a full reload. Hum uses a fragment so one URL works on both the live host and a static file server.
+Like [Gin](https://gin-gonic.com/en/docs/routing/param-in-path/), Hum routes by method and path with named parameters. A Rattle handler borrows state and returns a response rather than writing to a socket. The same `:id` syntax works in a live view, where the checklist uses a fragment to keep browser history without a full reload or a server rewrite rule.
 
 ## License
 

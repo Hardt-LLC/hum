@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { request } from 'node:http';
+import { createServer as tcpServer } from 'node:net';
 import { resolve } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { test } from 'node:test';
@@ -122,8 +123,59 @@ test('an unfinished body cannot hold shutdown open indefinitely', {timeout: 4000
 });
 
 test('a worker unable to produce a first screen fails the startup probe', async t => {
-  const {server} = await service(t, {command: '/bin/cat', args: [], frameTimeoutMs: 60});
+  const {server, send} = await service(t, {command: '/bin/cat', args: [], frameTimeoutMs: 60});
   await assert.rejects(server.probe(), {status: 504});
+  assert.equal((await send('/readyz')).status, 503);
+});
+
+test('a malformed HTTP reply retires the shared worker without exposing or resetting it', async t => {
+  const {server, send, logs} = await service(t, {command: process.execPath, args: ['-e', `
+    process.stdout.write('http\\t1\\n');
+    process.stdin.once('data', () => console.log(JSON.stringify({status: 303, kind: 'redirect',
+      body: '', title: '', allow: '', location: '//private-worker-output'})));
+  `]});
+  assert.equal(await server.probe(), 'http');
+  const failure = await send('/private-target', 'private-user');
+  assert.equal(failure.status, 502);
+  assert.equal((await send('/readyz')).status, 503);
+  assert.equal((await send('/healthz')).status, 200);
+  assert.equal((await send('/private-target', 'private-user')).status, 503);
+  for (const value of ['private-worker-output', 'private-target', 'private-user'])
+    assert.ok(!(failure.text + JSON.stringify(logs)).includes(value));
+});
+
+test('disconnecting an active HTTP request does not deliver its reply to the next caller', {timeout: 5000}, async t => {
+  const gate = tcpServer();
+  gate.listen(0, '127.0.0.1');
+  await once(gate, 'listening');
+  t.after(() => gate.close());
+  const {server, start, send} = await service(t, {command: process.execPath, args: ['-e', `
+    const input = require('node:readline').createInterface({input: process.stdin});
+    process.stdout.write('http\\t1\\n');
+    let count = 0;
+    input.on('line', line => {
+      const body = ++count + ' ' + line.split('\\t')[1];
+      const reply = () => console.log(JSON.stringify({status: 200, kind: 'text', body, title: '', allow: '', location: ''}));
+      if (count === 1) require('node:net').connect(${gate.address().port}, '127.0.0.1').once('data', reply);
+      else reply();
+    });
+  `]});
+  await server.probe();
+  const entered = once(gate, 'connection');
+  const first = start('/one', 'lee');
+  const disconnected = assert.rejects(first.result, {code: 'ECONNRESET'});
+  first.req.end();
+  const [control] = await entered;
+  t.after(() => control.destroy());
+  first.req.destroy();
+  await disconnected;
+  const arrived = once(server, 'request');
+  const next = send('/two', 'kim');
+  await arrived;
+  control.end('reply');
+  const response = await next;
+  assert.equal(response.status, 200);
+  assert.equal(response.text, '2 /two');
 });
 
 test('an idle worker is retired without requiring another page visit', {timeout: 5000}, async t => {

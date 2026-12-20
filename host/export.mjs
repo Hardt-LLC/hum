@@ -3,6 +3,7 @@ import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync,
 import { basename, dirname, join, relative } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { renderDocument } from './server.mjs';
+import { inspectApp } from './inspect.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const revision = '7bb28524d8a404fb3e511551e39e7a8d207f8e58';
@@ -40,6 +41,9 @@ export async function exportApp(pkg, demo) {
       copyFileSync(path, join(stage, target));
     };
     copy(`.hum/bin/${pkg}/${name}`, 'app.elf');
+    if (await inspectApp(pkg, join(stage, 'app.elf')) === 'http') {
+      throw new Error(`HTTP applications need a server. Use ./hum serve ${pkg} instead of exporting to a browser.`);
+    }
     copy('.hum/bin/rattle-licenses.tar.gz');
     copy('LICENSE', 'hum-license.txt');
     for (const file of ['hum.js', 'local.js', 'machine.js', 'wire.mjs', 'elf-license.txt']) copy(`web/${file}`);

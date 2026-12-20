@@ -3,13 +3,17 @@ import { decodeFrame, encodeEvent, frameLimit } from '../web/wire.mjs';
 
 const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 const bodyLimit = 65536;
+const httpGreeting = Buffer.from('http\t1');
+const grouped = process.platform !== 'win32';
+// The local Docker CLI needs its own configuration, not the general host environment.
+export const devEnv = () => Object.fromEntries(['PATH', 'HOME', 'DOCKER_CONFIG', 'DOCKER_CONTEXT', 'DOCKER_HOST',
+  'DOCKER_TLS_VERIFY', 'DOCKER_CERT_PATH', 'XDG_RUNTIME_DIR', 'SSH_AUTH_SOCK'].filter(k => process.env[k] !== undefined).map(k => [k, process.env[k]]));
 export const error = (status, message) => Object.assign(new Error(message), { status });
 
-export async function eventLine(req) {
-  if (req.headers['content-type']?.split(';')[0].trim().toLowerCase() !== 'application/json')
-    throw error(415, 'Expected application/json.');
-  const tooLarge = () => error(413, 'Event exceeds 65536 bytes.');
+export async function readBody(req) {
+  const tooLarge = () => error(413, 'Body exceeds 65536 bytes.');
   if (Number(req.headers['content-length']) > bodyLimit) throw tooLarge();
+  if (!req.headers['transfer-encoding'] && !Number(req.headers['content-length'])) return '';
   const chunks = [];
   let size = 0;
   // Keep the socket writable so a chunked, oversized body also gets a 413.
@@ -18,8 +22,20 @@ export async function eventLine(req) {
     if (size > bodyLimit) throw tooLarge();
     chunks.push(chunk);
   }
+  if (!size) return '';
+  let text;
+  try { text = utf8.decode(chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, size)); }
+  catch { throw error(400, 'Expected a UTF-8 body.'); }
+  if (text.includes('\0')) throw error(400, 'Unexpected NUL in body.');
+  return text;
+}
+
+export async function eventLine(req) {
+  if (req.headers['content-type']?.split(';')[0].trim().toLowerCase() !== 'application/json')
+    throw error(415, 'Expected application/json.');
+  const text = await readBody(req);
   let data;
-  try { data = JSON.parse(utf8.decode(chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, size))); }
+  try { data = JSON.parse(text); }
   catch { throw error(400, 'Expected UTF-8 JSON.'); }
   const line = encodeEvent(data);
   if (line === null) throw error(400, 'Invalid event.');
@@ -29,17 +45,18 @@ export async function eventLine(req) {
 // Exactly one expected reply; an unsolicited byte, truncated frame, or timeout
 // retires the session rather than risking delivery to the wrong request.
 export class Worker {
-  constructor({command, args, idleTimeoutMs, frameTimeoutMs, env, quiet}) {
+  constructor({command, args = [], idleTimeoutMs = 15 * 60_000, frameTimeoutMs = 30_000, env = devEnv(), quiet = true}) {
     this.idleTimeoutMs = idleTimeoutMs;
     this.frameTimeoutMs = frameTimeoutMs;
     // The runtime image uses an absolute executable path. No deployment
     // environment, inherited credentials or user-controlled stderr in logs.
     this.child = spawn(command, args, {
-      env,
+      env, detached: grouped,
       stdio: ['pipe', 'pipe', quiet ? 'ignore' : 'inherit'],
     });
     const failed = () => this.stop(error(502, 'Worker connection closed.'));
     this.child.on('error', failed);
+    if (grouped) this.child.once('exit', () => this.signal('SIGKILL')); // Retire descendants; let stdout deliver its final bytes.
     this.child.stdin.on('error', failed);
     this.child.stdout.on('error', failed).once('end', failed).on('data', chunk => this.receive(chunk));
     this.closed = new Promise(resolve => this.child.once('close', () => {
@@ -49,20 +66,44 @@ export class Worker {
     }));
   }
 
-  async firstFrame() {
-    const frame = await this.exchange();
+  async startup() {
+    const frame = await this.exchange(undefined, bytes => {
+      if (!bytes.equals(httpGreeting)) return decodeFrame(bytes);
+      this.idleTimeoutMs = 0; // One stateful application, not an idle document session.
+      return 'http';
+    });
+    if (frame === 'http') return frame;
     if (frame.status !== 'ok' || frame.revision !== '0') {
       this.stop();
       throw error(502, 'Invalid initial worker frame.');
     }
+    return frame;
+  }
+
+  async probe() {
+    const first = await this.startup();
+    if (first === 'http') return 'http';
+    // A live document must reject an empty event without updating the page.
+    const frame = await this.exchange('\n');
+    if (frame.status !== 'stale' || frame.revision !== '0' || frame.html !== first.html)
+      throw error(502, 'Worker failed the startup probe.');
+    return 'live';
+  }
+
+  async firstFrame() {
+    const frame = await this.startup();
+    if (frame === 'http') {
+      this.stop();
+      throw error(502, 'Expected a live document, not an HTTP application.');
+    }
     return frame.html;
   }
 
-  exchange(line) {
+  exchange(line, decode = decodeFrame) {
     if (this.stopped) throw error(410, 'Session expired. Reload the page.');
     clearTimeout(this.timer);
     return new Promise((resolve, reject) => {
-      this.pending = { resolve, reject, chunks: [], size: 0 };
+      this.pending = { resolve, reject, decode, chunks: [], size: 0 };
       this.timer = setTimeout(() => this.stop(error(504, 'Worker response timed out.')), this.frameTimeoutMs).unref();
       if (line !== undefined) this.child.stdin.write(line);
     });
@@ -80,13 +121,21 @@ export class Worker {
     try {
       if (p.chunks.length) {
         p.chunks.push(tail);
-        frame = decodeFrame(Buffer.concat(p.chunks, p.size - 1));
-      } else frame = decodeFrame(tail);
+        frame = p.decode(Buffer.concat(p.chunks, p.size - 1));
+      } else frame = p.decode(tail);
     } catch { return this.stop(error(502, 'Malformed worker frame.')); }
     this.pending = null;
     clearTimeout(this.timer);
-    this.timer = setTimeout(() => this.stop(), this.idleTimeoutMs).unref();
+    if (this.idleTimeoutMs) this.timer = setTimeout(() => this.stop(), this.idleTimeoutMs).unref();
     p.resolve(frame);
+  }
+
+  signal(name) {
+    if (!this.child.pid) return;
+    if (!grouped) { this.child.kill(name); return; }
+    // A command wrapper can exit while its descendants still hold the pipes.
+    try { process.kill(-this.child.pid, name); }
+    catch (e) { if (e.code !== 'ESRCH') throw e; }
   }
 
   stop(reason = error(410, 'Session expired. Reload the page.')) {
@@ -96,7 +145,10 @@ export class Worker {
     this.pending = null;
     clearTimeout(this.timer);
     this.child.stdin.end(); // Native apps, including those behind docker -i, exit on EOF.
-    this.timer = setTimeout(() => this.child.kill('SIGKILL'), 1000).unref();
+    this.timer = setTimeout(() => {
+      this.signal('SIGTERM'); // Also gives an attached container client time to forward the signal.
+      this.timer = setTimeout(() => this.signal('SIGKILL'), 1000).unref();
+    }, 1000).unref();
   }
 }
 

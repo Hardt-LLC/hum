@@ -1,0 +1,107 @@
+use crate::{Request, Response, Router, Tag};
+use crate::http::pattern_rank;
+
+fn item(_state: &mut (), req: &Request) -> Response {
+    Response::text(200, req.params().single("name").unwrap())
+}
+
+fn featured(_state: &mut (), _req: &Request) -> Response {
+    Response::text(200, "editor’s pick")
+}
+
+#[test]
+fn static_paths_win_for_the_requested_method_in_either_order() {
+    for first in [true, false] {
+        let mut app = Router::new(());
+        if first { app.get("/posts/top", featured); }
+        app.get("/posts/:name", item);
+        app.post("/posts/:name", item);
+        if !first { app.get("/posts/top", featured); }
+        assert_eq!(app.handle("GET", "/posts/top", "", "").body(), "editor’s pick");
+        assert_eq!(app.handle("POST", "/posts/top", "", "").body(), "top");
+        assert_eq!(app.handle("GET", "/posts/%C3%A9?name=other", "", "").body(), "é");
+        let denied = app.handle("DELETE", "/posts/top", "", "");
+        assert_eq!(denied.status(), 405);
+        assert_eq!(denied.allow(), "GET, HEAD, POST, OPTIONS");
+        assert_eq!(app.handle("OPTIONS", "/missing", "", "").status(), 404);
+        assert_eq!(app.handle("GET", "/posts/a%2Fb", "", "").status(), 400);
+    }
+}
+
+#[test]
+fn bodyless_methods_do_not_parse_an_empty_json_document() {
+    let mut app = Router::new(());
+    app.get("/posts/top", featured);
+    for method in ["GET", "HEAD", "OPTIONS"] {
+        let response = app.handle(method, "/posts/top", "application/json", "");
+        assert_eq!(response.status(), if method == "OPTIONS" { 204 } else { 200 });
+        assert_eq!(app.handle(method, "/posts/top", "text/plain", "x").status(), 400);
+    }
+}
+
+#[test]
+fn an_oversized_escaped_body_produces_one_small_error_frame() {
+    let mut frame = String::new();
+    let response = Response::text(200, &"\n".repeat(1024 * 1024));
+    response.frame(&mut frame);
+    assert!(frame.ends_with('\n'));
+    assert_eq!(frame.lines().count(), 1);
+    assert_eq!(crate::Json::parse(&frame).unwrap().get("status").unwrap().as_u32(), Some(500));
+    Response::text(200, "next").frame(&mut frame);
+    assert_eq!(crate::Json::parse(&frame).unwrap().get("body").unwrap().as_str(), Some("next"));
+}
+
+#[test]
+fn patterns_are_canonical_and_rank_the_leftmost_literal_first() {
+    for bad in ["", "relative", "/a/", "//x", "/a#b", "/a?b", "/:a/:a", "/:", "/:a-b", "/..", "/%2e", "/a/*rest"] {
+        assert_eq!(pattern_rank(bad), None, "{}", bad);
+    }
+    assert!(pattern_rank("/posts/:id").unwrap() > pattern_rank("/:kind/top").unwrap());
+    assert!(pattern_rank(&"/x".repeat(31)).is_some());
+    assert!(pattern_rank(&"/x".repeat(32)).is_none());
+}
+
+fn guard(_state: &u32, req: &Request) -> Option<Response> {
+    if req.query().single("mode") == Some("write") { None }
+    else { Some(Response::error(403, "Read only")) }
+}
+
+fn write(state: &mut u32, req: &Request) -> Response {
+    *state += 1;
+    let Some(form) = req.form() else { return Response::error(415, "Expected form"); };
+    Response::text(200, &format!("{}:{}:{}", *state, req.query().single("q").unwrap(), form.single("q").unwrap()))
+}
+
+#[test]
+fn guards_and_invalid_bodies_cannot_reach_a_mutating_handler() {
+    let mut app = Router::new(0u32);
+    app.guard(guard);
+    app.put("/record", write);
+    let form = "application/x-www-form-urlencoded";
+    let url = "/record?mode=write&q=outer";
+    assert_eq!(app.handle("PUT", "/record?mode=write&mode=no", form, "q=blocked").status(), 403);
+    assert_eq!(app.handle("PUT", url, form, "q=%ff").status(), 400);
+    assert_eq!(app.handle("PUT", url, "application/json", "{]").status(), 400);
+    assert_eq!(app.handle("PUT", url, "image/png", "data").status(), 415);
+    assert_eq!(app.handle("PUT", url, form, "q=one+%26+two%0A%252B").body(), "1:outer:one & two\n%2B");
+}
+
+#[test]
+fn redirects_cannot_emit_an_external_target_or_an_invalid_header() {
+    for location in ["//host", "https://host", "/\\host", "/\nnext", "/a b", "/é"] {
+        assert_eq!(Response::redirect(location).status(), 400);
+    }
+    assert_eq!(Response::redirect(&format!("/{}", "x".repeat(4096))).status(), 400);
+    assert_eq!(Response::redirect("/next?x=a%20b").location(), "/next?x=a%20b");
+}
+
+#[test]
+fn http_links_and_forms_are_local_and_dynamic_text_is_escaped() {
+    let response = Response::html(200, "Page", |ui| {
+        ui.el(Tag::A).href("/items?a=1&b=2").text("<title>");
+        ui.el(Tag::A).href("/\\evil.test").text("No host");
+        ui.post("/items").empty();
+    });
+    assert_eq!(response.body(), concat!("<a href=\"/items?a=1&amp;b=2\">&lt;title&gt;</a>",
+        "<a>No host</a><form method=\"post\" action=\"/items\"></form>"));
+}

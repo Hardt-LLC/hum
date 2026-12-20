@@ -7,22 +7,25 @@ const root = fileURLToPath(new URL('../', import.meta.url));
 const template = [
   ['.', ['.bazelrc', '.bazelversion', '.gitignore', 'MODULE.bazel', 'LICENSE', 'hum']],
   ['lib/hum', ['BUILD.bazel']],
-  ['lib/hum/src', ['lib.rt', 'dispatch.rt', 'route.rt', 'wire.rt', 'view.rt', 'tests.rt']],
+  ['lib/hum/src', ['lib.rt', 'dispatch.rt', 'route.rt', 'wire.rt', 'view.rt', 'http.rt', 'json.rt', 'http_tests.rt', 'tests.rt']],
   ['lib/hum/proofs', ['Lib.antt']],
   ['lib/hum/specs', ['Lib.antt']],
   ['deploy', ['Caddyfile', 'compose.yaml', 'Dockerfile']],
-  ['host', ['worker.mjs', 'policy.mjs', 'server.mjs', 'export.mjs', 'watch.mjs']],
+  ['host', ['worker.mjs', 'policy.mjs', 'server.mjs', 'http.mjs', 'inspect.mjs', 'export.mjs', 'watch.mjs']],
   ['web', ['hum.js', 'wire.mjs', 'local.js', 'machine.js', 'elf-license.txt']],
-  ['examples/counter', ['BUILD.bazel', 'app.css'], 'app'],
-  ['examples/counter/src', ['main.rt'], 'app/src'],
 ];
 
-export function createProject(destination) {
+export function createProject(destination, {server = false} = {}) {
   const project = resolve(destination);
+  const example = server ? 'server' : 'counter';
+  const filesets = [...template,
+    [`examples/${example}`, ['BUILD.bazel', 'app.css'], 'app'],
+    [`examples/${example}/src`, ['main.rt'], 'app/src'],
+  ];
   // Claim the destination before entering the cleanup scope. Never reuse an existing path.
   mkdirSync(project);
   try {
-    for (const [from, files, to = from] of template) {
+    for (const [from, files, to = from] of filesets) {
       const dir = join(project, to);
       if (to !== '.') mkdirSync(dir, { recursive: true });
       for (const file of files) {
@@ -31,7 +34,7 @@ export function createProject(destination) {
         if (!lstatSync(source).isFile()) throw new Error(`Expected a regular file: ${source}`);
         if (to === 'app' && file === 'BUILD.bazel') {
           const build = readFileSync(source, 'utf8');
-          writeFileSync(target, build.replace('name = "counter"', 'name = "app"'));
+          writeFileSync(target, build.replace(`name = "${example}"`, 'name = "app"'));
         } else if (from === 'deploy' && file === 'compose.yaml') {
           const compose = readFileSync(source, 'utf8');
           writeFileSync(target, compose.replace('hum-desk:local', 'hum-app:local'));
@@ -50,14 +53,16 @@ export function createProject(destination) {
 
 // Node resolves symlinks for import.meta.url, but not for argv[1].
 if (process.argv[1] && import.meta.url === import.meta.resolve(pathToFileURL(process.argv[1]).href)) {
-  if (process.argv.length !== 3 || !process.argv[2]) {
-    console.error('Usage: ./hum new <destination>');
+  const server = process.argv[2] === '--server';
+  const destination = process.argv[server ? 3 : 2];
+  if (process.argv.length !== (server ? 4 : 3) || !destination || destination.startsWith('--')) {
+    console.error('Usage: ./hum new [--server] <destination>');
     process.exitCode = 1;
   } else {
     try {
-      console.log(`Created Hum project at ${createProject(process.argv[2])}\nRun ./hum watch there, then edit app/src/main.rt and refresh after the build.`);
+      console.log(`Created Hum project at ${createProject(destination, {server})}\nRun ./hum watch there, then edit app/src/main.rt and refresh after the build.`);
     } catch (error) {
-      console.error(error.code === 'EEXIST' ? `Destination already exists: ${process.argv[2]}` : `Could not create project: ${error.message}`);
+      console.error(error.code === 'EEXIST' ? `Destination already exists: ${destination}` : `Could not create project: ${error.message}`);
       process.exitCode = 1;
     }
   }

@@ -128,7 +128,7 @@ async function watch(pkg, port) {
       console.error(`Checking ${pkg}…`);
       // A replacement gets its own assets. A bad guide or stylesheet must not
       // overwrite files still being served by the last successful build.
-      const restart = !server || inputs.site || inputs.options !== options;
+      const restart = !server || server.http || inputs.site || inputs.options !== options;
       const dir = restart ? mkdtempSync(join(staging, 'assets-')) : server.dir;
       const status = await launch(['build', pkg], signal, dir).done;
       if (signal.aborted) break;
@@ -136,12 +136,15 @@ async function watch(pkg, port) {
         if (restart) rmSync(dir, {recursive: true, force: true});
         console.error(`Build failed (${status}). Waiting for a save.`);
       } else {
-        if (server && restart) {
+        // Live documents start a process on each page open. A router keeps one
+        // shared process, so switching into or out of that mode needs a restart.
+        const http = !inputs.site && readFileSync(join(dir, 'mode'), 'utf8') === 'http';
+        if (server && (restart || http)) {
           const old = server;
           server = undefined;
           old.stop();
           await old.done;
-          rmSync(old.dir, {recursive: true, force: true});
+          if (old.dir !== dir) rmSync(old.dir, {recursive: true, force: true});
         }
         if (signal.aborted) break;
         if (!server) {
@@ -150,12 +153,13 @@ async function watch(pkg, port) {
           options = snapshot(pkg).options;
           if (options !== inputs.options) built = undefined;
           const child = launch(port === undefined ? ['serve', pkg] : ['serve', pkg, port], signal, dir);
+          child.http = http;
           server = child;
           child.done.then(code => {
             if (server === child) quit(code || 1, `Server exited (${code}). Stopping watch.`);
           }, err => quit(1, err.message));
         }
-        console.error(`Checked ${pkg}. Refresh to open a new session.`);
+        console.error(`Checked ${pkg}. ${http ? 'Starting a new HTTP application.' : 'Refresh to open a new session.'}`);
       }
       // Compare against the inputs from BEFORE the build, including failed ones.
       // A save while the compiler ran needs another check, not another user edit.
