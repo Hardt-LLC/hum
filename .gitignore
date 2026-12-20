@@ -1,0 +1,6 @@
+/.hum/
+/deploy/secrets/
+/node_modules/
+/bazel-*
+/MODULE.bazel.lock
+.DS_Store

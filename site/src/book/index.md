@@ -1,0 +1,57 @@
+# Quickstart
+
+Run the counter locally and trace a click from the browser to a Rattle message.
+
+## Prerequisites {#prerequisites}
+
+- Bash, `tar`, and Node.js 22 or later
+- Docker with `linux/amd64` and AVX2 support
+- At least 8 GiB of memory available to Docker
+
+## Run the counter {#run}
+
+[Download the Hum source](../hum.tar.gz) and unpack it in a new directory. If you already cloned [Hardt-LLC/hum](https://github.com/Hardt-LLC/hum), start at its root and skip this step.
+
+```
+mkdir hum-src && tar -xzf hum.tar.gz -C hum-src && cd hum-src
+```
+
+Build the example and start the development server:
+
+```
+./hum dev examples/counter 4318
+```
+
+The first build downloads the pinned toolchain image and Bazel dependencies. When the server prints `http://127.0.0.1:4318`, open that address in your browser. You should see a zero and two buttons.
+
+> Hum is experimental. The development server has no authentication. Keep it on loopback and use trusted code and build caches. [Rattle’s authors advise against production use.](https://github.com/anthropics/rattle#security-considerations)
+
+## Follow a click {#click}
+
+Click **Add one**. The count changes to 1. In your browser’s Network panel, inspect the request to `POST /_hum`. The first click sends this body:
+
+```
+{"revision":"0","slot":0,"kind":"click","fields":[]}
+```
+
+The server finds `Msg::Add` in slot 0 of revision 0. It calls `update` and renders revision 1. The response carries the new HTML, which the browser applies to the existing page.
+
+Click **Reset**. The count returns to zero, but the revision advances to 2. Reload to start a new session at revision 0.
+
+## Run this site {#site}
+
+The overview and this guide are a Hum app. From the [source download](../hum.tar.gz), run:
+
+```
+./hum dev site
+```
+
+Open `http://127.0.0.1:4321/` and choose **Update** in the counter example. The browser sends a click to `Site::update` in `site/src/main.rt`. The model stores the selected step, and `site/src/home.rt` renders the new panel. Open **Docs** and press `/` to try the same loop with an input event.
+
+`site/src/docs.rt` renders the chapters in `site/src/book/`. The Rattle compiler includes the Markdown and the actual counter source in the binary. Rebuild after changing either one.
+
+For static hosting, run `npm run docs:build` and publish the contents of `.hum/site/`. The same views render at build time. A small browser script switches the pre-rendered panels and filters the embedded index without a running worker.
+
+## Next steps {#next}
+
+[Change the counter](first-app.html) or try the [release checklist](keys.html#checklist) to see what happens to an unsaved edit when a row moves.

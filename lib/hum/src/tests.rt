@@ -1,0 +1,69 @@
+use crate::{App, Attr, Data, Event, Session, Tag, View};
+use crate::dispatch::resolve;
+use crate::wire::decode;
+
+#[test]
+fn the_same_slot_cannot_be_replayed_after_it_changes_owner() {
+    let mut page = Session::new(Counter(0));
+    assert!(page.dispatch(0, 0, Event::Click, &Data::new()));
+    assert_eq!(page.html(), "<button type=\"button\" data-hum-click=\"0\">1</button>");
+    assert!(!page.dispatch(0, 0, Event::Click, &Data::new()));
+    assert!(!page.dispatch(1, 0, Event::Submit, &Data::new()));
+    assert!(!page.dispatch(1, 1, Event::Click, &Data::new()));
+    assert_eq!(page.revision(), 1);
+    assert!(page.dispatch(1, 0, Event::Click, &Data::new()));
+    assert_eq!(page.html(), "<button type=\"button\" data-hum-click=\"0\">0</button>");
+}
+
+struct Counter(u8);
+
+impl App for Counter {
+    type Message = u8;
+
+    fn update(&mut self, next: u8, _data: &Data) {
+        self.0 = next;
+    }
+
+    fn view(&self, ui: &mut View<u8>) {
+        ui.button(1 - self.0).text(&self.0.to_string());
+    }
+}
+
+#[test]
+fn last_revision_never_wraps_around() {
+    let bindings = [(5u8, 8u8), (5u8, 9u8)];
+    assert_eq!(resolve(&bindings, 4294967294, 4294967294, 1, 5), Some((4294967295, 9)));
+    assert_eq!(resolve(&bindings, 4294967295, 4294967295, 1, 5), None);
+}
+
+#[test]
+fn attributes_and_text_cannot_inject_markup_or_worker_frames() {
+    let mut ui = View::<u8>::new();
+    ui.el(Tag::P).attr(Attr::Title, "\" onload='run()'").text("<b>€5 & tax</b>\t\r\n");
+    assert_eq!(ui.html(), "<p title=\"&quot; onload=&#39;run()&#39;\">&lt;b&gt;€5 &amp; tax&lt;/b&gt;&#9;&#13;&#10;</p>");
+}
+
+#[test]
+fn local_links_and_images_stay_relative_and_escape_their_attributes() {
+    let mut ui = View::<u8>::new();
+    ui.el(Tag::A).href("../docs/?a=1&b=2").text("Guide");
+    ui.image("./assets/plate.webp", "A \"bird\"").empty();
+    ui.el(Tag::A).href("//elsewhere.test").text("No link");
+    ui.el(Tag::A).href("javascript:alert(1)").text("No script");
+    ui.image("https://elsewhere.test/track", "Local only").empty();
+    assert_eq!(ui.html(), concat!(
+        "<a href=\"../docs/?a=1&amp;b=2\">Guide</a>",
+        "<img src=\"./assets/plate.webp\" alt=\"A &quot;bird&quot;\">",
+        "<a>No link</a><a>No script</a><img alt=\"Local only\">"
+    ));
+}
+
+#[test]
+fn field_escapes_are_decoded_once_and_names_can_repeat() {
+    let (_, _, _, data) = decode("2\t0\tsubmit\ttag\tPrice%09€5%0A%250A\ttag\t€10").unwrap();
+    assert_eq!(data.get("tag"), Some("Price\t€5\n%0A"));
+    assert_eq!(data.fields()[1].1, "€10");
+    assert!(decode("2\t0\tsubmit\tmissing-value").is_none());
+    assert!(decode("2\t0\tunknown").is_none());
+    assert!(decode("2\t4294967296\tclick").is_none());
+}

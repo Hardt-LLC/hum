@@ -1,0 +1,89 @@
+use crate::{Msg, Site, Ui, listing};
+use hum::{Attr, Tag::*};
+
+pub const INTRO: &str = "Hum renders HTML on the server and checks each event against the view that produced it.";
+
+pub fn view(ui: &mut Ui, site: &Site<'_>) {
+    ui.el(Main).attr(Attr::Id, "main").with(|ui| {
+        ui.el(Section).class("hero").attr(Attr::AriaLabelledBy, "headline").with(|ui| {
+            ui.el(Div).with(|ui| {
+                ui.el(H1).attr(Attr::Id, "headline").with(|ui| {
+                    ui.text("Web interfaces,");
+                    ui.el(Br).empty();
+                    ui.text("written in ");
+                    ui.el(Em).text("Rattle.");
+                });
+                ui.el(P).text(INTRO);
+                ui.el(Div).class("actions").with(|ui| {
+                    ui.el(A).class("primary forward").href("./docs/").text("Get started");
+                    ui.el(Button).class("command copy").label("Copy command: ./hum dev").with(|ui| {
+                        ui.el(Code).text("./hum dev");
+                    });
+                });
+            });
+            ui.image("./assets/hummingbird.webp", "An engraved hummingbird with a copper throat in front of a sound wave.")
+                .class("bird").attr(Attr::Width, "1357").attr(Attr::Height, "920").empty();
+        });
+        example(ui, site);
+        ui.el(Section).class("proof").attr(Attr::AriaLabelledBy, "proof-title").with(|ui| {
+            ui.el(H2).attr(Attr::Id, "proof-title").text("What does Rattle check?");
+            ui.el(Div).class("claims").with(|ui| {
+                ui.el(Div).with(|ui| {
+                    ui.el(H3).text("An open tag must be closed.");
+                    ui.el(P).with(|ui| {
+                        ui.text("Opening an element borrows the view. Finish it with ");
+                        ui.el(Code).text(".text()");
+                        ui.text(", ");
+                        ui.el(Code).text(".with()");
+                        ui.text(", or ");
+                        ui.el(Code).text(".empty()");
+                        ui.text(" to give the view back.");
+                    });
+                });
+                ui.el(Div).with(|ui| {
+                    ui.el(H3).text("A click belongs to one view.");
+                    ui.el(P).text("Hum checks the revision, slot, and event kind. If a click is stale, the server returns the current HTML without running the action.");
+                });
+            });
+            ui.el(A).class("forward").href("./docs/dispatch.html").text("Read the dispatch contract");
+        });
+    });
+}
+
+fn example(ui: &mut Ui, site: &Site<'_>) {
+    let source = listing::counter();
+    let (model, app) = source.split_once("impl App").unwrap();
+    let update = &app[app.find("    fn update").unwrap()..];
+    let (change, view) = update.split_at(update.find("    fn view").unwrap());
+    let steps = [
+        ("Model", "One number holds the count. Two messages describe what the buttons can do. The model stays on the server.", model),
+        ("Update", "Add increments the count without wrapping. Reset sets it to zero. Only update gets a mutable reference to the model.", change),
+        ("View", "The view prints the count and binds each button to a message. The browser gets HTML and slot numbers, not the messages themselves.", view.split_once("\n}").unwrap().0),
+    ];
+    ui.el(Section).attr(Attr::Id, "examples").class("example").attr(Attr::AriaLabelledBy, "counter-title").with(|ui| {
+        ui.el(Div).class("step").with(|ui| {
+            ui.el(H2).attr(Attr::Id, "counter-title").text("A counter in Hum");
+            ui.el(Div).attr(Attr::Role, "tablist").label("Counter walkthrough").with(|ui| {
+                for (i, &(name, _, _)) in steps.iter().enumerate() {
+                    let tab = if site.offline { ui.el(Button) } else { ui.button(Msg::Step(i)) };
+                    tab.attr(Attr::Role, "tab").attr(Attr::Id, &format!("tab-{}", i))
+                        .attr(Attr::AriaControls, &format!("panel-{}", i))
+                        .attr(Attr::AriaSelected, if site.step == i { "true" } else { "false" })
+                        .attr(Attr::TabIndex, if site.step == i { "0" } else { "-1" }).text(name);
+                }
+            });
+            for (i, &(_, note, _)) in steps.iter().enumerate() {
+                let text = ui.el(P).attr(Attr::Id, &format!("note-{}", i));
+                if site.step == i { text.text(note); } else { text.attr(Attr::Hidden, "").text(note); }
+            }
+            ui.el(A).class("forward").href("./docs/first-app.html").text("Walk through the example");
+        });
+        for (i, &(_, _, sample)) in steps.iter().enumerate() {
+            let panel = ui.el(Div).class("sample").attr(Attr::Role, "tabpanel").attr(Attr::Id, &format!("panel-{}", i))
+                .attr(Attr::AriaLabelledBy, &format!("tab-{}", i)).attr(Attr::AriaDescribedBy, &format!("note-{}", i))
+                .attr(Attr::TabIndex, "0");
+            let panel = if site.step == i { panel } else { panel.attr(Attr::Hidden, "") };
+            panel.with(|ui| listing::code(ui, listing::COUNTER_PATH, sample.trim_end()));
+        }
+    });
+}

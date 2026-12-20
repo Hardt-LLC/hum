@@ -1,0 +1,75 @@
+//! Server-rendered components. Only the model can interpret its messages.
+#![dialect(Rust)]
+
+mod dispatch;
+mod view;
+mod wire;
+#[cfg(test)]
+mod tests;
+
+pub use view::{Attr, Element, Tag, View};
+pub use wire::{Data, run};
+
+pub trait App {
+    type Message: Copy;
+
+    fn update(&mut self, message: Self::Message, data: &Data);
+    fn view(&self, ui: &mut View<Self::Message>);
+}
+
+#[derive(Clone, Copy)]
+pub enum Event {
+    Click,
+    Input,
+    Change,
+    Submit,
+}
+
+impl Event {
+    fn code(self) -> u8 {
+        match self {
+            Event::Click => 0,
+            Event::Input => 1,
+            Event::Change => 2,
+            Event::Submit => 3,
+        }
+    }
+}
+
+/// One document owns one model, revision and table of live event bindings.
+/// The same session can be embedded in another transport without using stdio.
+pub struct Session<A: App> {
+    model: A,
+    revision: u32,
+    frame: View<A::Message>,
+}
+
+impl<A: App> Session<A> {
+    pub fn new(model: A) -> Self {
+        let mut frame = View::new();
+        model.view(&mut frame);
+        Session { model, revision: 0, frame }
+    }
+
+    pub fn revision(&self) -> u32 {
+        self.revision
+    }
+
+    pub fn html(&self) -> &str {
+        self.frame.html()
+    }
+
+    /// False means the event cannot refer to this frame. Nothing was mutated.
+    pub fn dispatch(&mut self, seen: u32, slot: u32, kind: Event, data: &Data) -> bool {
+        let Some((next, message)) = dispatch::resolve(
+            &self.frame.bindings, self.revision, seen, slot as usize, kind.code(),
+        ) else {
+            return false;
+        };
+        self.model.update(message, data);
+        self.revision = next;
+        self.frame.clear();
+        self.model.view(&mut self.frame);
+        true
+    }
+}

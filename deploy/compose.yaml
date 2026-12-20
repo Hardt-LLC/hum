@@ -1,0 +1,57 @@
+name: hum
+
+services:
+  app:
+    image: ${HUM_IMAGE:-hum-desk:local}
+    platform: linux/amd64
+    init: true
+    restart: unless-stopped
+    networks: [backend]
+    environment:
+      HUM_ORIGIN: https://${HUM_HOSTNAME:-localhost}:${HUM_HTTPS_PORT:-8443}
+      HUM_MAX_SESSIONS: ${HUM_MAX_SESSIONS:-32}
+      HUM_MAX_PER_USER: ${HUM_MAX_PER_USER:-6}
+      HUM_REQUESTS_PER_MINUTE: ${HUM_REQUESTS_PER_MINUTE:-240}
+      HUM_IDLE_TIMEOUT_MS: ${HUM_IDLE_TIMEOUT_MS:-900000}
+      HUM_FRAME_TIMEOUT_MS: ${HUM_FRAME_TIMEOUT_MS:-30000}
+    secrets: [hum_proxy]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    cpus: 2.0
+    mem_limit: 768m
+    pids_limit: 256
+    stop_grace_period: 25s
+
+  proxy:
+    image: caddy:2-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
+    depends_on:
+      app:
+        condition: service_healthy
+    networks: [edge, backend]
+    restart: unless-stopped
+    mem_limit: 256m
+    pids_limit: 128
+    ports:
+      - "${HUM_BIND_IP:-127.0.0.1}:${HUM_HTTPS_PORT:-8443}:8443"
+    environment:
+      HUM_HOSTNAME: ${HUM_HOSTNAME:-localhost}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+    secrets: [hum_proxy, hum_users]
+    security_opt: [no-new-privileges:true]
+
+networks:
+  backend:
+    internal: true
+  edge: {}
+
+volumes:
+  caddy_data: {}
+
+secrets:
+  hum_proxy:
+    file: ${HUM_SECRETS_DIR:?set HUM_SECRETS_DIR to a private directory}/proxy
+  hum_users:
+    file: ${HUM_SECRETS_DIR:?set HUM_SECRETS_DIR to a private directory}/users

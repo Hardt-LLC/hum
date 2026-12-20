@@ -1,0 +1,92 @@
+use crate::{Msg, Site, Ui, book, prose};
+use hum::{Attr, Event, Tag::*};
+
+pub fn view(ui: &mut Ui, site: &Site<'_>, index: usize) {
+    let page = &site.book[index];
+    ui.el(Div).class("guide").with(|ui| {
+        ui.el(Aside).class("sidebar").label("Documentation").with(|ui| {
+            ui.el(Button).class("open-search").attr(Attr::AriaHasPopup, "dialog").with(|ui| {
+                ui.text("Search docs");
+                ui.el(Kbd).attr(Attr::AriaHidden, "true").text("/");
+            });
+            ui.el(Details).attr(Attr::Open, "").with(|ui| {
+                ui.el(Summary).text("Browse docs");
+                ui.el(Nav).label("Chapters").with(|ui| {
+                    let mut group = "";
+                    for (i, chapter) in site.book.iter().enumerate() {
+                        if chapter.group != group {
+                            group = chapter.group;
+                            ui.el(H2).text(group);
+                        }
+                        let link = ui.el(A).href(&format!("./{}.html", chapter.slug));
+                        if i == index { link.attr(Attr::AriaCurrent, "page").text(chapter.title); }
+                        else { link.text(chapter.title); }
+                    }
+                });
+            });
+        });
+        ui.el(Main).class("article").attr(Attr::Id, "main").with(|ui| {
+            ui.el(P).class("group").text(page.group);
+            ui.el(H1).text(page.title);
+            ui.el(P).class("lead").text(page.description);
+            for section in &page.sections {
+                ui.el(Section).attr(Attr::AriaLabelledBy, section.id).with(|ui| {
+                    ui.el(H2).attr(Attr::Id, section.id).with(|ui| {
+                        ui.el(A).href(&format!("#{}", section.id)).text(section.title);
+                    });
+                    prose::render(ui, section.body);
+                });
+            }
+            ui.el(Nav).class("pager").label("More chapters").with(|ui| {
+                if index > 0 { neighbor(ui, &site.book[index - 1], "previous"); }
+                if let Some(next) = site.book.get(index + 1) { neighbor(ui, next, "forward"); }
+            });
+        });
+        ui.el(Nav).class("toc").label("On this page").with(|ui| {
+            ui.el(Strong).text("On this page");
+            for section in &page.sections {
+                ui.el(A).href(&format!("#{}", section.id)).text(section.title);
+            }
+        });
+        search(ui, site);
+    });
+}
+
+fn neighbor(ui: &mut Ui, chapter: &book::Chapter, class: &str) {
+    ui.el(A).class(class).href(&format!("./{}.html", chapter.slug)).text(chapter.title);
+}
+
+fn search(ui: &mut Ui, site: &Site<'_>) {
+    let mut results = Vec::new();
+    for chapter in site.book {
+        for section in &chapter.sections {
+            if site.query.split_whitespace().all(|word| section.search.contains(word)) {
+                results.push((chapter, section));
+            }
+        }
+    }
+    ui.el(Dialog).label("Search docs").attr(Attr::ClosedBy, "any").with(|ui| {
+        ui.el(Div).class("search-box").with(|ui| {
+            let input = ui.el(Input).attr(Attr::Type, "text").label("Search docs")
+                .attr(Attr::Placeholder, "Search docs").attr(Attr::Autocomplete, "off").attr(Attr::MaxLength, "160");
+            if site.offline { input.empty(); } else { input.on(Event::Input, Msg::Search).empty(); }
+            ui.el(Button).label("Close search").empty();
+        });
+        let message = ui.el(P).attr(Attr::Id, "matches").attr(Attr::Role, "status");
+        if site.query.is_empty() { message.text("Browse sections"); }
+        else if results.is_empty() { message.text("No results. Try a different word or an API name."); }
+        else if results.len() == 1 { message.text("1 result"); }
+        else { message.text(&format!("{} results", results.len())); }
+        ui.el(Nav).label("Search results").with(|ui| {
+            for (chapter, section) in results {
+                let href = format!("./{}.html#{}", chapter.slug, section.id);
+                ui.el(A).href(&href).key(&href).with(|ui| {
+                    ui.el(Small).text(chapter.title);
+                    ui.text(section.title);
+                    // Static hosting has no worker. Include the native index for local filtering.
+                    if site.offline { ui.el(Span).attr(Attr::Hidden, "").text(&section.search); }
+                });
+            }
+        });
+    });
+}

@@ -1,0 +1,96 @@
+//! One line per frame. Text and attribute values are escaped by the renderer;
+//! application messages stay in the process, indexed by (revision, slot, event).
+use crate::{App, Event, Session};
+use std::io::{self, Write};
+
+/// Ordered string fields; repeated form names are not collapsed into a map.
+#[derive(Default)]
+pub struct Data {
+    pairs: Vec<(String, String)>,
+}
+
+impl Data {
+    pub fn new() -> Self {
+        Data { pairs: Vec::new() }
+    }
+
+    pub fn push(&mut self, name: String, value: String) {
+        self.pairs.push((name, value));
+    }
+
+    pub fn get(&self, name: &str) -> Option<&str> {
+        for (key, value) in &self.pairs {
+            if key.as_str() == name {
+                return Some(value.as_str());
+            }
+        }
+        None
+    }
+
+    pub fn fields(&self) -> &[(String, String)] {
+        &self.pairs
+    }
+}
+
+fn unescape(field: &str) -> Option<String> {
+    let mut out = String::with_capacity(field.len());
+    let mut chars = field.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '%' => out.push(match (chars.next()?, chars.next()?) {
+                ('0', '9') => '\t',
+                ('0', 'A') => '\n',
+                ('0', 'D') => '\r',
+                ('2', '5') => '%',
+                _ => return None,
+            }),
+            '\0' | '\r' | '\n' => return None,
+            _ => out.push(ch),
+        }
+    }
+    Some(out)
+}
+
+pub(crate) fn decode(line: &str) -> Option<(u32, u32, Event, Data)> {
+    let mut parts = line.split('\t');
+    let revision = parts.next()?.parse::<u32>().ok()?;
+    let slot = parts.next()?.parse::<u32>().ok()?;
+    let kind = match parts.next()? {
+        "click" => Event::Click,
+        "input" => Event::Input,
+        "change" => Event::Change,
+        "submit" => Event::Submit,
+        _ => return None,
+    };
+    let mut data = Data::new();
+    while let Some(name) = parts.next() {
+        if data.pairs.len() == 64 {
+            return None;
+        }
+        data.push(unescape(name)?, unescape(parts.next()?)?);
+    }
+    Some((revision, slot, kind, data))
+}
+
+fn send<A: App>(page: &Session<A>, accepted: bool) -> io::Result<()> {
+    let mut out = io::stdout().lock();
+    let status = if accepted { "ok" } else { "stale" };
+    writeln!(out, "{}\t{}\t{}", status, page.revision(), page.html())?;
+    out.flush()
+}
+
+/// Serve a single document until the host closes its input. Keep stdout reserved
+/// for the protocol. The HTTP adapter bounds line lengths before writing them.
+pub fn run<A: App>(app: A) -> io::Result<()> {
+    let mut page = Session::new(app);
+    send(&page, true)?;
+    for line in io::stdin().lines() {
+        let line = line?;
+        let accepted = match decode(&line) {
+            Some((revision, slot, kind, data)) => page.dispatch(revision, slot, kind, &data),
+            None => false,
+        };
+        send(&page, accepted)?;
+    }
+    Ok(())
+}

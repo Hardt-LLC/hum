@@ -1,0 +1,65 @@
+use crate::Ui;
+use hum::{Attr, Tag::*};
+
+pub const COUNTER_PATH: &str = "examples/counter/src/main.rt";
+
+pub fn counter() -> &'static str {
+    include_str!("counter.txt").trim_end()
+}
+
+pub fn code(ui: &mut Ui, file: &str, source: &str) {
+    let named = !file.is_empty();
+    ui.el(Div).class(if named { "snippet source" } else { "snippet" }).with(|ui| {
+        if named { ui.el(Div).class("filename").text(file); }
+        ui.el(Pre).with(|ui| {
+            ui.el(Code).with(|ui| {
+                if !named {
+                    ui.text(source);
+                    return;
+                }
+                let dedent = source.starts_with("    fn ");
+                for (i, line) in source.lines().enumerate() {
+                    if i > 0 { ui.text("\n"); }
+                    let line = if dedent { line.strip_prefix("    ").unwrap_or(line) } else { line };
+                    ui.el(Span).class("line").with(|ui| highlight(ui, line));
+                }
+            });
+        });
+        let button = ui.el(Button).attr(Attr::Type, "button").class("copy");
+        if named { button.label(&format!("Copy {}", file)).text("Copy"); }
+        else { button.label("Copy code").empty(); }
+    });
+}
+
+fn highlight(ui: &mut Ui, line: &str) {
+    let mut start = 0;
+    let mut quoted = false;
+    for (at, ch) in line.char_indices() {
+        if quoted {
+            if ch == '"' {
+                ui.el(Span).class("string").text(&line[start..at + 1]);
+                start = at + 1;
+                quoted = false;
+            }
+        } else if !ch.is_ascii_alphanumeric() && ch != '_' {
+            word(ui, &line[start..at]);
+            if ch == '"' {
+                start = at;
+                quoted = true;
+            } else {
+                start = at + ch.len_utf8();
+                ui.text(&line[at..start]);
+            }
+        }
+    }
+    word(ui, &line[start..]);
+}
+
+fn word(ui: &mut Ui, value: &str) {
+    match value {
+        "fn" | "use" | "impl" | "for" | "mut" | "let" | "self" | "match" | "enum" | "struct" | "type" | "u32" => {
+            ui.el(Span).class("keyword").text(value);
+        }
+        _ => ui.text(value),
+    }
+}

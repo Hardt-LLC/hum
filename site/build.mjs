@@ -1,0 +1,95 @@
+import { execFileSync } from 'node:child_process';
+import { copyFileSync, lstatSync, mkdirSync, readlinkSync, rmSync, writeFileSync } from 'node:fs';
+import { extname, join } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { createServer, renderDocument } from '../host/server.mjs';
+
+const root = fileURLToPath(new URL('../', import.meta.url));
+const command = join(root, 'hum');
+const args = ['worker', 'site'];
+const types = {
+  '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.webp': 'image/webp',
+  '.woff2': 'font/woff2', '.svg': 'image/svg+xml', '.txt': 'text/plain; charset=utf-8', '.gz': 'application/gzip',
+};
+const assets = [
+  'site.css', 'site.js', 'hummingbird.webp', 'mark.svg',
+  'arrow-right.svg', 'arrow-up-right.svg', 'copy.svg', 'x.svg', 'magnifying-glass.svg', 'caret-down.svg',
+  'geist.woff2', 'newsreader.woff2', 'newsreader-italic.woff2',
+  'geist-license.txt', 'newsreader-license.txt', 'phosphor-license.txt',
+];
+
+// Distribute only named project files, never a checkout, build cache or secrets directory.
+function archive(chapters, output) {
+  const source = [
+    '.bazelrc', '.bazelversion', '.gitignore', 'MODULE.bazel', 'LICENSE', 'README.md', 'hum', 'package.json', 'package-lock.json',
+    'lib/hum/BUILD.bazel', 'lib/hum/proofs/Lib.antt', 'lib/hum/specs/Lib.antt',
+    ...['lib', 'dispatch', 'wire', 'view', 'tests'].map(name => `lib/hum/src/${name}.rt`),
+    'host/policy.mjs', 'host/server.mjs', 'host/worker.mjs', 'web/hum.js',
+    'deploy/Caddyfile', 'deploy/compose.yaml', 'deploy/Dockerfile',
+    ...['counter', 'desk'].flatMap(app => ['BUILD.bazel', 'app.css', 'src/main.rt'].map(file => `examples/${app}/${file}`)),
+    'examples/desk/src/screen.rt', 'tests/serve.mjs',
+    ...['browser', 'live', 'policy', 'release', 'service', 'site'].map(name => `tests/${name}.test.mjs`),
+    'site/build.mjs', 'site/BUILD.bazel', ...assets.map(file => `site/assets/${file}`),
+    ...['main', 'home', 'docs', 'book', 'prose', 'listing'].map(name => `site/src/${name}.rt`),
+    ...chapters.map(slug => `site/src/book/${slug}.md`),
+  ];
+  for (const file of source) {
+    if (!lstatSync(join(root, file)).isFile()) throw new Error(`Expected a regular file: ${file}`);
+  }
+  const example = 'site/src/counter.txt';
+  if (readlinkSync(join(root, example)) !== '../../examples/counter/src/main.rt') throw new Error('Unexpected counter source link');
+  execFileSync('tar', ['-czf', join(output, 'hum.tar.gz'), ...source, example], {
+    cwd: root, env: { ...process.env, COPYFILE_DISABLE: '1' },
+  });
+}
+
+function build(bundleDir) {
+  const frames = execFileSync(command, [...args, '--export'], { encoding: 'utf8', maxBuffer: 8 * 1024 * 1024, timeout: 30000 });
+  const output = bundleDir ?? join(root, '.hum/site');
+  if (!bundleDir) {
+    rmSync(output, { recursive: true, force: true });
+    mkdirSync(join(output, 'docs'), { recursive: true });
+  }
+  mkdirSync(join(output, 'assets'), {recursive: true});
+  for (const file of assets) copyFileSync(join(root, 'site/assets', file), join(output, 'assets', file));
+
+  const pages = new Map();
+  const chapters = [];
+  for (const line of frames.trimEnd().split('\n')) {
+    const [file, title, description, html] = line.split('\t');
+    const guide = /^docs\/([a-z-]+)\.html$/.exec(file);
+    if ((!guide && file !== 'index.html') || !html || pages.has('/' + file)) throw new Error('Invalid site frame');
+    if (guide) chapters.push(guide[1]);
+    const base = guide ? '../assets/' : './assets/';
+    const page = { title, description, args: [file], icon: base + 'mark.svg', stylesheet: base + 'site.css', script: base + 'site.js' };
+    if (!bundleDir) writeFileSync(join(output, file), renderDocument(page, html));
+    pages.set('/' + file, page);
+    if (file.endsWith('index.html')) pages.set('/' + file.slice(0, -'index.html'.length), page);
+  }
+  archive(chapters, output);
+  if (!bundleDir) {
+    console.log(`Rendered the Hum overview and ${chapters.length} guides in .hum/site/`);
+    return;
+  }
+  const files = [...assets.map(name => '/assets/' + name), '/hum.tar.gz'];
+  const manifest = pathToFileURL(join(output, 'routes.json'));
+  writeFileSync(manifest, JSON.stringify({pages: [...pages], assets: files.map(path => [path, types[extname(path)]])}));
+  return manifest;
+}
+
+export function siteServer() {
+  return createServer({command, args, manifest: build(join(root, '.hum/site-live'))});
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  if (process.argv[2] === '--bundle' && process.argv[3]) {
+    build(process.argv[3]);
+  } else if (process.argv[2] === '--serve') {
+    const server = siteServer();
+    process.once('SIGINT', server.drain);
+    process.once('SIGTERM', server.drain);
+    server.listen(Number(process.argv[3] ?? 4321), '127.0.0.1', () => console.log(`http://127.0.0.1:${server.address().port}/`));
+  } else {
+    build();
+  }
+}

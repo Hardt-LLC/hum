@@ -1,0 +1,51 @@
+//! Each article has one title and a lead, then sections with stable anchor IDs.
+use crate::listing;
+
+pub struct Chapter {
+    pub slug: &'static str,
+    pub group: &'static str,
+    pub title: &'static str,
+    pub description: &'static str,
+    pub sections: Vec<Section>,
+}
+
+pub struct Section {
+    pub id: &'static str,
+    pub title: &'static str,
+    pub body: &'static str,
+    pub search: String,
+}
+
+pub fn chapters() -> Vec<Chapter> {
+    let start = "Get started";
+    let build = "Build an interface";
+    let reference = "Reference";
+    vec![
+        chapter("index", start, include_str!("book/index.md")),
+        chapter("first-app", start, include_str!("book/first-app.md")),
+        chapter("model", build, include_str!("book/model.md")),
+        chapter("views", build, include_str!("book/views.md")),
+        chapter("events", build, include_str!("book/events.md")),
+        chapter("keys", build, include_str!("book/keys.md")),
+        chapter("session", reference, include_str!("book/session.md")),
+        chapter("dispatch", reference, include_str!("book/dispatch.md")),
+        chapter("deployment", reference, include_str!("book/deployment.md")),
+    ]
+}
+
+fn chapter(slug: &'static str, group: &'static str, source: &'static str) -> Chapter {
+    let mut parts = source.trim().split("\n## ");
+    let (heading, lead) = parts.next().unwrap().split_once('\n').unwrap();
+    let title = heading.strip_prefix("# ").unwrap();
+    let mut sections = Vec::new();
+    for part in parts {
+        let (heading, text) = part.split_once('\n').unwrap();
+        let (name, anchor) = heading.split_once(" {#").unwrap();
+        let id = anchor.strip_suffix('}').unwrap();
+        let body = text.trim();
+        let mut search = format!("{} {} {}", title, name, body).to_ascii_lowercase();
+        if body.contains("```include ") { search.push_str(&listing::counter().to_ascii_lowercase()); }
+        sections.push(Section { id, title: name, body, search });
+    }
+    Chapter { slug, group, title, description: lead.trim(), sections }
+}

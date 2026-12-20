@@ -1,0 +1,54 @@
+# CLI and deployment
+
+Build an app, check its behavior, and run a single instance on a private network.
+
+## Local commands {#cli}
+
+Run these commands from the project root. The default package is `examples/desk` and the default port is `4317`.
+
+`./hum dev [package] [port]`
+: Build and serve the package on loopback, without authentication.
+`./hum build [package]`
+: Compile into `.hum/bin/`. Set `HUM_BAZEL_CACHE` to choose a Docker volume for Bazel.
+`./hum serve [package] [port]`
+: Serve the existing binary with the package’s `app.css`, if present.
+`./hum worker [package] [args...]`
+: Run the binary over stdin and stdout without an HTTP server. Arguments after the package go to the binary.
+
+## Run the tests {#tests}
+
+Build both examples and [this site](index.html#site), then run the Rattle library and Node host tests. Install Playwright to run the browser tests against Chrome:
+
+```
+./hum test
+npm ci
+HUM_BROWSER=chrome npm run test:browser
+HUM_BROWSER=chrome npm run test:site
+```
+
+Without Chrome, run `npx playwright install chromium` after `npm ci` and omit `HUM_BROWSER=chrome`.
+
+## Package a private app {#release}
+
+> Do not expose Hum apps to the public internet. Release mode does not resolve the known issues in [Rattle and AnTT](https://github.com/anthropics/rattle#security-considerations). Use trusted users, code, machines and caches. Keep secrets outside the checkout.
+
+On a trusted build host, package the checklist and run the release test with temporary accounts:
+
+```
+./hum release examples/desk hum-desk:local
+HUM_BROWSER=chrome npm run test:release
+```
+
+The release command runs the library tests and checks for the app’s verdict before packaging the native binary, host, browser script and CSS. The host and app share one container and user ID.
+
+For a private, interactive copy of this guide, run `./hum release site hum-site:local` and set `HUM_IMAGE=hum-site:local` for Compose. This image includes the same downloadable source archive as the static site. Review its contents before sharing it.
+
+For deployment, use x86-64-v3 Linux with Docker Engine 25 or later and Compose v2. Follow **Run on a private network** in the README included with the [source download](../hum.tar.gz) to set up proxy credentials, TLS, startup checks and rollback. The supplied Compose file publishes only Caddy, on loopback by default.
+
+## Limits and shutdown {#limits}
+
+By default a release host allows 32 documents, 6 per user and 240 page opens or events per user per minute. The per-user limits return `429`; a full instance rejects new documents with `503`.
+
+Idle workers expire after 15 minutes. A subsequent event returns `410`. A frame taking longer than 30 seconds returns `504`. Do not automatically retry actions with unknown outcomes.
+
+On shutdown the host allows 15 seconds for in-flight requests. Replacing the instance discards every in-memory model. Notify users before deploying.

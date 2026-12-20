@@ -1,0 +1,204 @@
+//! Render directly into two reusable buffers: HTML and typed messages. There is
+//! no raw-HTML escape hatch, dynamic tag name, inline script or event attribute.
+use crate::Event;
+
+macro_rules! names {
+    ($name:ident { $($case:ident => $spelling:literal),+ $(,)? }) => {
+        #[derive(Clone, Copy)]
+        pub enum $name { $($case),+ }
+        impl $name {
+            fn name(self) -> &'static str {
+                match self { $(Self::$case => $spelling),+ }
+            }
+        }
+    };
+}
+
+names!(Tag {
+    Main => "main", Section => "section", Article => "article", Aside => "aside",
+    Header => "header", Footer => "footer", Nav => "nav", Div => "div", Span => "span",
+    H1 => "h1", H2 => "h2", H3 => "h3", H4 => "h4", P => "p", Em => "em",
+    Strong => "strong", Small => "small", A => "a", Code => "code", Pre => "pre",
+    Kbd => "kbd", Time => "time", Ul => "ul", Ol => "ol", Li => "li",
+    Dl => "dl", Dt => "dt", Dd => "dd", Form => "form", Label => "label",
+    Input => "input", Textarea => "textarea", Select => "select", Choice => "option",
+    Button => "button", Output => "output", Fieldset => "fieldset", Legend => "legend",
+    Details => "details", Summary => "summary", Progress => "progress",
+    Img => "img", Dialog => "dialog", Br => "br",
+    Table => "table", Thead => "thead", Tbody => "tbody", Tr => "tr", Th => "th", Td => "td",
+});
+
+names!(Attr {
+    Id => "id", Class => "class", Title => "title", Role => "role", Lang => "lang",
+    For => "for", Type => "type", Name => "name", Value => "value", Placeholder => "placeholder",
+    MaxLength => "maxlength", Min => "min", Max => "max", Step => "step", Rows => "rows",
+    Autocomplete => "autocomplete", Disabled => "disabled", Readonly => "readonly",
+    Checked => "checked", Selected => "selected", Multiple => "multiple", Required => "required",
+    Hidden => "hidden", Open => "open", TabIndex => "tabindex", AriaLabel => "aria-label",
+    AriaLive => "aria-live", AriaHidden => "aria-hidden", AriaPressed => "aria-pressed",
+    AriaCurrent => "aria-current", AriaExpanded => "aria-expanded", AriaControls => "aria-controls",
+    AriaDescribedBy => "aria-describedby", AriaInvalid => "aria-invalid",
+    AriaLabelledBy => "aria-labelledby", AriaSelected => "aria-selected", AriaHasPopup => "aria-haspopup",
+    Width => "width", Height => "height", Download => "download", ClosedBy => "closedby",
+});
+
+fn relative(url: &str) -> bool {
+    url.starts_with("./") || url.starts_with("../")
+}
+
+fn void(tag: Tag) -> bool {
+    matches!(tag, Tag::Input | Tag::Img | Tag::Br)
+}
+
+fn escape(out: &mut String, value: &str) {
+    for ch in value.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            '\t' => out.push_str("&#9;"),
+            '\r' => out.push_str("&#13;"),
+            '\n' => out.push_str("&#10;"),
+            '\0' => out.push('\u{fffd}'),
+            _ => out.push(ch),
+        }
+    }
+}
+
+pub struct View<M: Copy> {
+    html: String,
+    pub(crate) bindings: Vec<(u8, M)>,
+}
+
+impl<M: Copy> View<M> {
+    pub(crate) fn new() -> Self {
+        View { html: String::new(), bindings: Vec::new() }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.html.clear();
+        self.bindings.clear();
+    }
+
+    pub(crate) fn html(&self) -> &str {
+        self.html.as_str()
+    }
+
+    pub fn text(&mut self, value: &str) {
+        escape(&mut self.html, value);
+    }
+
+    pub fn el(&mut self, tag: Tag) -> Element<'_, M> {
+        self.html.push('<');
+        self.html.push_str(tag.name());
+        Element { ui: self, tag }
+    }
+
+    /// Load a local image, never an arbitrary external resource. Finish with .empty().
+    pub fn image(&mut self, src: &str, alt: &str) -> Element<'_, M> {
+        let image = self.el(Tag::Img);
+        let image = if relative(src) { image.attribute("src", src) } else { image };
+        image.attribute("alt", alt)
+    }
+
+    pub fn button(&mut self, message: M) -> Element<'_, M> {
+        self.el(Tag::Button).attr(Attr::Type, "button").on(Event::Click, message)
+    }
+
+    pub fn form(&mut self, message: M) -> Element<'_, M> {
+        self.el(Tag::Form).on(Event::Submit, message)
+    }
+}
+
+// Plain Rattle types are linear. Opening a tag lends the view to a value that
+// cannot be silently dropped: finish it with .text(), .with() or .empty().
+mod opening {
+    #![dialect(Rattle)]
+    use super::{Tag, View};
+
+    pub struct Element<'a, M: Copy> {
+        pub(super) ui: &'a mut View<M>,
+        pub(super) tag: Tag,
+    }
+}
+
+pub use opening::Element;
+
+impl<'a, M: Copy> Element<'a, M> {
+    fn attribute(self, name: &str, value: &str) -> Self {
+        let out = &mut self.ui.html;
+        out.push(' ');
+        out.push_str(name);
+        out.push_str("=\"");
+        escape(out, value);
+        out.push('"');
+        self
+    }
+
+    pub fn attr(self, name: Attr, value: &str) -> Self {
+        self.attribute(name.name(), value)
+    }
+
+    pub fn class(self, name: &str) -> Self {
+        self.attr(Attr::Class, name)
+    }
+
+    pub fn label(self, value: &str) -> Self {
+        self.attr(Attr::AriaLabel, value)
+    }
+
+    /// Keys are stable identities, unique among the children of a parent.
+    pub fn key(self, key: &str) -> Self {
+        self.attribute("data-hum-key", key)
+    }
+
+    /// Explicit relative paths cannot be mistaken for schemes or network-path URLs.
+    pub fn href(self, url: &str) -> Self {
+        if relative(url) || url.starts_with("https://") || url.starts_with('#') {
+            self.attribute("href", url)
+        } else {
+            self
+        }
+    }
+
+    pub fn reset_on_submit(self) -> Self {
+        self.attribute("data-hum-reset", "")
+    }
+
+    pub fn on(self, event: Event, message: M) -> Self {
+        let slot = self.ui.bindings.len();
+        self.ui.bindings.push((event.code(), message));
+        let attribute = match event {
+            Event::Click => "data-hum-click",
+            Event::Input => "data-hum-input",
+            Event::Change => "data-hum-change",
+            Event::Submit => "data-hum-submit",
+        };
+        self.attribute(attribute, &slot.to_string())
+    }
+
+    pub fn with(self, children: impl FnOnce(&mut View<M>)) {
+        let Element { ui, tag } = self;
+        assert!(!void(tag), "use .empty() for a void element");
+        ui.html.push('>');
+        children(ui);
+        ui.html.push_str("</");
+        ui.html.push_str(tag.name());
+        ui.html.push('>');
+    }
+
+    pub fn text(self, value: &str) {
+        self.with(|ui| ui.text(value));
+    }
+
+    pub fn empty(self) {
+        if void(self.tag) {
+            let Element { ui, tag: _ } = self;
+            ui.html.push('>');
+        } else {
+            self.with(|_| {});
+        }
+    }
+}

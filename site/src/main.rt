@@ -1,0 +1,100 @@
+//! The same App serves live documents and renders the static distribution.
+#![dialect(Rust)]
+
+use hum::{App, Attr, Data, Session, Tag::*, View, run};
+use std::io::{self, Write};
+
+mod book;
+mod docs;
+mod home;
+mod listing;
+mod prose;
+
+#[derive(Clone, Copy)]
+enum Msg {
+    Step(usize),
+    Search,
+}
+
+type Ui = View<Msg>;
+
+struct Site<'a> {
+    book: &'a [book::Chapter],
+    chapter: Option<usize>,
+    step: usize,
+    query: String,
+    offline: bool,
+}
+
+impl App for Site<'_> {
+    type Message = Msg;
+
+    fn update(&mut self, msg: Msg, data: &Data) {
+        match msg {
+            Msg::Step(step) => self.step = step,
+            Msg::Search => self.query = data.get("value").unwrap_or("").trim().to_ascii_lowercase(),
+        }
+    }
+
+    fn view(&self, ui: &mut Ui) {
+        let guide = self.chapter.is_some();
+        let root = if guide { "../" } else { "./" };
+        let quickstart = if guide { "./" } else { "./docs/" };
+        ui.el(A).class("skip").href("#main").text("Skip to content");
+        ui.el(Header).class("mast").with(|ui| {
+            ui.el(A).class("brand").href(root).label("Hum home").with(|ui| {
+                ui.image(&format!("{}assets/mark.svg", root), "")
+                    .attr(Attr::Width, "24").attr(Attr::Height, "30").empty();
+                ui.text("Hum");
+            });
+            ui.el(Nav).label("Main").with(|ui| {
+                let overview = ui.el(A).class("overview").href(root);
+                if guide { overview.text("Overview"); } else { overview.attr(Attr::AriaCurrent, "page").text("Overview"); }
+                let link = ui.el(A).href(quickstart);
+                if guide { link.attr(Attr::AriaCurrent, "true").text("Docs"); } else { link.text("Docs"); }
+                ui.el(A).href(&format!("{}#examples", root)).text("Examples");
+                ui.el(A).class("external").href("https://github.com/Hardt-LLC/hum").text("GitHub");
+            });
+        });
+        match self.chapter {
+            Some(index) => docs::view(ui, self, index),
+            None => home::view(ui, self),
+        }
+        ui.el(Footer).class("footer").with(|ui| {
+            ui.el(P).with(|ui| {
+                ui.el(A).href(&format!("{}index.html#site", quickstart)).text("Built with Hum");
+                ui.text(". An independent experiment.");
+            });
+            ui.el(Nav).label("Footer").with(|ui| {
+                ui.el(A).href(quickstart).text("Docs");
+                ui.el(A).class("external").href("https://github.com/anthropics/rattle/blob/main/rattle/docs/GUIDE.md")
+                    .text("Rattle guide");
+            });
+        });
+    }
+}
+
+fn main() -> io::Result<()> {
+    let path = std::env::args().nth(1).unwrap_or_else(|| "index.html".to_string());
+    let chapters = book::chapters();
+    let export = path == "--export";
+    let mut out = io::stdout();
+    for number in 0..=chapters.len() {
+        let chapter = number.checked_sub(1);
+        let (file, title, description) = match chapter {
+            None => ("index.html".to_string(), "Hum for Rattle".to_string(), home::INTRO),
+            Some(index) => {
+                let page = &chapters[index];
+                (format!("docs/{}.html", page.slug), format!("{} · Hum docs", page.title), page.description)
+            }
+        };
+        if !export && path != file { continue; }
+        let site = Site { book: &chapters, chapter, step: 0, query: String::new(), offline: export };
+        if !export { return run(site); }
+        // Hum escapes tabs and newlines in a frame. Metadata is single-line editorial text.
+        let frame = Session::new(site);
+        writeln!(out, "{}\t{}\t{}\t{}", file, title, description, frame.html())?;
+    }
+    assert!(export, "unknown site page");
+    Ok(())
+}

@@ -1,0 +1,21 @@
+{
+  "name": "hum",
+  "private": true,
+  "license": "MIT",
+  "homepage": "https://hardt-llc.github.io/hum/",
+  "repository": "github:Hardt-LLC/hum",
+  "type": "module",
+  "engines": { "node": ">=22" },
+  "scripts": {
+    "dev": "./hum dev",
+    "docs": "./hum dev site",
+    "docs:build": "./hum build site && node site/build.mjs",
+    "test:site": "node --test tests/site.test.mjs",
+    "test": "./hum test",
+    "test:browser": "node --test tests/browser.test.mjs",
+    "test:release": "node --test tests/release.test.mjs"
+  },
+  "devDependencies": {
+    "playwright": "1.66.1"
+  }
+}

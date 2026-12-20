@@ -1,0 +1,77 @@
+//! The guide uses a small Markdown subset. Text always goes through View::text;
+//! even a literal HTML tag in a chapter is displayed as text.
+use crate::{Ui, listing};
+use hum::{Attr, Tag::*};
+
+pub fn render(ui: &mut Ui, mut rest: &str) {
+    while !rest.is_empty() {
+        if let Some(fence) = rest.strip_prefix("```") {
+            let (label, next) = fence.split_once('\n').unwrap();
+            if label == "include examples/counter/src/main.rt" {
+                listing::code(ui, listing::COUNTER_PATH, listing::counter());
+                rest = next.strip_prefix("```").unwrap().trim_start();
+            } else {
+                let (source, after) = next.split_once("\n```").unwrap();
+                listing::code(ui, label.strip_prefix("rt ").unwrap_or(""), source);
+                rest = after.trim_start();
+            }
+            continue;
+        }
+        let (block, next) = rest.split_once("\n\n").unwrap_or((rest, ""));
+        rest = next.trim_start();
+        if let Some(note) = block.strip_prefix("> ") {
+            ui.el(P).class("note").with(|ui| inline(ui, note));
+        } else if block.starts_with("- ") || block.starts_with("1. ") {
+            ui.el(if block.starts_with('-') { Ul } else { Ol }).with(|ui| {
+                for line in block.lines() {
+                    let item = line.split_once(' ').unwrap().1;
+                    ui.el(Li).with(|ui| inline(ui, item));
+                }
+            });
+        } else if block.contains("\n: ") {
+            ui.el(Dl).with(|ui| {
+                for line in block.lines() {
+                    if let Some(detail) = line.strip_prefix(": ") {
+                        ui.el(Dd).with(|ui| inline(ui, detail));
+                    } else {
+                        ui.el(Dt).with(|ui| inline(ui, line));
+                    }
+                }
+            });
+        } else {
+            ui.el(P).with(|ui| inline(ui, block));
+        }
+    }
+}
+
+fn inline(ui: &mut Ui, mut rest: &str) {
+    while let Some(at) = rest.find(|ch| matches!(ch, '`' | '*' | '[')) {
+        ui.text(&rest[..at]);
+        let token = &rest[at..];
+        if let Some(tail) = token.strip_prefix('`') {
+            let (value, next) = tail.split_once('`').unwrap();
+            ui.el(Code).text(value);
+            rest = next;
+        } else if let Some(tail) = token.strip_prefix("**") {
+            let (value, next) = tail.split_once("**").unwrap();
+            ui.el(Strong).text(value);
+            rest = next;
+        } else if let Some(tail) = token.strip_prefix('[') {
+            let (label, target) = tail.split_once("](").unwrap();
+            let (href, next) = target.split_once(')').unwrap();
+            let link = ui.el(A);
+            let link = if href.starts_with("https://") || href.starts_with("../") || href.starts_with('#') {
+                link.href(href)
+            } else {
+                link.href(&format!("./{}", href))
+            };
+            if href.ends_with(".tar.gz") { link.attr(Attr::Download, "").text(label); }
+            else { link.text(label); }
+            rest = next;
+        } else {
+            ui.text("*");
+            rest = &token[1..];
+        }
+    }
+    ui.text(rest);
+}

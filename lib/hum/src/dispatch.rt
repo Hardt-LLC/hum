@@ -1,0 +1,28 @@
+//! The wire carries a slot, never a serialized application message.
+#![dialect(Rattle)]
+
+ghost { from native.List use get_elem? };
+
+#[total]
+pub(crate) fn resolve<M: Copy>(
+    bindings: &[(u8, M)], revision: u32, seen: u32, slot: usize, kind: u8,
+) -> Option<(u32, M)>
+    ensures accepted {
+        (next : ℕ) (msg : M) → result ≡ Some (next, msg) →
+        (next ≡ revision + 1) × specs.Current revision seen slot (length bindings.now) ×
+        (get_elem? bindings.now slot ≡ Some (kind, msg))
+    }
+    ensures complete {
+        (msg : M) → specs.Current revision seen slot (length bindings.now) →
+        get_elem? bindings.now slot ≡ Some (kind, msg) → result ≡ Some (revision + 1, msg)
+    }
+{
+    if seen != revision || revision == 4294967295 || slot >= bindings.len() {
+        return None;
+    }
+    let (expected, message) = bindings[slot];
+    if expected != kind {
+        return None;
+    }
+    Some((revision + 1, message))
+}

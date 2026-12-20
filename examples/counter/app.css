@@ -1,0 +1,10 @@
+:root { font: 100%/1.5 system-ui, sans-serif; color: #232521; background: #f4f5f1; }
+body { display: grid; place-items: center; min-height: 100svh; margin: 0; }
+main { text-align: center; }
+h1 { font-size: 1.1rem; }
+output { display: block; font: 600 6rem/1.4 ui-monospace, monospace; }
+button { cursor: pointer; background: #232521; color: white; font: inherit; border: 0; border-radius: .6rem; padding: .75rem 1.25rem; margin: .25rem; }
+button + button { background: #e3e5de; color: inherit; }
+button:hover { background: #ad391d; color: white; }
+button:focus-visible { outline: 3px solid #ad391d; outline-offset: 3px; }
+#hum-error { position: fixed; bottom: 0; padding: 1rem; background: white; }

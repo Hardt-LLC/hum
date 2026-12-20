@@ -1,0 +1,27 @@
+{
+	admin off
+	persist_config off
+	auto_https disable_redirects
+	skip_install_trust
+	# Reverse-proxy error records can contain request headers and query strings.
+	log {
+		exclude http.log.error
+	}
+}
+
+https://{$HUM_HOSTNAME:localhost}:8443 {
+	tls internal
+	route {
+		@probes path /healthz /readyz
+		respond @probes 404
+		basic_auth bcrypt {
+			import /run/secrets/hum_users
+		}
+		# HTTP upstreams preserve the original Host (including a non-default port).
+		reverse_proxy app:4317 {
+			header_up -Authorization
+			header_up X-Hum-Proxy {file./run/secrets/hum_proxy}
+			header_up X-Hum-User {http.auth.user.id}
+		}
+	}
+}

@@ -1,0 +1,154 @@
+use crate::{Desk, Filter, Msg, Task};
+use hum::{Attr, Event, Tag::*, View};
+
+type Ui = View<Msg>;
+
+pub fn page(ui: &mut Ui, desk: &Desk) {
+    ui.el(Header).class("mast").with(|ui| {
+        ui.el(Div).class("brand").with(|ui| {
+            ui.el(Span).class("mark").attr(Attr::AriaHidden, "true").empty();
+            ui.el(Strong).text("Hum");
+            ui.el(Span).class("example").text("Playground");
+        });
+        ui.el(A).href("https://github.com/anthropics/rattle/blob/main/rattle/docs/GUIDE.md")
+            .text("Rattle guide ↗");
+    });
+    let done = desk.tasks.iter().filter(|task| task.done).count();
+    ui.el(Main).with(|ui| {
+        ui.el(Section).class("board").with(|ui| {
+            ui.el(Div).class("heading").with(|ui| {
+                ui.el(H1).text("Release checklist");
+                ui.el(Output).attr(Attr::AriaLive, "polite").with(|ui| {
+                    ui.el(Strong).text(&done.to_string());
+                    ui.text(&format!(" of {} done", desk.tasks.len()));
+                });
+            });
+            ui.el(Progress).label("Completed tasks").attr(Attr::Value, &done.to_string())
+                .attr(Attr::Max, &desk.tasks.len().max(1).to_string()).empty();
+            ui.form(Msg::Add).class("add").reset_on_submit().with(|ui| {
+                title_field(ui, "New task", "");
+                ui.el(Button).attr(Attr::Type, "submit").class("primary").text("+ Add");
+            });
+            if !desk.notice.is_empty() {
+                ui.el(P).key("notice").attr(Attr::Role, "alert").text(&desk.notice);
+            }
+            ui.el(Nav).label("Filter tasks").with(|ui| {
+                filter(ui, desk, Filter::All, "All", desk.tasks.len());
+                filter(ui, desk, Filter::Open, "Open", desk.tasks.len() - done);
+                filter(ui, desk, Filter::Done, "Done", done);
+                ui.button(Msg::Reverse).class("reverse").text("↕ Reverse order");
+            });
+            ui.el(Ul).class("tasks").with(|ui| {
+                let mut empty = true;
+                for task in &desk.tasks {
+                    if desk.visible(task) {
+                        empty = false;
+                        row(ui, task, desk.editing == Some(task.id));
+                    }
+                }
+                if empty {
+                    let hint = match desk.filter {
+                        Filter::All => "Add a task to start the checklist.",
+                        Filter::Open => "No open tasks.",
+                        Filter::Done => "No completed tasks yet.",
+                    };
+                    ui.el(Li).class("empty").text(hint);
+                }
+            });
+        });
+        inspector(ui, desk, done);
+    });
+    ui.el(Footer).with(|ui| {
+        ui.el(Span).text("Each tab has its own list. Reloading resets it.");
+        ui.button(Msg::Reset).text("Reset list");
+    });
+}
+
+fn title_field(ui: &mut Ui, label: &str, value: &str) {
+    ui.el(Input).attr(Attr::Type, "text").attr(Attr::Name, "title").label(label)
+        .attr(Attr::Value, value).attr(Attr::Placeholder, "Task title")
+        .attr(Attr::MaxLength, "100").attr(Attr::Required, "").attr(Attr::Autocomplete, "off").empty();
+}
+
+fn filter(ui: &mut Ui, desk: &Desk, choice: Filter, label: &str, count: usize) {
+    ui.button(Msg::Show(choice)).attr(Attr::AriaPressed, if choice == desk.filter { "true" } else { "false" })
+        .with(|ui| {
+            ui.text(label);
+            ui.el(Span).text(&count.to_string());
+        });
+}
+
+fn row(ui: &mut Ui, task: &Task, editing: bool) {
+    let id = task.id;
+    ui.el(Li).key(&id.to_string()).with(|ui| {
+        if editing {
+            ui.form(Msg::Save(id)).key("edit").class("edit").with(|ui| {
+                title_field(ui, "Edit task title", &task.title);
+                ui.el(Button).attr(Attr::Type, "submit").class("primary").text("Save");
+                ui.button(Msg::Cancel).text("Cancel");
+            });
+        } else {
+            ui.el(Label).with(|ui| {
+                let field = ui.el(Input).attr(Attr::Type, "checkbox").on(Event::Change, Msg::Check(id));
+                if task.done {
+                    field.attr(Attr::Checked, "").empty();
+                } else {
+                    field.empty();
+                }
+                ui.el(Span).text(&task.title);
+            });
+            ui.button(Msg::Edit(id)).class("rename").label(&format!("Edit {}", task.title)).text("Edit");
+            ui.button(Msg::Remove(id)).class("remove").label(&format!("Delete {}", task.title)).text("Delete");
+        }
+    });
+}
+
+fn entry(ui: &mut Ui, name: &str, value: &str) {
+    ui.el(Dt).text(name);
+    ui.el(Dd).text(value);
+}
+
+fn inspector(ui: &mut Ui, desk: &Desk, done: usize) {
+    ui.el(Aside).label("Rattle state inspector").with(|ui| {
+        ui.el(Div).class("inspector").with(|ui| {
+            ui.el(Header).with(|ui| {
+                ui.el(H2).text("State inspector");
+                ui.el(Code).text(&format!("rev {}", desk.sequence));
+            });
+            ui.el(P).class("code").with(|ui| {
+                ui.el(Strong).text("Desk");
+                ui.text(" {");
+            });
+            ui.el(Dl).with(|ui| {
+                entry(ui, "tasks.len()", &desk.tasks.len().to_string());
+                entry(ui, "completed", &done.to_string());
+                entry(ui, "filter", &format!("{:?}", desk.filter));
+                entry(ui, "editing", &format!("{:?}", desk.editing));
+            });
+            ui.el(P).class("code").text("}");
+            ui.el(H3).text("Recent messages");
+            ui.el(Ol).attr(Attr::AriaLive, "polite").with(|ui| {
+                let mut number = desk.sequence;
+                for msg in desk.log.iter().rev() {
+                    trace(ui, number, &format!("Msg::{:?}", msg));
+                    number -= 1;
+                }
+                if desk.log.len() < 4 {
+                    trace(ui, 0, "Session::new");
+                }
+            });
+        });
+        ui.el(Details).with(|ui| {
+            ui.el(Summary).text("How does this work?");
+            ui.el(P).text("Rattle renders the first page on the server. When you click a button, Hum checks the page revision, looks up the message, and passes it to update.");
+            ui.el(P).text("Try editing a task, then reverse the list before saving. Hum matches rows by task ID, so your draft moves with the row.");
+        });
+    });
+}
+
+fn trace(ui: &mut Ui, number: u32, event: &str) {
+    ui.el(Li).key(&number.to_string()).with(|ui| {
+        ui.el(Span).text(&format!("#{:02}", number));
+        ui.el(Code).text(event);
+    });
+}

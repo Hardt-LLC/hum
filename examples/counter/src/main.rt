@@ -1,0 +1,32 @@
+#![dialect(Rust)]
+
+use hum::{App, Attr, Data, Tag, View, run};
+
+struct Counter(u32);
+
+#[derive(Clone, Copy)]
+enum Msg { Add, Reset }
+
+impl App for Counter {
+    type Message = Msg;
+
+    fn update(&mut self, msg: Msg, _data: &Data) {
+        self.0 = match msg {
+            Msg::Add => self.0.saturating_add(1),
+            Msg::Reset => 0,
+        };
+    }
+
+    fn view(&self, ui: &mut View<Msg>) {
+        ui.el(Tag::Main).with(|ui| {
+            ui.el(Tag::H1).text("Counter");
+            ui.el(Tag::Output).attr(Attr::AriaLive, "polite").text(&self.0.to_string());
+            ui.button(Msg::Add).text("Add one");
+            ui.button(Msg::Reset).text("Reset");
+        });
+    }
+}
+
+fn main() -> std::io::Result<()> {
+    run(Counter(0))
+}

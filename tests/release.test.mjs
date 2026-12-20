@@ -1,0 +1,118 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { randomBytes, randomUUID } from 'node:crypto';
+import { chmod, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { get } from 'node:https';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { chromium } from 'playwright';
+
+const composeFile = fileURLToPath(new URL('../deploy/compose.yaml', import.meta.url));
+
+// Verify the actual TLS chain with this project's CA, without trusting it system-wide.
+function challenge(origin, ca) {
+  return new Promise((resolve, reject) => {
+    get(origin, { ca, family: 4, agent: false, signal: AbortSignal.timeout(5000) }, res => {
+      res.resume();
+      resolve([res.statusCode, res.headers['www-authenticate']]);
+    }).on('error', reject);
+  });
+}
+
+test('released desk authenticates over TLS and binds edits and close to the document owner', async t => {
+  const project = `hum-test-${randomUUID()}`;
+  const dir = await mkdtemp(join(tmpdir(), 'hum-release-'));
+  const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^(COMPOSE_|HUM_)/.test(name)));
+  Object.assign(env, {
+    HUM_IMAGE: process.env.HUM_IMAGE || 'hum-desk:local', HUM_SECRETS_DIR: dir,
+    HUM_HOSTNAME: 'localhost', HUM_BIND_IP: '127.0.0.1', HUM_HTTPS_PORT: '0',
+  });
+  function compose(args, input) {
+    const { status, stdout, stderr, error } = spawnSync('docker', [
+      'compose', '--env-file', '/dev/null', '-p', project, '-f', composeFile, ...args,
+    ], { env, input, encoding: 'utf8', timeout: 120000 });
+    if (error) throw error;
+    // Never echo output from subcommands handling account credentials.
+    if (status !== 0) {
+      const reason = args[0] === 'up' ? stderr.trim().split('\n').at(-1) : '';
+      throw new Error(`docker compose ${args[0]} failed (status ${status}) ${reason}`);
+    }
+    return stdout.trim();
+  }
+  let browser;
+  t.after(async () => {
+    try { await browser?.close(); }
+    finally {
+      try { compose(['down', '--volumes']); }
+      finally { await rm(dir, { recursive: true, force: true }); }
+    }
+  });
+
+  const proxyFile = join(dir, 'proxy');
+  const usersFile = join(dir, 'users');
+  await writeFile(proxyFile, randomBytes(32).toString('hex'), { mode: 0o400 });
+  // Local Compose file secrets retain host permissions. The enclosing directory is 0700.
+  await chmod(proxyFile, 0o444);
+  await writeFile(usersFile, '', { mode: 0o600 });
+  const alice = { username: 'alice', password: randomBytes(24).toString('hex') };
+  const bob = { username: 'bob', password: randomBytes(24).toString('hex') };
+  const users = [alice, bob].map(({ username, password }) => {
+    const hash = compose(['run', '--rm', '--no-deps', '-T', 'proxy', 'caddy', 'hash-password',
+      '--algorithm', 'bcrypt', '--bcrypt-cost', '10'], password);
+    return `${username} ${hash}\n`;
+  });
+  await writeFile(usersFile, users.join(''));
+
+  // Have Docker allocate and hold the loopback port; no probe/release/rebind race.
+  compose(['up', '-d', '--no-deps', 'proxy']);
+  const binding = compose(['port', 'proxy', '8443']);
+  assert.match(binding, /^127\.0\.0\.1:[1-9]\d*$/);
+  env.HUM_HTTPS_PORT = binding.split(':')[1];
+  const origin = `https://localhost:${env.HUM_HTTPS_PORT}`;
+  compose(['up', '-d', '--wait', '--wait-timeout', '90', '--no-deps', 'app']);
+  const ca = compose(['exec', '-T', 'proxy', 'cat', '/data/caddy/pki/authorities/local/root.crt']);
+  const [status, scheme] = await challenge(origin, ca);
+  assert.equal(status, 401);
+  assert.match(scheme, /^Basic\s/i);
+
+  browser = await chromium.launch({ channel: process.env.HUM_BROWSER });
+  async function login(credentials) {
+    const context = await browser.newContext({ ignoreHTTPSErrors: true, httpCredentials: { ...credentials, origin } });
+    const page = await context.newPage();
+    page.setDefaultTimeout(10000);
+    const response = await page.goto(origin);
+    assert.equal(response.status(), 200);
+    assert.equal(await page.title(), 'Hum');
+    return page;
+  }
+  const owner = await login(alice);
+  const other = await login(bob);
+  const root = owner.locator('#hum-root[data-hum-session][data-hum-revision="0"]');
+  const session = await root.getAttribute('data-hum-session');
+  assert.ok(session);
+  const statuses = await other.evaluate(async session => {
+    const post = async (url, body) => (await fetch(url, {
+      method: 'POST', headers: {
+        ...(body && { 'Content-Type': 'application/json' }), 'X-Hum-Session': session,
+        'X-Hum-User': 'alice', 'X-Hum-Proxy': 'not-the-proxy',
+      }, body,
+    })).status;
+    return [
+      await post('/_hum', JSON.stringify({ revision: '0', slot: 0, kind: 'submit', fields: [['title', 'text']] })),
+      await post('/_hum/close'),
+    ];
+  }, session);
+  assert.deepEqual(statuses, [410, 410]);
+
+  // The denied close must leave the real owner's session usable.
+  const input = owner.locator('.add input');
+  const title = 'Ship the internal release';
+  await input.fill(title);
+  await input.press('Enter');
+  await owner.locator('.tasks label').filter({ hasText: title }).waitFor();
+  await owner.locator('#hum-root[data-hum-revision="1"]').waitFor();
+  const probes = await other.evaluate(async () => Promise.all(['/healthz', '/readyz'].map(async path => (await fetch(path)).status)));
+  assert.deepEqual(probes, [404, 404]);
+});

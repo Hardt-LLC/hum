@@ -1,0 +1,87 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")"
+
+# Unofficial distribution of upstream 3237c1496: compiler, standard library
+# proof pack, Bazel. Only trusted source and build caches are supported.
+image=ghcr.io/martinshane/rattle-toolchain@sha256:31c9d8ccd5b2340cdeeaab08a767a8aa426a063632bd0c123c2c7d358234e137
+out="$PWD/.hum/bin"
+cache=${HUM_BAZEL_CACHE:-hum-bazel-3237c14}
+container=(docker run --rm --platform linux/amd64 --cap-drop ALL --security-opt no-new-privileges)
+
+usage() {
+    echo 'Usage: ./hum {dev|build|serve} [package] [port] | ./hum worker [package] [args...] | ./hum test | ./hum release [package] [image:tag]' >&2
+    echo 'Default package: examples/desk. A package and its rattle_binary have the same name.' >&2
+    exit 2
+}
+
+build() (
+    local stage package name
+    mkdir -p "$out"
+    stage=$(mktemp -d "$out/.build.XXXXXXXX")
+    trap 'rm -rf -- "$stage"' EXIT
+    # Keep the workspace read-only. On Linux, a container with no capabilities
+    # cannot write into a runner-owned directory. Extract as the invoking user.
+    "${container[@]}" -v "$PWD:/workspace:ro" \
+        -v "$cache:/root/.cache/bazel" -w /workspace \
+        "$image" bash -euc '
+        operation=$1; shift
+        targets=() binaries=()
+        for package in "$@"; do
+            targets+=("//$package")
+            binaries+=("$package/${package##*/}")
+        done
+        if [[ $operation = test ]]; then targets+=(//lib/hum:hum_test); fi
+        bazel --batch --host_jvm_args=-Xmx900m --host_jvm_args=-XX:ActiveProcessorCount=4 \
+            "$operation" --lockfile_mode=off --symlink_prefix=/tmp/hum- "${targets[@]}" >&2
+        cd /tmp/hum-bin
+        for binary in "${binaries[@]}"; do test -s "$binary.verdict"; done
+        tar -chf - "${binaries[@]}"
+    ' hum "$@" | tar -xf - -C "$stage"
+    shift
+    for package in "$@"; do
+        name=${package##*/}
+        mkdir -p "$out/$package"
+        mv -f "$stage/$package/$name" "$out/$package/$name"
+    done
+)
+
+release() (
+    # Never send the workspace, secrets or compiler to the image builder.
+    local stage
+    stage=$(mktemp -d)
+    trap 'rm -rf -- "$stage"' EXIT
+    mkdir "$stage/host" "$stage/web"
+    cp host/{server,worker,policy}.mjs "$stage/host/"
+    cp web/hum.js "$stage/web/"
+    if [[ $package = site ]]; then node site/build.mjs --bundle "$stage/web"; fi
+    cp "$binary" "$stage/app"
+    if [[ -f $package/app.css ]]; then cp "$package/app.css" "$stage/app.css"; else : > "$stage/app.css"; fi
+    docker build --platform linux/amd64 --tag "$1" --file deploy/Dockerfile "$stage"
+)
+
+command=${1:-dev}
+package=${2:-examples/desk}
+[[ $package =~ ^[a-zA-Z_][a-zA-Z0-9_]*(/[a-zA-Z_][a-zA-Z0-9_]*)*$ ]] || usage
+binary="$out/$package/${package##*/}"
+case "$command" in
+    test)
+        build test examples/desk examples/counter site
+        exec node --test tests/{live,policy,service}.test.mjs ;;
+    release)
+        build test "$package"
+        release "${3:-hum-${package##*/}:local}"
+        exit ;;
+    build) build build "$package"; exit ;;
+    dev) build build "$package" ;;
+    serve|worker) ;;
+    *) usage ;;
+esac
+if [[ ! -x $binary ]]; then echo "Build the app first: ./hum build $package" >&2; exit 1; fi
+worker=("${container[@]}" -i --network none --read-only --pids-limit 32 --user 65534:65534
+    -v "$binary:/app:ro" "$image" /app)
+if [[ $command = worker ]]; then exec "${worker[@]}" "${@:3}"; fi
+if [[ $package = site ]]; then exec node site/build.mjs --serve "${3:-4321}"; fi
+options=(--port "${3:-4317}")
+if [[ -f $package/app.css ]]; then options+=(--css "$package/app.css"); fi
+exec node host/server.mjs "${options[@]}" -- "${worker[@]}"
