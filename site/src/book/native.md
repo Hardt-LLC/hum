@@ -31,7 +31,7 @@ Use a different port so the counter can keep running. Build once, then launch fo
 HUM_NATIVE_WORKERS=4 ./hum native examples/server 4318
 ```
 
-In a generated `--server` starter, use `app` instead of `examples/server`. Open `http://127.0.0.1:4318/`. The native server delivers the HTML form and its `/app.css` stylesheet. Follow **API reference** for `/docs`, or fetch `/openapi.json` for the machine-readable operations. **Native changes are shared in memory, not saved.** Restarting restores the two example tasks. The [hosted task board](http.html#start) still uses SQLite and does not share data with the native process.
+In a generated `--server` starter, use `app` instead of `examples/server`. Open `http://127.0.0.1:4318/`. The native server delivers the HTML form and its `/app.css` stylesheet. Follow **API reference** for `/docs`, or fetch `/openapi.json` for the machine-readable operations. By default restarting restores the two example tasks. Opt into a [persistent snapshot](#store) to retain changes. The [hosted task board](http.html#start) uses SQLite and does not share data with the native process.
 
 On a fresh board, add a task with the form, then complete it with JSON. Create a second task through the API and complete it through the form endpoint:
 
@@ -46,18 +46,31 @@ curl "$base/api/tasks?state=done"
 
 The form submissions return `303 See Other` with `Location: /`; the API update returns `200` and creation returns `201`. Reload the page to see both tasks crossed out. An empty title is a `422` validation error and does not add a task. `curl -I "$base/app.css"` reports the stylesheet’s type and byte length without sending the bytes; a normal GET returns the compiled CSS.
 
+## Keep a native snapshot {#store}
+
+After building `examples/server`, create a private, empty directory on a local filesystem. Pass the same absolute path on every start. Do not point it at a project, an upload directory or a hosted SQLite database.
+
+```
+mkdir -m 700 "$HOME/hum-board"
+HUM_NATIVE_STORE="$HOME/hum-board" HUM_NATIVE_WORKERS=4 ./hum native examples/server 4318
+```
+
+Add a task, stop the listener and repeat the second command. The task remains. The launcher mounts the resolved directory at `/state` under the caller’s user and group IDs. On rootless Docker it uses container ID zero, which maps to the daemon’s unprivileged host account. The rest of the container stays read-only. The Rattle program itself checks the snapshot, holds the exclusive lock and replaces `snapshot.json` before acknowledging a successful change. No Node process or SQL driver is involved.
+
+Use a local filesystem with file locking, atomic rename and file and directory sync. Stop the server before copying or restoring the directory. Never edit the live file, remove a lock or share it across machines. A second owner or an invalid snapshot prevents startup rather than discarding the data. A missing HTTP response does not establish whether a change reached disk. This mode adds storage, **not** authentication or TLS.
+
 ## Use an existing router {#router}
 
 Register the routes once. Import `hum::Native` and select the transport at the end of `main`:
 
 ```rt
 match Native::from_args()? {
-    Some(native) => native.stylesheet(include_str!("app.css")).serve(app),
+    Some(native) => native.stylesheet(include_str!("app.css")).serve_stored(app),
     None => app.run_stored(),
 }
 ```
 
-No arguments selects the hosted branch. Use `app.run()` there for a router without snapshots. `--hum-native` selects one native worker; `--hum-native N` accepts a single digit from 1 through 8. Unknown flags, invalid counts and extra arguments return `InvalidInput` rather than starting either transport. `Native::new(n)?` selects a worker count directly if your application handles its own arguments.
+No arguments selects the hosted branch. For a router without `Snapshot`, use `native.serve(app)` and `app.run()` instead. `--hum-native` selects one native worker; `--hum-native N` accepts a single digit from 1 through 8. Setting `HUM_NATIVE_STORE` adds `--store` after the count; only `serve_stored` accepts persistence. Without that flag the same application keeps state in memory. `Native::new(n)?` selects a worker count directly if your application handles its own arguments.
 
 The stylesheet is optional: `native.serve(app)` serves HTML without a style link. Rattle resolves `include_str!` inside the crate root directory. The server starter links `src/app.css` to `../app.css` so both modes use one file. For an existing hosted app, run `ln -s ../app.css src/app.css` from its package directory, then rebuild. Edit the original `app.css` and rebuild to change the compiled style. `stylesheet` registers `GET /app.css`; leave that route free. It uses the router’s normal path validation, `HEAD`, `OPTIONS` and global middleware. The socket writer borrows the static bytes rather than cloning the file for each request. No request path is resolved against a directory. Pages may load a same-origin stylesheet, not inline styles or scripts.
 

@@ -2,7 +2,7 @@
 #![dialect(Rust)]
 
 use hum::{Bind, Database, Fields, Invalid, Json, Request, Response, Router};
-use hum::query::{Assignment, Column, Integer, Keyset, Migration, Order, Table, Text};
+use hum::query::{Assignment, Integer, Keyset, Migration, Model, Order, Table, Text};
 
 const ITEMS: Table = Table::new("catalog_items");
 const ID: Integer = ITEMS.integer("id");
@@ -13,16 +13,31 @@ const BRANDS: Table = Table::new("catalog_brands");
 const BRAND_ID: Integer = BRANDS.integer("id");
 const BRAND_NAME: Text = BRANDS.text("name");
 
-const LIST: &[(Column, &str)] = &[(ID.column(), "id"), (NAME.column(), "name"), (RANK.column(), "rank"),
-    (BRAND_ID.column(), "brand_id"), (BRAND_NAME.column(), "brand_name")];
+const IMPRINT: Text = BRANDS.text("imprint");
 
+hum::model! { struct Item(ITEMS) { id: i64 => ID, name: String => NAME, rank: i64 => RANK, brand_id: Option<i64> => ITEM_BRAND } }
+hum::model! { struct Brand(BRANDS) { id: i64 => BRAND_ID, name: String => BRAND_NAME, imprint: String => IMPRINT } }
+
+impl Brand {
+    fn json(self) -> Json {
+        Json::object(vec![("id", Json::i64(self.id)), ("name", Json::String(self.name)), ("imprint", Json::String(self.imprint))])
+    }
+}
+
+fn number(n: Option<i64>) -> Json { n.map_or(Json::Null, Json::i64) }
+
+// Existing rows can use the full signed wire range, even though a new
+// shipment accepts only u32 fields. Every returned key must be resumable.
+fn cursor(f: &Fields<'_>, name: &'static str) -> Result<i64, Invalid> {
+    f.i64(name, -9007199254740991, 9007199254740991)
+}
 struct Browse { after: Option<(i64, i64)>, order: Order, size: u32 }
 
 impl<'a> Bind<'a> for Browse {
     fn bind(f: Fields<'a>) -> Result<Self, Invalid> {
         f.only(&["after_rank", "after_id", "order", "size"])?;
         let after = if f.has("after_rank") || f.has("after_id") {
-            Some((i64::from(f.u32("after_rank", 0, u32::MAX)?), i64::from(f.u32("after_id", 1, u32::MAX)?)))
+            Some((cursor(&f, "after_rank")?, cursor(&f, "after_id")?))
         } else { None };
         let order = if f.has("order") {
             match f.text("order", 4)? {
@@ -37,22 +52,27 @@ fn list(db: &Database, req: &Request) -> Response {
     let args = match req.bind_query::<Browse>() { Ok(value) => value, Err(error) => return error };
     let key = ITEM_BRAND.matches(BRAND_ID);
     let relation = if req.path() == "/items/branded" { ITEMS.inner_join(BRANDS, key) } else { ITEMS.left_join(BRANDS, key) };
-    // A name can cost 120 * 6 bytes after JSON escaping. Keep each SQL reply
-    // below 64 KiB and continue in the same read-only snapshot for large pages.
+    let nested = req.path() == "/items/related";
+    // Up to 212 escaped characters across an item and its brand. Continue large
+    // pages in this read-only snapshot rather than exceeding a 64 KiB SQL reply.
     let mut after = args.after;
     let mut rows = Vec::new();
     while rows.len() < args.size as usize {
-        let limit = (args.size - rows.len() as u32).min(64);
-        let select = relation.select(LIST).page(Keyset::Pair(RANK, ID, after), args.order, limit);
-        let mut chunk = match db.select(select) { Ok(chunk) => chunk, Err(error) => return error };
+        let limit = (args.size - rows.len() as u32).min(32);
+        let select = relation.models::<Item, Brand>().page(Keyset::Pair(RANK, ID, after), args.order, limit);
+        let chunk = match db.select(select) { Ok(chunk) => chunk, Err(error) => return error };
         let end = chunk.len() < limit as usize;
-        if rows.is_empty() { rows = chunk; } else { rows.append(&mut chunk); }
-        if end || rows.len() == args.size as usize { break; }
-        let last = rows.last().unwrap();
-        let rank = last.get("rank").and_then(Json::as_u32);
-        let id = last.get("id").and_then(Json::as_u32);
-        let (Some(rank), Some(id)) = (rank, id) else { return Response::error(500, "Invalid catalog key"); };
-        after = Some((i64::from(rank), i64::from(id)));
+        for (item, brand) in chunk {
+            after = Some((item.rank, item.id));
+            let mut record = vec![("id", Json::i64(item.id)), ("name", Json::String(item.name)), ("rank", Json::i64(item.rank))];
+            if nested { record.push(("brand", brand.map_or(Json::Null, Brand::json))); }
+            else {
+                record.push(("brand_id", number(item.brand_id)));
+                record.push(("brand_name", brand.map_or(Json::Null, |b| Json::String(b.name))));
+            }
+            rows.push(Json::object(record));
+        }
+        if end { break; }
     }
     Response::json(200, Json::Array(rows))
 }
@@ -89,16 +109,70 @@ fn import(db: &mut Database, req: &Request) -> Response {
     }
 }
 
+impl<'a> Bind<'a> for Brand {
+    fn bind(f: Fields<'a>) -> Result<Self, Invalid> {
+        f.only(&["id", "name", "imprint"])?;
+        Ok(Self { id: i64::from(f.u32("id", 1, u32::MAX)?), name: f.text("name", 60)?.to_string(), imprint: f.text("imprint", 32)?.to_string() })
+    }
+}
+
+fn add_brand(db: &mut Database, req: &Request) -> Response {
+    let brand = match req.bind_json::<Brand>() { Ok(v) => v, Err(e) => return e };
+    match db.insert_model(&brand) { Ok(_) => Response::json(201, brand.json()), Err(e) => e }
+}
+
+struct BrandPage { after: Option<i64>, size: u32 }
+impl<'a> Bind<'a> for BrandPage {
+    fn bind(f: Fields<'a>) -> Result<Self, Invalid> {
+        f.only(&["after_id", "size"])?;
+        Ok(Self { after: if f.has("after_id") { Some(cursor(&f, "after_id")?) } else { None },
+            size: if f.has("size") { f.u32("size", 1, 64)? } else { 32 } })
+    }
+}
+
+fn brands(db: &Database, req: &Request) -> Response {
+    let args = match req.bind_query::<BrandPage>() { Ok(v) => v, Err(e) => return e };
+    match db.select(Brand::select().page(Keyset::Id(BRAND_ID, args.after), Order::Asc, args.size)) {
+        Ok(rows) => Response::json(200, Json::Array(rows.into_iter().map(Brand::json).collect())), Err(e) => e,
+    }
+}
+
+struct Stats { min: Option<i64>, size: u32 }
+impl<'a> Bind<'a> for Stats {
+    fn bind(f: Fields<'a>) -> Result<Self, Invalid> {
+        f.only(&["min_rank", "size"])?;
+        Ok(Self { min: if f.has("min_rank") { Some(i64::from(f.u32("min_rank", 0, u32::MAX)?)) } else { None },
+            size: if f.has("size") { f.u32("size", 1, 256)? } else { 32 } })
+    }
+}
+
+fn stats(db: &Database, req: &Request) -> Response {
+    let args = match req.bind_query::<Stats>() { Ok(v) => v, Err(e) => return e };
+    let mut query = ITEM_BRAND.group_stats(RANK).limit(args.size);
+    if let Some(min) = args.min { query = query.filter(RANK.ge(min)); }
+    match db.select(query) {
+        Ok(rows) => Response::json(200, Json::Array(rows.into_iter().map(|g| Json::object(vec![
+            ("brand_id", number(g.key)), ("items", Json::i64(g.rows)), ("ranked", Json::i64(g.count)),
+            ("min", number(g.min)), ("max", number(g.max)), ("total", number(g.total))])).collect())), Err(e) => e,
+    }
+}
+
 fn main() -> std::io::Result<()> {
     let mut app = Router::new(Database::new());
     app.read("/", list);
     app.read("/items", list);
     app.read("/items/branded", list);
+    app.read("/items/related", list);
+    app.read("/items/stats", stats);
+    app.read("/brands", brands);
+    app.post("/brands", add_brand);
     app.post("/items", import);
     app.run_schema(&[
         Migration::Create("brands", BRANDS, &[BRAND_ID.column().primary_key(), BRAND_NAME.column().required()]),
         Migration::Sql("items", "CREATE TABLE catalog_items(id BIGINT PRIMARY KEY NOT NULL, name TEXT NOT NULL, display_rank BIGINT NOT NULL, brand_id BIGINT REFERENCES catalog_brands(id))"),
         Migration::Sql("browse-index", "CREATE INDEX catalog_display ON catalog_items(display_rank,id)"),
         Migration::Sql("first-brand", "INSERT INTO catalog_brands(id,name) VALUES (1,'Field Press')"),
+        Migration::AddColumn("brand-imprint", BRANDS, IMPRINT.add_default("Independent")),
+        Migration::Index("brand-rank-index", "catalog_brand_rank", ITEMS, &[ITEM_BRAND.column(), RANK.column()]),
     ])
 }

@@ -10,16 +10,19 @@ export const template = [
   ['lib/hum/src', ['lib.rt', 'dispatch.rt', 'route.rt', 'wire.rt', 'view.rt', 'http.rt', 'bind.rt', 'json.rt', 'store.rt',
     'sql.rt', 'query.rt', 'jobs.rt', 'openapi.rt', 'files.rt', 'streams.rt', 'native.rt', 'http_tests.rt', 'tests.rt']],
   ['lib/hum/src/openapi', ['typed.rt']],
+  ['lib/hum/src/native', ['persistence.rt']],
+  ['lib/hum/src/query', ['model.rt']],
   ['lib/hum/proofs', ['Lib.antt']],
   ['lib/hum/specs', ['Lib.antt']],
   ['deploy', ['Caddyfile', 'compose.yaml', 'keys.yaml', 'identity.yaml', 'Dockerfile']],
   ['host', ['worker.mjs', 'policy.mjs', 'server.mjs', 'http.mjs', 'auth.mjs', 'engine.mjs', 'store.mjs', 'sql.mjs', 'sql-worker.mjs',
-    'identity.mjs', 'database.mjs', 'postgres.mjs', 'redis.mjs', 'adapters.mjs', 'doctor.mjs', 'migrate.mjs',
+    'identity.mjs', 'accounts.mjs', 'database.mjs', 'postgres.mjs', 'redis.mjs', 'adapters.mjs', 'doctor.mjs', 'migrate.mjs',
+    'format.sh', 'diagnostics.mjs', 'openapi.mjs',
     'security.mjs', 'files.mjs', 'streams.mjs', 'operations.mjs', 'inspect.mjs', 'export.mjs', 'watch.mjs', 'testing.mjs']],
   ['web', ['hum.js', 'wire.mjs', 'local.js', 'machine.js', 'process.js', 'elf-license.txt']],
 ];
 
-const flags = new Map([['--server', 'server'], ['--sql', 'dispatch'], ['--jobs', 'jobs']]);
+const flags = new Map([['--server', 'server'], ['--sql', 'dispatch'], ['--jobs', 'jobs'], ['--fieldnotes', 'fieldnotes']]);
 const examples = new Set(['counter', ...flags.values()]);
 function appFiles(example) {
   return [
@@ -83,13 +86,14 @@ if (process.argv[1] && import.meta.url === import.meta.resolve(pathToFileURL(pro
   const example = args.length === 1 ? 'counter' : flags.get(args[0]);
   const destination = args.at(-1);
   if (!example || args.length > 2 || !destination || destination.startsWith('-')) {
-    console.error('Usage: hum new [--server|--sql|--jobs] <destination>');
+    console.error('Usage: hum new [--server|--sql|--jobs|--fieldnotes] <destination>');
     process.exitCode = 1;
   } else {
     try {
       console.log(`Created Hum project at ${createProject(destination, example)}`);
-      console.log('Inside that directory, run ./hum doctor, then ./hum watch. Edit app/src/main.rt to rebuild.');
-      if (example === 'dispatch' || example === 'jobs') console.log('For SQLite, use Node 24.16+ LTS or 26.1+.');
+      const start = example === 'fieldnotes' ? 'HUM_ACCOUNTS=.hum/data/accounts.sqlite ./hum watch' : './hum watch';
+      console.log(`Inside that directory, run ./hum doctor, then ${start}. Edit app/src/main.rt to rebuild.`);
+      if (['dispatch', 'jobs', 'fieldnotes'].includes(example)) console.log('For SQLite, use Node 24.16+ LTS or 26.1+.');
       if (example === 'jobs') console.log('Once running, GET http://127.0.0.1:4317/reports to see completed jobs.');
     } catch (error) {
       console.error(error.code === 'EEXIST' ? `Destination already exists: ${destination}` : `Could not create project: ${error.message}`);

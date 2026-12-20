@@ -35,7 +35,10 @@ function binding(value) {
   return value >= -2147483648 && value <= 2147483647 ? 'i' : 'b';
 }
 function statement(mode, sql, params) {
-  const {source} = staticStatement(mode, sql, params.length);
+  let {source} = staticStatement(mode, sql, params.length);
+  // SUM(bigint) already accumulates in numeric. Leave string literals intact.
+  if (mode === 'query' && source.includes('hum_sum('))
+    source = source.replace(/'(?:[^']|'')*'|\bhum_sum\(/g, part => part === 'hum_sum(' ? 'SUM(' : part);
   const tokens = source.replace(/'(?:[^']|'')*'/g, '#');
   if (/[^a-zA-Z0-9_\s(),.*+\/<>=!%?|;#-]|[^\x00-\x7f]|\b[a-z_][a-z_0-9]{63}|\b(?:pg_\w*|hum_migrations|information_schema|regclass|regproc\w*|schema|tablespace|inherits?|partition|operator|owner|trigger|rule)\b|\b(?:e|b|x|n)#|\?(?:[?|&])|\|\?/i.test(tokens)) throw invalid();
   if (/\bINTO\b/i.test(tokens.replace(/^INSERT\s+INTO\b/i, '')) ||
@@ -150,9 +153,13 @@ function queryRows(client, Query, sql, values, name) {
   });
 }
 
+// Only explicit server rejections establish that a transaction did not commit.
+// Never translate a timeout or a lost connection during COMMIT into a conflict.
+const conflict = cause => cause.code === '40001' || cause.code === '40P01' || cause.code === '55P03';
+
 export async function openPostgres(database, migrations, disconnect) {
   let client, Query, broken = false;
-  let phase = 'idle', readOnly = false, failed = false, calls = 0;
+  let phase = 'idle', readOnly = false, failed = false, conflicted = false, calls = 0;
   // A plan belongs to one server session. The transformed SQL includes the
   // binding casts; never share a name between int4, int8 and inferred types.
   const plans = new Map(), results = new Map();
@@ -199,7 +206,7 @@ export async function openPostgres(database, migrations, disconnect) {
       try { await client.query(read ? 'BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY' : 'BEGIN ISOLATION LEVEL SERIALIZABLE'); }
       catch { await close(); throw new Error('SQL transaction could not start'); }
       if (phase !== 'starting') throw invalid();
-      phase = 'active'; readOnly = read; failed = false; calls = 0;
+      phase = 'active'; readOnly = read; failed = false; conflicted = false; calls = 0;
     },
     async request(payload) {
       if (phase !== 'active') throw invalid();
@@ -222,7 +229,11 @@ export async function openPostgres(database, migrations, disconnect) {
         const result = await client.query({name, text:source, values, queryMode:'extended'});
         if (result.fields.length || !['INSERT','UPDATE','DELETE'].includes(result.command)) throw invalid();
         return changes(result.rowCount);
-      } catch { failed = true; return 'null'; }
+      } catch (cause) {
+        failed = true;
+        conflicted = conflict(cause);
+        return 'null';
+      }
       finally { if (phase === 'request') phase = 'active'; }
     },
     async finish(success) {
@@ -233,10 +244,19 @@ export async function openPostgres(database, migrations, disconnect) {
       try {
         const command = commit ? 'COMMIT' : 'ROLLBACK';
         if (broken || (await client.query(command)).command !== command) throw invalid();
-      } catch { await close(); throw new Error('SQL transaction could not finish'); }
+      } catch (cause) {
+        // PostgreSQL rolls back a transaction rejected at COMMIT. A failed
+        // ROLLBACK, even after a statement conflict, is never recoverable here.
+        if (!commit || broken || !conflict(cause)) {
+          await close();
+          throw new Error('SQL transaction could not finish');
+        }
+        conflicted = true;
+      }
       if (phase === 'finishing') phase = 'idle';
-      return commit;
+      return commit && !conflicted;
     },
+    get conflicted() { return conflicted; },
     close,
   };
 }

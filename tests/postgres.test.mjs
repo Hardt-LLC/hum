@@ -72,6 +72,19 @@ test('PostgreSQL router on a dedicated disposable database', {skip:!target && 's
         assert.equal(await list(db), null);
         assert.equal(await db.finish(true), false);
       }
+      // Write skew is detected at COMMIT even though both UPDATEs succeeded.
+      await db.begin(false);
+      await observer.begin(false);
+      await Promise.all([list(db), list(observer)]);
+      assert.equal(await call(db, 'execute', 'UPDATE notes SET body=body WHERE id=1'), 1);
+      assert.equal(await call(observer, 'execute', 'UPDATE notes SET body=body WHERE id=2'), 1);
+      assert.equal(await db.finish(true), true);
+      assert.equal(await observer.finish(true), false);
+      assert.equal(observer.conflicted, true);
+      await observer.begin(true);
+      assert.deepEqual(await list(observer), [{id:1,body:'first'}, {id:2,body:memo}]);
+      assert.equal(await observer.finish(true), true);
+      assert.equal(observer.conflicted, false);
       await db.begin(false);
       assert.equal(await write(db, 3, 'uncommitted'), 1);
     } finally { await db.close(); await observer.close(); }

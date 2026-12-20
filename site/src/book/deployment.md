@@ -4,7 +4,7 @@ Build an app, check its behavior, and run a single instance on a private network
 
 ## Install the project generator {#install}
 
-On macOS or Linux, use Python 3.8+ to install the generator under your home directory. From the [pinned release](https://github.com/Hardt-LLC/hum/releases/tag/v0.1.0-alpha.8), save `install-hum.py` and `hum-cli.tar.gz.sha256` in a new directory. Inspect the installer before running it. The checksum file must come from the trusted release, not from the copy of the archive you want to check.
+On macOS or Linux, use Python 3.8+ to install the generator under your home directory. From the [pinned release](https://github.com/Hardt-LLC/hum/releases/tag/v0.1.0-alpha.9), save `install-hum.py` and `hum-cli.tar.gz.sha256` in a new directory. Inspect the installer before running it. The checksum file must come from the trusted release, not from the copy of the archive you want to check.
 
 ```
 python3 install-hum.py --sha256 "$(awk '{print $1}' hum-cli.tar.gz.sha256)"
@@ -24,7 +24,7 @@ For an offline install, save the same release archive alongside its trusted chec
 node --test tests/new.test.mjs
 ```
 
-Use `--prefix "$HOME/tools"` to choose a different prefix, and put that prefix's `bin` on PATH. Install directories must belong to you and must not be symlinks or writable by group or others. The installer refuses to replace an existing `bin/hum` or version directory. To uninstall, check the target with `readlink "$HOME/.local/bin/hum"`. If it points to this installation, remove just that link and `~/.local/share/hum/v0.1.0-alpha.8`. Substitute your prefix if you used one. Your generated projects are unaffected.
+Use `--prefix "$HOME/tools"` to choose a different prefix, and put that prefix's `bin` on PATH. Install directories must belong to you and must not be symlinks or writable by group or others. The installer refuses to replace an existing `bin/hum` or version directory. To uninstall, check the target with `readlink "$HOME/.local/bin/hum"`. If it points to this installation, remove just that link and `~/.local/share/hum/v0.1.0-alpha.9`. Substitute your prefix if you used one. Your generated projects are unaffected.
 
 On Linux the build container mounts the project read-only without permission overrides. The generated files respect your shell’s `umask`. If you use a private mask such as `077`, create a private parent directory, then generate the project inside it with `(umask 022; hum new --server board)`. Only `board` is mounted. Keep credentials outside that directory.
 
@@ -32,8 +32,14 @@ On Linux the build container mounts the project read-only without permission ove
 
 Run these commands from the project root. The default package is `app` in a starter project and `examples/desk` in the framework checkout. The default port is `4317`.
 
-`hum new [--server|--sql|--jobs] <destination>`
-: Create a [snapshot server](http.html#start) with `--server`, [Dispatch](dispatch-app.html#start) with `--sql`, a [background job service](jobs.html#reports) with `--jobs`, or a [counter](first-app.html#package) without a flag. The parent directory must exist and the destination must not. In a framework checkout use `./hum new` instead. Generated projects use SQLite by default when storage is needed; no adapter install is required.
+`hum new [--server|--sql|--jobs|--fieldnotes] <destination>`
+: Create a [snapshot server](http.html#start) with `--server`, [Dispatch](dispatch-app.html#start) with `--sql`, a [background job service](jobs.html#reports) with `--jobs`, [Fieldnotes](fieldnotes.html) with `--fieldnotes`, or a [counter](first-app.html#package) without a flag. The parent directory must exist and the destination must not. In a framework checkout use `./hum new` instead. Generated projects use SQLite by default when storage is needed; no adapter install is required.
+`./hum fmt [package] [--check]`
+: Run the pinned upstream Rattle formatter on the package’s `.rt` sources. The first run builds the formatter. A parser failure leaves originals untouched. `--check` reports files that would change and exits nonzero without writing. Nested Bazel packages and standalone AnTT files are excluded.
+`./hum check [package]`
+: Compile the app, check its verdict and run the Hum library tests without starting a listener. Compiler output keeps its original locations; Hum adds hints for common syntax, borrow, proof and build errors. Run `./hum test` for the HTTP integration tests as well.
+`./hum openapi [package]`
+: Build and [export the router’s OpenAPI JSON](openapi.html#export) on stdout without opening a port or a store. Defaults to `examples/server` in a checkout.
 `./hum doctor`
 : Check Node, SQLite, tar, Docker, the cached toolchain and optional packages. Missing prerequisites exit nonzero. Warnings include an uncached image or low memory. The check does not pull an image or connect to your application database.
 `./hum add postgres identity websocket redis`
@@ -54,7 +60,7 @@ Run these commands from the project root. The default package is `app` in a star
 `./hum serve [package] [port]`
 : Serve the existing binary with the package’s `app.css`, if present.
 `./hum native [package] [port]`
-: Launch a previously built app with `--hum-native`. Set `HUM_NATIVE_WORKERS` to pass a worker count from 1 to 8. The [experimental listener](native.html) serves HTTP directly in Rattle. It does not enforce host authentication. The default package in a full checkout is `examples/native`.
+: Launch a previously built app with `--hum-native`. Set `HUM_NATIVE_WORKERS` to a worker count from 1 to 8. A snapshot-aware app can use `HUM_NATIVE_STORE` for [local persistence](native.html#store). The listener does not enforce host authentication. The default package in a full checkout is `examples/native`.
 `./hum worker [package] [args...]`
 : Run the binary over stdin and stdout without an HTTP server. Arguments after the package go to the binary.
 
@@ -101,7 +107,7 @@ For the server example set `HUM_IMAGE=hum-server:local`. Leave `app_data` in pla
 
 ## Limits and shutdown {#limits}
 
-By default a release host allows 240 app requests per user per minute. An [HTTP router](http.html#process) has one writer, up to eight optional [read workers](state.html#readers) and room for 32 concurrent requests. Behind the proxy, methods other than GET, HEAD and OPTIONS require the configured HTTPS origin in the `Origin` header.
+By default a release host allows 240 app requests per user per minute. An [HTTP router](http.html#process) admits up to 32 concurrent requests. It starts with one worker; [PostgreSQL](postgres.html#pool) supports up to eight writers and eight readers. A [snapshot router](state.html#readers) supports up to eight readers and one writer. Behind the proxy, methods other than GET, HEAD and OPTIONS require the configured HTTPS origin in the `Origin` header.
 
 A live app allows 32 documents, 6 per user by default. The per-user limits return `429`; a full instance rejects new documents with `503`.
 

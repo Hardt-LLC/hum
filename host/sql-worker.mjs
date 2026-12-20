@@ -12,7 +12,8 @@ try {
       db = await openDatabase(database, steps, () => input.close());
       console.log('ready');
     } else if (line === 'commit' || line === 'rollback') {
-      console.log(await db.finish(line === 'commit') ? 'committed' : 'discarded');
+      const committed = await db.finish(line === 'commit');
+      console.log(committed ? 'committed' : db.conflicted ? 'conflict' : 'discarded');
     } else {
       const tab = line.indexOf('\t');
       const op = line.slice(0, tab);

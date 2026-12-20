@@ -24,7 +24,12 @@ pub enum Json {
 }
 
 impl Json {
-    pub(crate) fn i64(value: i64) -> Self { Self::Number(JsonNumber(value.to_string())) }
+    pub fn i64(value: i64) -> Self { Self::Number(JsonNumber(value.to_string())) }
+
+    /// Read a signed integer literal without rounding fractions or exponents.
+    pub fn as_i64(&self) -> Option<i64> {
+        match self { Self::Number(number) => number.0.parse::<i64>().ok(), _ => None }
+    }
 
     /// Parses exactly one document; malformed or over-limit input returns `None`.
     pub fn parse(input: &str) -> Option<Self> {

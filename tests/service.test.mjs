@@ -151,6 +151,15 @@ test('a malformed HTTP reply retires the shared worker without exposing or reset
     assert.ok(!(failure.text + JSON.stringify(logs)).includes(value));
 });
 
+test('only a PostgreSQL router can open a second writer', async t => {
+  for (const writers of [0, 1.5, 9]) assert.throws(() => createServer({command: 'hum', writers}), RangeError);
+  for (const greeting of ['http\t1', 'http\t2', 'http\t3\t[]']) {
+    const {server} = await service(t, {database: ':memory:', writers: 2, command: process.execPath,
+      args: ['-e', `console.log(${JSON.stringify(greeting)}); process.stdin.resume()`]});
+    await assert.rejects(server.probe(), /PostgreSQL/);
+  }
+});
+
 test('oversized raw SQL declarations and incompatible trace readers fail before readiness', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'hum-probe-'));
   t.after(() => rmSync(dir, {recursive: true, force: true}));

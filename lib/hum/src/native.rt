@@ -1,5 +1,7 @@
 //! A bounded HTTP/1.1 socket loop for a loopback-published container.
-use crate::{Page, Response, Router};
+mod persistence;
+
+use crate::{Page, Response, Router, Snapshot};
 use crate::http::Routes;
 use std::fmt::Write as FmtWrite;
 use std::io::{self, IoSlice, Read, Write};
@@ -25,6 +27,7 @@ const DRAIN_MILLIS: u64 = 250;
 /// Options for a loopback-published native HTTP site. No host services are enabled.
 pub struct Native {
     workers: usize,
+    store: bool,
     stylesheet: Option<&'static str>,
 }
 
@@ -33,10 +36,10 @@ impl Native {
         if !(1..=MAX_WORKERS).contains(&workers) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "Expected 1 to 8 native workers"));
         }
-        Ok(Self { workers, stylesheet: None })
+        Ok(Self { workers, store: false, stylesheet: None })
     }
 
-    /// No arguments selects the hosted worker. Only --hum-native [1..8] selects native HTTP.
+    /// No arguments selects the hosted worker. --store requires an explicit worker count.
     pub fn from_args() -> io::Result<Option<Self>> {
         let mut args = std::env::args();
         let _program = args.next_bytes();
@@ -45,17 +48,25 @@ impl Native {
 
     fn parse<'a>(mut next: impl FnMut() -> Option<&'a [u8]>) -> io::Result<Option<Self>> {
         let Some(flag) = next() else { return Ok(None); };
-        let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "Expected --hum-native [1..8]");
+        let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "Expected --hum-native [1..8 [--store]]");
         if flag != b"--hum-native" { return Err(invalid()); }
         let workers = match next() {
             None => 1,
             Some(count) => {
-                if count.len() != 1 || !count[0].is_ascii_digit() || next().is_some() { return Err(invalid()); }
+                if count.len() != 1 || !count[0].is_ascii_digit() { return Err(invalid()); }
                 (count[0] - b'0') as usize
             },
         };
-        Ok(Some(Self::new(workers)?))
+        let mut native = Self::new(workers)?;
+        if let Some(flag) = next() {
+            if flag != b"--store" || next().is_some() { return Err(invalid()); }
+            native.store = true;
+        }
+        Ok(Some(native))
     }
+
+    /// True when the launcher requested a Snapshot in its private /state mount.
+    pub fn is_stored(&self) -> bool { self.store }
 
     /// Link a compiled stylesheet from native HTML. Reserves the GET /app.css route.
     pub fn stylesheet(mut self, css: &'static str) -> Self {
@@ -164,12 +175,17 @@ struct Reply {
     sent: usize,
 }
 
+// Check the final middleware response before any stored write can commit.
+fn checked(response: Response) -> Response {
+    if !matches!(response.kind(), "html" | "json" | "text" | "empty" | "redirect" | "native-css") {
+        Response::error(501, "Response kind requires the Hum host")
+    } else if response.body().len() > MAX_REPLY || response.title().len() > 4096 {
+        Response::error(500, "Response too large")
+    } else { response }
+}
+
 impl Reply {
     fn new(head_only: bool, response: Response, close: bool, styled: bool) -> Self {
-        let supported = matches!(response.kind(), "html" | "json" | "text" | "empty" | "redirect" | "native-css");
-        let response = if !supported { Response::error(501, "Response kind requires the Hum host") }
-            else if response.body().len() > MAX_REPLY || response.title().len() > 4096 { Response::error(500, "Response too large") }
-            else { response };
         let status = response.status();
         let connection = if close { "close" } else { "keep-alive" };
         let style_policy = if styled { " style-src 'self';" } else { "" };
@@ -239,23 +255,33 @@ fn head_end(bytes: &[u8], previous: usize) -> Option<usize> {
     bytes[scan..].windows(4).position(|w| w == b"\r\n\r\n").map(|offset| scan + offset + 4)
 }
 
-enum App<'a, S> {
-    Local(&'a mut Router<S>),
-    Shared(&'a Routes<S>, &'a RwLock<S>),
+trait Handler {
+    /// Return a checked native response; any successful durable write is already on disk.
+    #[unconfined]
+    fn response(&mut self, head: &Head<'_>, body: &str) -> Response;
 }
 
-struct Site<'a, S> {
-    app: App<'a, S>,
+impl<S> Handler for &mut Router<S> {
+    fn response(&mut self, head: &Head<'_>, body: &str) -> Response {
+        checked(self.handle(head.method, head.target, head.media, body))
+    }
+}
+
+impl<S> Handler for (&Routes<S>, &RwLock<S>) {
+    fn response(&mut self, head: &Head<'_>, body: &str) -> Response {
+        checked(self.0.handle_native(self.1, head.method, head.target, head.media, body))
+    }
+}
+
+struct Site<A> {
+    app: A,
     styled: bool,
 }
 
-impl<S> Site<'_, S> {
+impl<A: Handler> Site<A> {
+    #[unconfined]
     fn reply(&mut self, head: &Head<'_>, body: &str, close: bool) -> Reply {
-        let response = match &mut self.app {
-            App::Local(app) => app.handle(head.method, head.target, head.media, body),
-            App::Shared(routes, state) => routes.handle_native(*state, head.method, head.target, head.media, body),
-        };
-        Reply::new(head.method == "HEAD", response, close, self.styled)
+        Reply::new(head.method == "HEAD", self.app.response(head, body), close, self.styled)
     }
 }
 
@@ -292,7 +318,7 @@ impl Client {
     }
 
     #[unconfined]
-    fn read<S>(&mut self, site: &mut Site<'_, S>, scratch: &mut [u8], now: Instant) -> Result<Turn, u16> {
+    fn read<A: Handler>(&mut self, site: &mut Site<A>, scratch: &mut [u8], now: Instant) -> Result<Turn, u16> {
         if now.duration_since(self.since) >= Duration::from_secs(READ_SECONDS) {
             return if self.input.len() == self.start { Ok(Turn::Done) } else { Err(408) };
         }
@@ -343,7 +369,7 @@ impl Client {
     }
 
     #[unconfined]
-    fn tick<S>(&mut self, site: &mut Site<'_, S>, scratch: &mut [u8], now: Instant) -> Turn {
+    fn tick<A: Handler>(&mut self, site: &mut Site<A>, scratch: &mut [u8], now: Instant) -> Turn {
         match &mut self.phase {
             Phase::Reading => match self.read(site, scratch, now) {
                 Ok(turn) => turn,
@@ -428,7 +454,7 @@ fn bind() -> io::Result<TcpListener> {
 }
 
 #[unconfined]
-fn serve<S>(listener: &TcpListener, mut site: Site<'_, S>, capacity: usize, stopping: &AtomicBool) -> io::Result<()> {
+fn serve<A: Handler>(listener: &TcpListener, mut site: Site<A>, capacity: usize, stopping: &AtomicBool) -> io::Result<()> {
     let mut clients: Vec<Client> = Vec::with_capacity(capacity);
     let mut scratch = [0u8; READ_CHUNK];
     while !stopping.load(Ordering::Relaxed) {
@@ -464,7 +490,7 @@ impl<S> Router<S> {
     #[unconfined]
     fn serve_local(mut self, styled: bool) -> io::Result<()> {
         let listener = bind()?;
-        serve(&listener, Site { app: App::Local(&mut self), styled }, MAX_CLIENTS, &AtomicBool::new(false))
+        serve(&listener, Site { app: &mut self, styled }, MAX_CLIENTS, &AtomicBool::new(false))
     }
 }
 
@@ -487,21 +513,39 @@ impl Native {
     /// Serve one router and its optional embedded stylesheet. All workers share the same state.
     #[unconfined]
     pub fn serve<S: Send + Sync>(self, mut app: Router<S>) -> io::Result<()> {
+        if self.store { return Err(io::Error::new(io::ErrorKind::InvalidInput, "This application does not support a native store")); }
         self.mount(&mut app)?;
+        if self.workers == 1 { return app.serve_local(self.stylesheet.is_some()); }
+        let (state, routes) = app.into_parts();
+        self.workers((&routes, &RwLock::new(state)))
+    }
+
+    /// Serve in memory by default. With --store, validate and lock the snapshot before listening.
+    #[unconfined]
+    pub fn serve_stored<S: Snapshot + Send + Sync>(self, mut app: Router<S>) -> io::Result<()> {
+        if !self.store { return self.serve(app); }
+        if !app.reads_only() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "Stored routers must register GET handlers with read"));
+        }
+        self.mount(&mut app)?;
+        let store = persistence::Stored::open(app)?;
+        self.workers(&store)
+    }
+
+    #[unconfined]
+    fn workers<A: Handler + Copy + Send>(&self, app: A) -> io::Result<()> {
         let workers = self.workers;
         let styled = self.stylesheet.is_some();
-        if workers == 1 { return app.serve_local(styled); }
         let listener = bind()?;
-        let (state, routes) = app.into_parts();
-        let state = RwLock::new(state);
         let stopping = AtomicBool::new(false);
+        if workers == 1 { return serve(&listener, Site { app, styled }, MAX_CLIENTS, &stopping); }
         thread::scope(|scope| {
             let mut handles = Vec::with_capacity(workers);
             for index in 0..workers {
                 let capacity = MAX_CLIENTS / workers + if index < MAX_CLIENTS % workers { 1 } else { 0 };
-                let (listener, routes, state, stopping) = (&listener, &routes, &state, &stopping);
+                let (listener, stopping) = (&listener, &stopping);
                 let started = thread::Builder::new().spawn_scoped(scope, move || {
-                    let result = serve(listener, Site { app: App::Shared(routes, state), styled }, capacity, stopping);
+                    let result = serve(listener, Site { app, styled }, capacity, stopping);
                     if result.is_err() { stopping.store(true, Ordering::Relaxed); }
                     result
                 });
@@ -530,10 +574,12 @@ mod tests {
         assert!(parse(&[]).unwrap().is_none());
         assert_eq!(parse(&["--hum-native"]).unwrap().unwrap().workers, 1);
         assert_eq!(parse(&["--hum-native", "8"]).unwrap().unwrap().workers, 8);
+        assert!(parse(&["--hum-native", "1", "--store"]).unwrap().unwrap().is_stored());
         let mut invalid_utf8 = [b"--hum-native".as_slice(), &[0xff]].into_iter();
         assert!(matches!(Native::parse(|| invalid_utf8.next()), Err(error) if error.kind() == io::ErrorKind::InvalidInput));
         for args in [&["unknown"][..], &["--hum-nativ"], &["--hum-native", "0"], &["--hum-native", "9"],
-                     &["--hum-native", "01"], &["--hum-native", "+1"], &["--hum-native", "1", "unexpected"]] {
+                     &["--hum-native", "01"], &["--hum-native", "+1"], &["--hum-native", "1", "unexpected"],
+                     &["--hum-native", "--store"], &["--hum-native", "8", "--store", "extra"]] {
             assert!(matches!(parse(args), Err(error) if error.kind() == io::ErrorKind::InvalidInput));
         }
     }

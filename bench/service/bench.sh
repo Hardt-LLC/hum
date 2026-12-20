@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-image=hum-service-bench:alpha8
+image=hum-service-bench:alpha9
 postgres=postgres:17.12-alpine@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325
 usage() { echo 'Usage: bench/service/bench.sh {build|run|smoke|clean}' >&2; exit 2; }
 [[ $# == 1 ]] || usage
@@ -46,6 +46,7 @@ console.log(JSON.stringify({type:'environment', utc:new Date().toISOString(), im
   platform:`${process.platform}/${process.arch}`, node:process.version, pg:JSON.parse(readFileSync('node_modules/pg/package.json')).version,
   rounds:+rounds, clients:+clients, warmup_units:+warm, measured_units:+units, server_cpu:0, database_cpu:1, client_cpu:1,
   server_memory_mib:1024, database_memory_mib:1024, client_memory_mib:1024, writer_connections:1, reader_connections:2,
+  hum_pool_writers:[1,4],
   sha256:Object.fromEntries(['app','gin','axum'].map(f => [f,execFileSync('sha256sum',[f],{encoding:'utf8'}).split(' ')[0]])),
   client_sha256:createHash('sha256').update(readFileSync('client.mjs')).digest('hex')}));
 NODE
@@ -73,16 +74,30 @@ for ((r=0; r<rounds; r++)); do
         -c 'CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT NOT NULL)' >&2
       args=("/bench/$name")
     fi
-    shared=("${common[@]}" --network "container:$pg" -e HUM_DATABASE="$dsn")
-    server=$(docker run -d "${shared[@]}" --cpuset-cpus 0 -v "$app:/bench/app:ro" -e HUM_READERS=2 "$id" "${args[@]}")
-    if ! docker run --rm "${shared[@]}" --cpuset-cpus 1 "$id" node client.mjs \
-      "$name" "$((r+1))" "$((p+1))" "$clients" "$warm" "$units"; then
-      docker logs "$server" >&2; docker logs "$pg" >&2; exit 1
+    measure() {
+      local url=$1 writers=$2 position=$3
+      local shared=("${common[@]}" --network "container:$pg" -e HUM_DATABASE="$url")
+      server=$(docker run -d "${shared[@]}" --cpuset-cpus 0 -v "$app:/bench/app:ro" -e HUM_READERS=2 -e HUM_WRITERS="${writers:-1}" "$id" "${args[@]}")
+      if ! docker run --rm "${shared[@]}" --cpuset-cpus 1 "$id" node client.mjs \
+        "$name" "$((r+1))" "$position" "$clients" "$warm" "$units" "$writers"; then
+        docker logs "$server" >&2; docker logs "$pg" >&2; exit 1
+      fi
+      if [[ $(docker inspect --format '{{.State.Running}}' "$server") != true ]]; then
+        docker logs "$server" >&2; exit 1
+      fi
+      docker rm -fv "$server" >/dev/null; server=''
+    }
+    measure "$dsn" '' "$((p+1))"
+    if [[ $name == hum ]]; then
+      # The cross-framework trials above always use the same connection budget.
+      # Separately vary just Hum's writer count and alternate the order by round.
+      counts=(1 4)
+      for ((i=0; i<2; i++)); do
+        writers=${counts[(i+r)%2]}
+        "${sql[@]}" -c "CREATE DATABASE pool$writers OWNER bench" >&2
+        measure "${dsn/service/pool$writers}" "$writers" "$((i+1))"
+      done
     fi
-    if [[ $(docker inspect --format '{{.State.Running}}' "$server") != true ]]; then
-      docker logs "$server" >&2; exit 1
-    fi
-    docker rm -fv "$server" >/dev/null; server=''
     docker rm -fv "$pg" >/dev/null; pg=''
   done
 done

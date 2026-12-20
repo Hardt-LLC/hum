@@ -48,7 +48,9 @@ export function requestType(req) {
 
 function decodeReply(bytes) {
   const reply = JSON.parse(utf8.decode(bytes));
-  if (!reply || typeof reply !== 'object' || Array.isArray(reply) || Object.keys(reply).length !== (reply.route === undefined ? 6 : 7) ||
+  if (!reply || typeof reply !== 'object' || Array.isArray(reply) ||
+      Object.keys(reply).length !== 6 + Number(reply.route !== undefined) + Number(reply.conflict !== undefined) ||
+      (reply.conflict !== undefined && typeof reply.conflict !== 'string') ||
       (reply.route !== undefined && (typeof reply.route !== 'string' || !reply.route.startsWith('/') || reply.route.length > 4096 || /[?#\p{Cc}]/u.test(reply.route))) ||
       !Number.isInteger(reply.status) || reply.status < 200 || reply.status > 599 ||
       !(responseTypes.has(reply.kind) || reply.kind === 'empty' || reply.kind === 'redirect' || actions.get(reply.kind) === reply.status) ||
@@ -99,8 +101,7 @@ export async function httpApplication(worker, render, pageCsp, options) {
   const {access, streams, operations, admit} = options;
   const files = createFiles(options);
   const engine = await startEngine(worker, decodeReply, options);
-  // One outstanding tick at most. Sharing the writer lane preserves request
-  // ordering and gives shutdown a single commit barrier for HTTP and jobs.
+  // Only the primary writer schedules ticks, even with parallel HTTP writes.
   let clock, ticking = false;
   const stopScheduling = () => clearInterval(clock);
   if (worker.jobs) {
@@ -118,6 +119,9 @@ export async function httpApplication(worker, render, pageCsp, options) {
     }, 1000).unref();
     worker.closed.then(stopScheduling);
   }
+  // A client can disconnect while an accepted credential derivation is in
+  // flight. Drain it before the primary worker releases its account store.
+  const accountTasks = new Set();
   let admitted = 0;
   function enter() {
     if (!engine.available()) throw error(503, 'HTTP application unavailable.');
@@ -144,7 +148,7 @@ export async function httpApplication(worker, render, pageCsp, options) {
   }
   return {
     get available() { return engine.available(); },
-    settled: engine.settled,
+    settled: () => Promise.all([engine.settled(), Promise.allSettled(accountTasks)]),
     stopScheduling,
     async serve(req, res, user, type, path, trace) {
       // Charge account traffic to the verified principal and credential failures,
@@ -165,10 +169,12 @@ export async function httpApplication(worker, render, pageCsp, options) {
         if (account) {
           const body = await readBody(req);
           if (body && !requestTypes.has(type)) throw unsupported();
-          await access(req, res, path, type, body, user, (body, status) => {
+          const task = access(req, res, path, type, body, user, (body, status) => {
             res.writeHead(status, {'Content-Type': 'text/html; charset=utf-8', 'Content-Security-Policy': pageCsp,
               'Referrer-Policy': 'same-origin'}).end(render({title: 'Account · Hum', body}));
           });
+          accountTasks.add(task);
+          try { await task; } finally { accountTasks.delete(task); }
           return;
         }
         const upgrade = streams.isUpgrade(res);

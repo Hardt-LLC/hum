@@ -1,0 +1,292 @@
+//! Typed projections over the same bound statement and transaction as raw rows.
+use super::{Assignment, Column, Integer, Json, Relation, Select, Source, Statement, Table, Text, safe_integer};
+use std::fmt::Write;
+
+pub(super) fn same_column(a: Column, b: Column) -> bool {
+    a.table.name == b.table.name && a.name == b.name && a.integer == b.integer
+}
+pub(super) fn declared(columns: &[Column], c: Column) -> bool { columns.iter().any(|&other| same_column(other, c)) }
+
+// Short, ordinal aliases work for two 'id' fields and for 63-byte identifiers.
+pub(super) fn project(sql: &mut String, fields: &[Column], offset: usize) {
+    for (i, c) in fields.iter().enumerate() {
+        if offset + i != 0 { sql.push(','); }
+        c.qualified(sql);
+        write!(sql, " AS c{}", offset + i).unwrap();
+    }
+}
+
+fn slot(label: &str) -> Option<usize> {
+    match label.as_bytes() {
+        [b'c', a] if a.is_ascii_digit() => Some(usize::from(*a - b'0')),
+        [b'c', a, b] if (b'1'..=b'9').contains(a) && b.is_ascii_digit() =>
+            Some(usize::from(*a - b'0') * 10 + usize::from(*b - b'0')),
+        _ => None,
+    }
+}
+
+fn fields(row: Json, count: usize) -> Option<Vec<(String, Json)>> {
+    let Json::Object(mut fields) = row else { return None; };
+    if fields.len() != count { return None; }
+    let ordered = |fields: &[(String, Json)]| fields.iter().enumerate().all(|(i, f)| slot(&f.0) == Some(i));
+    if !ordered(&fields) {
+        // Object order is not a wire contract; both current drivers take the fast path.
+        fields.sort_unstable_by_key(|f| slot(&f.0));
+        if !ordered(&fields) { return None; }
+    }
+    Some(fields)
+}
+
+/// Column kind, Rust representation, and parameter encoding must agree.
+pub trait ModelField: Sized {
+    type Column: Copy;
+    fn column(c: Self::Column) -> Column;
+    fn decode(value: Json) -> Option<Self>;
+    fn assign(&self, c: Self::Column) -> Assignment<'_>;
+}
+
+impl ModelField for i64 {
+    type Column = Integer;
+    fn column(c: Integer) -> Column { c.column() }
+    fn decode(value: Json) -> Option<Self> { value.as_i64().filter(|n| safe_integer(*n)) }
+    fn assign(&self, c: Integer) -> Assignment<'_> { c.set(*self) }
+}
+
+impl ModelField for String {
+    type Column = Text;
+    fn column(c: Text) -> Column { c.column() }
+    fn decode(value: Json) -> Option<Self> {
+        match value { Json::String(s) if s.len() <= 65536 && !s.contains('\0') => Some(s), _ => None }
+    }
+    fn assign(&self, c: Text) -> Assignment<'_> { c.set(self) }
+}
+
+// SQL has one NULL, not distinct nested absence states.
+trait Scalar: ModelField {}
+impl Scalar for i64 {}
+impl Scalar for String {}
+
+impl<T: Scalar> ModelField for Option<T> {
+    type Column = T::Column;
+    fn column(c: T::Column) -> Column { T::column(c) }
+    fn decode(value: Json) -> Option<Self> {
+        match value { Json::Null => Some(None), value => T::decode(value).map(Some) }
+    }
+    fn assign(&self, c: T::Column) -> Assignment<'_> {
+        match self { Some(value) => value.assign(c), None => T::column(c).clear() }
+    }
+}
+
+pub struct ModelRow<'a> { cells: std::slice::IterMut<'a, (String, Json)>, columns: &'a [Column] }
+
+impl ModelRow<'_> {
+    pub fn field<T: ModelField>(&mut self, c: T::Column) -> Option<T> {
+        let (expected, rest) = self.columns.split_first()?;
+        if !same_column(*expected, T::column(c)) { return None; }
+        self.columns = rest;
+        T::decode(std::mem::replace(&mut self.cells.next()?.1, Json::Null))
+    }
+}
+
+/// A model owns its decoded fields. Only query predicates borrow input;
+/// the stored decoder and its result cannot borrow the temporary row buffer.
+pub trait Model: Sized + 'static {
+    const TABLE: Table;
+    const COLUMNS: &'static [Column];
+    fn decode(row: &mut ModelRow<'_>) -> Option<Self>;
+    fn assignments(&self) -> Vec<Assignment<'_>>;
+    fn select<'a>() -> Select<'a, Self> {
+        Select::typed(Source::Model(Self::TABLE, Self::COLUMNS), |_, rows| {
+            rows.into_iter().map(|row| {
+                let mut cells = fields(row, Self::COLUMNS.len())?;
+                decode::<Self>(&mut cells)
+            }).collect()
+        })
+    }
+}
+
+pub(crate) fn insert<M: Model>(row: &M) -> Option<Statement> {
+    let values = row.assignments();
+    if values.len() != M::COLUMNS.len() || !values.iter().zip(M::COLUMNS.iter()).all(|(a, &c)| same_column(a.column, c)) { return None; }
+    M::TABLE.insert_stmt(values)
+}
+
+fn decode<M: Model>(fields: &mut [(String, Json)]) -> Option<M> {
+    let mut row = ModelRow { cells: fields.iter_mut(), columns: M::COLUMNS };
+    let model = M::decode(&mut row)?;
+    if row.cells.next().is_some() { None } else { Some(model) }
+}
+
+/// Declare `struct Name(TABLE) { field: RustType => TYPED_COLUMN, ... }`.
+#[macro_export]
+macro_rules! model {
+    ($vis:vis struct $name:ident ($table:expr) { $($fv:vis $field:ident : $ty:ty => $column:expr),+ $(,)? }) => {
+        $vis struct $name { $($fv $field: $ty),+ }
+        impl $crate::query::Model for $name {
+            const TABLE: $crate::query::Table = $table;
+            const COLUMNS: &'static [$crate::query::Column] = &[$(($column).column()),+];
+            fn decode(row: &mut $crate::query::ModelRow<'_>) -> Option<Self> {
+                Some(Self { $($field: row.field::<$ty>($column)?),+ })
+            }
+            fn assignments(&self) -> ::std::vec::Vec<$crate::query::Assignment<'_>> {
+                vec![$(<$ty as $crate::query::ModelField>::assign(&self.$field, $column)),+]
+            }
+        }
+    };
+}
+
+impl Relation {
+    /// Inner and left joins return one pair per matched SQL row, not a second query.
+    /// Each projection must declare its own join key, including the right-hand
+    /// presence discriminator. A left join cannot confuse a nullable field with absence.
+    pub fn models<'a, L: Model, R: Model>(self) -> Select<'a, (L, Option<R>)> {
+        let source = if L::TABLE.name == self.left.name && R::TABLE.name == self.right.name {
+            Source::Related(self, L::COLUMNS, R::COLUMNS)
+        } else { Source::Invalid };
+        Select::typed(source, |source, rows| {
+            let Source::Related(rel, left, right) = source else { return None; };
+            let key = right.iter().position(|&c| same_column(c, rel.keys.1))?;
+            rows.into_iter().map(|row| {
+                let mut cells = fields(row, left.len() + right.len())?;
+                let (a, b) = cells.split_at_mut(left.len());
+                let related = if matches!(b[key].1, Json::Null) {
+                    if !rel.outer || !b.iter().all(|f| matches!(f.1, Json::Null)) { return None; }
+                    None
+                } else { Some(decode::<R>(b)?) };
+                Some((decode::<L>(a)?, related))
+            }).collect()
+        })
+    }
+}
+
+/// COUNT(*) and COUNT(value) differ for NULL measures. No non-NULL measure
+/// means NULL extrema and total, not zero. Integers must survive both drivers.
+pub struct Group<K> { pub key: Option<K>, pub rows: i64, pub count: i64, pub min: Option<i64>, pub max: Option<i64>, pub total: Option<i64> }
+
+pub(super) fn group_projection(sql: &mut String, key: Column, value: Integer) -> Option<()> {
+    if !key.table.valid() || !key.belongs(key.table) || !value.0.belongs(key.table) ||
+        key.name == value.0.name && !key.integer { return None; }
+    key.qualified(sql);
+    let measure = format!("{}.{}", value.0.table.name, value.0.name);
+    // PostgreSQL returns numeric for SUM(bigint); bigint is a supported wire
+    // type. A loose SQLite table can contain fractional measures even if its
+    // extrema and sum are integers: check every non-NULL measure before casting.
+    write!(sql, " AS c0,COUNT(*) AS c1,COUNT({0}) AS c2,MIN({0}) AS c3,MAX({0}) AS c4,CASE WHEN COUNT({0}) = COUNT(CASE WHEN {0} = CAST({0} AS BIGINT) THEN 1 END) THEN CAST(hum_sum({0}) AS BIGINT) END AS c5 FROM {1}", measure, key.table.name).unwrap();
+    Some(())
+}
+
+fn groups<K: Scalar>(rows: Vec<Json>, key: K::Column, value: Integer) -> Option<Vec<Group<K>>> {
+    let columns = [K::column(key), value.0, value.0, value.0, value.0, value.0];
+    rows.into_iter().map(|json| {
+        let mut fields = fields(json, 6)?;
+        let mut row = ModelRow { cells: fields.iter_mut(), columns: &columns };
+        let g = Group { key: row.field::<Option<K>>(key)?, rows: row.field::<i64>(value)?, count: row.field::<i64>(value)?,
+            min: row.field::<Option<i64>>(value)?, max: row.field::<Option<i64>>(value)?, total: row.field::<Option<i64>>(value)? };
+        if g.rows < 1 || g.count < 0 || g.count > g.rows || g.min > g.max ||
+            g.min.is_none() != (g.count == 0) || g.max.is_none() != (g.count == 0) || g.total.is_none() != (g.count == 0) { return None; }
+        Some(g)
+    }).collect()
+}
+
+impl Integer {
+    pub fn group_stats<'a>(self, value: Integer) -> Select<'a, Group<i64>> {
+        Select::typed(Source::Grouped(self.0, value), |source, rows| match source {
+            Source::Grouped(key, value) => groups::<i64>(rows, Integer(key), value), _ => None,
+        })
+    }
+}
+
+impl Text {
+    pub fn group_stats<'a>(self, value: Integer) -> Select<'a, Group<String>> {
+        Select::typed(Source::Grouped(self.0, value), |source, rows| match source {
+            Source::Grouped(key, value) => groups::<String>(rows, Text(key), value), _ => None,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::query::{Keyset, Order};
+
+    const A: Table = Table::new("articles");
+    const B: Table = Table::new("brands");
+    const FK: Integer = A.integer("brand_id");
+    const ID: Integer = B.integer("id");
+    const NAME: Text = B.text("name");
+    crate::model! { struct Article(A) { brand: Option<i64> => FK } }
+    crate::model! { struct Brand(B) { id: i64 => ID, name: Option<String> => NAME } }
+    crate::model! { struct Bad(B) { first: i64 => ID, second: i64 => ID } }
+
+    #[test]
+    fn models_check_exact_row_shape_even_for_nullable_fields() {
+        for (json, expected) in [(r#"{"c1":null,"c0":-9007199254740991}"#, -9007199254740991i64), (r#"{"c0":9007199254740991,"c1":null}"#, 9007199254740991i64)] {
+            let result = Brand::select().run(|_| Some(vec![Json::parse(json).unwrap()])).unwrap();
+            assert_eq!(result[0].id, expected);
+            assert!(result[0].name.is_none());
+        }
+        for json in [r#"{"c0":1}"#, r#"{"c0":1,"x":null}"#, r#"{"c0":1,"c01":null}"#,
+            r#"{"c0":null,"c1":"a"}"#, r#"{"c0":1.5,"c1":"a"}"#, r#"{"c0":1e2,"c1":"a"}"#,
+            r#"{"c0":1,"c1":"a\u0000b"}"#, r#"{"c0":9007199254740992,"c1":null}"#,
+            r#"{"c0":-9007199254740992,"c1":null}"#, r#"{"c0":"1","c1":null}"#] {
+            assert!(Brand::select().run(|_| Some(vec![Json::parse(json).unwrap()])).is_none());
+        }
+        assert!(Brand::select().filter(B.integer("name").eq(7)).build().is_none());
+        assert!(Bad::select().build().is_none());
+        assert!(Brand::select().limit(257).build().is_none());
+        assert!(insert(&Brand { id: 9007199254740992, name: None }).is_none());
+        let stmt = insert(&Brand { id: -9007199254740991, name: None }).unwrap();
+        assert_eq!(Json::Array(stmt.params).encode(), "[-9007199254740991,null]");
+    }
+
+    #[test]
+    fn a_join_uses_the_non_null_matched_key_not_a_nullable_attribute() {
+        let left = A.left_join(B, FK.matches(ID));
+        let joined = |json: &str| left.models::<Article, Brand>().run(|_| Some(vec![Json::parse(json).unwrap()]));
+        let none = joined(r#"{"c0":null,"c1":null,"c2":null}"#).unwrap();
+        assert!(none[0].0.brand.is_none() && none[0].1.is_none());
+        let some = joined(r#"{"c0":1,"c1":1,"c2":null}"#).unwrap();
+        assert_eq!(some[0].1.as_ref().unwrap().id, 1);
+        assert!(joined(r#"{"c0":1,"c1":null,"c2":"orphaned data"}"#).is_none());
+        assert!(left.models::<Brand, Article>().build().is_none());
+        let inner = A.inner_join(B, FK.matches(ID));
+        assert!(inner.models::<Article, Brand>().run(|_| Some(vec![Json::parse(r#"{"c0":1,"c1":null,"c2":null}"#).unwrap()])).is_none());
+    }
+
+    #[test]
+    fn grouped_counts_preserve_all_null_and_reject_inexact_results() {
+        let result = |json: &str| NAME.group_stats(ID).run(|_| Some(vec![Json::parse(json).unwrap()]));
+        let all_null = result(r#"{"c0":"Paper","c1":4,"c2":0,"c3":null,"c4":null,"c5":null}"#).unwrap();
+        assert_eq!(all_null[0].key.as_ref().unwrap(), "Paper");
+        assert_eq!((all_null[0].rows, all_null[0].count, all_null[0].total), (4, 0, None));
+        assert!(result(r#"{"c0":null,"c1":2,"c2":1,"c3":1,"c4":1,"c5":null}"#).is_none());
+        assert!(result(r#"{"c0":null,"c1":2,"c2":2,"c3":1,"c4":9007199254740991,"c5":9007199254740992}"#).is_none());
+        assert!(NAME.group_stats(FK).build().is_none());
+        assert!(NAME.group_stats(ID).order_by(ID.column(), Order::Desc).build().is_none());
+        assert!(NAME.group_stats(ID).page(Keyset::Id(ID, None), Order::Asc, 2).build().is_none());
+    }
+
+    #[test]
+    fn a_valid_binding_count_cannot_exceed_the_statement_byte_limit() {
+        let name = "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz01234567890";
+        let t = Table::new(name);
+        let id = t.integer(name);
+        let fields = [id.column()];
+        let mut select = t.select(&fields);
+        for _ in 0..64 { select = select.filter(id.ge(0)); }
+        assert!(select.build().is_none());
+    }
+
+    #[test]
+    fn additive_steps_reject_unsafe_defaults_foreign_and_duplicate_columns() {
+        assert_eq!(NAME.add_default("A's ?; 雪").sql(B).unwrap(), "ALTER TABLE brands ADD COLUMN name TEXT NOT NULL DEFAULT 'A''s ?; 雪'");
+        assert_eq!(ID.column().add_nullable().sql(B).unwrap(), "ALTER TABLE brands ADD COLUMN id BIGINT");
+        assert!(NAME.add_default("a\0b").sql(B).is_none());
+        assert!(NAME.add_default(&"'".repeat(4100)).sql(B).is_none());
+        assert!(ID.add_default(-9007199254740992).sql(B).is_none());
+        assert!(ID.add_default(12).sql(A).is_none());
+        assert!(B.index_sql("brand_sort", &[ID.column(), ID.column()]).is_none());
+        assert!(B.index_sql("brand_sort", &[FK.column()]).is_none());
+        assert!(B.index_sql("invalid-name", &[ID.column()]).is_none());
+    }
+}

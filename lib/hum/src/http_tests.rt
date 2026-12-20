@@ -199,6 +199,27 @@ fn roles_are_exact_authenticated_host_fields_not_request_data() {
 }
 
 #[test]
+fn only_a_current_draft_can_be_published_by_its_owner_or_a_moderator() {
+    let mut app = Router::new(());
+    app.read("/", |_, req| {
+        if !req.can_manage("alex", "moderator") { return Response::empty(403); }
+        assert!(!req.can_publish("alex", "moderator", true, 1, 1));
+        assert!(!req.can_publish("alex", "moderator", false, 2, 1));
+        assert!(!req.can_publish("alex", "moderator", false, 0, 0));
+        assert!(!req.can_publish("alex", "moderator", false, 2147483647, 2147483647));
+        assert!(req.can_publish("alex", "moderator", false, 2147483646, 2147483646));
+        Response::empty(204)
+    });
+    assert_eq!(app.handle("GET", "/?user=alex&roles=moderator", "", "").status(), 403);
+    for (actor, status) in [("alex\t\t", 204), ("Alex\t\t", 403), ("lee\t\t\troles=writer", 403),
+                            ("lee\t\t\troles=moderator", 204)] {
+        let line = format!("GET\t/\t{}\ttrace=a0123456789abcdef0123456789abcde", actor);
+        assert_eq!(app.receive(&line).unwrap().status(), status);
+    }
+    assert!(!crate::dispatch::manage("", "", true));
+}
+
+#[test]
 fn a_layout_and_borrowed_component_share_one_escaping_boundary() {
     struct Frame;
     impl crate::Layout for Frame {

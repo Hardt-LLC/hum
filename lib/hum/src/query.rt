@@ -1,6 +1,10 @@
 //! Portable table and relation queries with static names and bound values.
 use crate::Json;
 
+mod model;
+pub use model::{Group, Model, ModelField, ModelRow};
+pub(crate) use model::insert as insert_model_stmt;
+
 /// An unquoted, lower-case SQL identifier chosen by the application.
 #[derive(Clone, Copy)]
 pub struct Table { name: &'static str }
@@ -40,6 +44,8 @@ pub enum Migration<'a> {
     History(&'a [(&'static str, &'static str)]),
     Sql(&'static str, &'static str),
     Create(&'static str, Table, &'a [Definition]),
+    AddColumn(&'static str, Table, AddedColumn<'a>),
+    Index(&'static str, &'static str, Table, &'a [Column]),
 }
 
 // PostgreSQL folds unquoted names and truncates them after 63 bytes. Admit
@@ -64,6 +70,17 @@ impl Table {
     }
 
     fn valid(self) -> bool { identifier(self.name) }
+
+    pub(crate) fn index_sql(self, name: &str, columns: &[Column]) -> Option<String> {
+        if !identifier(name) || !self.columns(columns, |c| *c) { return None; }
+        let mut sql = format!("CREATE INDEX {} ON {}(", name, self.name);
+        for (i, c) in columns.iter().enumerate() {
+            if i != 0 { sql.push(','); }
+            sql.push_str(c.name);
+        }
+        sql.push(')');
+        Some(sql)
+    }
 
     fn columns<T>(self, items: &[T], column: impl Fn(&T) -> Column) -> bool {
         self.valid() && !items.is_empty() && items.len() <= 64 && items.iter().enumerate().all(|(i, item)| {
@@ -117,6 +134,7 @@ impl Column {
     }
     pub const fn required(self) -> Definition { Definition { column: self, constraint: Constraint::Required } }
     pub const fn optional(self) -> Definition { Definition { column: self, constraint: Constraint::Optional } }
+    pub fn add_nullable(self) -> AddedColumn<'static> { AddedColumn(self, Value::Null) }
     pub const fn primary_key(self) -> Definition { Definition { column: self, constraint: Constraint::PrimaryKey } }
     pub fn is_null(self) -> Predicate<'static> { Predicate { column: self, op: " IS NULL", value: None } }
     pub fn is_not_null(self) -> Predicate<'static> { Predicate { column: self, op: " IS NOT NULL", value: None } }
@@ -126,11 +144,36 @@ impl Column {
 #[derive(Clone, Copy)]
 enum Value<'a> { Integer(i64), Text(&'a str), Null }
 
+fn safe_integer(n: i64) -> bool { (-9007199254740991..=9007199254740991).contains(&n) }
+
+/// ADD COLUMN is either nullable or required with a typed literal default for existing rows.
+#[derive(Clone, Copy)]
+pub struct AddedColumn<'a>(Column, Value<'a>);
+
+impl AddedColumn<'_> {
+    pub(crate) fn sql(self, table: Table) -> Option<String> {
+        let Self(c, value) = self;
+        if !table.valid() || !c.belongs(table) { return None; }
+        let mut sql = format!("ALTER TABLE {} ADD COLUMN {} {}", table.name, c.name, if c.integer { "BIGINT" } else { "TEXT" });
+        match value {
+            Value::Null => (),
+            Value::Integer(n) if safe_integer(n) => { sql.push_str(" NOT NULL DEFAULT "); sql.push_str(&n.to_string()); }
+            Value::Text(s) if !s.contains('\0') && s.len() <= 8192 => {
+                sql.push_str(" NOT NULL DEFAULT '");
+                for ch in s.chars() { if ch == '\'' { sql.push('\''); } sql.push(ch); }
+                sql.push('\'');
+            }
+            _ => return None,
+        }
+        if sql.len() > 8192 { None } else { Some(sql) }
+    }
+}
+
 impl<'a> Value<'a> {
     fn bind(self, params: &mut Vec<Json>) -> Option<()> {
         if params.len() == 64 { return None; }
         params.push(match self {
-            Self::Integer(n) if (-9007199254740991..=9007199254740991).contains(&n) => Json::i64(n),
+            Self::Integer(n) if safe_integer(n) => Json::i64(n),
             Self::Text(s) if s.len() <= 65536 && !s.contains('\0') => Json::string(s),
             Self::Null => Json::Null,
             _ => return None,
@@ -144,6 +187,7 @@ pub struct Predicate<'a> { column: Column, op: &'static str, value: Option<Value
 
 impl Integer {
     pub const fn column(self) -> Column { self.0 }
+    pub fn add_default(self, n: i64) -> AddedColumn<'static> { AddedColumn(self.0, Value::Integer(n)) }
     pub fn matches(self, other: Integer) -> JoinKey { JoinKey(self.0, other.0) }
     pub fn set(self, n: i64) -> Assignment<'static> {
         Assignment { column: self.0, value: Value::Integer(n), subtract: false }
@@ -164,6 +208,7 @@ impl Integer {
 
 impl Text {
     pub const fn column(self) -> Column { self.0 }
+    pub fn add_default<'a>(self, s: &'a str) -> AddedColumn<'a> { AddedColumn(self.0, Value::Text(s)) }
     pub fn matches(self, other: Text) -> JoinKey { JoinKey(self.0, other.0) }
     pub fn set<'a>(self, s: &'a str) -> Assignment<'a> {
         Assignment { column: self.0, value: Value::Text(s), subtract: false }
@@ -191,6 +236,17 @@ impl Statement {
 }
 
 impl Relation {
+    fn write_from(self, sql: &mut String) -> Option<()> {
+        let JoinKey(left, right) = self.keys;
+        if !self.left.valid() || !self.right.valid() || self.left.name == self.right.name ||
+            !left.belongs(self.left) || !right.belongs(self.right) { return None; }
+        sql.push_str(" FROM "); sql.push_str(self.left.name);
+        sql.push_str(if self.outer { " LEFT JOIN " } else { " INNER JOIN " });
+        sql.push_str(self.right.name); sql.push_str(" ON ");
+        left.qualified(sql); sql.push_str(" = "); right.qualified(sql);
+        Some(())
+    }
+
     /// Each selected column gets an explicit, unique JSON field name.
     pub fn select<'a>(self, fields: &'a [(Column, &'static str)]) -> Select<'a> {
         Select::new(Source::Joined(self, fields))
@@ -198,13 +254,23 @@ impl Relation {
 }
 
 #[derive(Clone, Copy)]
-enum Source<'a> { Single(Table, &'a [Column]), Joined(Relation, &'a [(Column, &'static str)]) }
+enum Source<'a> {
+    Single(Table, &'a [Column]), Joined(Relation, &'a [(Column, &'static str)]),
+    Model(Table, &'static [Column]), Related(Relation, &'static [Column], &'static [Column]),
+    Grouped(Column, Integer),
+    Invalid,
+}
 
 impl Source<'_> {
     fn owns(self, c: Column) -> bool {
         match self {
             Self::Single(t, _) => c.belongs(t),
             Self::Joined(r, _) => c.belongs(r.left) || c.belongs(r.right),
+            Self::Model(_, fields) => model::declared(fields, c),
+            Self::Related(_, left, right) => model::declared(left, c) || model::declared(right, c),
+            Self::Grouped(key, value) => c.belongs(key.table) && (c.name != key.name || c.integer == key.integer) &&
+                (c.name != value.0.name || c.integer),
+            Self::Invalid => false,
         }
     }
 
@@ -220,9 +286,7 @@ impl Source<'_> {
                 sql.push_str(t.name);
             }
             Self::Joined(r, fields) => {
-                let JoinKey(left, right) = r.keys;
-                if !r.left.valid() || !r.right.valid() || r.left.name == r.right.name ||
-                    !left.belongs(r.left) || !right.belongs(r.right) || fields.is_empty() || fields.len() > 64 { return None; }
+                if fields.is_empty() || fields.len() > 64 { return None; }
                 for (i, &(c, label)) in fields.iter().enumerate() {
                     if !self.owns(c) || !identifier(label) || fields[..i].iter().any(|&(prev, name)|
                         name == label || (prev.table.name == c.table.name && prev.name == c.name)) { return None; }
@@ -231,15 +295,22 @@ impl Source<'_> {
                     sql.push_str(" AS ");
                     sql.push_str(label);
                 }
-                sql.push_str(" FROM ");
-                sql.push_str(r.left.name);
-                sql.push_str(if r.outer { " LEFT JOIN " } else { " INNER JOIN " });
-                sql.push_str(r.right.name);
-                sql.push_str(" ON ");
-                left.qualified(sql);
-                sql.push_str(" = ");
-                right.qualified(sql);
+                r.write_from(sql)?;
             }
+            Self::Model(t, fields) => {
+                if !t.columns(fields, |c| *c) { return None; }
+                model::project(sql, fields, 0);
+                sql.push_str(" FROM "); sql.push_str(t.name);
+            }
+            Self::Related(r, left, right) => {
+                if !r.left.columns(left, |c| *c) || !r.right.columns(right, |c| *c) ||
+                    left.len() + right.len() > 64 || !model::declared(left, r.keys.0) || !model::declared(right, r.keys.1) { return None; }
+                model::project(sql, left, 0);
+                model::project(sql, right, left.len());
+                r.write_from(sql)?;
+            }
+            Self::Grouped(key, value) => model::group_projection(sql, key, value)?,
+            Self::Invalid => return None,
         }
         Some(())
     }
@@ -249,13 +320,25 @@ impl Order {
     fn sql(self) -> &'static str { match self { Self::Asc => " ASC", Self::Desc => " DESC" } }
 }
 
-pub struct Select<'a> {
+pub struct Select<'a, T = Json> {
     source: Source<'a>, filters: Vec<Predicate<'a>>,
+    decoder: fn(Source<'a>, Vec<Json>) -> Option<Vec<T>>,
     order: Option<(Column, Order)>, limit: Option<u32>, page: Option<(Keyset, Order, u32)>,
 }
 
 impl<'a> Select<'a> {
-    fn new(source: Source<'a>) -> Self { Self { source, filters: Vec::new(), order: None, limit: None, page: None } }
+    fn new(source: Source<'a>) -> Self { Self::typed(source, |_, rows| Some(rows)) }
+}
+
+impl<'a, T> Select<'a, T> {
+    fn typed(source: Source<'a>, decoder: fn(Source<'a>, Vec<Json>) -> Option<Vec<T>>) -> Self {
+        Self { source, decoder, filters: Vec::new(), order: None, limit: None, page: None }
+    }
+    pub(crate) fn run(self, read: impl FnOnce(Statement) -> Option<Vec<Json>>) -> Option<Vec<T>> {
+        let source = self.source;
+        let decode = self.decoder;
+        decode(source, read(self.build()?)?)
+    }
     pub fn page(mut self, keys: Keyset, direction: Order, size: u32) -> Self {
         self.page = Some((keys, direction, size)); self
     }
@@ -270,7 +353,17 @@ impl<'a> Select<'a> {
         let filtered = !self.filters.is_empty();
         stmt.filters(self.filters, |c| source.owns(c))?;
         let mut limit = self.limit;
-        if let Some((keys, direction, size)) = self.page {
+        if let Source::Grouped(key, _) = source {
+            if self.page.is_some() { return None; }
+            let direction = match self.order {
+                Some((c, direction)) if model::same_column(c, key) => direction,
+                Some(_) => return None,
+                None => Order::Asc,
+            };
+            stmt.sql.push_str(" GROUP BY "); key.qualified(&mut stmt.sql);
+            stmt.sql.push_str(" ORDER BY "); key.qualified(&mut stmt.sql);
+            stmt.sql.push_str(direction.sql()); stmt.sql.push_str(" NULLS FIRST");
+        } else if let Some((keys, direction, size)) = self.page {
             if self.order.is_some() || limit.is_some() || !(1..=256).contains(&size) { return None; }
             let (first, tie, cursor) = match keys {
                 Keyset::Id(id, after) => (id.column(), None, after.map(|n| (n, None))),
@@ -304,10 +397,11 @@ impl<'a> Select<'a> {
             stmt.sql.push_str(direction.sql());
         }
         if let Some(n) = limit {
+            if n > 256 { return None; }
             stmt.sql.push_str(" LIMIT ?");
             Value::Integer(i64::from(n)).bind(&mut stmt.params)?;
         }
-        Some(stmt)
+        if stmt.sql.len() > 8192 { None } else { Some(stmt) }
     }
 }
 

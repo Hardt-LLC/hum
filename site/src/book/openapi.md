@@ -16,6 +16,17 @@ On a fresh board this returns the updated task. A well-formed ID that does not e
 curl -fsS http://127.0.0.1:4317/openapi.json -o tasks-api.json
 ```
 
+## Export without running a server {#export}
+
+From a checkout, build the task board and capture its document. In a server starter, omit `examples/server`.
+
+```
+./hum openapi examples/server > tasks-api.json
+jq -e '.paths["/api/tasks/{id}"].patch.responses["200"]' tasks-api.json
+```
+
+Only the JSON document goes to stdout. This runs the compiled application over its worker pipe, using initial state for a stored router. It does not bind a socket, load a saved snapshot, run migrations, execute SQL or schedule jobs. An undocumented router, a live document or a handler that needs SQL fails the export. In CI, require a zero exit code before publishing the file. The result describes the application routes, not host session endpoints or reverse proxy policy.
+
 ## Start with the route table {#publish}
 
 In your own app, call `openapi` once on the root router, **after** registering the routes and groups and before calling `run` or `run_stored`. You do not need metadata to publish the route list:

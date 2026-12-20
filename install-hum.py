@@ -13,7 +13,7 @@ import tarfile
 import tempfile
 from urllib.request import build_opener, HTTPRedirectHandler
 
-VERSION = 'v0.1.0-alpha.8'
+VERSION = 'v0.1.0-alpha.9'
 URL = 'https://github.com/Hardt-LLC/hum/releases/download/' + VERSION + '/hum-cli.tar.gz'
 MIB = 1024 * 1024
 
@@ -108,7 +108,7 @@ def install(args):
 case "${{1:-}}" in
   new|doctor) exec {shlex.quote(str(payload / 'hum'))} "$@" ;;
   --version) echo {VERSION} ;;
-  --help|-h|'') echo 'Usage: hum new [--server|--sql|--jobs] <destination> | hum doctor | hum --version' ;;
+  --help|-h|'') echo 'Usage: hum new [--server|--sql|--jobs|--fieldnotes] <destination> | hum doctor | hum --version' ;;
   *) echo 'Use hum new to create a project, then run ./hum inside it.' >&2; exit 2 ;;
 esac
 ''')
