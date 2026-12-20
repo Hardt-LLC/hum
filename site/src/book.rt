@@ -31,6 +31,7 @@ pub fn chapters() -> Vec<Chapter> {
         chapter("sql", server, include_str!("book/sql.md")),
         chapter("postgres", server, include_str!("book/postgres.md")),
         chapter("jobs", server, include_str!("book/jobs.md")),
+        chapter("redis", server, include_str!("book/redis.md")),
         chapter("openapi", server, include_str!("book/openapi.md")),
         chapter("files", server, include_str!("book/files.md")),
         chapter("security", server, include_str!("book/security.md")),

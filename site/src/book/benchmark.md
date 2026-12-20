@@ -1,8 +1,54 @@
 # Measure HTTP throughput and latency
 
-How long does it take to read a counter over a persistent TCP connection? This benchmark requests the same JSON counter from Hum, Gin and Axum. It measures completed requests per second and client-observed latency, not just how fast a router can dispatch a function.
+Choose the service comparison for database-backed HTTP work, or the native counter baseline to isolate HTTP serving. Both compare Hum, Gin and Axum on loopback and report completed requests per second and client-observed latency. They exercise different deployments and must not share a ranking.
 
-## Reproduce a run {#run}
+## Run the PostgreSQL service comparison {#service}
+
+Use a native **x86-64 Linux** host and local amd64 Docker Engine with CPUs 0 and 1 available. The script refuses Arm and macOS rather than measuring emulation. No system PostgreSQL, Node, Go or Rust install is needed. From a full checkout:
+
+```
+./hum build bench/service/app
+bench/service/bench.sh build
+bench/service/bench.sh smoke > .hum/service-smoke.jsonl
+bench/service/bench.sh run > .hum/service-bench.jsonl
+```
+
+`smoke` exercises all three servers and workloads with two clients, two warm-up units and four measured units, in one round. Use it to check the protocol and database effects, not for performance claims. `run` uses three rounds, eight clients, 256 warm-up units and 2,048 measured units **per scenario per server per round**. No HTTP or database port is published. The build fetches locked dependencies and digest-pinned images; measurements run on an isolated loopback network. Use `bench/service/bench.sh clean` to remove the comparison image. The script removes trial containers and their PostgreSQL data volumes on exit.
+
+## What the service workloads do {#service-method}
+
+Every server starts against a new PostgreSQL 17.12 cluster on ordinary Docker volume storage. No tmpfs, relaxed durability, bulk requests or response caches. The driver creates 17 numbered notes in descending order through HTTP. The list and board must return only the first 16 in ascending order. Each body includes non-ASCII text, quotes and HTML metacharacters.
+
+- **`postgres-crud`:** One unit creates a uniquely keyed note with `POST`, reads it back, updates it with `PATCH`, reads the new value, deletes it and reads the key again. Each of the six requests is a separate committed transaction. Reads return an array: a single exact row before deletion and an empty array afterwards.
+- **`postgres-list`:** One unit fetches the first 16 rows ordered by primary key. The client checks every key and body in order after decoding the JSON. JSON encoders can differ in escaping or field order without changing the values.
+- **`postgres-ssr`:** One unit runs that same ordered query and renders the rows into a complete HTML document. Each renderer escapes the dynamic text. The client requires byte-for-byte equality, including the document shell, escaped characters, row order and closing tags. There is no browser or hydration phase.
+
+Hum runs `node host/server.mjs --port 4317 -- /bench/app` with `HUM_DATABASE` set and `HUM_READERS=2`. The built Rattle executable runs directly as the application worker, not through a per-request container or QEMU. The host's normal worker protocol and SQL adapter remain in the measured path. Gin uses pgx pools; Axum uses deadpool-postgres and tokio-postgres. All three have one writer connection and two reader connections, execute parameterized SQL, use serializable writes and repeatable-read, read-only reads, and send successful replies only after commit. Each has a single logical server CPU; the client and PostgreSQL share another. Each container has a 1 GiB memory limit. Builds use the pinned compilers and optimized configurations, not development servers.
+
+Before timing, the driver checks field validation, duplicate keys and missing mutations. A **separate PostgreSQL session** confirms that inserts, updates and deletes committed and that rejected writes did not alter the row. Every response in warm-up and measurement must pass its workload checks. The driver also verifies the complete table outside each timed batch. A timeout, unexpected result or process failure invalidates the run; do not use partially written JSON lines.
+
+Each closed-loop client sends one HTTP/1.1 request at a time over keep-alive. Batches start with fresh sockets. Server order rotates by round, as does scenario order; startup, seeding, correctness probes, warm-up and final database checks are not timed. A service result is not framework-only overhead: it includes network, pooling, serialization, validation, PostgreSQL, storage and the service's runtime. CPU contention between database and client, shared VM hardware, warm caches and durable-write latency can affect the results. A growing production dataset, a remote database and open-loop arrivals are different workloads.
+
+## Read service evidence {#service-results}
+
+`service-bench.jsonl` starts with an environment record (image IDs/digests, executable hashes, Node and driver versions, CPU placement, limits and load). Each subsequent row identifies the framework, scenario, round and position. Throughput counts **HTTP requests**, not CRUD cycles. The aggregate p50, p95 and p99 are nearest-rank **microseconds per HTTP request**, including body consumption and validation; `operations` breaks these out by CRUD step. Compare one scenario at a time and retain the individual trials:
+
+```
+jq -r 'select(.scenario == "postgres-crud") | [.round,.framework,.requests,.requests_per_second,.p95_us] | @tsv' .hum/service-bench.jsonl
+```
+
+For hosted evidence, open [Compare HTTP servers](https://github.com/Hardt-LLC/hum/actions/workflows/benchmark.yml), choose **Run workflow**, select the branch and choose `measure` (or `smoke` to check correctness only). Or dispatch and download with GitHub CLI, substituting the revision and successful run ID:
+
+```
+gh workflow run benchmark.yml --ref BRANCH -f profile=measure
+gh run list --workflow benchmark.yml --branch BRANCH
+gh run download RUN_ID -n service-benchmark -D results/service
+gh run download RUN_ID -n http-benchmark -D results/native
+```
+
+`results/service/` contains `service-bench.jsonl` and `runner.txt` (revision, run URL, kernel, CPU, memory and storage). `results/native/` contains `http-bench.jsonl` and its own `runner.txt`. These are separate jobs and may use different VMs. No service timings are claimed without a completed measurement and its raw artifact.
+
+## Run the native counter baseline {#run}
 
 Use a full checkout, Bash and Docker Engine with at least two available logical CPUs (0 and 1). Building Hum also needs the memory and instruction-set support described in the [native listener guide](native.html#start). The first build downloads compiler images and dependencies. The measurements themselves run without external network access. Each client sends `GET /api/count`. Run from the repository root:
 
@@ -22,7 +68,7 @@ bench/http/bench.sh run -rounds 1 -connections 2 -warmup 32 -requests 256
 
 A nonzero exit invalidates the comparison, even if earlier rows were printed. A client timeout, malformed response, wrong status or body, or lost persistent connection is an error, not a completed sample. Do not publish the short protocol check as a performance result.
 
-## What is held constant {#method}
+## What the native counter holds constant {#method}
 
 Each server is a `linux/amd64` executable. Hum runs the proved `examples/native` binary with `--hum-native`. Its target requests Rattle `o3 = True`; upstream's [release rule](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/bazel/rules.bzl) passes `-O3` and permits fallback to fewer optimizations. This is the deployable Hum example, not a separately tuned route implementation. Gin 1.11.0 uses Go 1.25.7's ordinary optimized build, release mode and no logging middleware. Axum 0.8.8 uses Rust 1.93.1, Tokio 1.49.0 and `cargo build --release --locked`. Each handler serializes a numeric count; none serves a prebuilt response. The Dockerfile pins image digests. Go module versions and checksums and the Rust dependency lock are in `bench/http/`.
 
@@ -30,7 +76,7 @@ One container runs a single server at a time, pinned to CPU 0. The same Go clien
 
 Each client connects over IPv4 loopback, issues one HTTP/1.1 request at a time and consumes the entire response before sending another. The check requires status `200`, JSON content type and exactly the byte `0`. There are no redirects, automatic retries, cookies, TLS, compression or pipelining. Every client opens a new socket after 64 requests, below the Hum listener's per-connection cap. New sockets start the measured phase, and connection setup counts toward the first request's latency. With the defaults there are exactly 2,048 measured TCP connections per server per round.
 
-## Read the measurements {#results}
+## Read the native measurements {#results}
 
 The first JSON line records the UTC time, Docker engine version and architecture, image ID, server binary hashes, limits and workload. Each subsequent line gives the framework, round, position, completed request and connection counts, measured seconds, requests per second, and nearest-rank p50, p95 and p99 in **microseconds**. A p99 of 500 means at least 99% of requests in that trial completed within 0.5 ms. The clock includes the response body read and validation; throughput uses elapsed wall time for the entire batch.
 
@@ -44,7 +90,7 @@ Compare medians across rounds for the same framework and workload, keeping the i
 
 The [GitHub Actions benchmark](https://github.com/Hardt-LLC/hum/actions/workflows/benchmark.yml) runs on an x86-64 Ubuntu VM. It uses `bench/http/bench.sh run -warmup 4096 -requests 32768` for three rotating rounds. Download the `http-benchmark` artifact for the trial data and runner details. VM results can vary between runs. The [alpha.6 release](https://github.com/Hardt-LLC/hum/releases/tag/v0.1.0-alpha.6) includes the raw JSON lines, machine details and the median and range of the measurements.
 
-## Know the limits {#limits}
+## Limits of the native baseline {#limits}
 
 This is a closed-loop, single-server-CPU test of one small, read-only JSON route. The client backs off naturally when responses slow; it does not model independent arrivals or measure queueing under a fixed offered rate. The client itself can limit throughput. CPU affinity keeps the two processes off the same logical CPU but cannot eliminate shared caches, other tenants, VM scheduling or power management. Run on an idle machine and report spread, not a blanket ranking of frameworks.
 

@@ -101,18 +101,15 @@ Except for [binary or multipart uploads](files.html), a body must be UTF-8, at m
 
 ## Bind a request to a type {#binding}
 
-Define the input once. This is the type the starter uses for both `POST /api/tasks` and the native `POST /tasks` form. The trimmed title borrows the request. The board only copies it after validation succeeds.
+The starter uses one type for both `POST /api/tasks` and the native `POST /tasks` form. `ApiInput` derives the binding and its [OpenAPI schema](openapi.html#operations). The trimmed title borrows the request; the board copies it only after validation succeeds.
 
 ```rt A shared input type
-use hum::{Bind, Fields, Invalid};
+use hum::ApiInput;
 
-struct NewTask<'a> { title: &'a str }
-
-impl<'a> Bind<'a> for NewTask<'a> {
-    fn bind(fields: Fields<'a>) -> Result<Self, Invalid> {
-        fields.only(&["title"])?;
-        Ok(Self { title: fields.text("title", 100)? })
-    }
+#[derive(ApiInput)]
+struct NewTask<'a> {
+    #[max_chars(100)]
+    title: &'a str,
 }
 ```
 
@@ -124,6 +121,8 @@ let input = match req.bind_json::<NewTask>() {
 ```
 
 Use `bind_form`, `bind_query` or `bind_params` to read a different source. They never merge values. A binding error returns `400` for parameters or a query and `422` for a parsed body. A different media type returns `415`. The error object names the `field` and explains the `error` without copying the submitted value.
+
+An `ApiInput` rejects unknown fields. All fields are required except `Option<T>`; an explicit JSON `null` still fails. Use `Vec<T>` for a JSON array or a repeated form/query name. For application-specific parsing or validation, implement `Bind<'a>` by hand. Its `bind(fields: Fields<'a>) -> Result<Self, Invalid>` method has these building blocks:
 
 `fields.only(&["title"])`
 : Reject unknown fields. This check does not require the listed fields to be present.
@@ -190,7 +189,7 @@ Automatic OPTIONS, routing failures and malformed bodies bypass this chain. Auth
 
 An HTTP router can also [read and write SQL](sql.html), [send live updates](streams.html) and [trace requests](operations.html). Configure [browser origins and request limits](security.html) on the host. For an experimental HTTP/1.1 counter without the host, see the [native listener](native.html).
 
-The Node host handles HTTP, authentication, database connections and timeouts. Rattle handles routing, validation and application state. By default one worker handles complete requests in sequence. A stored router can add [parallel readers](state.html#readers). Up to 32 requests can be in flight, including bodies still arriving. More get `503`. The host does not replay a request or silently replace a failed worker. Check readiness and restart explicitly.
+The Node host handles HTTP, authentication, database connections and timeouts. Rattle handles routing, validation and application state. By default one worker handles complete requests in sequence. Add parallel readers to a [snapshot router](state.html#readers) or a [PostgreSQL router](postgres.html#pool). Up to 32 requests can be in flight, including bodies still arriving. More get `503`. The host does not replay a request or silently replace a failed worker. Check readiness and restart explicitly.
 
 `./hum watch` keeps the last working app after a failed build. A successful rebuild restarts the router. `run_stored()` reopens its database. `run()` starts fresh. Keep initialization repeatable: watch probes the candidate before publishing it. Reserve stdout for Hum’s protocol.
 

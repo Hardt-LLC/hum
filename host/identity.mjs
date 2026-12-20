@@ -1,4 +1,3 @@
-import { readFileSync } from 'node:fs';
 import { principal } from './policy.mjs';
 import { error } from './worker.mjs';
 
@@ -6,7 +5,8 @@ export const callbackEndpoint = '/_hum/callback';
 const invalid = () => new TypeError('Invalid Hum identity configuration.');
 const denied = () => error(401, 'Authentication required.');
 const role = /^[A-Za-z0-9_-]{1,48}$/;
-const transactionSeconds = 300, maxTransactions = 128;
+const transactionSeconds = 300;
+export const maxTransactions = 128;
 const opaque = value => typeof value === 'string' && /^[\x21-\x7e]{1,255}$/.test(value);
 function fields(value, allowed) {
   if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).some(k => !allowed.includes(k))) throw invalid();
@@ -14,10 +14,9 @@ function fields(value, allowed) {
 
 // Metadata is pinned by the operator. Nothing in a token or callback selects
 // an issuer, a key source, an algorithm, a client, or a redirect destination.
-export function createIdentity(path, secure, origin) {
-  if (typeof path !== 'string' || !path) throw invalid();
+export function createIdentity(source, secure, origin, shared) {
   let config;
-  try { config = JSON.parse(readFileSync(path, 'utf8')); } catch { throw invalid(); }
+  try { config = JSON.parse(source); } catch { throw invalid(); }
   fields(config, ['issuer', 'jwksUri', 'algorithm', 'audience', 'oauth', 'accounts', 'allowLoopbackHttp']);
   const {issuer, jwksUri, algorithm = 'RS256', audience, oauth, allowLoopbackHttp = false} = config;
   if (typeof allowLoopbackHttp !== 'boolean' || !['RS256', 'PS256', 'ES256'].includes(algorithm) ||
@@ -94,7 +93,8 @@ export function createIdentity(path, secure, origin) {
 
   // Binding and state are independent: callback URL possession alone does not
   // identify the initiating browser. Only the opaque binding goes in a cookie.
-  const pending = new Map();
+  const pending = shared ?? new Map();
+  const cancel = binding => shared ? pending.remove(binding) : pending.delete(binding);
   const redirectFor = host => {
     const incoming = new URL(`${secure ? 'https' : 'http'}://${host}${callbackEndpoint}`).href;
     if (secure && incoming !== oauth.redirectUri) throw denied();
@@ -103,24 +103,30 @@ export function createIdentity(path, secure, origin) {
   async function start(host, previous, proxyUser, sessionId) {
     const redirectUri = redirectFor(host), api = await loadOAuth();
     const verifier = api.generateRandomCodeVerifier(), challenge = await api.calculatePKCECodeChallenge(verifier);
-    const now = performance.now();
-    for (const [binding, tx] of pending) { if (tx.until > now) break; pending.delete(binding); }
-    pending.delete(previous);
-    if (pending.size >= maxTransactions) throw error(503, 'Too many sign-in attempts in progress.');
     const state = api.generateRandomState(), nonce = api.generateRandomNonce(), binding = api.generateRandomState();
     const location = new URL(metadata.authorization_endpoint);
     const params = {client_id: client.client_id, redirect_uri: redirectUri, response_type: 'code',
       scope: 'openid', code_challenge_method: 'S256', code_challenge: challenge, state, nonce};
     for (const [key, value] of Object.entries(params)) location.searchParams.set(key, value);
-    pending.set(binding, {state, nonce, verifier, redirectUri, proxyUser, sessionId, until: now + transactionSeconds * 1000});
+    const tx = {state, nonce, verifier, redirectUri, proxyUser, sessionId};
+    if (shared) await pending.put(binding, tx, transactionSeconds * 1000, previous, false);
+    else {
+      const now = performance.now();
+      for (const [id, entry] of pending) { if (entry.until > now) break; pending.delete(id); }
+      pending.delete(previous);
+      if (pending.size >= maxTransactions) throw error(503, 'Too many sign-in attempts in progress.');
+      pending.set(binding, {...tx, until: now + transactionSeconds * 1000});
+    }
     return {binding, seconds: transactionSeconds, location: location.href};
   }
   async function finish(host, query, binding, proxyUser) {
     if (!oauth) throw denied();
-    const tx = pending.get(binding), redirectUri = redirectFor(host);
-    if (!tx || tx.until <= performance.now() || tx.proxyUser !== proxyUser || tx.redirectUri !== redirectUri ||
+    const tx = await pending.get(binding), redirectUri = redirectFor(host);
+    if (!tx || (!shared && tx.until <= performance.now()) || tx.proxyUser !== proxyUser || tx.redirectUri !== redirectUri ||
         query.getAll('state').length !== 1 || query.get('state') !== tx.state) throw denied();
-    pending.delete(binding); // Consume before anything can suspend; even failed exchanges are final.
+    // Only one callback may consume the binding, even across replicas. A
+    // mismatched state or proxy user cannot burn a legitimate sign-in.
+    if (!await cancel(binding)) throw denied();
     const api = await loadOAuth(), signatures = await loadJose();
     jwks ??= signatures.createRemoteJWKSet(keys);
     try {
@@ -137,5 +143,5 @@ export function createIdentity(path, secure, origin) {
       return {account: verifiedAccount(claims, proxyUser), sessionId: tx.sessionId};
     } catch { throw denied(); }
   }
-  return {verify, start, finish, cancel: binding => pending.delete(binding), oauth: !!oauth};
+  return {verify, start, finish, cancel, oauth: !!oauth};
 }

@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { appendFileSync, existsSync, readFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
-import { callbackEndpoint, createIdentity } from './identity.mjs';
+import { callbackEndpoint, createIdentity, maxTransactions } from './identity.mjs';
 import { principal } from './policy.mjs';
 import { error } from './worker.mjs';
 
@@ -14,9 +14,8 @@ const token = () => randomBytes(32).toString('base64url');
 const digest = key => createHash('sha256').update(key).digest('hex');
 const configError = () => new Error('Invalid Hum access key file.');
 
-function accounts(path) {
+function accounts(text) {
   const keys = new Map();
-  const text = readFileSync(path, 'utf8');
   if (!text.endsWith('\n')) throw configError();
   for (const line of text.slice(0, -1).split('\n')) {
     const [user, hash, ...extra] = line.split(' ');
@@ -29,7 +28,7 @@ function accounts(path) {
 // Keys are random credentials, never passwords. Only the digest is stored.
 function issue(user, path) {
   if (!principal.test(user)) throw configError();
-  if (existsSync(path)) accounts(path);
+  if (existsSync(path)) accounts(readFileSync(path, 'utf8'));
   const key = token();
   appendFileSync(path, `${user} ${digest(key)}\n`, {mode: 0o600});
   return key;
@@ -57,13 +56,19 @@ function form(user, invalid, provider) {
   return `<main class="access"><header><small>Hum / Private server</small></header>${content}</main>`;
 }
 
-export function createAccess({keys, identity, secure, origin, sessionSeconds = 3600, maxSessions = 32, maxPerUser = maxSessions}) {
+export function createAccess({keys, identity, secure, origin, shared, sessionSeconds = 3600, maxSessions = 32, maxPerUser = maxSessions}) {
   if ((keys === undefined) === (identity === undefined)) throw new TypeError('Configure exactly one Hum credential source.');
   if (!Number.isSafeInteger(sessionSeconds) || sessionSeconds < 1 || sessionSeconds > 86400) throw configError();
-  const users = keys === undefined ? null : accounts(keys);
-  const provider = identity === undefined ? null : createIdentity(identity, secure, origin);
-  const sessions = new Map(), name = secure ? '__Host-hum' : 'hum', bindingName = name + '-login';
-  const live = entry => entry !== undefined && performance.now() < entry.until && (entry.expires === undefined || Date.now() < entry.expires);
+  const source = readFileSync(keys ?? identity, 'utf8');
+  // Never authorize a session minted under a different issuer, key file, role
+  // mapping or transport policy. Pin the same bytes that were actually parsed.
+  const scope = shared && digest(JSON.stringify([origin, secure, sessionSeconds, keys !== undefined, source]));
+  const users = keys === undefined ? null : accounts(source);
+  const provider = identity === undefined ? null : createIdentity(source, secure, origin, shared?.records(`oidc:${scope}`, maxTransactions));
+  const sessions = shared?.records(`sessions:${scope}`, maxSessions, maxPerUser) ?? new Map();
+  const name = secure ? '__Host-hum' : 'hum', bindingName = name + '-login';
+  const live = entry => entry !== undefined && (shared || performance.now() < entry.until) &&
+    (entry.expires === undefined || Date.now() < entry.expires);
   function lookup(key, proxyUser) {
     if (!key || !/^[A-Za-z0-9_-]{43}$/.test(key)) return;
     const user = users.get(digest(key));
@@ -73,8 +78,9 @@ export function createAccess({keys, identity, secure, origin, sessionSeconds = 3
   // Called only after Host, Origin and any release proxy principal are verified.
   async function access(req, res, path, type, body, proxyUser, show) {
     const dedicated = secure || req.headers.host.toLowerCase() === sessionHost(req.socket.localPort);
-    const id = dedicated ? cookie(req, name) : undefined;
-    const entry = sessions.get(id);
+    const raw = dedicated ? cookie(req, name) : undefined;
+    const id = raw === undefined ? undefined : digest(raw);
+    const entry = id && await sessions.get(id);
     const current = live(entry) && (!secure || entry.user === proxyUser) ? entry : undefined;
     const auth = req.headersDistinct.authorization;
     const bearer = auth?.length === 1 && /^Bearer ([A-Za-z0-9._-]+)$/i.exec(auth[0]);
@@ -93,21 +99,25 @@ export function createAccess({keys, identity, secure, origin, sessionSeconds = 3
       if (!provider) return lookup(key, proxyUser);
       try { return await provider.verify(key, proxyUser); } catch (cause) { if (cause.status === 401) return deny(); throw cause; }
     };
-    function issueSession(account, replaceId) {
-      const duration = Math.min(sessionSeconds * 1000, account.expires === undefined ? Infinity : account.expires - Date.now());
+    async function issueSession(account, replaceId) {
+      const duration = Math.floor(Math.min(sessionSeconds * 1000, account.expires === undefined ? Infinity : account.expires - Date.now()));
       if (duration <= 0) return deny();
-      // Token-derived deadlines can precede older entries. Only sweep on mint;
-      // ordinary lookups remain O(1), and expired entries never grant access.
-      let count = 0;
-      for (const [key, value] of sessions) {
-        if (!live(value)) sessions.delete(key);
-        else if (value.user === account.user && key !== replaceId) count++;
-      }
-      if (count >= maxPerUser) throw error(429, 'Too many sessions for this account.');
-      if (!sessions.has(replaceId) && sessions.size >= maxSessions) throw error(503, 'Session limit reached.');
-      sessions.delete(replaceId);
       const fresh = token();
-      sessions.set(fresh, {...account, until: performance.now() + duration});
+      if (shared) {
+        await sessions.put(digest(fresh), account, duration, replaceId);
+      } else {
+        // Token-derived deadlines can precede older entries. Only sweep on mint.
+        let count = 0;
+        for (const [key, value] of sessions) {
+          if (!live(value)) sessions.delete(key);
+          else if (value.user === account.user && key !== replaceId) count++;
+        }
+        if (replaceId && !sessions.has(replaceId)) return deny();
+        if (count >= maxPerUser) throw error(429, 'Too many sessions for this account.');
+        if (!replaceId && sessions.size >= maxSessions) throw error(503, 'Session limit reached.');
+        sessions.delete(replaceId);
+        sessions.set(digest(fresh), {...account, until: performance.now() + duration});
+      }
       setCookie(name, fresh, Math.ceil(duration / 1000), 'Strict');
     }
     if (provider?.oauth && path === callbackEndpoint) {
@@ -117,8 +127,8 @@ export function createAccess({keys, identity, secure, origin, sessionSeconds = 3
       const {account, sessionId} = await provider.finish(req.headers.host, query, cookie(req, bindingName), proxyUser);
       // Strict session cookies may be absent on the cross-site return. Rotate
       // only the session that started this flow, and never revive a logout.
-      if ((sessionId && !live(sessions.get(sessionId))) || (current && id !== sessionId)) return deny();
-      issueSession(account, sessionId);
+      if (current && id !== sessionId) return deny();
+      await issueSession(account, sessionId);
       setCookie(bindingName, '', 0, 'Lax');
       // A fresh same-origin navigation sends the Strict session cookie. Avoid a
       // redirect chain originating at the IdP, and never forward the code URL.
@@ -136,10 +146,11 @@ export function createAccess({keys, identity, secure, origin, sessionSeconds = 3
         if (req.method === 'DELETE' || native && body === 'logout=1') {
           if (auth || !current) return deny();
           if (provider?.oauth) {
-            provider.cancel(cookie(req, bindingName));
+            await provider.cancel(cookie(req, bindingName));
             setCookie(bindingName, '', 0, 'Lax');
           }
-          sessions.delete(id);
+          const revoked = shared ? await sessions.remove(id) : sessions.delete(id);
+          if (!revoked) return deny();
           setCookie(name, '', 0, 'Strict');
           if (native) redirect(endpoint); else res.writeHead(204).end();
           return;
@@ -158,7 +169,7 @@ export function createAccess({keys, identity, secure, origin, sessionSeconds = 3
           if (native && wantsPage) return show(form(undefined, true, provider), 401);
           return deny();
         }
-        issueSession(account, current ? id : undefined);
+        await issueSession(account, current ? id : undefined);
         if (native) redirect('/'); else res.writeHead(204).end();
         return;
       }
@@ -179,7 +190,9 @@ export function createAccess({keys, identity, secure, origin, sessionSeconds = 3
       res.writeHead(200, {'Content-Type': 'application/json; charset=utf-8'}).end(JSON.stringify(provider ? {user, roles} : {user}));
       return;
     }
-    const active = !auth ? () => sessions.get(id) === current && live(current)
+    // The opaque ID is immutable. Rotation always removes it before publishing
+    // the replacement. Check it again after queuing and on each stream delivery.
+    const active = !auth ? async () => live(await sessions.get(id))
       : account.expires === undefined ? undefined : () => Date.now() < account.expires;
     return {user, roles, session: !auth, active};
   }

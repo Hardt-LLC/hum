@@ -21,17 +21,30 @@ function lane(worker) {
 
 export async function startEngine(worker, decodeReply, {database, readers, startReader, startWorker}) {
   const writer = lane(worker), pool = [];
-  let store, sql, committed, retired = false;
+  let store, committed, retired = false;
   function retire() {
     if (retired) return;
     retired = true;
-    worker.stop(unavailable());
-    for (const reader of pool) reader.worker.stop(unavailable());
+    for (const slot of [writer, ...pool]) {
+      slot.worker.stop(unavailable());
+      if (slot.sql?.pending) slot.sql.signal('SIGKILL');
+      slot.sql?.stop(unavailable());
+    }
     store?.close();
-    if (sql?.pending) sql.signal('SIGKILL');
-    sql?.stop(unavailable());
   }
   worker.closed.then(retire);
+
+  // A fixed pool: each Rattle worker leases the same connection for its entire
+  // lifetime. The pipe cannot interleave statements from two transactions.
+  async function connect(slot) {
+    if (retired) throw unavailable();
+    slot.sql = startWorker({command: process.execPath, args: [fileURLToPath(new URL('./sql-worker.mjs', import.meta.url))],
+      frameTimeoutMs: worker.frameTimeoutMs, idleTimeoutMs: 0, env: {NODE_EXTRA_CA_CERTS: process.env.NODE_EXTRA_CA_CERTS}});
+    slot.sql.closed.then(retire);
+    const result = await slot.sql.exchange(JSON.stringify([database, worker.migrations]) + '\n', decodeText);
+    if (result === 'unsupported') throw error(503, 'SQL routers require Node 24.16+ LTS or 26.1+.');
+    if (result !== 'ready') throw error(503, 'Cannot open or migrate the SQL database.');
+  }
   try {
     if (!worker.migrations && /^[a-z][a-z0-9+.-]*:\/\//i.test(database))
       throw error(503, 'Database URLs require a SQL router.');
@@ -42,35 +55,36 @@ export async function startEngine(worker, decodeReply, {database, readers, start
       const existing = store.load();
       committed = await load(worker, existing);
       if (existing === undefined) store.save(committed);
-      for (let i = 0; i < readers; i++) {
-        const reader = lane(startReader());
-        pool.push(reader);
-        reader.worker.closed.then(retire);
-      }
-      await Promise.all(pool.map(async reader => {
-        if (await reader.worker.probe() !== 'http' || !reader.worker.stored || reader.worker.traced !== worker.traced ||
-            reader.worker.roles !== worker.roles) throw unavailable();
-        reader.snapshot = await load(reader.worker, committed);
-      }));
-    } else if (readers) throw error(503, 'Read workers require a stored router.');
-    else if (worker.migrations) {
-      sql = startWorker({command: process.execPath, args: [fileURLToPath(new URL('./sql-worker.mjs', import.meta.url))],
-        frameTimeoutMs: worker.frameTimeoutMs, idleTimeoutMs: 0, env: {NODE_EXTRA_CA_CERTS: process.env.NODE_EXTRA_CA_CERTS}});
-      sql.closed.then(retire);
-      const result = await sql.exchange(JSON.stringify([database, worker.migrations]) + '\n', decodeText);
-      if (result === 'unsupported') throw error(503, 'SQL routers require Node 24.16+ LTS or 26.1+.');
-      if (result !== 'ready') throw error(503, 'Cannot open or migrate the SQL database.');
+    } else if (worker.migrations) {
+      if (readers && !/^postgres(?:ql)?:\/\//i.test(database)) throw error(503, 'SQL read workers require PostgreSQL.');
+      await connect(writer);
+    } else if (readers) throw error(503, 'Read workers require a stored or PostgreSQL router.');
+    if (retired) throw unavailable();
+    for (let i = 0; i < readers; i++) {
+      const reader = lane(startReader());
+      pool.push(reader);
+      reader.worker.closed.then(retire);
     }
+    await Promise.all(pool.map(async reader => {
+      const peer = reader.worker;
+      if (await peer.probe() !== 'http' || peer.stored !== worker.stored || peer.traced !== worker.traced ||
+          peer.roles !== worker.roles || peer.jobs !== worker.jobs ||
+          JSON.stringify(peer.migrations) !== JSON.stringify(worker.migrations)) throw unavailable();
+      if (store) reader.snapshot = await load(peer, committed);
+      else await connect(reader);
+    }));
   } catch (cause) {
     retire();
     throw cause.status ? cause : error(503, 'Cannot open the Hum database. Check its path, permissions and exclusive lock.');
   }
 
-  const available = () => !retired && !worker.stopped && !sql?.stopped && pool.every(reader => !reader.worker.stopped);
+  const healthy = slot => !slot.worker.stopped && !slot.sql?.stopped;
+  const available = () => !retired && healthy(writer) && pool.every(healthy);
   async function run(slot, line, read, res, trace, active, prepare) {
     if (res?.destroyed) return;
     if (!available()) throw unavailable();
-    if (!active()) throw error(401, 'Session expired.');
+    if (!await active()) throw error(401, 'Session expired.');
+    const {sql} = slot;
     const start = performance.now();
     if (trace) trace.queueMs = start - trace.queued;
     let reply, next, refused, deliver;
@@ -78,7 +92,7 @@ export async function startEngine(worker, decodeReply, {database, readers, start
       if (sql) {
         if (await sql.exchange(read ? 'read\n' : 'write\n', decodeText) !== 'started') throw unavailable();
         let failed = false;
-        reply = await worker.exchange(line, decodeReply, async payload => {
+        reply = await slot.worker.exchange(line, decodeReply, async payload => {
           if (trace) trace.statements++;
           const result = await sql.exchange('SQL\t' + payload + '\n', decodeText);
           if (result === 'null') failed = true;
@@ -128,14 +142,27 @@ export async function startEngine(worker, decodeReply, {database, readers, start
       if (trace) trace.workerMs = performance.now() - start;
     }
     if (refused) throw refused;
-    deliver?.();
+    await deliver?.();
     return reply;
+  }
+
+  function enqueue(slot, task) {
+    slot.pending++;
+    const pending = slot.tail.then(task);
+    const done = () => { slot.pending--; };
+    slot.tail = pending.then(done, done);
+    return pending;
   }
 
   return {
     available,
     // Disconnected callers can have a write in flight after the HTTP listener closes.
-    settled: () => writer.tail,
+    settled: () => Promise.all([writer.tail, ...pool.map(reader => reader.tail)]),
+    // Queue the entire tick, including Redis acquisition and post-commit
+    // publication. Shutdown must not split either from the SQL transaction.
+    schedule(task, prepare) {
+      return enqueue(writer, () => task(line => run(writer, line, false, null, null, () => true, prepare)));
+    },
     exchange(method, line, res, trace, active, prepare) {
       const read = !['POST', 'PUT', 'PATCH', 'DELETE'].includes(method);
       if (trace) trace.queued = performance.now();
@@ -144,11 +171,7 @@ export async function startEngine(worker, decodeReply, {database, readers, start
         slot = pool[0];
         for (const reader of pool) if (reader.pending < slot.pending) slot = reader;
       }
-      slot.pending++;
-      const pending = slot.tail.then(() => run(slot, line, read, res, trace, active, prepare));
-      const done = () => { slot.pending--; };
-      slot.tail = pending.then(done, done);
-      return pending;
+      return enqueue(slot, () => run(slot, line, read, res, trace, active, prepare));
     },
   };
 }

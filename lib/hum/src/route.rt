@@ -27,11 +27,7 @@ impl Data {
 
     /// Accepts unsigned decimal digits without a sign, padding or whitespace.
     pub fn u32(&self, name: &str) -> Option<u32> {
-        let value = self.single(name)?;
-        if value.len() > 10 || !value.as_bytes().first()?.is_ascii_digit() || (value.len() > 1 && value.starts_with('0')) {
-            return None;
-        }
-        value.parse::<u32>().ok()
+        decimal_u32(self.single(name)?)
     }
 
     /// A navigation event carries a single field, named `url`.
@@ -41,6 +37,13 @@ impl Data {
         }
         Route::parse(self.get("url")?)
     }
+}
+
+pub(crate) fn decimal_u32(value: &str) -> Option<u32> {
+    if value.len() > 10 || !value.as_bytes().first()?.is_ascii_digit() || (value.len() > 1 && value.starts_with('0')) {
+        return None;
+    }
+    value.parse::<u32>().ok()
 }
 
 /// A local absolute path and its ordered query fields, decoded once.

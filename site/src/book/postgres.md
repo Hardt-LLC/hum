@@ -17,7 +17,21 @@ GRANT USAGE, CREATE ON SCHEMA public TO hum_app;
 
 Set `HUM_DATABASE` to a `postgres://` or `postgresql://` URL with a host and database name. For example, the shape for a local server is `postgresql://hum_app@127.0.0.1:5432/hum_app`. Supply a password in the URL when the server requires one; percent-encode reserved characters in credentials. Inject the complete URL as a secret. Do not paste passwords into a command line, commit them or print them in startup logs. With the environment set, start your SQL application as usual.
 
-Off loopback the connection requires TLS with certificate and hostname verification. `sslmode=verify-full` and `sslmode=require` both require verification; there is no fallback to plaintext. Loopback (`localhost`, an IPv4 loopback literal or `::1`) allows plaintext by default; specify `sslmode=verify-full` to require verified TLS there too. Hum accepts no other URL settings except `sslmode=disable` on loopback. Use the server's certificate hostname and a trusted issuing CA. Do not disable certificate checks to resolve a trust error. Connect directly or use a session-mode proxy: a router keeps one connection, not a transaction-pooled session.
+Off loopback the connection requires TLS with certificate and hostname verification. `sslmode=verify-full` and `sslmode=require` both require verification; there is no fallback to plaintext. Loopback (`localhost`, an IPv4 loopback literal or `::1`) allows plaintext by default; specify `sslmode=verify-full` to require verified TLS there too. Hum accepts no other URL settings except `sslmode=disable` on loopback. Use the server's certificate hostname and a trusted issuing CA. Do not disable certificate checks to resolve a trust error.
+
+## Size the connection pool {#pool}
+
+By default a single Rattle worker and PostgreSQL connection handle every request. To let reads proceed while a write is running, build a [Dispatch project](dispatch-app.html#start), set `HUM_DATABASE` and run:
+
+```
+HUM_READERS=2 ./hum serve
+```
+
+This opens three long-lived database sessions. The writer handles mutations and background work. Each extra worker owns a connection to the same database, not a lagging replica. Hum sends GET, HEAD and OPTIONS to the least busy reader. Every statement in a request uses that worker's connection until commit or rollback. An overlapping read can see an older committed snapshot. A new request after a successful write sees that change or a later commit.
+
+Set `HUM_READERS` to 0–8. Budget one writer plus that many readers **per host**, including during rolling upgrades. Each connection also needs a SQL process and a Rattle worker. Connect directly or use a session-mode proxy. If any worker or database connection fails, Hum withdraws readiness rather than silently replaying a transaction. Restart the affected host.
+
+Each connection prepares up to 64 different statements, including any casts needed for integer parameters. Later statements still run without a saved name. Each read-only transaction also caches its first eight distinct successful queries, including bindings. A repeated, byte-identical call uses the cached result and still counts toward the 128-call limit. Commit and rollback discard these results. Write transactions never cache rows, so a second query can see the handler's own changes. This is not an HTTP response cache.
 
 ## Choose portable SQL {#dialect}
 

@@ -2,6 +2,7 @@
 #![dialect(Rust)]
 
 use hum::{Json, Request, Response, Router, Tag};
+use std::io;
 
 fn home(count: &u32, _: &Request) -> Response {
     Response::html(200, "Native counter", |ui| {
@@ -20,10 +21,15 @@ fn increment(value: &mut u32, req: &Request) -> Response {
     count(value, req)
 }
 
-fn main() -> std::io::Result<()> {
+fn main() -> io::Result<()> {
     let mut app = Router::new(0u32);
     app.read("/", home);
     app.read("/api/count", count);
     app.post("/api/count", increment);
-    if std::env::args().nth(1).as_deref() == Some("--hum-native") { app.run_native() } else { app.run() }
+    let mut args = std::env::args().skip(1);
+    if args.next().as_deref() != Some("--hum-native") { return app.run(); }
+    let Some(count) = args.next() else { return app.run_native(); };
+    if args.next().is_some() { return Err(io::Error::new(io::ErrorKind::InvalidInput, "Expected --hum-native [N]")); }
+    let workers = count.parse::<usize>().map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "Expected 1 to 8 native workers"))?;
+    app.run_native_workers(workers)
 }

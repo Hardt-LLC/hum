@@ -164,6 +164,13 @@ fn roles_are_exact_authenticated_host_fields_not_request_data() {
     for (roles, status) in [("editor", 204), ("reader,editor", 204), ("Editor", 403), ("editorial", 403)] {
         assert_eq!(app.receive(&format!("GET\t/\tlee\t\t\tsession\troles={}\t{}", roles, id)).unwrap().status(), status);
     }
+    let roles = "a,".repeat(15);
+    let longest = "a".repeat(128);
+    assert_eq!(app.receive(&format!("GET\t/\t{}\t\t\tsession\troles={}editor\t{}", longest, roles, id)).unwrap().status(), 204);
+    for user in ["", "white space", "embedded%09tab", &format!("{}x", longest)] {
+        assert!(app.receive(&format!("GET\t/\t{}\t\t\tsession\troles=editor\t{}", user, id)).is_none());
+    }
+    assert!(app.receive(&format!("GET\t/\tlee\t\t\troles={}a,editor\t{}", roles, id)).is_none());
     for fields in ["\t\t\troles=editor", "lee\t\t\troles=", "lee\t\t\troles=x,,y", "lee\t\t\troles=editor\troles=x"] {
         assert!(app.receive(&format!("GET\t/\t{}\t{}", fields, id)).is_none());
     }

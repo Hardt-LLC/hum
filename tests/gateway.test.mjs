@@ -19,6 +19,14 @@ test('server metadata matches the live grouped API including captures and non-20
   const schema = patch.requestBody.content['application/json'].schema;
   assert.deepEqual(schema.required, ['done']);
   assert.equal(schema.properties.done.type, 'boolean');
+  for (const [path, route, status] of [['/tasks', '/tasks', 415], ['/tasks/1', '/tasks/{id}', 415],
+    ['/tasks/bad', '/tasks/{id}', 400]]) {
+    const result = await fetch(base + path, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}'});
+    assert.equal(result.status, status);
+    const contract = api.paths[route].post.responses[status].content['application/json'].schema;
+    assert.deepEqual(contract.required, ['error']);
+    assert.equal(typeof (await result.json()).error, 'string');
+  }
   const docs = await fetch(base + '/docs');
   assert.match(docs.headers.get('content-security-policy'), /script-src 'none'/);
   const html = await docs.text();

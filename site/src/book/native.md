@@ -24,17 +24,19 @@ On a fresh process the response bodies are `0`, `1`, and `1`: JSON numbers, not 
 
 ## Use an existing router {#router}
 
-Register routes once. In the example, the entry point chooses the transport after registration:
+Register routes once, then choose a transport. The example uses `app.run()` for the normal worker protocol, `app.run_native()` for `--hum-native`, and `app.run_native_workers(n)` for `--hum-native N`. Both native methods consume the router and return `std::io::Result<()>`. They use the same route selection, guards and middleware as `Router::handle`. `req.user()` is absent and `req.has_session()` is false. Socket operations are unconfined effects; the program uses the TCP implementation from [pinned Rattle](https://github.com/anthropics/rattle/blob/3237c1496/rattle/library/third_party/rust/std/src/net/tcp.rt), not a new verified HTTP stack.
 
-```rt examples/native/src/main.rt
-if std::env::args().nth(1).as_deref() == Some("--hum-native") {
-    app.run_native()
-} else {
-    app.run()
-}
+## Use multiple workers {#workers}
+
+By default one socket loop serves every client; it accepts state that is neither `Send` nor `Sync`. To opt into multiple workers, start the example with:
+
+```
+HUM_NATIVE_WORKERS=4 ./hum native examples/native 4317
 ```
 
-`Router::run_native(self)` consumes the router and returns `std::io::Result<()>`. Only the native branch opens a socket; running the example without the flag uses the normal worker protocol. The listener calls `Router::handle` with the validated method, target, media type and UTF-8 body. Route parameters, guard decisions and middleware still belong to the router. `req.user()` is absent and `req.has_session()` is false. Socket operations are unconfined effects; the program uses the TCP implementation from [pinned Rattle](https://github.com/anthropics/rattle/blob/3237c1496/rattle/library/third_party/rust/std/src/net/tcp.rt), not a new verified HTTP stack.
+`Router::run_native_workers(self, workers: usize)` requires `S: Send + Sync`. It accepts 1 through 8; 1 uses the single-threaded loop. Other counts return `InvalidInput` before binding. With two or more workers, Rattle threads accept on one nonblocking listener and share one state. Different connections can run `read` handlers in parallel. Handlers registered with `get`, `post`, `put`, `patch` or `delete` get exclusive access, even if a `get` handler is reached by `HEAD`. Guards and after hooks run under the same lock as their handler. The lock is released before writing the response to the socket.
+
+An idle connection does not hold the state lock. A long handler still delays other connections on its worker; a long write also blocks all other handlers that need the state. Workers cannot interrupt a hung handler. A thread creation or fatal listener error asks all workers to stop, waits for them to finish, and returns an error rather than silently serving with a smaller pool. In pinned Rattle a panic aborts the process, not just one worker. In-memory state is lost on exit.
 
 ## Know the boundary {#boundary}
 
@@ -48,7 +50,7 @@ HTTP/1.1 connections are persistent by default. Send another request after readi
 
 The server sends `Connection: close` for a client’s `close` option, a framing error, or the 128th response. It does not dispatch any further bytes on that socket. Open a fresh connection for the next request. Do not automatically replay a mutation if a connection disappears before you read its response: the handler may already have run.
 
-Up to 64 accepted sockets share one router. Each has its own input buffer, response cursor and deadline. The event loop reads or writes a bounded chunk per turn; a slow reader or an incomplete request does not hold up other active sockets. When no socket can progress, Linux `select` waits for readiness or the nearest deadline. The Rattle interface requires socket descriptors below 1024. When all 64 slots are occupied, new connections wait in the operating system’s bounded accept queue. **Handlers still run one at a time.** Keep them short: a blocking or CPU-intensive handler delays every client. The shared counter is process-local, not a durable or replicated store.
+Up to 64 accepted sockets share one router. These slots are divided among the workers; adding threads does not increase the total. A connection stays with the worker that accepted it. Each socket has its own input buffer, response cursor and deadline. Each loop reads or writes a bounded chunk per socket per turn. When no socket can progress, Linux `select` waits for readiness or the nearest deadline. The Rattle interface requires socket descriptors below 1024. When all slots are occupied, new connections wait in the operating system’s bounded accept queue.
 
 ## Request and response limits {#limits}
 

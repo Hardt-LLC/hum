@@ -19,7 +19,7 @@ test('a relative guide bundle includes a standalone starter even when tar change
 });
 
 test('the live-only guide cannot silently ignore an authentication configuration', () => {
-  for (const key of ['HUM_KEYS', 'HUM_IDENTITY']) {
+  for (const key of ['HUM_KEYS', 'HUM_IDENTITY', 'HUM_REDIS', 'HUM_JOB_ROLE']) {
     assert.throws(() => execFileSync('./hum', ['serve', 'site', '0'], {
       env: {...process.env, [key]: 'missing'}, timeout: 3000, stdio: 'pipe',
     }), {status: 1});

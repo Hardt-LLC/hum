@@ -1,6 +1,8 @@
 //! Synchronous, request-scoped SQL over the host's existing worker pipe.
 use crate::{Json, Response, Router};
 use crate::jobs::{Dispatcher, Job, JOB_MIGRATIONS};
+use crate::query::{Assignment, Migration, Predicate, Select, Statement, Table};
+use std::collections::HashSet;
 use std::cell::Cell;
 use std::io::{self, Write};
 use std::rc::Rc;
@@ -19,7 +21,7 @@ pub struct Database {
 impl Database {
     pub fn new() -> Self { Self { blocked: Rc::new(Cell::new(true)) } }
 
-    fn call(&self, op: &str, sql: &'static str, params: Vec<Json>) -> Option<Json> {
+    fn call(&self, op: &str, sql: &str, params: Vec<Json>) -> Option<Json> {
         if self.blocked.get() { return None; }
         // Fail closed even if the handler ignores an oversized call, malformed
         // reply, unsupported binding, I/O failure, or unexpected result type.
@@ -37,21 +39,99 @@ impl Database {
         Json::parse(reply.strip_suffix('\n')?)
     }
 
-    /// Read named rows from one static SELECT, binding `?` slots left to right.
-    pub fn query(&self, sql: &'static str, params: Vec<Json>) -> Result<Vec<Json>, Response> {
+    fn read_rows(&self, sql: &str, params: Vec<Json>) -> Result<Vec<Json>, Response> {
         if let Some(Json::Array(rows)) = self.call("query", sql, params) {
             self.blocked.set(false);
             Ok(rows)
         } else { Err(sql_error()) }
     }
 
-    /// Run one static INSERT, UPDATE or DELETE, returning directly changed rows.
-    pub fn execute(&mut self, sql: &'static str, params: Vec<Json>) -> Result<u32, Response> {
+    fn write_rows(&mut self, sql: &str, params: Vec<Json>) -> Result<u32, Response> {
         if let Some(count) = self.call("execute", sql, params).and_then(|value| value.as_u32()) {
             self.blocked.set(false);
             Ok(count)
         } else { Err(sql_error()) }
     }
+
+    /// Read named rows from one static SELECT, binding `?` slots left to right.
+    pub fn query(&self, sql: &'static str, params: Vec<Json>) -> Result<Vec<Json>, Response> {
+        self.read_rows(sql, params)
+    }
+
+    /// Run one static INSERT, UPDATE or DELETE, returning directly changed rows.
+    pub fn execute(&mut self, sql: &'static str, params: Vec<Json>) -> Result<u32, Response> {
+        self.write_rows(sql, params)
+    }
+
+    fn checked(&self, statement: Option<Statement>) -> Result<Statement, Response> {
+        statement.ok_or_else(|| { self.blocked.set(true); sql_error() })
+    }
+
+    pub fn select(&self, select: Select<'_>) -> Result<Vec<Json>, Response> {
+        let stmt = self.checked(select.build())?;
+        self.read_rows(&stmt.sql, stmt.params)
+    }
+
+    fn change(&mut self, statement: Option<Statement>) -> Result<u32, Response> {
+        let stmt = self.checked(statement)?;
+        self.write_rows(&stmt.sql, stmt.params)
+    }
+
+    pub fn insert(&mut self, table: Table, values: Vec<Assignment<'_>>) -> Result<u32, Response> {
+        self.change(table.insert_stmt(values))
+    }
+
+    /// Conditions are joined with AND. An empty condition list is rejected.
+    pub fn update(&mut self, table: Table, values: Vec<Assignment<'_>>, filters: Vec<Predicate<'_>>) -> Result<u32, Response> {
+        self.change(table.update_stmt(values, filters))
+    }
+
+    pub fn delete(&mut self, table: Table, filters: Vec<Predicate<'_>>) -> Result<u32, Response> {
+        self.change(table.delete_stmt(filters))
+    }
+}
+
+// Encode each step once, preserving the exact SQL text. The host still checks
+// the complete declaration against its own policy and existing migration log.
+fn migration_steps(migrations: &[Migration<'_>], jobs: bool) -> io::Result<String> {
+    let mut steps = String::from("[");
+    let mut ids = HashSet::new();
+    let mut job_prefix = 0;
+    let mut append = |id: &'static str, sql: &str| -> io::Result<()> {
+        if ids.len() >= 128 || id.is_empty() || id.len() > 64 || sql.len() > 8192 ||
+            !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') || !ids.insert(id) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "Invalid SQL migration step"));
+        }
+        if job_prefix < JOB_MIGRATIONS.len() && jobs {
+            if JOB_MIGRATIONS[job_prefix] == (id, sql) { job_prefix += 1; }
+            else { job_prefix = 0; }
+        }
+        if ids.len() > 1 { steps.push(','); }
+        steps.push_str("{\"id\":");
+        crate::json::write_string(&mut steps, id);
+        steps.push_str(",\"sql\":");
+        crate::json::write_string(&mut steps, sql);
+        steps.push('}');
+        if steps.len() >= MAX_BYTES {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "SQL migrations too large"));
+        }
+        Ok(())
+    };
+    for migration in migrations {
+        match migration {
+            Migration::History(history) => { for &(id, sql) in *history { append(id, sql)?; } }
+            Migration::Sql(id, sql) => append(id, sql)?,
+            Migration::Create(id, table, definitions) => {
+                let sql = table.create_sql(definitions).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Invalid table definition"))?;
+                append(id, &sql)?;
+            }
+        }
+    }
+    if jobs && job_prefix != JOB_MIGRATIONS.len() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "Expected JOB_MIGRATIONS in application migration history"));
+    }
+    steps.push(']');
+    Ok(steps)
 }
 
 impl Router<Database> {
@@ -60,40 +140,43 @@ impl Router<Database> {
         // the Database out of &mut state. Never reactivate a previous handle.
         let guard = Rc::new(Cell::new(false));
         self.state.blocked = guard.clone();
-        let response = if let (Some(dispatcher), Some(time)) = (jobs, request.strip_prefix("TICK\t")) {
-            if time.is_empty() || !time.bytes().all(|b| b.is_ascii_digit()) { None }
-            else { time.parse::<u32>().ok().map(|now| dispatcher.tick(&mut self.state, now)) }
-        } else if request.split_once('\t').map_or(false, |(method, _)| {
-            !method.is_empty() && method.bytes().all(|b| b.is_ascii_uppercase() || b == b'-')
-        }) { self.receive(request) } else { None };
+        let response = match request.split_once('\t') {
+            Some((op @ ("TICK" | "RESERVE" | "PERFORM"), args)) =>
+                jobs.and_then(|dispatcher| dispatcher.command(&mut self.state, op, args)),
+            Some((method, _)) if !method.is_empty() && method.bytes().all(|b| b.is_ascii_uppercase() || b == b'-') =>
+                self.receive(request),
+            _ => None,
+        };
         let failed = guard.get() || self.state.blocked.get();
         guard.set(true);
         let response = response.unwrap_or_else(|| Response::error(400, "Invalid request frame"));
-        if failed && response.status() < 400 { sql_error() } else { response }
+        let status = crate::dispatch::sql_status(response.status(), failed);
+        if status == response.status() { response } else { sql_error() }
     }
 
     /// Start SQL serving. Each named migration is exactly one static statement;
     /// order, IDs and text are immutable after the first successful startup.
     pub fn run_sql(self, migrations: &[(&'static str, &'static str)]) -> io::Result<()> {
-        self.serve_sql(migrations, None)
+        self.run_schema(&[Migration::History(migrations)])
     }
 
     /// Serve requests and private scheduler ticks on one transactional writer.
     pub fn run_sql_jobs(self, migrations: &[(&'static str, &'static str)], handler: fn(&mut Database, &Job) -> Result<(), Response>) -> io::Result<()> {
-        if !migrations.windows(JOB_MIGRATIONS.len()).any(|steps| steps == JOB_MIGRATIONS) {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "Expected JOB_MIGRATIONS in application migration history"));
-        }
+        self.run_schema_jobs(&[Migration::History(migrations)], handler)
+    }
+
+    /// Compose immutable raw history, generated tables and static one-statement migrations.
+    pub fn run_schema(self, migrations: &[Migration<'_>]) -> io::Result<()> {
+        self.serve_sql(migrations, None)
+    }
+
+    pub fn run_schema_jobs(self, migrations: &[Migration<'_>], handler: fn(&mut Database, &Job) -> Result<(), Response>) -> io::Result<()> {
         self.serve_sql(migrations, Some(Dispatcher::new(handler)))
     }
 
-    fn serve_sql(mut self, migrations: &[(&'static str, &'static str)], mut jobs: Option<Dispatcher>) -> io::Result<()> {
+    fn serve_sql(mut self, migrations: &[Migration<'_>], mut jobs: Option<Dispatcher>) -> io::Result<()> {
         assert!(self.reads_only(), "SQL routers must register GET handlers with read");
-        let steps = Json::Array(migrations.iter().map(|(id, sql)| {
-            Json::object(vec![("id", Json::string(id)), ("sql", Json::string(sql))])
-        }).collect()).encode();
-        if steps.len() > MAX_BYTES {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "SQL migrations too large"));
-        }
+        let steps = migration_steps(migrations, jobs.is_some())?;
         {
             let mut out = io::stdout().lock();
             writeln!(out, "http\t{}\troles\t{}", if jobs.is_some() { 4 } else { 3 }, steps)?;
@@ -113,6 +196,35 @@ impl Router<Database> {
             out.flush()?;
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn ignored_invalid_builder_call_poisoning_is_request_scoped() {
+    let mut router = Router::new(Database::new());
+    router.post("/delete", |db, _| {
+        let _ = db.delete(Table::new("notes"), vec![]);
+        Response::empty(204)
+    });
+    router.post("/next", |_, _| Response::empty(204));
+    assert_eq!(router.sql_request("POST\t/delete\t\t\t", None).status(), 500);
+    assert_eq!(router.sql_request("POST\t/next\t\t\t", None).status(), 204);
+}
+
+#[cfg(test)]
+#[test]
+fn mixed_history_preserves_prior_text_and_requires_contiguous_job_steps() {
+    let notes = Table::new("notes");
+    let defs = [notes.text("body").column().required()];
+    let steps = migration_steps(&[
+        Migration::History(&[("v1", "CREATE TABLE old (x TEXT); ")]),
+        Migration::Create("v2", notes, &defs),
+        Migration::Sql("seed", "INSERT INTO notes VALUES ('hello')"),
+    ], false).unwrap();
+    assert_eq!(steps, r#"[{"id":"v1","sql":"CREATE TABLE old (x TEXT); "},{"id":"v2","sql":"CREATE TABLE notes(body TEXT NOT NULL)"},{"id":"seed","sql":"INSERT INTO notes VALUES ('hello')"}]"#);
+    assert!(migration_steps(&[Migration::History(&JOB_MIGRATIONS[..2]), Migration::History(&JOB_MIGRATIONS[2..])], true).is_ok());
+    assert!(migration_steps(&[Migration::History(&JOB_MIGRATIONS[..2]), Migration::Create("v2", notes, &defs), Migration::History(&JOB_MIGRATIONS[2..])], true).is_err());
+    assert!(migration_steps(&[Migration::Create("v2", notes, &defs), Migration::Create("v2", notes, &defs)], false).is_err());
 }
 
 #[cfg(test)]

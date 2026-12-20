@@ -1,0 +1,13 @@
+[package]
+name = "axum-service"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.93"
+publish = false
+
+[dependencies]
+axum = { version = "=0.8.8", default-features = false, features = ["http1", "json", "tokio"] }
+deadpool-postgres = "=0.14.1"
+serde = { version = "=1.0.228", features = ["derive"] }
+tokio = { version = "=1.49.0", features = ["macros", "rt-multi-thread", "net"] }
+tokio-postgres = "=0.7.15"

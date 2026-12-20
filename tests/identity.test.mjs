@@ -205,6 +205,30 @@ test('invalid OIDC claims and signatures cannot mint a Hum cookie', async t => {
   }
 });
 
+test('two hosts share a one-use OIDC return, session limits, mapping changes and logout', {skip: !process.env.HUM_TEST_REDIS}, async t => {
+  const idp = await issuer(t), proxy = {origin: 'https://desk.test', secret: randomBytes(32).toString('hex')};
+  idp.config.oauth.redirectUri = proxy.origin + callback;
+  const options = {proxy, redis: process.env.HUM_TEST_REDIS, redisNamespace: randomBytes(12).toString('hex'), maxPerUser: 1};
+  const [a, b] = await Promise.all([app(t, idp, options), app(t, idp, options)]);
+  const headers = {'X-Hum-Proxy': proxy.secret, 'X-Hum-User': user};
+  const {path, binding} = await begin(a, headers);
+  const finish = app => app.send('GET', path, {...navigation, ...headers, Cookie: binding});
+  const result = await finish(b);
+  assert.equal(result.status, 200);
+  assert.equal((await finish(a)).status, 401);
+  const signedIn = {...headers, Cookie: sessionCookie(result)};
+  assert.deepEqual(JSON.parse((await a.send('GET', '/', signedIn)).text), {user, roles:['editor'], session:true});
+  const login = {...headers, ...bearer(await idp.issue()), Origin: proxy.origin};
+  assert.equal((await a.send('POST', session, login)).status, 429);
+  idp.config.accounts[0].roles = [];
+  const changed = await app(t, idp, options);
+  assert.equal((await changed.send('GET', '/', signedIn)).status, 401);
+  assert.equal((await a.send('DELETE', session, {...signedIn, Origin: proxy.origin})).status, 204);
+  assert.equal((await b.send('GET', '/', signedIn)).status, 401);
+  const results = await Promise.all([a.send('POST', session, login), b.send('POST', session, login)]);
+  assert.deepEqual(results.map(r => r.status).sort(), [204, 429]);
+});
+
 test('pending flows expire; account/global limits and upstream expiry bound local sessions', async t => {
   const idp = await issuer(t), service = await app(t, idp, {maxSessions: 1, maxPerUser: 1});
   const {send, origin} = service;

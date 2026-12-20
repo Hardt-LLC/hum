@@ -47,11 +47,36 @@ for (const driver of ['SQLite', 'PostgreSQL']) {
       const existing = await admin.query("SELECT 1 FROM pg_class WHERE relnamespace = 'public'::regnamespace LIMIT 1");
       assert.equal(existing.rowCount, 0, 'HUM_TEST_DISPATCH must point to a separate, empty disposable database');
       empty = true;
+      await t.test('two read connections can wait on the same table without sharing a transaction', async t => {
+        const base = await serve(t, 'dispatch', undefined, {database, readers: 2});
+        await admin.query('BEGIN');
+        const reads = [];
+        try {
+          await admin.query('LOCK TABLE notes IN ACCESS EXCLUSIVE MODE');
+          for (let i = 0; i < 2; i++) reads.push(fetch(base + '/api/notes').then(res => res.json()));
+          const deadline = Date.now() + 3500;
+          let waiting;
+          do {
+            const {rows} = await admin.query(`SELECT DISTINCT pid FROM pg_locks
+              WHERE relation = 'public.notes'::regclass AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
+              AND NOT granted AND mode = 'AccessShareLock'`);
+            waiting = rows.length;
+            if (waiting === 2) break;
+            await new Promise(resolve => setTimeout(resolve, 20));
+          } while (Date.now() < deadline);
+          assert.equal(waiting, 2);
+        } finally {
+          await admin.query('ROLLBACK');
+          const [a, b] = await Promise.all(reads);
+          assert.deepEqual(a, b);
+          assert.equal(a[0].status, 'open');
+        }
+      });
     }
     const body = 'Escalate <b>unconfirmed</b> & 50% · 雪';
     let id;
     await t.test('untrusted fields cannot choose the author or status', async t => {
-      const base = await serve(t, 'dispatch', undefined, {database});
+      const base = await serve(t, 'dispatch', undefined, {database, readers: driver === 'PostgreSQL' ? 2 : 0});
       const api = `${base}/api/notes`;
       for (const invalid of [{body, author: 'alice'}, {body, status: 'resolved'}, {body: '  '}, {body: 'a'.repeat(181)}]) {
         assert.equal((await fetch(api, json('POST', invalid))).status, 422);
@@ -67,7 +92,7 @@ for (const driver of ['SQLite', 'PostgreSQL']) {
       assert.equal((await fetch(`${api}/${id}`, json('PATCH', {status: 'resolved'}))).status, 204);
     });
     await t.test('after restart a resolved note can be cleared, not reused', async t => {
-      const base = await serve(t, 'dispatch', undefined, {database});
+      const base = await serve(t, 'dispatch', undefined, {database, readers: driver === 'PostgreSQL' ? 2 : 0});
       const api = `${base}/api/notes`;
       const page = await (await fetch(base)).text();
       assert.match(page, /Escalate &lt;b&gt;unconfirmed&lt;\/b&gt; &amp; 50%/);

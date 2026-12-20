@@ -57,6 +57,50 @@ pub(crate) fn extend(rank: u32, bit: u32) -> Option<u32>
     Some(rank + rank + bit)
 }
 
+/// A session or role field is meaningful only for an authenticated principal.
+#[total]
+pub(crate) fn identity(user: usize, session: bool, roles: usize) -> bool
+    ensures accepted {
+        result ≡ true → (user < 129) × (roles < 784) ×
+        (user ≡ 0 → (session ≡ false) × (roles ≡ 0))
+    }
+    ensures anonymous { user ≡ 0 → session ≡ false → roles ≡ 0 → result ≡ true }
+    ensures authenticated { 0 < user → user < 129 → roles < 784 → result ≡ true }
+{
+    if user > 128 || roles > 783 { return false; }
+    if user == 0 && (session || roles != 0) { return false; }
+    true
+}
+
+/// The caller enumerates host-supplied role fields, never request parameters.
+#[total]
+pub(crate) fn grants(user: usize, index: usize, role: &str, wanted: &str) -> bool
+    ensures accepted {
+        result ≡ true → (0 < user) × (index < 16) × (0 < length role.now) ×
+        (length role.now < 49) × (role.now ≡ wanted.now)
+    }
+    ensures complete {
+        0 < user → index < 16 → 0 < length role.now → length role.now < 49 →
+        role.now ≡ wanted.now → result ≡ true
+    }
+{
+    if user == 0 || index >= 16 || role.len() == 0 || role.len() > 48 { return false; }
+    role == wanted
+}
+
+/// A poisoned transaction must not return a commit-eligible response, even if
+/// application code ignored the error. Preserve explicit error responses.
+#[total]
+pub(crate) fn sql_status(status: u16, failed: bool) -> u16
+    ensures accepted { result < 400 → (failed ≡ false) × (status ≡ result) }
+    ensures clean { failed ≡ false → result ≡ status }
+    ensures rejected { 399 < status → result ≡ status }
+    ensures poisoned { status < 400 → failed ≡ true → result ≡ 500 }
+{
+    if failed && status < 400 { return 500; }
+    status
+}
+
 /// A proposed replacement must fit beside the full reply, including the
 /// separator. Bound each operand before adding, even on 32-bit targets.
 #[total]

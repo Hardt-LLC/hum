@@ -1,19 +1,97 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { accessSync, constants, copyFileSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { accessSync, chmodSync, constants, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { createProject } from '../host/new.mjs';
+import { cliFiles, createProject } from '../host/new.mjs';
 
 const generator = fileURLToPath(new URL('../host/new.mjs', import.meta.url));
+const installer = fileURLToPath(new URL('../install-hum.py', import.meta.url));
+const root = fileURLToPath(new URL('../', import.meta.url));
+const version = 'v0.1.0-alpha.7';
+
+function archive(dir, base, files) {
+  const file = join(dir, 'hum-cli.tar.gz');
+  execFileSync('tar', ['-czf', file, '--', ...files], {cwd: base, env: {...process.env, COPYFILE_DISABLE: '1'}});
+  return {file, digest: createHash('sha256').update(readFileSync(file)).digest('hex')};
+}
+
+function install(home, asset, prefix = join(home, '.local')) {
+  return execFileSync('python3', [installer, '--prefix', prefix, '--archive', asset.file, '--sha256', asset.digest],
+    {cwd: home, env: {...process.env, HOME: home}, encoding: 'utf8', stdio: 'pipe'});
+}
 
 function workspace(t) {
   const dir = mkdtempSync(join(tmpdir(), 'hum-new-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   return dir;
 }
+
+test('a verified offline CLI creates a jobs app outside the install prefix', t => {
+  const home = workspace(t);
+  const asset = archive(home, root, cliFiles);
+  const prefix = join(home, "a user's tools");
+  install(home, asset, prefix);
+  const cli = join(prefix, 'bin/hum');
+  assert.equal(execFileSync(cli, ['--version'], {encoding: 'utf8'}).trim(), version);
+  rmSync(asset.file);
+  const caller = join(home, 'workspace');
+  mkdirSync(caller);
+  execFileSync(cli, ['new', '--jobs', 'report queue'], {cwd: caller});
+  const project = join(caller, 'report queue');
+  accessSync(join(project, 'hum'), constants.X_OK);
+  assert.equal(readFileSync(join(project, 'app/src/main.rt'), 'utf8'), readFileSync(join(root, 'examples/jobs/src/main.rt'), 'utf8'));
+  assert.equal(existsSync(join(project, 'app/app.css')), false);
+  assert.equal(JSON.parse(readFileSync(join(project, 'host/runtime-lock.json'))).packages[''].devDependencies, undefined);
+});
+
+test('an invalid digest fails before publishing any install', t => {
+  const home = workspace(t);
+  writeFileSync(join(home, 'hum-cli.tar.gz'), 'not an archive');
+  assert.throws(() => install(home, {file: join(home, 'hum-cli.tar.gz'), digest: '0'.repeat(64)}), /checksum mismatch/i);
+  assert.equal(existsSync(join(home, '.local')), false);
+});
+
+test('verified archives cannot install links or leave a partial command', t => {
+  const home = workspace(t);
+  writeFileSync(join(home, 'notes'), 'keep');
+  symlinkSync('../notes', join(home, 'hum'));
+  const asset = archive(home, home, ['hum']);
+  assert.throws(() => install(home, asset), /regular file/i);
+  assert.equal(readFileSync(join(home, 'notes'), 'utf8'), 'keep');
+  assert.equal(existsSync(join(home, '.local/bin/hum')), false);
+  assert.equal(existsSync(join(home, '.local/share/hum', version)), false);
+});
+
+test('installation refuses an occupied command, unsafe prefix, and existing payload', t => {
+  const home = workspace(t);
+  const asset = archive(home, root, ['hum']);
+  const prefix = join(home, '.local');
+  const bin = join(prefix, 'bin');
+  mkdirSync(bin, {recursive: true});
+  const cli = join(bin, 'hum');
+  symlinkSync(join(home, 'missing'), cli);
+  assert.throws(() => install(home, asset), /already exists/i);
+  assert.equal(readlinkSync(cli), join(home, 'missing'));
+  assert.equal(existsSync(join(prefix, 'share/hum', version)), false);
+  rmSync(cli);
+  chmodSync(bin, 0o777);
+  try { assert.throws(() => install(home, asset), /permissions/i); } finally { chmodSync(bin, 0o700); }
+  rmSync(bin, {recursive: true});
+  symlinkSync(home, bin, 'dir');
+  assert.throws(() => install(home, asset), /directory/i);
+  assert.equal(existsSync(join(home, 'hum')), false);
+  rmSync(bin);
+  const payload = join(prefix, 'share/hum', version);
+  mkdirSync(payload, {recursive: true});
+  writeFileSync(join(payload, 'notes'), 'keep');
+  assert.throws(() => install(home, asset), /already exists/i);
+  assert.equal(readFileSync(join(payload, 'notes'), 'utf8'), 'keep');
+  assert.equal(existsSync(cli), false);
+});
 
 test('the CLI creates an independent starter relative to the caller', t => {
   const cwd = workspace(t);

@@ -1,15 +1,20 @@
 //! A bounded HTTP/1.1 socket loop for a loopback-published container.
 use crate::{Page, Response, Router};
+use crate::http::Routes;
 use std::fmt::Write as FmtWrite;
 use std::io::{self, IoSlice, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::os::{fd::AsRawFd, linux};
+use std::sync::RwLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
 use std::time::{Duration, Instant};
 
 const MAX_HEAD: usize = 8192;
 const MAX_BODY: usize = 65536;
 const MAX_REPLY: usize = 2 * 1024 * 1024;
 const MAX_CLIENTS: usize = 64;
+const MAX_WORKERS: usize = 8;
 const MAX_REQUESTS: usize = 128;
 const READ_CHUNK: usize = 8192;
 const WRITE_CHUNK: usize = 65536;
@@ -189,6 +194,20 @@ fn head_end(bytes: &[u8], previous: usize) -> Option<usize> {
     bytes[scan..].windows(4).position(|w| w == b"\r\n\r\n").map(|offset| scan + offset + 4)
 }
 
+enum App<'a, S> {
+    Local(&'a mut Router<S>),
+    Shared(&'a Routes<S>, &'a RwLock<S>),
+}
+
+impl<S> App<'_, S> {
+    fn handle(&mut self, head: &Head<'_>, body: &str) -> Response {
+        match self {
+            Self::Local(app) => app.handle(head.method, head.target, head.media, body),
+            Self::Shared(routes, state) => routes.handle_native(*state, head.method, head.target, head.media, body),
+        }
+    }
+}
+
 enum Turn { Wait, Progress, Done }
 enum Phase { Reading, Writing(Reply), Draining }
 
@@ -222,7 +241,7 @@ impl Client {
     }
 
     #[unconfined]
-    fn read<S>(&mut self, app: &mut Router<S>, scratch: &mut [u8], now: Instant) -> Result<Turn, u16> {
+    fn read<S>(&mut self, app: &mut App<'_, S>, scratch: &mut [u8], now: Instant) -> Result<Turn, u16> {
         if now.duration_since(self.since) >= Duration::from_secs(READ_SECONDS) {
             return if self.input.len() == self.start { Ok(Turn::Done) } else { Err(408) };
         }
@@ -261,7 +280,7 @@ impl Client {
             return Ok(Turn::Progress);
         }
         let body = std::str::from_utf8(&bytes[end..frame_len]).map_err(|_| 400u16)?;
-        let response = app.handle(head.method, head.target, head.media, body);
+        let response = app.handle(&head, body);
         self.requests += 1;
         self.phase = Phase::Writing(Reply::new(head.method == "HEAD", response, head.close || self.requests == MAX_REQUESTS));
         self.since = Instant::now();
@@ -274,7 +293,7 @@ impl Client {
     }
 
     #[unconfined]
-    fn tick<S>(&mut self, app: &mut Router<S>, scratch: &mut [u8], now: Instant) -> Turn {
+    fn tick<S>(&mut self, app: &mut App<'_, S>, scratch: &mut [u8], now: Instant) -> Turn {
         match &mut self.phase {
             Phase::Reading => match self.read(app, scratch, now) {
                 Ok(turn) => turn,
@@ -326,10 +345,10 @@ fn watch(set: &mut [u8; 128], fd: i32) -> io::Result<()> {
 // Only wait after a whole pass would block. In particular, a pipelined
 // request already in memory must not wait for another packet to arrive.
 #[unconfined]
-fn wait_ready(listener: &TcpListener, clients: &[Client]) -> io::Result<()> {
+fn wait_ready(listener: &TcpListener, clients: &[Client], capacity: usize) -> io::Result<()> {
     let mut read = [0u8; 128];
     let mut write = [0u8; 128];
-    if clients.len() < MAX_CLIENTS { watch(&mut read, listener.as_raw_fd())?; }
+    if clients.len() < capacity { watch(&mut read, listener.as_raw_fd())?; }
     let now = Instant::now();
     let mut wait = Duration::from_secs(READ_SECONDS);
     for client in clients {
@@ -350,47 +369,120 @@ fn wait_ready(listener: &TcpListener, clients: &[Client]) -> io::Result<()> {
     Ok(()) // On EINTR the next pass rechecks deadlines and socket state.
 }
 
+#[unconfined]
+fn bind() -> io::Result<TcpListener> {
+    let listener = TcpListener::bind("0.0.0.0:4317")?;
+    // All workers use the same listener. Its blocking mode must never change under an accept.
+    listener.set_nonblocking(true)?;
+    Ok(listener)
+}
+
+#[unconfined]
+fn serve<S>(listener: &TcpListener, mut app: App<'_, S>, capacity: usize, stopping: &AtomicBool) -> io::Result<()> {
+    let mut clients: Vec<Client> = Vec::with_capacity(capacity);
+    let mut scratch = [0u8; READ_CHUNK];
+    while !stopping.load(Ordering::Relaxed) {
+        for _ in 0..8 {
+            if clients.len() == capacity { break; }
+            let stream = match listener.accept() {
+                Ok((stream, _)) => stream,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                Err(error) if matches!(error.kind(), io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted) => continue,
+                Err(error) => return Err(error),
+            };
+            if let Ok(client) = Client::new(stream) { clients.push(client); }
+        }
+        let mut progress = false;
+        let mut index = 0;
+        while index < clients.len() {
+            match clients[index].tick(&mut app, &mut scratch, Instant::now()) {
+                Turn::Done => { clients.swap_remove(index); progress = true; },
+                Turn::Progress => { index += 1; progress = true; },
+                Turn::Wait => { index += 1; },
+            }
+        }
+        if !progress { wait_ready(listener, &clients, capacity)?; }
+    }
+    Ok(())
+}
+
 impl<S> Router<S> {
-    /// Serve the router directly inside the CLI's loopback-published Docker container.
-    /// Network I/O is opt-in. Never run this listener on a public interface outside that container.
+    /// Serve inside the CLI's loopback-published container. State need not be Send or Sync.
     #[unconfined]
     pub fn run_native(mut self) -> io::Result<()> {
-        let listener = TcpListener::bind("0.0.0.0:4317")?;
-        let mut clients: Vec<Client> = Vec::with_capacity(MAX_CLIENTS);
-        let mut scratch = [0u8; READ_CHUNK];
-        loop {
-            // Block in accept when completely idle. Once any socket is live,
-            // neither an accept nor a read/write may block the other clients.
-            let empty = clients.is_empty();
-            if empty { listener.set_nonblocking(false)?; }
-            for _ in 0..8 {
-                if clients.len() == MAX_CLIENTS { break; }
-                let stream = match listener.accept() {
-                    Ok((stream, _)) => stream,
-                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
-                    Err(error) if matches!(error.kind(), io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted) => continue,
-                    Err(error) => return Err(error),
-                };
-                if empty && clients.is_empty() { listener.set_nonblocking(true)?; }
-                if let Ok(client) = Client::new(stream) { clients.push(client); }
-            }
-            let mut progress = false;
-            let mut index = 0;
-            while index < clients.len() {
-                match clients[index].tick(&mut self, &mut scratch, Instant::now()) {
-                    Turn::Done => { clients.swap_remove(index); progress = true; },
-                    Turn::Progress => { index += 1; progress = true; },
-                    Turn::Wait => { index += 1; },
+        let listener = bind()?;
+        serve(&listener, App::Local(&mut self), MAX_CLIENTS, &AtomicBool::new(false))
+    }
+}
+
+impl<S: Send + Sync> Router<S> {
+    /// Serve with 1..=8 socket workers sharing one application state. One uses the local loop.
+    #[unconfined]
+    pub fn run_native_workers(self, workers: usize) -> io::Result<()> {
+        if !(1..=MAX_WORKERS).contains(&workers) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "Expected 1 to 8 native workers"));
+        }
+        if workers == 1 { return self.run_native(); }
+        let listener = bind()?;
+        let (state, routes) = self.into_parts();
+        let state = RwLock::new(state);
+        let stopping = AtomicBool::new(false);
+        thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers);
+            for index in 0..workers {
+                let capacity = MAX_CLIENTS / workers + if index < MAX_CLIENTS % workers { 1 } else { 0 };
+                let (listener, routes, state, stopping) = (&listener, &routes, &state, &stopping);
+                let started = thread::Builder::new().spawn_scoped(scope, move || {
+                    let result = serve(listener, App::Shared(routes, state), capacity, stopping);
+                    if result.is_err() { stopping.store(true, Ordering::Relaxed); }
+                    result
+                });
+                match started {
+                    Ok(handle) => handles.push(handle),
+                    Err(error) => { stopping.store(true, Ordering::Relaxed); return Err(error); },
                 }
             }
-            if !progress && !clients.is_empty() { wait_ready(&listener, &clients)?; }
-        }
+            // An error on any worker stops its peers; idle workers wake at least every READ_SECONDS.
+            for handle in handles { handle.join().unwrap()?; }
+            Ok(())
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_worker_counts_fail_before_listening() {
+        for n in [0, 9] {
+            assert_eq!(Router::new(()).run_native_workers(n).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        }
+    }
+
+    #[test]
+    fn readers_can_overlap_but_a_mutating_head_has_exclusive_state() {
+        use std::sync::{Arc, Barrier};
+        let gate = Arc::new(Barrier::new(2));
+        let mut app = Router::new((gate.clone(), 0u32));
+        app.read("/read", |s, _| { s.0.wait(); s.0.wait(); Response::empty(204) });
+        app.get("/increment", |s, _| { s.1 += 1; s.0.wait(); s.0.wait(); Response::empty(204) });
+        let (state, routes) = app.into_parts();
+        let state = RwLock::new(state);
+        for (method, path, shared) in [("GET", "/read", true), ("HEAD", "/read", true), ("HEAD", "/increment", false)] {
+            thread::scope(|scope| {
+                let worker = scope.spawn(|| routes.handle_native(&state, method, path, "", "").status());
+                gate.wait(); // The handler holds its borrow until the next rendezvous.
+                let can_read = state.try_read().is_ok();
+                let can_write = state.try_write().is_ok();
+                gate.wait();
+                assert_eq!(worker.join().unwrap(), 204);
+                assert_eq!(can_read, shared);
+                assert!(!can_write);
+            });
+        }
+        assert_eq!(state.read().unwrap().1, 1);
+    }
 
     #[test]
     fn terminator_split_across_reads_does_not_consume_body() {

@@ -8,25 +8,35 @@ export const template = [
   ['.', ['.bazelrc', '.bazelversion', '.gitignore', 'MODULE.bazel', 'LICENSE', 'hum']],
   ['lib/hum', ['BUILD.bazel']],
   ['lib/hum/src', ['lib.rt', 'dispatch.rt', 'route.rt', 'wire.rt', 'view.rt', 'http.rt', 'bind.rt', 'json.rt', 'store.rt',
-    'sql.rt', 'jobs.rt', 'openapi.rt', 'files.rt', 'streams.rt', 'native.rt', 'http_tests.rt', 'tests.rt']],
+    'sql.rt', 'query.rt', 'jobs.rt', 'openapi.rt', 'files.rt', 'streams.rt', 'native.rt', 'http_tests.rt', 'tests.rt']],
+  ['lib/hum/src/openapi', ['typed.rt']],
   ['lib/hum/proofs', ['Lib.antt']],
   ['lib/hum/specs', ['Lib.antt']],
   ['deploy', ['Caddyfile', 'compose.yaml', 'keys.yaml', 'identity.yaml', 'Dockerfile']],
   ['host', ['worker.mjs', 'policy.mjs', 'server.mjs', 'http.mjs', 'auth.mjs', 'engine.mjs', 'store.mjs', 'sql.mjs', 'sql-worker.mjs',
-    'identity.mjs', 'database.mjs', 'postgres.mjs', 'adapters.mjs', 'doctor.mjs', 'migrate.mjs',
+    'identity.mjs', 'database.mjs', 'postgres.mjs', 'redis.mjs', 'adapters.mjs', 'doctor.mjs', 'migrate.mjs',
     'security.mjs', 'files.mjs', 'streams.mjs', 'operations.mjs', 'inspect.mjs', 'export.mjs', 'watch.mjs']],
   ['web', ['hum.js', 'wire.mjs', 'local.js', 'machine.js', 'process.js', 'elf-license.txt']],
 ];
 
-export function createProject(destination, example = 'counter') {
-  if (!['counter', 'server', 'dispatch'].includes(example)) throw new Error('Unknown starter.');
-  const project = resolve(destination);
-  const filesets = [...template,
-    [`examples/${example}`, ['BUILD.bazel', 'app.css'], 'app'],
+const flags = new Map([['--server', 'server'], ['--sql', 'dispatch'], ['--jobs', 'jobs']]);
+const examples = new Set(['counter', ...flags.values()]);
+function appFiles(example) {
+  return [
+    [`examples/${example}`, example === 'jobs' ? ['BUILD.bazel'] : ['BUILD.bazel', 'app.css'], 'app'],
     [`examples/${example}/src`, ['main.rt'], 'app/src'],
   ];
+}
+// The installed generator reads the same regular files as a checkout. Never package a whole directory.
+export const cliFiles = [...template, ...Array.from(examples).flatMap(appFiles)]
+  .flatMap(([dir, files]) => files.map(file => join(dir, file))).concat('host/new.mjs', 'package-lock.json');
+
+export function createProject(destination, example = 'counter') {
+  if (!examples.has(example)) throw new Error('Unknown starter.');
+  const project = resolve(destination);
+  const filesets = [...template, ...appFiles(example)];
   // Claim the destination before entering the cleanup scope. Never reuse an existing path.
-  mkdirSync(project);
+  mkdirSync(project, {mode: 0o700});
   try {
     for (const [from, files, to = from] of filesets) {
       const dir = join(project, to);
@@ -60,14 +70,18 @@ export function createProject(destination, example = 'counter') {
 
 // Node resolves symlinks for import.meta.url, but not for argv[1].
 if (process.argv[1] && import.meta.url === import.meta.resolve(pathToFileURL(process.argv[1]).href)) {
-  const example = new Map([['--server', 'server'], ['--sql', 'dispatch']]).get(process.argv[2]);
-  const destination = process.argv[example ? 3 : 2];
-  if (process.argv.length !== (example ? 4 : 3) || !destination || destination.startsWith('--')) {
-    console.error('Usage: ./hum new [--server|--sql] <destination>');
+  const args = process.argv.slice(2);
+  const example = args.length === 1 ? 'counter' : flags.get(args[0]);
+  const destination = args.at(-1);
+  if (!example || args.length > 2 || !destination || destination.startsWith('-')) {
+    console.error('Usage: hum new [--server|--sql|--jobs] <destination>');
     process.exitCode = 1;
   } else {
     try {
-      console.log(`Created Hum project at ${createProject(destination, example)}\nRun ./hum watch there, then edit app/src/main.rt and refresh after the build.`);
+      console.log(`Created Hum project at ${createProject(destination, example)}`);
+      console.log('Inside that directory, run ./hum doctor, then ./hum watch. Edit app/src/main.rt to rebuild.');
+      if (example === 'dispatch' || example === 'jobs') console.log('For SQLite, use Node 24.16+ LTS or 26.1+.');
+      if (example === 'jobs') console.log('Once running, GET http://127.0.0.1:4317/reports to see completed jobs.');
     } catch (error) {
       console.error(error.code === 'EEXIST' ? `Destination already exists: ${destination}` : `Could not create project: ${error.message}`);
       process.exitCode = 1;

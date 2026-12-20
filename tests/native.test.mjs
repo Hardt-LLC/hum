@@ -65,7 +65,7 @@ async function exchange(port, method, fields = '', payload = '') {
   } finally { client.socket.destroy(); }
 }
 
-async function startNative(t) {
+async function startNative(t, workers) {
   const reservation = createServer();
   reservation.listen(0, host);
   await once(reservation, 'listening');
@@ -73,6 +73,7 @@ async function startNative(t) {
   await new Promise((resolve, reject) => reservation.close(e => e ? reject(e) : resolve()));
   // Host service settings must not change this native-only fixture. Preserve Docker's environment.
   const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith('HUM_')));
+  if (workers !== undefined) env.HUM_NATIVE_WORKERS = String(workers);
   const child = spawn('./hum', ['native', 'examples/native', String(port)], {env, stdio: ['ignore', 'ignore', 'pipe']});
   let log = '';
   child.stderr.setEncoding('utf8').on('data', chunk => { log = (log + chunk).slice(-4096); });
@@ -190,4 +191,34 @@ test('native counter over loopback TCP', {timeout: 75000}, async t => {
       await client.eof();
     } finally { client.socket.destroy(); }
   });
+});
+
+test('native workers serialize increments and publish them to every connected client', {timeout: 35000}, async t => {
+  const port = await startNative(t, 4);
+  const clients = [];
+  try {
+    // More than one worker's 16 slots: these acknowledged sockets cannot all belong to one worker.
+    for (let i = 0; i < 20; i++) clients.push(await connect(port));
+    for (const client of clients) client.socket.write(request('GET'));
+    for (const client of clients) {
+      const {status, body} = await client.response('GET');
+      assert.deepEqual([status, body], [200, '0']);
+    }
+    for (const client of clients) client.socket.write(request('POST') + request('POST'));
+    const replies = await Promise.all(clients.map(async client => {
+      const a = await client.response('POST');
+      const b = await client.response('POST');
+      assert.deepEqual([a.status, b.status], [200, 200]);
+      assert.ok(Number(a.body) < Number(b.body), 'pipelined mutations must retain socket order');
+      return [Number(a.body), Number(b.body)];
+    }));
+    assert.deepEqual(replies.flat().sort((a, b) => a - b), Array.from({length: 40}, (_, i) => i + 1));
+    for (const client of clients) client.socket.write(request('GET', close));
+    for (const client of clients) {
+      const {status, body} = await client.response('GET');
+      assert.deepEqual([status, body], [200, '40']);
+      await client.eof();
+    }
+    assert.equal((await exchange(port, 'GET')).body, '40');
+  } finally { for (const client of clients) client.socket.destroy(); }
 });

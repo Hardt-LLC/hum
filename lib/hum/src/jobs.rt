@@ -99,6 +99,10 @@ impl Dispatcher {
     }
 
     fn execute(&self, db: &mut Database, id: String, attempt: u32) -> Result<(), Response> {
+        // Fence concurrent deliveries before application code. A second writer
+        // cannot also lock and complete the same running attempt.
+        if db.execute("UPDATE hum_jobs SET eligible_at = eligible_at WHERE id = ? AND state = 'running' AND attempt = ?",
+            vec![Json::string(&id), Json::u32(attempt)])? == 0 { return Ok(()); }
         let row = db.query("SELECT kind,payload FROM hum_jobs WHERE id = ? AND state = 'running' AND attempt = ?",
             vec![Json::string(&id), Json::u32(attempt)])?.pop();
         let Some(row) = row else { return Ok(()); };
@@ -110,32 +114,51 @@ impl Dispatcher {
         Ok(())
     }
 
-    fn step(&mut self, db: &mut Database, now: u32) -> Result<(), Response> {
-        if let Some((id, attempt)) = self.claimed.take() { return self.execute(db, id, attempt); }
+    fn reserve(db: &mut Database, now: u32) -> Result<Option<(String, u32)>, Response> {
         schedule_due(db, now)?;
         let row = db.query("SELECT id,attempt,max_attempts FROM hum_jobs WHERE eligible_at <= ? ORDER BY eligible_at,id LIMIT 1", vec![Json::u32(now)])?.pop();
-        let Some(row) = row else { return Ok(()); };
+        let Some(row) = row else { return Ok(None); };
         let id = text(&row, "id")?;
         let attempt = number(&row, "attempt")?;
         let limit = number(&row, "max_attempts")?;
         if attempt >= limit {
-            db.execute("UPDATE hum_jobs SET state = 'failed', eligible_at = NULL WHERE id = ?", vec![Json::string(id)])?;
-        } else {
-            // Reserve the attempt and its recovery deadline in a transaction
-            // that commits *before* any application SQL can run or fail.
-            let recover_at = now.saturating_add(2u32 << attempt.min(5));
-            db.execute("UPDATE hum_jobs SET state = 'running', attempt = attempt + 1, eligible_at = ? WHERE id = ?",
-                vec![Json::u32(recover_at), Json::string(id)])?;
-            self.claimed = Some((id.to_string(), attempt + 1));
+            db.execute("UPDATE hum_jobs SET state = 'failed', eligible_at = NULL WHERE id = ? AND attempt = ? AND eligible_at <= ?",
+                vec![Json::string(id), Json::u32(attempt), Json::u32(now)])?;
+            return Ok(None);
         }
-        Ok(())
+        let recover_at = now.saturating_add(2u32 << attempt.min(5));
+        let n = db.execute("UPDATE hum_jobs SET state = 'running', attempt = attempt + 1, eligible_at = ? WHERE id = ? AND attempt = ? AND eligible_at <= ?",
+            vec![Json::u32(recover_at), Json::string(id), Json::u32(attempt), Json::u32(now)])?;
+        if n == 0 { return Ok(None); }
+        Ok(Some((id.to_string(), attempt + 1)))
     }
 
-    pub(crate) fn tick(&mut self, db: &mut Database, now: u32) -> Response {
-        match self.step(db, now) {
+    // Local ticks carry one claim in memory. With distributed dispatch, the
+    // host publishes a ticket only after this request's SQL transaction commits.
+    pub(crate) fn command(&mut self, db: &mut Database, op: &str, args: &str) -> Option<Response> {
+        let result = if op == "PERFORM" {
+            let (id, attempt) = args.split_once('\t')?;
+            let attempt = attempt.parse::<u32>().ok()?;
+            if id.is_empty() || id.len() > 75 || !(1..=10).contains(&attempt) { return None; }
+            self.execute(db, id.to_string(), attempt)
+        } else {
+            if !args.bytes().all(|b| b.is_ascii_digit()) { return None; }
+            let now = args.parse::<u32>().ok()?;
+            if let Some((id, attempt)) = self.claimed.take() {
+                self.execute(db, id, attempt)
+            } else {
+                match Self::reserve(db, now) {
+                    Ok(Some((id, attempt))) if op == "RESERVE" => return Some(Response::json(200,
+                        Json::Array(vec![Json::String(id), Json::u32(attempt)]))),
+                    Ok(ticket) => { self.claimed = ticket; Ok(()) },
+                    Err(response) => Err(response),
+                }
+            }
+        };
+        Some(match result {
             Ok(()) => Response::empty(204),
             Err(response) if response.status() >= 400 => response,
             Err(_) => Response::error(500, "Job handler failed"),
-        }
+        })
     }
 }

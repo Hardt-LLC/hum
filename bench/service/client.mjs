@@ -1,0 +1,155 @@
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import {pathToFileURL} from 'node:url';
+import {setTimeout as delay} from 'node:timers/promises';
+
+const allRows = Array.from({length: 17}, (_, i) => ({id: i + 1, body: `Shift ${i + 1}: <north> & "east's" café`}));
+export const fixture = allRows.slice(0, 16);
+const origin = 'http://127.0.0.1:4317';
+const escape = s => s.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;').replaceAll("'", '&#39;');
+export function expectRows(text, expected) {
+  assert.deepEqual(JSON.parse(text), expected);
+}
+export function expectPage(rows) {
+  const items = rows.map(({id, body}) => `<li>${id}: ${escape(body)}</li>`).join('');
+  const expected = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Notes</title><link rel="icon" href="data:,"></head><body><div id="hum-root"><ul>${items}</ul></div></body></html>`;
+  return text => assert.equal(text, expected);
+}
+function distribution(us) {
+  us.sort((a, b) => a - b);
+  const rank = p => us[Math.ceil(us.length * p / 100) - 1];
+  return {p50_us: rank(50), p95_us: rank(95), p99_us: rank(99)};
+}
+export function summary(us, seconds) {
+  return {requests: us.length, seconds, requests_per_second: us.length / seconds, ...distribution(us)};
+}
+const empty = text => assert.equal(text, '');
+const page = expectPage(fixture);
+
+// One outstanding request per agent. No fetch redirects, decompression or automatic retries.
+export function exchange(agent, method, path, status, {draft, check = empty, type} = {}) {
+  const payload = draft === undefined ? undefined : JSON.stringify(draft);
+  return new Promise((resolve, reject) => {
+    const req = http.request(new URL(path, origin), {agent, method, signal: AbortSignal.timeout(10000),
+      headers: payload === undefined ? {} : {'content-type': 'application/json', 'content-length': Buffer.byteLength(payload)}}, async res => {
+      try {
+        const chunks = []; let size = 0;
+        for await (const chunk of res) {
+          if ((size += chunk.length) > 65536) throw new Error('Oversized reply');
+          chunks.push(chunk);
+        }
+        assert.equal(res.httpVersion, '1.1');
+        assert.equal(res.statusCode, status, `${method} ${path}: expected ${status}, got ${res.statusCode}`);
+        if (type) assert.equal(res.headers['content-type']?.split(';')[0], type);
+        check(Buffer.concat(chunks, size).toString('utf8'));
+        resolve();
+      } catch (err) { reject(err); }
+    });
+    req.once('error', reject); req.end(payload);
+  });
+}
+const rows = expected => ({type: 'application/json', check: text => expectRows(text, expected)});
+const ignoreErrorBody = {check() {}};
+const agent = () => new http.Agent({keepAlive: true, maxSockets: 1});
+
+async function prepare(db) {
+  const a = agent();
+  try {
+    // Only connection refusal is retryable during startup. A bad HTTP response aborts the run.
+    const deadline = performance.now() + 30000;
+    for (;;) {
+      try { await exchange(a, 'GET', '/notes', 200, rows([])); break; }
+      catch (err) { if (err.code !== 'ECONNREFUSED' || performance.now() >= deadline) throw err; await delay(50); }
+    }
+    // Insert more than a page, in reverse order. An unbounded scan must fail.
+    for (const {id, body} of allRows.toReversed()) await exchange(a, 'POST', `/notes/${id}`, 201, {draft: {body}});
+    await exchange(a, 'DELETE', '/notes/01', 400, ignoreErrorBody);
+    await exchange(a, 'GET', '/notes', 200, rows(fixture));
+    const id = 99, path = `/notes/${id}`;
+    async function stored(expected) {
+      assert.deepEqual((await db.query('SELECT id,body FROM notes WHERE id=$1', [id])).rows, expected);
+    }
+    await exchange(a, 'POST', path, 422, {...ignoreErrorBody, draft: {body: '   '}});
+    await stored([]);
+    await exchange(a, 'POST', path, 201, {draft: {body: '  before  '}});
+    await stored([{id, body: 'before'}]);
+    await exchange(a, 'POST', path, 409, {...ignoreErrorBody, draft: {body: 'wrong'}});
+    for (const draft of [{body: 'wrong', extra: true}, {BODY: 'wrong'}, ['wrong']]) {
+      await exchange(a, 'PATCH', path, 422, {...ignoreErrorBody, draft});
+    }
+    await stored([{id, body: 'before'}]);
+    await exchange(a, 'PATCH', path, 204, {draft: {body: 'after'}});
+    await stored([{id, body: 'after'}]);
+    await exchange(a, 'DELETE', path, 204);
+    await exchange(a, 'DELETE', path, 404, ignoreErrorBody);
+    await exchange(a, 'PATCH', path, 404, {...ignoreErrorBody, draft: {body: 'missing'}});
+    await stored([]);
+    await exchange(a, 'GET', '/board', 200, {type: 'text/html', check: page});
+  } finally { a.destroy(); }
+}
+
+async function batch(scenario, units, clients, measure) {
+  const agents = Array.from({length: clients}, agent), byOperation = new Map();
+  let stopped = false;
+  const started = measure && performance.now();
+  try {
+    await Promise.all(agents.map(async (a, lane) => {
+      async function issue(op, method, path, status, opts) {
+        if (stopped) throw new Error('Trial aborted');
+        const start = measure && performance.now();
+        await exchange(a, method, path, status, opts);
+        if (!measure) return;
+        const us = (performance.now() - start) * 1000;
+        if (!byOperation.has(op)) byOperation.set(op, []);
+        byOperation.get(op).push(us);
+      }
+      for (let i = lane; i < units; i += clients) {
+        if (scenario === 'postgres-list') await issue('list', 'GET', '/notes', 200, rows(fixture));
+        else if (scenario === 'postgres-ssr') await issue('render', 'GET', '/board', 200, {type: 'text/html', check: page});
+        else {
+          const id = 1000 + i, path = `/notes/${id}`, before = `Shift ${id} <open>`, after = `Shift ${id} & done`;
+          await issue('create', 'POST', path, 201, {draft: {body: before}});
+          await issue('read-created', 'GET', path, 200, rows([{id, body: before}]));
+          await issue('update', 'PATCH', path, 204, {draft: {body: after}});
+          await issue('read-updated', 'GET', path, 200, rows([{id, body: after}]));
+          await issue('delete', 'DELETE', path, 204);
+          await issue('read-deleted', 'GET', path, 200, rows([]));
+        }
+      }
+    }));
+    if (!measure) return;
+    const seconds = (performance.now() - started) / 1000;
+    const operations = Object.fromEntries([...byOperation].map(([op, us]) => [op, {requests: us.length, ...distribution(us)}]));
+    if (byOperation.size === 1) {
+      const [one] = Object.values(operations);
+      return {...one, seconds, requests_per_second: one.requests / seconds, operations};
+    }
+    return {...summary([...byOperation.values()].flat(), seconds), operations};
+  } finally { stopped = true; for (const a of agents) a.destroy(); }
+}
+
+async function trial() {
+  const {Client} = await import('pg');
+  const [framework, roundText, positionText, clientsText, warmText, unitsText] = process.argv.slice(2);
+  const [round, position, clients, warm, units] = [roundText, positionText, clientsText, warmText, unitsText].map(Number);
+  const db = new Client({connectionString: process.env.HUM_DATABASE});
+  await db.connect();
+  try {
+    const {rows: [database]} = await db.query(`SELECT current_setting('server_version') AS version,
+      current_setting('fsync') AS fsync, current_setting('synchronous_commit') AS synchronous_commit`);
+    assert.equal(database.fsync, 'on');
+    assert.equal(database.synchronous_commit, 'on');
+    await prepare(db);
+    const verify = async () => assert.deepEqual((await db.query('SELECT id,body FROM notes ORDER BY id')).rows, allRows);
+    await verify();
+    const scenarios = ['postgres-crud', 'postgres-list', 'postgres-ssr'];
+    for (let i = 0; i < scenarios.length; i++) {
+      const scenario = scenarios[(round - 1 + i) % scenarios.length];
+      await batch(scenario, warm, clients, false); await verify();
+      const m = await batch(scenario, units, clients, true); await verify();
+      console.log(JSON.stringify({type: 'trial', framework, scenario, round, position, scenario_position: i + 1,
+        database, clients, warmup_units: warm, measured_units: units, ...m}));
+    }
+  } finally { await db.end(); }
+}
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) await trial();

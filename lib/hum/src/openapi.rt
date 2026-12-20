@@ -2,6 +2,9 @@
 use crate::{Json, Page, Response, Router, Tag::*};
 use std::collections::{BTreeMap, HashSet};
 
+mod typed;
+pub use typed::{ApiInputField, ApiProperty, ApiValue};
+
 #[derive(Clone, Copy)]
 pub enum ApiMethod { Get, Post, Put, Patch, Delete }
 
@@ -303,6 +306,102 @@ mod tests {
 
     fn get(_: &(), _: &Request) -> Response { Response::empty(204) }
     fn change(_: &mut (), _: &Request) -> Response { Response::empty(204) }
+
+    #[derive(crate::ApiInput)]
+    struct Filter<'a> {
+        #[max_chars(3)]
+        label: &'a str,
+        count: u32,
+        active: Option<bool>,
+    }
+
+    #[derive(crate::ApiObject)]
+    struct MatchRow<'a> {
+        label: &'a str,
+        ids: Vec<u32>,
+        active: Option<bool>,
+    }
+
+    fn search(_: &mut (), req: &Request) -> Response {
+        let filter = match req.bind_json::<Filter>() { Ok(f) => f, Err(e) => return e };
+        let row = MatchRow { label: filter.label, ids: vec![filter.count], active: filter.active };
+        Response::json(200, row.to_json())
+    }
+
+    #[test]
+    fn typed_request_and_response_match_the_published_contract() {
+        let mut app = Router::new(());
+        app.post("/search", search);
+        app.openapi("Search", "1", vec![ApiOperation::new(ApiMethod::Post, "/search", "Search")
+            .json_body(Filter::api_schema(), "Filter").json_response(200, MatchRow::api_schema(), "Match")]);
+        let spec = Json::parse(app.handle("GET", "/openapi.json", "", "").body()).unwrap();
+        let op = spec.get("paths").unwrap().get("/search").unwrap().get("post").unwrap();
+        fn schema(body: &Json) -> &Json { body.get("content").unwrap().get("application/json").unwrap().get("schema").unwrap() }
+        let input = schema(op.get("requestBody").unwrap());
+        let output = schema(op.get("responses").unwrap().get("200").unwrap());
+        for object in [input, output] {
+            assert_eq!(object.get("additionalProperties").unwrap().as_bool(), Some(false));
+            let props = object.get("properties").unwrap();
+            assert_eq!(text(props.get("label").unwrap(), "type"), "string");
+            assert_eq!(text(props.get("active").unwrap(), "type"), "boolean");
+        }
+        assert_eq!(input.get("required"), Json::parse(r#"["label","count"]"#).as_ref());
+        assert_eq!(output.get("required"), Json::parse(r#"["label","ids"]"#).as_ref());
+        let ids = output.get("properties").unwrap().get("ids").unwrap();
+        assert_eq!(text(ids, "type"), "array");
+        assert_eq!(ids.get("items").unwrap().get("maximum").unwrap().as_u32(), Some(u32::MAX));
+
+        for (body, expected) in [
+            (r#"{"label":" abc ","count":4294967295}"#, r#"{"label":"abc","ids":[4294967295]}"#),
+            (r#"{"label":"猫","count":0,"active":false}"#, r#"{"label":"猫","ids":[0],"active":false}"#),
+        ] {
+            let reply = app.handle("POST", "/search", "application/json", body);
+            assert_eq!(reply.status(), 200);
+            assert_eq!(Json::parse(reply.body()), Json::parse(expected));
+        }
+        for (body, field) in [
+            (r#"{"count":0}"#, "label"), (r#"{"label":"four","count":0}"#, "label"),
+            (r#"{"label":"x","count":"0"}"#, "count"), (r#"{"label":"x","count":4294967296}"#, "count"),
+            (r#"{"label":"x","count":0,"active":null}"#, "active"), (r#"{"label":"x","count":0,"extra":1}"#, ""),
+        ] {
+            let reply = app.handle("POST", "/search", "application/json", body);
+            assert_eq!(reply.status(), 422);
+            assert_eq!(text(&Json::parse(reply.body()).unwrap(), "field"), field);
+        }
+    }
+
+    #[derive(crate::ApiInput)]
+    struct Selection { ids: Vec<u32> }
+
+    #[test]
+    fn typed_lists_keep_order_and_validate_each_element() {
+        let mut app = Router::new(());
+        app.post("/json", |_, req| match req.bind_json::<Selection>() {
+            Ok(selection) => Response::json(200, selection.ids.to_json()), Err(error) => error,
+        });
+        app.post("/form", |_, req| match req.bind_form::<Selection>() {
+            Ok(selection) => Response::json(200, selection.ids.to_json()), Err(error) => error,
+        });
+        for (path, media, body, expected) in [
+            ("/json", "application/json", r#"{"ids":[]}"#, "[]"),
+            ("/json", "application/json", r#"{"ids":[3,1,3]}"#, "[3,1,3]"),
+            ("/form", "application/x-www-form-urlencoded", "ids=3&ids=1&ids=3", "[3,1,3]"),
+        ] {
+            let reply = app.handle("POST", path, media, body);
+            assert_eq!(reply.status(), 200);
+            assert_eq!(reply.body(), expected);
+        }
+        for (path, media, body) in [
+            ("/json", "application/json", "{}"),
+            ("/json", "application/json", r#"{"ids":3}"#),
+            ("/json", "application/json", r#"{"ids":[1,"2"]}"#),
+            ("/form", "application/x-www-form-urlencoded", "ids=1&ids=02"),
+        ] {
+            let reply = app.handle("POST", path, media, body);
+            assert_eq!(reply.status(), 422);
+            assert_eq!(text(&Json::parse(reply.body()).unwrap(), "field"), "ids");
+        }
+    }
 
     #[test]
     fn nested_operations_share_a_template_and_keep_their_own_contracts() {

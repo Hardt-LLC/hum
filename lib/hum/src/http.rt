@@ -3,6 +3,7 @@
 use crate::{Data, Json, Route, View, dispatch, json, route, view, wire};
 use std::collections::HashMap;
 use std::io::{self, Write};
+use std::sync::RwLock;
 
 const METHODS: [&str; 5] = ["GET", "POST", "PUT", "PATCH", "DELETE"];
 
@@ -38,7 +39,7 @@ impl Request {
 
     /// Roles are assigned by the host's account mapping, never by form fields or token claims.
     pub fn has_role(&self, name: &str) -> bool {
-        !name.is_empty() && self.roles.split(',').any(|role| role == name)
+        self.roles.split(',').enumerate().any(|(index, role)| dispatch::grants(self.user.len(), index, role, name))
     }
 
     /// True for a host-managed browser session, not a bearer key or proxy alone.
@@ -109,7 +110,7 @@ impl Response {
     }
 
     pub fn error(status: u16, message: &str) -> Self {
-        Self::json(status, Json::object(vec![("error", Json::string(message))]))
+        Self::json(status, crate::ApiValue::to_json(&crate::ApiError { error: message, field: None }))
     }
 
     pub fn html(status: u16, title: &str, render: impl FnOnce(&mut Page)) -> Self {
@@ -177,6 +178,27 @@ enum Action<S> {
     Document(Box<Response>),
 }
 
+// Pair the selected action with exactly the borrow its handler is allowed to use.
+enum Call<'a, S> {
+    Read(&'a S, fn(&S, &Request) -> Response),
+    Write(&'a mut S, Handler<S>),
+    Document(&'a S, &'a Response),
+}
+
+impl<S> Call<'_, S> {
+    fn state(&self) -> &S {
+        match self { Self::Read(s, _) => *s, Self::Write(s, _) => &**s, Self::Document(s, _) => *s }
+    }
+
+    fn handle(&mut self, request: &Request) -> Response {
+        match self {
+            Self::Read(s, handler) => (*handler)(*s, request),
+            Self::Write(s, handler) => (*handler)(&mut **s, request),
+            Self::Document(_, page) => (**page).clone(),
+        }
+    }
+}
+
 struct Layer<S> {
     before: Guard<S>,
     after: Option<After<S>>,
@@ -193,15 +215,28 @@ struct Endpoint<S> {
     layers: Vec<Layer<S>>,
 }
 
-struct Routes<S> {
+pub(crate) struct Routes<S> {
     fixed: HashMap<String, Vec<Endpoint<S>>>,
     patterns: Vec<(String, Endpoint<S>)>,
+    global: Vec<Layer<S>>,
+}
+
+// Only multithreaded native dispatch needs a lock. Select and decode before taking it.
+enum State<'a, S> { Local(&'a mut S), Shared(&'a RwLock<S>) }
+
+impl<S> State<'_, S> {
+    fn read(self, call: impl FnOnce(&S) -> Response) -> Response {
+        match self { Self::Local(s) => call(s), Self::Shared(s) => call(&*s.read().unwrap()) }
+    }
+
+    fn write(self, call: impl FnOnce(&mut S) -> Response) -> Response {
+        match self { Self::Local(s) => call(s), Self::Shared(s) => call(&mut *s.write().unwrap()) }
+    }
 }
 
 pub struct Router<S> {
     pub(crate) state: S,
     routes: Routes<S>,
-    global: Vec<Layer<S>>,
     prefix: String,
     scoped: Vec<Layer<S>>,
 }
@@ -246,9 +281,11 @@ fn allow(methods: u8) -> String {
 
 impl<S> Router<S> {
     pub fn new(state: S) -> Self {
-        Router { state, routes: Routes { fixed: HashMap::new(), patterns: Vec::new() }, global: Vec::new(),
+        Router { state, routes: Routes { fixed: HashMap::new(), patterns: Vec::new(), global: Vec::new() },
                  prefix: String::new(), scoped: Vec::new() }
     }
+
+    pub(crate) fn into_parts(self) -> (S, Routes<S>) { (self.state, self.routes) }
 
     /// Register a path prefix. A child `/` names the group root, not a trailing slash.
     pub fn group(&mut self, prefix: &str, register: impl FnOnce(&mut Self)) {
@@ -263,7 +300,7 @@ impl<S> Router<S> {
     }
 
     fn layer(&mut self, before: Guard<S>, after: Option<After<S>>) {
-        let layers = if self.prefix.is_empty() { &mut self.global } else { &mut self.scoped };
+        let layers = if self.prefix.is_empty() { &mut self.routes.global } else { &mut self.scoped };
         layers.push(Layer { before, after });
     }
 
@@ -364,12 +401,22 @@ impl<S> Router<S> {
     }
 
     fn dispatch(&mut self, method: &str, target: &str, user: &str, session: bool, roles: &str, id: &str, content_type: &str, body: &str) -> Response {
+        self.routes.dispatch(State::Local(&mut self.state), method, target, user, session, roles, id, content_type, body)
+    }
+}
+
+impl<S> Routes<S> {
+    pub(crate) fn handle_native(&self, state: &RwLock<S>, method: &str, target: &str, content_type: &str, body: &str) -> Response {
+        self.dispatch(State::Shared(state), method, target, "", false, "", "", content_type, body)
+    }
+
+    fn dispatch(&self, state: State<'_, S>, method: &str, target: &str, user: &str, session: bool, roles: &str, id: &str, content_type: &str, body: &str) -> Response {
         if target.len() > 4096 { return Response::error(414, "Target too long"); }
         let bodyless = matches!(method, "GET" | "HEAD" | "OPTIONS");
         if body.contains('\0') || (bodyless && !body.is_empty()) { return Response::error(400, "Unexpected body"); }
         if body.len() > 65536 { return Response::error(413, "Body too large"); }
         let Some(route) = Route::parse(target) else { return Response::error(400, "Invalid request target"); };
-        let (endpoint, params, pattern) = match self.routes.select(method, &route) {
+        let (endpoint, params, pattern) = match self.select(method, &route) {
             Ok(found) => found,
             Err(response) => return response,
         };
@@ -393,31 +440,38 @@ impl<S> Router<S> {
         };
         let request = Request { method: method.to_string(), route, params, user: user.to_string(), roles: roles.to_string(),
             session, request_id: id.to_string(), body };
-        let layers = self.global.iter().chain(endpoint.layers.iter());
-        let mut remaining = self.global.len() + endpoint.layers.len();
-        let mut denied = None;
-        for layer in layers.clone() {
-            remaining -= 1;
-            denied = (layer.before)(&self.state, &request);
-            if denied.is_some() { break; }
-        }
-        let mut response = match denied {
-            Some(response) => response,
-            None => match endpoint.action {
-                Action::Read(handler) => handler(&self.state, &request),
-                Action::Write(handler) => handler(&mut self.state, &request),
-                Action::Document(ref page) => (**page).clone(),
-            },
+        let mut response = match endpoint.action {
+            Action::Read(handler) => state.read(|s| endpoint.invoke(&self.global, Call::Read(s, handler), &request)),
+            Action::Write(handler) => state.write(|s| endpoint.invoke(&self.global, Call::Write(s, handler), &request)),
+            Action::Document(ref page) => state.read(|s| endpoint.invoke(&self.global, Call::Document(s, &**page), &request)),
         };
-        for layer in layers.rev().skip(remaining) {
-            if let Some(after) = layer.after { response = after(&self.state, &request, response); }
-        }
         // Only a registered literal or a route pattern can reach the log.
         // Never substitute the requested path for a captured parameter.
         if !id.is_empty() { response.pattern = pattern.unwrap_or(request.path()).to_string(); }
         response
     }
+}
 
+impl<S> Endpoint<S> {
+    // Keep guards, handler and after hooks on the same borrow, including on denial.
+    fn invoke(&self, global: &[Layer<S>], mut call: Call<'_, S>, request: &Request) -> Response {
+        let layers = global.iter().chain(self.layers.iter());
+        let mut remaining = global.len() + self.layers.len();
+        let mut denied = None;
+        for layer in layers.clone() {
+            remaining -= 1;
+            denied = (layer.before)(call.state(), request);
+            if denied.is_some() { break; }
+        }
+        let mut response = match denied { Some(response) => response, None => call.handle(request) };
+        for layer in layers.rev().skip(remaining) {
+            if let Some(after) = layer.after { response = after(call.state(), request, response); }
+        }
+        response
+    }
+}
+
+impl<S> Router<S> {
     pub(crate) fn receive(&mut self, line: &str) -> Option<Response> {
         let mut parts = line.split('\t');
         let method = wire::unescape(parts.next()?)?;
@@ -427,18 +481,16 @@ impl<S> Router<S> {
         let body = wire::unescape(parts.next()?)?;
         let mut last = parts.next();
         let session = last == Some("session");
-        if session {
-            if user.is_empty() { return None; }
-            last = parts.next();
-        }
-        let mut roles = "";
-        if let Some(value) = last.and_then(|field| field.strip_prefix("roles=")) {
-            if user.is_empty() || value.len() > 783 { return None; }
+        if session { last = parts.next(); }
+        let assigned = last.and_then(|field| field.strip_prefix("roles="));
+        let roles = assigned.unwrap_or("");
+        if !dispatch::identity(user.len(), session, roles.len()) ||
+            !user.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.@+-".contains(&b)) { return None; }
+        if let Some(value) = assigned {
             for (index, role) in value.split(',').enumerate() {
                 if index >= 16 || role.is_empty() || role.len() > 48 ||
                     !role.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') { return None; }
             }
-            roles = value;
             last = Some(parts.next()?);
         }
         let id = match last {

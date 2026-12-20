@@ -29,6 +29,8 @@ async function application(t, database = ':memory:') {
     post: (path, body) => send(`POST\t${path}\t\tapplication/json\t${JSON.stringify(body)}`),
     remove: path => send(`DELETE\t${path}\t\t\t`),
     tick: now => send(`TICK\t${now}`),
+    reserve: now => send(`RESERVE\t${now}`),
+    perform: (id, attempt) => send(`PERFORM\t${id}\t${attempt}`),
   };
 }
 
@@ -77,6 +79,19 @@ test('a lost claim consumes an attempt, and a retried job commits its SQL effect
     assert.deepEqual((await app.get('/reports')).body, [{id:'restart', source:'forecast'}]);
     assert.equal((await app.get('/jobs/restart')).body.state, 'done');
   });
+});
+
+test('a distributed ticket cannot execute the wrong attempt or replay a completed report', async t => {
+  const app = await application(t);
+  assert.equal((await app.post('/reports', {id:'ticket', source:'sales'})).status, 202);
+  assert.deepEqual((await app.reserve(15)).body, ['ticket', 1]);
+  assert.equal((await app.perform('ticket', '1\textra')).status, 400);
+  assert.deepEqual((await app.reserve(17)).body, ['ticket', 2]);
+  assert.equal((await app.perform('ticket', 1)).status, 204);
+  assert.deepEqual((await app.get('/reports')).body, []);
+  for (let i = 0; i < 2; i++) assert.equal((await app.perform('ticket', 2)).status, 204);
+  assert.deepEqual((await app.get('/reports')).body, [{id:'ticket', source:'sales'}]);
+  assert.equal((await app.get('/jobs/ticket')).body.state, 'done');
 });
 
 test('one tick cannot drain a burst or start jobs ahead of an earlier eligible job', async t => {

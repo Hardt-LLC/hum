@@ -1,0 +1,333 @@
+//! Single-table SQL with static names and bound values.
+use crate::Json;
+
+/// An unquoted, lower-case SQL identifier chosen by the application.
+#[derive(Clone, Copy)]
+pub struct Table { name: &'static str }
+
+// Keep string literals in the declaring crate. Rattle cannot prove a constant
+// containing a string literal returned by a dependency's const function.
+#[derive(Clone, Copy)]
+pub struct Column { table: Table, name: &'static str, integer: bool }
+
+#[derive(Clone, Copy)]
+pub struct Integer(Column);
+#[derive(Clone, Copy)]
+pub struct Text(Column);
+
+#[derive(Clone, Copy)]
+pub enum Order { Asc, Desc }
+
+#[derive(Clone, Copy)]
+enum Constraint { Required, Optional, PrimaryKey }
+
+#[derive(Clone, Copy)]
+pub struct Definition { column: Column, constraint: Constraint }
+
+/// History is copied verbatim. Create emits one portable CREATE TABLE step.
+pub enum Migration<'a> {
+    History(&'a [(&'static str, &'static str)]),
+    Sql(&'static str, &'static str),
+    Create(&'static str, Table, &'a [Definition]),
+}
+
+// PostgreSQL folds unquoted names and truncates them after 63 bytes. Admit
+// one canonical spelling so ownership and duplicate checks match both engines.
+fn identifier(s: &str) -> bool {
+    let mut bytes = s.bytes();
+    s.len() <= 63 && bytes.next().map_or(false, |b| b.is_ascii_lowercase() || b == b'_') &&
+        bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_') &&
+        !s.starts_with("sqlite_") && !s.starts_with("pg_") && !s.starts_with("regproc") &&
+        !matches!(s, "hum_migrations" | "information_schema" | "regclass" | "schema" | "tablespace" |
+            "inherit" | "inherits" | "partition" | "operator" | "owner" | "trigger" | "rule" |
+            "into" | "returning" | "rollback" | "with" | "temp")
+}
+
+impl Table {
+    pub const fn new(name: &'static str) -> Self { Self { name } }
+    pub const fn integer(self, name: &'static str) -> Integer {
+        Integer(Column { table: self, name, integer: true })
+    }
+    pub const fn text(self, name: &'static str) -> Text {
+        Text(Column { table: self, name, integer: false })
+    }
+
+    fn valid(self) -> bool { identifier(self.name) }
+
+    fn columns<T>(self, items: &[T], column: impl Fn(&T) -> Column) -> bool {
+        self.valid() && !items.is_empty() && items.len() <= 64 && items.iter().enumerate().all(|(i, item)| {
+            let c = column(item);
+            c.belongs(self) && !items[..i].iter().any(|prev| column(prev).name == c.name)
+        })
+    }
+
+    pub fn select<'a>(self, columns: &'a [Column]) -> Select<'a> {
+        Select { table: self, columns, filters: Vec::new(), order: None, limit: None }
+    }
+
+    pub(crate) fn create_sql(self, definitions: &[Definition]) -> Option<String> {
+        if !self.columns(definitions, |d| d.column) { return None; }
+        let mut sql = format!("CREATE TABLE {}(", self.name);
+        let mut primary = false;
+        for (i, d) in definitions.iter().enumerate() {
+            if i != 0 { sql.push(','); }
+            sql.push_str(d.column.name);
+            sql.push(' ');
+            sql.push_str(if d.column.integer { "BIGINT" } else { "TEXT" });
+            match d.constraint {
+                Constraint::Required => sql.push_str(" NOT NULL"),
+                Constraint::Optional => (),
+                Constraint::PrimaryKey => {
+                    if primary { return None; }
+                    primary = true;
+                    sql.push_str(" PRIMARY KEY NOT NULL");
+                }
+            }
+        }
+        sql.push(')');
+        Some(sql)
+    }
+}
+
+impl Column {
+    fn belongs(self, table: Table) -> bool { self.table.name == table.name && identifier(self.name) }
+    fn qualified(self, sql: &mut String) {
+        sql.push_str(self.table.name);
+        sql.push('.');
+        sql.push_str(self.name);
+    }
+    pub const fn required(self) -> Definition { Definition { column: self, constraint: Constraint::Required } }
+    pub const fn optional(self) -> Definition { Definition { column: self, constraint: Constraint::Optional } }
+    pub const fn primary_key(self) -> Definition { Definition { column: self, constraint: Constraint::PrimaryKey } }
+    pub fn is_null(self) -> Predicate<'static> { Predicate { column: self, op: " IS NULL", value: None } }
+    pub fn is_not_null(self) -> Predicate<'static> { Predicate { column: self, op: " IS NOT NULL", value: None } }
+    pub fn clear(self) -> Assignment<'static> { Assignment { column: self, value: Value::Null, subtract: false } }
+}
+
+enum Value<'a> { Integer(i64), Text(&'a str), Null }
+
+impl<'a> Value<'a> {
+    fn bind(self, params: &mut Vec<Json>) -> Option<()> {
+        if params.len() == 64 { return None; }
+        params.push(match self {
+            Self::Integer(n) if (-9007199254740991..=9007199254740991).contains(&n) => Json::i64(n),
+            Self::Text(s) if s.len() <= 65536 && !s.contains('\0') => Json::string(s),
+            Self::Null => Json::Null,
+            _ => return None,
+        });
+        Some(())
+    }
+}
+
+pub struct Assignment<'a> { column: Column, value: Value<'a>, subtract: bool }
+pub struct Predicate<'a> { column: Column, op: &'static str, value: Option<Value<'a>> }
+
+impl Integer {
+    pub const fn column(self) -> Column { self.0 }
+    pub fn set(self, n: i64) -> Assignment<'static> {
+        Assignment { column: self.0, value: Value::Integer(n), subtract: false }
+    }
+    /// An UPDATE assignment relative to the stored value, not a read/modify/write in the handler.
+    pub fn subtract(self, n: i64) -> Assignment<'static> {
+        Assignment { column: self.0, value: Value::Integer(n), subtract: true }
+    }
+    fn compare(self, op: &'static str, n: i64) -> Predicate<'static> {
+        Predicate { column: self.0, op, value: Some(Value::Integer(n)) }
+    }
+    pub fn eq(self, n: i64) -> Predicate<'static> { self.compare(" = ?", n) }
+    pub fn lt(self, n: i64) -> Predicate<'static> { self.compare(" < ?", n) }
+    pub fn le(self, n: i64) -> Predicate<'static> { self.compare(" <= ?", n) }
+    pub fn gt(self, n: i64) -> Predicate<'static> { self.compare(" > ?", n) }
+    pub fn ge(self, n: i64) -> Predicate<'static> { self.compare(" >= ?", n) }
+}
+
+impl Text {
+    pub const fn column(self) -> Column { self.0 }
+    pub fn set<'a>(self, s: &'a str) -> Assignment<'a> {
+        Assignment { column: self.0, value: Value::Text(s), subtract: false }
+    }
+    pub fn eq<'a>(self, s: &'a str) -> Predicate<'a> {
+        Predicate { column: self.0, op: " = ?", value: Some(Value::Text(s)) }
+    }
+}
+
+pub(crate) struct Statement { pub(crate) sql: String, pub(crate) params: Vec<Json> }
+
+impl Statement {
+    fn new(prefix: &str) -> Self { Self { sql: prefix.to_string(), params: Vec::new() } }
+    fn filters(&mut self, table: Table, filters: Vec<Predicate<'_>>) -> Option<()> {
+        if filters.len() > 64 { return None; }
+        for (i, p) in filters.into_iter().enumerate() {
+            if !p.column.belongs(table) { return None; }
+            self.sql.push_str(if i == 0 { " WHERE " } else { " AND " });
+            p.column.qualified(&mut self.sql);
+            self.sql.push_str(p.op);
+            if let Some(value) = p.value { value.bind(&mut self.params)?; }
+        }
+        Some(())
+    }
+}
+
+pub struct Select<'a> {
+    table: Table, columns: &'a [Column], filters: Vec<Predicate<'a>>,
+    order: Option<(Column, Order)>, limit: Option<u32>,
+}
+
+impl<'a> Select<'a> {
+    pub fn filter(mut self, predicate: Predicate<'a>) -> Self { self.filters.push(predicate); self }
+    pub fn order_by(mut self, column: Column, direction: Order) -> Self { self.order = Some((column, direction)); self }
+    pub fn limit(mut self, count: u32) -> Self { self.limit = Some(count); self }
+
+    pub(crate) fn build(self) -> Option<Statement> {
+        if !self.table.columns(self.columns, |c| *c) { return None; }
+        let mut stmt = Statement::new("SELECT ");
+        for (i, c) in self.columns.iter().enumerate() {
+            if i != 0 { stmt.sql.push(','); }
+            c.qualified(&mut stmt.sql);
+        }
+        stmt.sql.push_str(" FROM ");
+        stmt.sql.push_str(self.table.name);
+        stmt.filters(self.table, self.filters)?;
+        if let Some((c, direction)) = self.order {
+            if !c.belongs(self.table) { return None; }
+            stmt.sql.push_str(" ORDER BY ");
+            c.qualified(&mut stmt.sql);
+            stmt.sql.push_str(match direction { Order::Asc => " ASC", Order::Desc => " DESC" });
+        }
+        if let Some(n) = self.limit {
+            stmt.sql.push_str(" LIMIT ?");
+            Value::Integer(i64::from(n)).bind(&mut stmt.params)?;
+        }
+        Some(stmt)
+    }
+}
+
+impl Table {
+    pub(crate) fn insert_stmt(self, values: Vec<Assignment<'_>>) -> Option<Statement> {
+        if !self.columns(&values, |a| a.column) { return None; }
+        let mut stmt = Statement::new("INSERT INTO ");
+        stmt.sql.push_str(self.name);
+        stmt.sql.push('(');
+        let count = values.len();
+        for (i, a) in values.into_iter().enumerate() {
+            if a.subtract { return None; }
+            if i != 0 { stmt.sql.push(','); }
+            stmt.sql.push_str(a.column.name);
+            a.value.bind(&mut stmt.params)?;
+        }
+        stmt.sql.push_str(") VALUES (?");
+        for _ in 1..count { stmt.sql.push_str(",?"); }
+        stmt.sql.push(')');
+        Some(stmt)
+    }
+
+    pub(crate) fn update_stmt(self, values: Vec<Assignment<'_>>, filters: Vec<Predicate<'_>>) -> Option<Statement> {
+        if filters.is_empty() || !self.columns(&values, |a| a.column) { return None; }
+        let mut stmt = Statement::new("UPDATE ");
+        stmt.sql.push_str(self.name);
+        stmt.sql.push_str(" SET ");
+        for (i, a) in values.into_iter().enumerate() {
+            if i != 0 { stmt.sql.push(','); }
+            stmt.sql.push_str(a.column.name);
+            stmt.sql.push_str(" = ");
+            if a.subtract { a.column.qualified(&mut stmt.sql); stmt.sql.push_str(" - "); }
+            stmt.sql.push('?');
+            a.value.bind(&mut stmt.params)?;
+        }
+        stmt.filters(self, filters)?;
+        Some(stmt)
+    }
+
+    pub(crate) fn delete_stmt(self, filters: Vec<Predicate<'_>>) -> Option<Statement> {
+        if filters.is_empty() || !self.valid() { return None; }
+        let mut stmt = Statement::new("DELETE FROM ");
+        stmt.sql.push_str(self.name);
+        stmt.filters(self, filters)?;
+        Some(stmt)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NOTES: Table = Table::new("notes");
+    const ID: Integer = NOTES.integer("id");
+    const BODY: Text = NOTES.text("body");
+    const OTHER: Table = Table::new("other");
+
+    #[test]
+    fn reads_bind_filters_then_limit_without_interpreting_text() {
+        let columns = [ID.column(), BODY.column()];
+        let stmt = NOTES.select(&columns).filter(BODY.eq("a'b?"))
+            .filter(ID.gt(-2)).order_by(ID.column(), Order::Desc).limit(3).build().unwrap();
+        assert_eq!(stmt.sql, "SELECT notes.id,notes.body FROM notes WHERE notes.body = ? AND notes.id > ? ORDER BY notes.id DESC LIMIT ?");
+        assert_eq!(Json::Array(stmt.params).encode(), "[\"a'b?\",-2,3]");
+    }
+
+    #[test]
+    fn writes_bind_assignments_before_conditions_and_keep_null_distinct() {
+        let stmt = NOTES.update_stmt(vec![ID.subtract(4), BODY.column().clear()],
+            vec![ID.ge(9), BODY.column().is_null()]).unwrap();
+        assert_eq!(stmt.sql, "UPDATE notes SET id = notes.id - ?,body = ? WHERE notes.id >= ? AND notes.body IS NULL");
+        assert_eq!(Json::Array(stmt.params).encode(), "[4,null,9]");
+        let stmt = NOTES.insert_stmt(vec![BODY.set("?"), ID.set(0)]).unwrap();
+        assert_eq!(stmt.sql, "INSERT INTO notes(body,id) VALUES (?,?)");
+        assert_eq!(Json::Array(stmt.params).encode(), "[\"?\",0]");
+        let stmt = NOTES.delete_stmt(vec![ID.eq(6)]).unwrap();
+        assert_eq!(stmt.sql, "DELETE FROM notes WHERE notes.id = ?");
+        assert_eq!(Json::Array(stmt.params).encode(), "[6]");
+    }
+
+    #[test]
+    fn invalid_targets_and_unscoped_writes_never_produce_sql() {
+        assert!(NOTES.select(&[]).build().is_none());
+        assert!(NOTES.select(&[ID.column(), ID.column()]).build().is_none());
+        assert!(NOTES.select(&[ID.column()]).order_by(OTHER.text("id").column(), Order::Asc).build().is_none());
+        assert!(NOTES.insert_stmt(vec![ID.subtract(2)]).is_none());
+        assert!(NOTES.insert_stmt(vec![ID.set(2), ID.set(3)]).is_none());
+        assert!(NOTES.update_stmt(vec![BODY.set("replacement")], vec![]).is_none());
+        assert!(NOTES.delete_stmt(vec![]).is_none());
+        assert!(NOTES.delete_stmt(vec![OTHER.integer("id").eq(1)]).is_none());
+        assert!(NOTES.delete_stmt(vec![NOTES.integer("id OR 1=1").eq(1)]).is_none());
+        assert!(NOTES.delete_stmt(vec![ID.eq(9007199254740992i64)]).is_none());
+        assert!(NOTES.insert_stmt(vec![BODY.set("a\0b")]).is_none());
+    }
+
+    #[test]
+    fn binding_limit_includes_assignments_predicates_and_limit() {
+        let mut filters = Vec::new();
+        for _ in 0..64 { filters.push(ID.ge(0)); }
+        assert!(NOTES.update_stmt(vec![BODY.set("changed")], filters).is_none());
+        let columns = [ID.column()];
+        let mut query = NOTES.select(&columns);
+        for _ in 0..63 { query = query.filter(ID.ge(-9007199254740991i64)); }
+        assert_eq!(query.limit(0).build().unwrap().params.len(), 64);
+        let mut query = NOTES.select(&columns);
+        for _ in 0..64 { query = query.filter(ID.le(9007199254740991i64)); }
+        assert!(query.limit(0).build().is_none());
+    }
+
+    #[test]
+    fn names_cannot_target_system_tables_or_escape_a_single_identifier() {
+        for name in ["", "a.b", "a b", "Mixed", "1table", "猫", "hum_migrations", "pg_class", "sqlite_master",
+                     "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz012345678901"] {
+            let table = Table::new(name);
+            assert!(table.select(&[table.text("body").column()]).build().is_none());
+        }
+    }
+
+    #[test]
+    fn create_table_is_stable_and_rejects_ambiguous_definitions() {
+        let definitions = [ID.column().primary_key(), BODY.column().optional()];
+        assert_eq!(NOTES.create_sql(&definitions).unwrap(), "CREATE TABLE notes(id BIGINT PRIMARY KEY NOT NULL,body TEXT)");
+        assert!(NOTES.create_sql(&[ID.column().required(), ID.column().optional()]).is_none());
+        assert!(NOTES.create_sql(&[OTHER.integer("id").column().required()]).is_none());
+        for name in ["owner", "schema", "pg_class", "hum_migrations", "trigger", "regprocedure"] {
+            let c = NOTES.text(name).column();
+            assert!(NOTES.create_sql(&[c.required()]).is_none());
+            assert!(NOTES.select(&[c]).build().is_none());
+        }
+        assert!(NOTES.create_sql(&[ID.column().primary_key(), BODY.column().primary_key()]).is_none());
+    }
+}

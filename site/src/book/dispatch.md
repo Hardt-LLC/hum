@@ -35,6 +35,16 @@ Two more total functions check steps in the [HTTP router](http.html#routes). Hum
 
 This arithmetic proof does not establish the meaning of an application's snapshot, the rollback implementation, SQL transaction semantics or durability on disk. Those boundaries also need integration tests.
 
+## Identity, roles and SQL decisions {#access}
+
+Three total functions check decisions at the boundary between an HTTP worker and the host:
+
+- `identity` accepts an anonymous request only if its session flag is false and its role field is empty. A nonempty user ID may take up to 128 bytes and the combined roles up to 783 bytes. The decoder separately validates the characters and individual fields.
+- `grants` accepts a particular role exactly when there is a principal, the zero-based slot is below 16, the role occupies 1–48 bytes and its bytes equal the requested role. `req.has_role` checks the roles supplied by the host, not the form or query string.
+- `sql_status` preserves a clean response and any explicit error. A failed transaction paired with a status below 400 becomes 500. A handler cannot restore a commit-eligible status by ignoring an error recorded by the SQL handle.
+
+These are predicates over the values passed to them. They do not prove that the host verified a credential, supplied the right roles, or committed the requested database operation. Check [identity policy](identity.html) and [transaction behavior](sql.html#transactions) separately.
+
 ## What the proof covers {#scope}
 
 The event proof covers the lookup, not authorization, field validation, the HTML renderer, or the host and browser runtimes. A user can still send an action for any binding in their current view. Check access to the underlying resource in your application.
