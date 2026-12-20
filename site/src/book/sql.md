@@ -19,6 +19,8 @@ curl http://127.0.0.1:4317/entries
 
 The first call returns `201` with `{"id":1,"memo":"Paper","cents":750}`. `GET /entries` and `GET /` list the newest 64 expenses, newest first. An expense that exceeds the remaining balance returns `409`; neither the entry nor a budget change survives. Stop and restart the same command to see the committed entries again. Choose `HUM_DATABASE=:memory:` for a fresh, disposable ledger each time.
 
+To reverse part of an expense, read `GET /entries/:id` and submit the quoted balances with `POST /entries/:id/refunds`. The [refund walkthrough](state.html#refunds) shows how a checked transfer and a database transaction reject stale quotes without crediting the budget twice.
+
 ## Build a versioned records API {#records}
 
 Start a standalone service with the [installed generator](deployment.html#install), or use `./hum new` from a checkout. The [API archive](../hum-api.tar.gz) contains the same app, local package and tests without the optional CI workflow.
@@ -175,7 +177,17 @@ let changed = db.update(NOTES, vec![BODY.set(replacement)], vec![ID.eq(id)])?;
 let removed = db.delete(NOTES, vec![ID.eq(id)])?;
 ```
 
-`select` takes `&Database` and returns named JSON rows for an untyped projection, or decoded values for a model query. Repeated `filter` calls mean `AND`; `order_by` and `limit` each set one option. Writes return the number of changed rows. Both column types support `set` and `eq`. Integer columns also support `lt`, `le`, `gt`, `ge`, and `subtract(n)` as an atomic update assignment. Use `column().clear()` to bind null, and `column().is_null()` or `is_not_null()` to test for null. The database enforces constraints, including non-nullability. For self-joins or conditions beyond the typed queries below, use static SQL.
+`select` takes `&Database` and returns named JSON rows for an untyped projection, or decoded values for a model query. Repeated `filter` calls mean `AND`. To combine conditions, pass a slice to `Predicate::any` (`OR`) or `Predicate::all` (`AND`). Groups may nest up to 16 levels; the entire filter has at most 64 leaf conditions. Empty groups are errors, never whole-table writes. The same predicates work with `update` and `delete`.
+
+```rt Inside a handler
+use hum::query::Predicate;
+
+let alternatives = [ID.eq(id), BODY.eq(title)];
+let rows = db.select(NOTES.select(FIELDS).filter(Predicate::any(&alternatives)).filter(ID.gt(0))
+    .order_by(BODY.column(), Order::Asc).then_by(ID.column(), Order::Desc).limit(40))?;
+```
+
+`order_by` sets the primary order, replacing prior sort keys; `then_by` appends a distinct key with its own direction. For predictable ties finish with a key unique in the result. Multi-key sorts place nulls first on both engines; text collation still follows your database. `limit` takes 0–256 rows. Writes return the number of changed rows. Both column types support `set` and `eq`. Integer columns also support `lt`, `le`, `gt`, `ge`, and `subtract(n)` as an atomic update assignment. Use `column().clear()` to bind null, and `column().is_null()` or `is_not_null()` to test for null. The database enforces constraints, including non-nullability. For self-joins or conditions beyond the typed queries below, use static SQL.
 
 Names must be unquoted lower-case ASCII identifiers of at most 63 bytes: start with a letter or underscore, then use letters, digits or underscores. Avoid SQL keywords on both engines. The portable builder also excludes system names, `pg_`, `sqlite_` and `regproc` prefixes, and database control words such as `owner`, `schema`, `trigger` and `rule`. Use a name like `owner_id` instead.
 
@@ -195,7 +207,18 @@ let rows = db.select(relation.select(&fields)
     .page(Keyset::Pair(RANK, ID, after), Order::Asc, 20))?;
 ```
 
-Each `(column, name)` gives one qualified source column and its output name. This keeps `catalog_items.name` and `catalog_brands.name` distinct in JSON. Names are checked like other identifiers; repeated labels, repeated source columns and columns from a third table fail the request. Filters and ordering can use either joined table. Filters apply **after** the join: filtering a right-side value for equality removes unmatched rows, even in a left join.
+Each `(column, name)` gives one qualified source column and its output name. This keeps `catalog_items.name` and `catalog_brands.name` distinct in JSON. Repeated labels, repeated source columns and columns from outside the relation fail the request. Filters apply **after** the join: filtering a right-side value for equality removes unmatched rows, even in a left join.
+
+For additional tables, call `inner_join` or `left_join` on the select. Each join starts at a table already in scope and adds a new, distinct table (64 tables total). Aliased projections, filters and ordering can use all joined tables. Model pairs and paged collections keep their fixed shape; do not add joins to those queries. The catalog’s feature board selects the recommending brand as well as the item, even when that brand is not its publisher:
+
+```rt Inside the catalog
+let fields = [(BRAND_NAME.column(), "brand"), (NAME.column(), "item"), (RANK.column(), "rank")];
+let rows = db.select(BRANDS.inner_join(FEATURES, BRAND_ID.matches(FEATURE_BRAND)).select(&fields)
+    .inner_join(ITEMS, FEATURE_ITEM.matches(ID)).order_by(RANK.column(), Order::Desc)
+    .then_by(BRAND_ID.column(), Order::Asc).then_by(ID.column(), Order::Asc).limit(32))?;
+```
+
+After [featuring items](#through), try `/brands/feature-board?match=Field%20Press&min_rank=1`. The bound `match` value must equal either the brand or item name; `min_rank` applies to both alternatives. `size` is 1–32.
 
 For a non-null, unique integer key, use `.page(Keyset::Id(ID, after_id), Order::Asc, size)`. For non-unique display ranks, use `Keyset::Pair(RANK, ID, after)`: equal ranks are ordered by ID, not by insertion order. Start with `None`. For the next page pass `Some(last_id)` or `Some((last_rank, last_id))` from the last row returned. `Desc` reverses **both** keys and the exclusive cursor comparison. Keep the same order and filters for subsequent requests; an empty page means there are no further matches.
 
@@ -243,6 +266,16 @@ let groups = db.select(ITEM_BRAND.group_stats(RANK).filter(RANK.ge(1)).limit(32)
 The join returns one `(Item, Option<Brand>)` per SQL row in a single query. Both models must include their join keys. A missing right-hand key means `None` on a left join; a nullable attribute alone never does.
 
 Group on an integer or text column. Each group has `key`, `rows`, `count`, `min`, `max` and `total`. `rows` counts all rows; `count` counts non-null measures. A group with no measures has null extrema and total. Null keys sort first. Totals accumulate exactly before the final safe-integer check. Filter before grouping, order by the group key and use `limit`, not a row cursor.
+
+A measure can come from a joined table. `/brands/feature-stats` includes brands with zero featured items: their feature count is zero, not one (a left join still produces a row). Use `min_items=2` to return only brands with at least two qualifying features. Adding `min_rank=1` filters item rows **before** counting. The threshold applies **after** grouping and before `limit`, so it cannot split a group.
+
+```rt Inside the catalog
+let groups = db.select(BRAND_ID.group_stats(RANK)
+    .left_join(FEATURES, BRAND_ID.matches(FEATURE_BRAND)).left_join(ITEMS, FEATURE_ITEM.matches(ID))
+    .filter(RANK.ge(1)).having_count_at_least(2).limit(32))?;
+```
+
+If you need just one number, use `key.group_value(metric)` instead of `group_stats`. `Aggregate::Rows` counts all joined rows; `Aggregate::Count(column)` counts non-null values. `Aggregate::Min(integer)`, `Max(integer)` and `Sum(integer)` return `None` for an all-null group. `GroupValue<K>` contains `key: Option<K>` and `value: Option<i64>`; counts are always present. Numeric aggregates require safe integer measures and an exact, safe final result. A count does not calculate a sum that it will not use. Try `/brands/feature-stats?metric=count&min_items=1`, or select `min`, `max` or `sum`. The same options work on `/items/stats`.
 
 ## Page parents with their children {#collections}
 

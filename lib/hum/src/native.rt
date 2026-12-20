@@ -203,7 +203,6 @@ fn reason(status: u16) -> &'static str {
 // Own the application response while a slow peer is writing. Scatter/gather
 // keeps its body in place; the document wrapper and headers are small.
 struct Reply {
-    head: String,
     response: Response,
     suffix: &'static str,
     send_body: bool,
@@ -221,11 +220,12 @@ fn checked(response: Response) -> Response {
 }
 
 impl Reply {
-    fn new(head_only: bool, response: Response, close: bool, styled: bool, keyed: bool) -> Self {
+    fn new(head: &mut String, head_only: bool, response: Response, close: bool, styled: bool, keyed: bool) -> Self {
+        head.clear();
         let status = response.status();
         let connection = if close { "close" } else { "keep-alive" };
         let style_policy = if styled { " style-src 'self';" } else { "" };
-        let mut head = format!("HTTP/1.1 {} {}\r\nConnection: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: same-origin\r\nContent-Security-Policy: default-src 'none';{} form-action 'self'; frame-ancestors 'none'; base-uri 'none'\r\n", status, reason(status), connection, style_policy);
+        write!(head, "HTTP/1.1 {} {}\r\nConnection: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: same-origin\r\nContent-Security-Policy: default-src 'none';{} form-action 'self'; frame-ancestors 'none'; base-uri 'none'\r\n", status, reason(status), connection, style_policy).unwrap();
         if keyed && status == 401 { head.push_str("WWW-Authenticate: Bearer realm=\"Hum\"\r\n"); }
         for (name, value) in [("Allow", response.allow()), ("Location", response.location())] {
             if !value.is_empty() { head.push_str(name); head.push_str(": "); head.push_str(value); head.push_str("\r\n"); }
@@ -235,34 +235,38 @@ impl Reply {
         if matches!(status, 204 | 304) { head.push_str("\r\n"); }
         else if status == 205 { head.push_str("Content-Length: 0\r\n\r\n"); }
         else {
-            let mut prefix = String::new();
             let mime = match response.kind() {
-                "html" => {
-                    let mut title = Page::new();
-                    title.text(response.title());
-                    let link = if styled { "<link rel=\"stylesheet\" href=\"/app.css\">" } else { "" };
-                    prefix = format!("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{}</title><link rel=\"icon\" href=\"data:,\">{}</head><body><div id=\"hum-root\">", title.html(), link);
-                    suffix = "</div></body></html>";
-                    "text/html; charset=utf-8"
-                },
+                "html" => "text/html; charset=utf-8",
                 "native-css" => "text/css; charset=utf-8",
                 "json" => "application/json", _ => "text/plain; charset=utf-8",
             };
-            let length = prefix.len() + response.body().len() + suffix.len();
+            let mut length = response.body().len();
+            let link = if styled { "<link rel=\"stylesheet\" href=\"/app.css\">" } else { "" };
+            let before = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>";
+            let icon = "</title><link rel=\"icon\" href=\"data:,\">";
+            let after = "</head><body><div id=\"hum-root\">";
+            let mut title = Page::new();
+            if response.kind() == "html" {
+                title.text(response.title());
+                suffix = "</div></body></html>";
+                length += before.len() + title.html().len() + icon.len() + link.len() + after.len() + suffix.len();
+            }
             write!(head, "Content-Type: {}\r\nContent-Length: {}\r\n\r\n", mime, length).unwrap();
-            if send_body { head.push_str(&prefix); }
+            if send_body && response.kind() == "html" {
+                for part in [before, title.html(), icon, link, after] { head.push_str(part); }
+            }
         }
-        Self { head, response, suffix, send_body, close, sent: 0 }
+        Self { response, suffix, send_body, close, sent: 0 }
     }
 
     #[unconfined]
-    fn write(&mut self, stream: &mut TcpStream) -> io::Result<Turn> {
+    fn write(&mut self, stream: &mut TcpStream, head: &str) -> io::Result<Turn> {
         let body = if self.send_body { self.response.body().as_bytes() } else { &[] };
         let tail = if self.send_body { self.suffix.as_bytes() } else { &[] };
-        let total = self.head.len() + body.len() + tail.len();
+        let total = head.len() + body.len() + tail.len();
         let mut skip = self.sent;
         let mut budget = WRITE_CHUNK;
-        let buffers = [part(self.head.as_bytes(), &mut skip, &mut budget),
+        let buffers = [part(head.as_bytes(), &mut skip, &mut budget),
                        part(body, &mut skip, &mut budget), part(tail, &mut skip, &mut budget)];
         match stream.write_vectored(&buffers) {
             Ok(0) => Err(io::Error::from(io::ErrorKind::WriteZero)),
@@ -318,8 +322,8 @@ struct Site<'a, A> {
 
 impl<A: Handler> Site<'_, A> {
     #[unconfined]
-    fn reply(&mut self, head: &Head<'_>, body: &str, close: bool) -> Reply {
-        Reply::new(head.method == "HEAD", self.app.response(head, body), close, self.styled, self.keys.is_some())
+    fn reply(&mut self, output: &mut String, head: &Head<'_>, body: &str, close: bool) -> Reply {
+        Reply::new(output, head.method == "HEAD", self.app.response(head, body), close, self.styled, self.keys.is_some())
     }
 }
 
@@ -332,6 +336,8 @@ struct Client {
     since: Instant,
     requests: usize,
     input: Vec<u8>,
+    // Retain the header allocation across keep-alive requests, never the body.
+    output: String,
     // Pipeline bytes after the previous body stay here until consumed. Compact
     // only before reading more; never shift a whole pipeline for each request.
     start: usize,
@@ -352,7 +358,7 @@ impl Client {
         stream.set_nonblocking(true)?;
         stream.set_nodelay(true)?;
         Ok(Self { stream, phase: Phase::Reading, since: Instant::now(), requests: 0,
-                  input: Vec::new(), start: 0, scanned: 0, body_frame: None, need_read: true })
+                  input: Vec::new(), output: String::with_capacity(384), start: 0, scanned: 0, body_frame: None, need_read: true })
     }
 
     #[unconfined]
@@ -396,7 +402,7 @@ impl Client {
         }
         let body = std::str::from_utf8(&bytes[end..frame_len]).map_err(|_| 400u16)?;
         self.requests += 1;
-        self.phase = Phase::Writing(site.reply(&head, body, head.close || self.requests == MAX_REQUESTS));
+        self.phase = Phase::Writing(site.reply(&mut self.output, &head, body, head.close || self.requests == MAX_REQUESTS));
         self.since = Instant::now();
         self.start += frame_len;
         self.scanned = 0;
@@ -408,19 +414,25 @@ impl Client {
 
     #[unconfined]
     fn tick<A: Handler>(&mut self, site: &mut Site<'_, A>, scratch: &mut [u8], now: Instant) -> Turn {
-        match &mut self.phase {
-            Phase::Reading => match self.read(site, scratch, now) {
-                Ok(turn) => turn,
+        // Give a completed request one bounded write immediately. It need not
+        // wait behind SQL work on every other socket before sending a byte.
+        let reading = matches!(self.phase, Phase::Reading);
+        if reading {
+            match self.read(site, scratch, now) {
+                Ok(Turn::Progress) => {},
+                Ok(turn) => return turn,
                 Err(status) => {
                     let head_only = self.input[self.start..].starts_with(b"HEAD ");
-                    self.phase = Phase::Writing(Reply::new(head_only, Response::error(status, reason(status)), true, site.styled, site.keys.is_some()));
+                    self.phase = Phase::Writing(Reply::new(&mut self.output, head_only, Response::error(status, reason(status)), true, site.styled, site.keys.is_some()));
                     self.since = now;
-                    Turn::Progress
                 },
-            },
+            }
+        }
+        match &mut self.phase {
+            Phase::Reading => Turn::Progress,
             Phase::Writing(reply) => {
-                if now.duration_since(self.since) >= Duration::from_secs(WRITE_SECONDS) { return Turn::Done; }
-                match reply.write(&mut self.stream) {
+                if !reading && now.duration_since(self.since) >= Duration::from_secs(WRITE_SECONDS) { return Turn::Done; }
+                match reply.write(&mut self.stream, &self.output) {
                     Err(_) => Turn::Done,
                     Ok(Turn::Done) => {
                         self.phase = if reply.close {
@@ -429,7 +441,8 @@ impl Client {
                             if self.stream.shutdown(Shutdown::Write).is_err() { return Turn::Done; }
                             Phase::Draining
                         } else { Phase::Reading };
-                        self.since = now;
+                        // This tick may also have run a blocking handler.
+                        self.since = Instant::now();
                         Turn::Progress
                     },
                     Ok(turn) => turn,

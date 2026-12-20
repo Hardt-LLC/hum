@@ -1,7 +1,7 @@
 //! One route table for a native upload form, downloads, channels and request IDs.
 #![dialect(Rust)]
 
-use hum::{Attr, Request, Response, Router, Tag::*};
+use hum::{Attr, Policy, Request, Response, Router, Tag::*};
 
 fn main() -> std::io::Result<()> {
     let mut app = Router::new(());
@@ -12,6 +12,15 @@ fn main() -> std::io::Result<()> {
     app.read("/socket", socket);
     app.try_post("/socket", publish);
     app.try_read("/trace/:value", trace);
+    app.group("/staff", |staff| {
+        staff.require(Policy::AnyRole(&["reader", "editor"]));
+        staff.read("/events", |_, _| Response::events("staff"));
+        staff.scope(|writers| {
+            writers.require(Policy::Session);
+            writers.require(Policy::AllRoles(&["editor", "publisher"]));
+            writers.try_post("/events", |_, req| announcement(req, "staff"));
+        });
+    });
     app.run()
 }
 
@@ -55,10 +64,12 @@ fn download(_: &(), req: &Request) -> Response {
 fn events(_: &(), _: &Request) -> Response { Response::events("updates") }
 fn socket(_: &(), _: &Request) -> Response { Response::websocket("updates") }
 
-fn publish(_: &mut (), req: &Request) -> Result<Response, Response> {
+fn publish(_: &mut (), req: &Request) -> Result<Response, Response> { announcement(req, "updates") }
+
+fn announcement(req: &Request, channel: &str) -> Result<Response, Response> {
     let text = req.text().filter(|text| !text.is_empty() && text.len() <= 1024)
         .ok_or_else(|| Response::error(422, "Expected 1 to 1024 bytes of text"))?;
-    Ok(Response::publish("updates", text))
+    Ok(Response::publish(channel, text))
 }
 
 fn trace(_: &(), req: &Request) -> Result<Response, Response> {

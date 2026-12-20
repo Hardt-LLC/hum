@@ -21,11 +21,14 @@ pub enum ApiSchema {
     String,
     Boolean,
     U32,
+    Integer(i64, i64),
+    Nullable(Box<ApiSchema>),
     Array(Box<ApiSchema>),
     Object(Vec<(&'static str, ApiSchema, bool)>),
 }
 
 impl ApiSchema {
+    pub fn nullable(item: Self) -> Self { Self::Nullable(Box::new(item)) }
     pub fn array(item: Self) -> Self { Self::Array(Box::new(item)) }
     pub fn object(fields: Vec<(&'static str, Self, bool)>) -> Self { Self::Object(fields) }
 
@@ -38,6 +41,16 @@ impl ApiSchema {
                 fields.push(("minimum", Json::u32(0)));
                 fields.push(("maximum", Json::u32(u32::MAX)));
                 "integer"
+            }
+            Self::Integer(min, max) => {
+                assert!(min <= max, "invalid integer bounds");
+                fields.push(("minimum", Json::i64(*min)));
+                fields.push(("maximum", Json::i64(*max)));
+                "integer"
+            }
+            Self::Nullable(item) => {
+                let null = Json::object(vec![("type", Json::string("null"))]);
+                return Json::object(vec![("anyOf", Json::Array(vec![item.schema(), null]))]);
             }
             Self::Array(items) => { fields.push(("items", items.schema())); "array" }
             Self::Object(properties) => {

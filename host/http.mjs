@@ -126,10 +126,11 @@ export async function httpApplication(worker, render, pageCsp, options) {
   // A client can disconnect while an accepted credential derivation is in
   // flight. Drain it before the primary worker releases its account store.
   const accountTasks = new Set();
+  const admissionLimit = 32;
   let admitted = 0;
   function enter() {
     if (!engine.available()) throw error(503, 'HTTP application unavailable.');
-    if (admitted >= 32) throw error(503, 'HTTP application busy.');
+    if (admitted >= admissionLimit) throw error(503, 'HTTP application busy.');
     admitted++;
   }
   // The only trusted sources of the principal, session bit and correlation
@@ -152,6 +153,7 @@ export async function httpApplication(worker, render, pageCsp, options) {
   }
   return {
     get available() { return engine.available(); },
+    saturation: () => ({admitted, limit:admissionLimit}),
     settled: () => Promise.all([engine.settled(), Promise.allSettled(accountTasks)]),
     stopScheduling,
     async serve(req, res, user, type, path, trace) {

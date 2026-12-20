@@ -90,6 +90,30 @@ for (const driver of ['SQLite', 'PostgreSQL']) {
       assert.equal((await feature(1, 2)).status, 201);
       assert.equal((await feature(1, 4)).status, 201);
       assert.equal((await feature(7, 2)).status, 201); // An item can appear under multiple brands.
+      const board = (brand_id, brand, item_id, name, rank) => ({brand_id, brand, item_id, name, rank});
+      const one = board(1, 'Field Press', 2, 'Almanac', 2);
+      const two = board(7, 'Archive', 2, 'Almanac', 2);
+      const three = board(1, 'Field Press', 4, 'Loose leaf', 1);
+      assert.deepEqual(await list('/brands/feature-board'), [one, two, three]);
+      assert.deepEqual(await list('/brands/feature-board?match=Almanac&size=1'), [one]);
+      assert.deepEqual(await list('/brands/feature-board?match=Field%20Press&min_rank=2'), [one]);
+      assert.deepEqual(await list('/brands/feature-board?match=Absent'), []);
+      assert.deepEqual(await list('/brands/feature-stats'), [
+        {brand_id:1, featured:2, min:1, max:2, total:3},
+        {brand_id:7, featured:1, min:2, max:2, total:2},
+        {brand_id:8, featured:0, min:null, max:null, total:null},
+      ]);
+      assert.deepEqual(await list('/brands/feature-stats?min_items=2&size=1'), [
+        {brand_id:1, featured:2, min:1, max:2, total:3},
+      ]);
+      assert.deepEqual(await list('/brands/feature-stats?min_rank=2&min_items=2'), []);
+      for (const [metric, value] of [['count', 2], ['min', 1], ['max', 2], ['sum', 3]]) {
+        assert.deepEqual(await list(`/brands/feature-stats?metric=${metric}&min_items=2`), [{brand_id:1, value}]);
+        assert.deepEqual((await list(`/brands/feature-stats?metric=${metric}`))[2], {brand_id:8, value:metric === 'count' ? 0 : null});
+      }
+      assert.equal((await fetch(base + '/brands/feature-stats?metric=raw')).status, 400);
+      assert.equal((await fetch(base + '/brands/feature-board?order=item_id')).status, 400);
+      assert.equal((await fetch(base + '/brands/feature-stats?min_items=-1')).status, 400);
       assert.deepEqual(await list('/brands/featured?size=1'), [{brand:first, items:[a, c]}]);
       const featured = await fetch(base + '/brands/featured?size=3');
       assert.equal(featured.status, 200);
@@ -100,11 +124,16 @@ for (const driver of ['SQLite', 'PostgreSQL']) {
       assert.equal((await feature(7, 17, 4)).status, 409); // New link was inserted before checking the old one.
       assert.deepEqual(await list('/brands/featured?after_id=1&size=1'), [{brand:archive, items:[c]}]);
       assert.equal((await feature(7, 17, 2)).status, 201);
+      assert.deepEqual(await list('/brands/feature-board?match=' + encodeURIComponent(b.name)),
+        [board(7, 'Archive', b.id, b.name, b.rank)]);
       assert.deepEqual(await list('/brands/featured?after_id=1&size=1'), [{brand:archive, items:[b]}]);
       assert.deepEqual(await list('/brands/featured?size=1'), [{brand:first, items:[a, c]}]);
       assert.equal((await feature(7, 17)).status, 409);
       assert.equal((await feature(7, 99)).status, 409);
       assert.equal((await feature(7, 17, 17)).status, 422);
+      assert.equal((await feature(1, 17)).status, 201);
+      assert.deepEqual((await list('/brands/feature-board')).map(row => [row.brand_id, row.item_id]),
+        [[1, 2], [1, 4], [1, 17], [7, 17]]);
       assert.deepEqual(await list('/items/related?size=2'), [
         {id:4, name:'Loose leaf', rank:1, brand:null},
         {id:17, name:"Mica's ?; 雪", rank:1, brand:{id:1, name:'Field Press', imprint:'Independent'}},
@@ -166,6 +195,12 @@ for (const driver of ['SQLite', 'PostgreSQL']) {
       }
       const base = await serve(t, 'catalog', undefined, {database});
       assert.equal((await fetch(base + '/items/stats?min_rank=6')).status, 500);
+      assert.equal((await fetch(base + '/items/stats?metric=sum&min_rank=6')).status, 500);
+      for (const [metric, value] of [['count', 2], ['min', 6], ['max', 9007199254740991]]) {
+        const res = await fetch(`${base}/items/stats?metric=${metric}&min_rank=6`);
+        assert.equal(res.status, 200, `${metric} must not compute an unrelated unsafe sum`);
+        assert.deepEqual(await res.json(), [{brand_id:7, value}]);
+      }
       const next = await fetch(base + '/items/related?size=1&order=desc');
       assert.equal(next.status, 200);
       assert.deepEqual(await next.json(), [{id:300, name:'Exact', rank:9007199254740991,
@@ -197,6 +232,20 @@ for (const driver of ['SQLite', 'PostgreSQL']) {
       const response = await fetch(base + '/items/stats');
       assert.equal(response.status, 200);
       assert.deepEqual(await response.json(), [{brand_id:1, items:2050, ranked:2050, min:-9007199254740991, max:9007199254740991, total:0}]);
+      assert.deepEqual(await (await fetch(base + '/items/stats?metric=sum')).json(), [{brand_id:1, value:0}]);
+    });
+    if (driver === 'SQLite') await t.test('an interior fractional measure is not a valid integer extremum or sum', async t => {
+      const {DatabaseSync} = await import('node:sqlite');
+      const db = new DatabaseSync(database);
+      try { db.exec("INSERT INTO catalog_items(id,name,display_rank,brand_id) VALUES (3100,'Low',0,8),(3101,'Half',1.5,8),(3102,'High',3,8)"); }
+      finally { db.close(); }
+      const base = await serve(t, 'catalog', undefined, {database});
+      for (const metric of ['min', 'max', 'sum']) {
+        assert.equal((await fetch(`${base}/items/stats?metric=${metric}`)).status, 500, metric);
+      }
+      const counts = await fetch(base + '/items/stats?metric=count');
+      assert.equal(counts.status, 200);
+      assert.deepEqual((await counts.json()).find(group => group.brand_id === 8), {brand_id:8, value:3});
     });
   });
 }

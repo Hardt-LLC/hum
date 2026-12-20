@@ -1,5 +1,5 @@
 use crate::{Bind, Fields, Invalid, Request, Response, Router, Tag};
-use crate::http::{ContextValue, pattern_rank};
+use crate::http::{ContextValue, Policy, pattern_rank};
 
 struct Report<'a> {
     name: &'a str,
@@ -297,6 +297,49 @@ fn roles_are_exact_authenticated_host_fields_not_request_data() {
     for fields in ["\t\t\troles=editor", "lee\t\t\troles=", "lee\t\t\troles=x,,y", "lee\t\t\troles=editor\troles=x"] {
         assert!(app.receive(&format!("GET\t/\t{}\t{}", fields, id)).is_none());
     }
+}
+
+#[test]
+fn policy_denial_uses_only_host_authority_and_unwinds_entered_layers() {
+    let mut app = Router::new(0u32);
+    app.middleware(ok, outer);
+    app.group("/teams/:team", |team| {
+        team.provide("user", |_, _| Ok(ContextValue::Text("editor".to_string())));
+        team.require(Policy::User);
+        team.read("/me", count);
+        team.require(Policy::AnyRole(&["editor", "reader"]));
+        team.read("/notes", count);
+        team.scope(|publish| {
+            publish.middleware(ok, inner);
+            publish.require(Policy::Session);
+            publish.require(Policy::AllRoles(&["editor", "publisher"]));
+            publish.post("/notes", bump);
+        });
+    });
+    app.read("/public", count);
+    let path = "/teams/a/notes?user=editor&roles=editor,publisher&session=true";
+    let denied = app.handle("POST", path, "application/x-www-form-urlencoded", "roles=editor,publisher");
+    assert_eq!(denied.status(), 401);
+    assert!(denied.body().starts_with("outer({"));
+    for (extra, status, entered_inner) in [("", 403, false), ("\troles=Editor,publisher", 403, false),
+        ("\troles=publisher,editor", 403, true), ("\tsession\troles=reader", 403, true),
+        ("\tsession\troles=editor", 403, true), ("\tsession\troles=publisher,editor", 201, true)] {
+        let line = format!("POST\t{}\tlee\t\t{}\ttrace=a0123456789abcdef0123456789abcde", path, extra);
+        let reply = app.receive(&line).unwrap();
+        assert_eq!(reply.status(), status);
+        assert_eq!(reply.body().starts_with("outer(inner("), entered_inner);
+    }
+    assert_eq!(app.state, 1);
+    assert_eq!(app.receive("GET\t/teams/a/me\tlee\t\t").unwrap().status(), 200);
+    assert_eq!(app.receive("HEAD\t/teams/a/notes\tlee\t\t\troles=reader\ttrace=a0123456789abcdef0123456789abcde").unwrap().status(), 200);
+    assert_eq!(app.handle("HEAD", path, "", "").status(), 401);
+    assert_eq!(app.handle("GET", "/public", "", "").status(), 200);
+}
+
+#[test]
+#[should_panic(expected = "expected a nonempty list of valid policy roles")]
+fn empty_all_roles_cannot_accidentally_authorize_every_user() {
+    Router::new(()).require(Policy::AllRoles(&[]));
 }
 
 #[test]

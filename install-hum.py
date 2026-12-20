@@ -13,7 +13,7 @@ import tarfile
 import tempfile
 from urllib.request import build_opener, HTTPRedirectHandler
 
-VERSION = 'v0.1.0-alpha.12'
+VERSION = 'v0.1.0-alpha.13'
 URL = 'https://github.com/Hardt-LLC/hum/releases/download/' + VERSION + '/hum-cli.tar.gz'
 MIB = 1024 * 1024
 
@@ -106,10 +106,10 @@ def install(args):
             with launcher.open('x') as script:
                 script.write(f'''#!/bin/sh
 case "${{1:-}}" in
-  new|doctor) exec {shlex.quote(str(payload / 'hum'))} "$@" ;;
+  new|generate|doctor) exec {shlex.quote(str(payload / 'hum'))} "$@" ;;
   --version) echo {VERSION} ;;
-  --help|-h|'') echo 'Usage: hum new [--server|--api|--sql|--jobs|--fieldnotes|--relay|--triage] [--ci] <destination> | hum doctor | hum --version' ;;
-  *) echo 'Use hum new to create a project, then run ./hum inside it.' >&2; exit 2 ;;
+  --help|-h|'') echo 'Usage: hum new [--server|--api|--sql|--jobs|--fieldnotes|--relay|--triage] [--ci] <destination> | hum generate resource <name> <field>:<text|integer|bool>... [--ci] [--dry-run] | hum doctor | hum --version' ;;
+  *) echo 'Use hum new or hum generate to create a project, then run ./hum inside it.' >&2; exit 2 ;;
 esac
 ''')
             launcher.chmod(0o700)

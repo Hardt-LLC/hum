@@ -64,6 +64,31 @@ New databases start with the value passed to `Router::new`. An existing database
 
 This covers only the model served by `run_stored()`. The in-process `handle()` method does not open a database or roll back changes. A file write, email or remote request cannot be undone. A disconnected client may miss a successful commit. Check the result before retrying a write.
 
+## Refund an expense exactly once per quote {#refunds}
+
+The [SQLite ledger](sql.html#ledger) starts with 10,000 cents. `POST /entries` spends from that balance. The list keeps the original receipts, even after a refund. To find out how much of one expense is still refundable, read the entry:
+
+```sh
+base=http://127.0.0.1:4317
+curl -sS -X POST "$base/entries" -H 'Content-Type: application/json' -d '{"memo":"Paper","cents":750}'
+curl -sS "$base/entries/1"
+# {"id":1,"memo":"Paper","cents":750,"outstanding":750,"remaining":9250}
+```
+
+Send the two balances **as you read them**, plus the amount to move back to the budget. For the example above:
+
+```sh
+curl -i -X POST "$base/entries/1/refunds" -H 'Content-Type: application/json' \
+  -d '{"outstanding":750,"remaining":9250,"cents":250}'
+# 200: {"outstanding":500,"remaining":9500}
+```
+
+Both full and partial refunds are supported. Zero, negative, non-integer or out-of-range amounts return `422`. A refund larger than the outstanding expense, a transfer above the budget ceiling, a missing expense, or either balance no longer matching the quote returns `409`; neither balance changes. Two clients submitting the same quote cannot both succeed. After a conflict or lost reply, read the entry again before deciding whether another refund is due. Replaying the **original** successful refund cannot move money again, even after a restart: this expense’s outstanding balance only decreases. Creating a new expense is not idempotent; repeating `POST /entries` requests another purchase.
+
+**Arithmetic contract.** `hum::bounded_transfer(source, destination, amount, ceiling)` takes four `u32`s. It returns `Some((source - amount, destination + amount))` exactly when the amount is positive, the source is within the ceiling and covers the amount, and the new destination fits within the same ceiling. Otherwise it returns `None`, without wrapping, saturating or panicking. The AnTT contract states conservation over mathematical integers: the two new balances sum to the same amount as the two old balances, even when that sum itself does not fit in a `u32`. The function does no I/O and makes no claim about where its inputs came from.
+
+**Persistence boundary.** A debit transfers from the budget into a new expense. A refund transfers in the opposite direction. The handler compares the quoted outstanding amount in the expense `UPDATE` and compares the quoted remaining budget in a second `UPDATE`. Both must change exactly one row in the same [transaction](sql.html#transactions); no preliminary read is needed for a refund. This is what connects the arithmetic to real balances, not the proof alone. The 10,000-cent total across the budget and all outstanding expenses assumes the original opening balance, these writers, correct SQL execution and a durable commit. The proof does not verify the database, disk, host, HTTP delivery or authorization. This example is a shared ledger; restrict access before entering real data.
+
 ## Parallel reads {#readers}
 
 Register GET handlers on a stored router with `read`, not `get`. A read receives `&State` instead of `&mut State`. Keep reads, guards and middleware free of side effects, including mutation through shared references. A stored router rejects mutable GET handlers at startup.

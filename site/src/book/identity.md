@@ -70,6 +70,26 @@ Use the provider's stable `sub` identifier for `subject`, not a display name or 
 
 Set `HUM_IDENTITY` to the JSON file path and, for a confidential client, supply the named secret through the host environment or your secret manager. The confidential client uses `client_secret_basic`. Omit `clientSecretEnv` for a public PKCE client. Never write client secrets, tokens or authorization codes in source, logs, URLs you share, or frontend assets. Do not configure `HUM_KEYS` and `HUM_IDENTITY` together.
 
+## Check before deploying {#check}
+
+Run the check with the same secret environment variables as the service. Use the public origin for a release, without a trailing slash. From your project:
+
+```sh
+./hum identity check /private/board/identity.json --origin https://board.example
+```
+
+Inside the running release container, use the bundled host directly:
+
+```sh
+node /opt/hum/host/identity.mjs check "$HUM_IDENTITY" --origin "$HUM_ORIGIN"
+```
+
+The check uses the host’s configuration parser and loads the installed identity adapters. It reports each provider’s sign-in methods, signing algorithm, number of mapped accounts and the callback to register. It never contacts the provider, exchanges tokens, or prints secrets, subject IDs or endpoint query strings. A successful check cannot confirm that the provider accepts the client secret, serves the expected keys, or has registered the callback; finish with a real sign-in. The command exits nonzero on a configuration or adapter error.
+
+For a development config, omit both `--origin` and `oauth.redirectUri`. The check shows the callback for the default port (4317). If serving on another port, replace **both** instances of the port in the displayed development URL before registering it.
+
+Hum requests only `openid` by default. If your provider requires additional scopes, pin the exact list under `oauth`, for example `"scopes": ["openid", "profile"]`. Specify `openid` explicitly in a custom list. Use at most 16 distinct OAuth scope tokens of 1–128 printable ASCII characters each (no spaces, double quotes or backslashes). Request only what the provider requires. Scopes never grant local roles or replace the account mapping.
+
 ## Sign in from a browser {#browser}
 
 For development omit `oauth.redirectUri` from the JSON: Hum constructs it from its dedicated loopback session hostname, never a forwarded header. Keep the provider endpoints on HTTPS. For a local test issuer only, `"allowLoopbackHttp": true` also permits HTTP provider URLs at literal `127.0.0.1` or `[::1]`. Do not enable this option for a public deployment.
@@ -139,15 +159,25 @@ For a JWT-only API omit the entire `oauth` object. For browser-only OIDC omit `a
 
 ## Enforce a role {#authorize}
 
-Check the role where the protected operation happens, not just where a button is rendered. For example, place this before modifying a task:
+Protect the route that does the work, not just the button. Import `hum::Policy` and add requirements **before** registering a protected route inside a `group` or `scope`. Successive requirements must all pass. The gateway example protects **both** ends of a separate staff announcements channel:
 
-```rt Inside a write handler
-if !req.has_role("editor") {
-    return Response::error(403, "An editor role is required.");
-}
+```rt Gateway route registration
+app.group("/staff", |staff| {
+    staff.require(Policy::AnyRole(&["reader", "editor"]));
+    staff.read("/events", |_, _| Response::events("staff"));
+    staff.scope(|writers| {
+        writers.require(Policy::Session);
+        writers.require(Policy::AllRoles(&["editor", "publisher"]));
+        writers.try_post("/events", |_, req| announcement(req, "staff"));
+    });
+});
 ```
 
-`req.user()` identifies the mapped local account for ownership checks. `req.has_session()` distinguishes a cookie session from a direct bearer request. Neither identity nor a role determines which rows a user owns: check that separately. Applications using only access keys or a proxy have no mapped roles.
+A reader or editor may subscribe at `GET /staff/events`. Publishing to the same path requires a host-managed session **and** both `editor` and `publisher`. The original public `/events` and `/socket` use a different channel. For a route that only needs a signed-in principal, use `require(Policy::User)`. It accepts a verified bearer, proxy identity or session. `Policy::Session` alone rejects a bearer-only or proxy-only request. A missing user gets `401`; an authenticated user missing a required role or cookie session gets `403`. Host authentication or origin checks can reject an invalid request before routing (or show a browser sign-in page).
+
+At the root, `require` protects **all** registered routes. Use `scope` to protect one route without altering its path. Each policy occupies its normal place among guards and middleware; a denial skips the handler and later layers, then runs already-entered after hooks in reverse. HEAD uses the GET policy; automatic OPTIONS advertises allowed methods, not permission. Empty role lists and invalid role names are rejected at registration.
+
+`req.user()` identifies the trusted local principal. `req.has_role("editor")` checks an exact, case-sensitive mapped role. Query parameters, bodies, context labels and token role claims do not grant authority. Route roles do not establish ownership of individual records: check the stored owner (for example with `req.can_manage(owner, "moderator")`) before a protected write. Applications using only access keys or a proxy have no mapped roles.
 
 ## End access {#revoke}
 

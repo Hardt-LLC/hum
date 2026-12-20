@@ -26,7 +26,7 @@ const assets = [
 function archive(chapters, output) {
   const source = [
     ...template.flatMap(([dir, files]) => files.map(file => join(dir, file))),
-    'README.md', 'package.json', 'package-lock.json', 'host/new.mjs', 'install-hum.py',
+    'README.md', 'package.json', 'package-lock.json', 'host/new.mjs', 'host/generate.mjs', 'install-hum.py',
     'host/ci.yml', 'tests/records.test.mjs',
     ...['counter', 'desk', 'server', 'api', 'gateway', 'ledger', 'native', 'jobs', 'dispatch', 'catalog', 'fieldnotes', 'relay', 'triage'].flatMap(app =>
       ['BUILD.bazel', 'src/main.rt'].map(file => `examples/${app}/${file}`)),
@@ -34,11 +34,12 @@ function archive(chapters, output) {
     ...['counter', 'desk', 'server', 'gateway', 'dispatch', 'fieldnotes', 'relay', 'triage'].map(app => `examples/${app}/app.css`),
     ...['Dockerfile', '.dockerignore', 'bench.sh', 'client/main.go', 'client/main_test.go', 'gin/go.mod', 'gin/go.sum',
       'gin/main.go', 'axum/Cargo.toml', 'axum/Cargo.lock', 'axum/src/main.rs'].map(file => `bench/http/${file}`),
-    ...['Dockerfile', 'bench.sh', 'client.mjs', 'client.test.mjs', 'rows.mjs', 'app/BUILD.bazel', 'app/src/main.rt', 'gin/go.mod',
+    ...['Dockerfile', 'bench.sh', 'client.mjs', 'client.test.mjs', 'regression.mjs', 'regression.test.mjs', 'rows.mjs',
+      'app/BUILD.bazel', 'app/src/main.rt', 'gin/go.mod',
       'gin/go.sum', 'gin/main.go', 'axum/Cargo.toml', 'axum/Cargo.lock', 'axum/src/main.rs'].map(file => `bench/service/${file}`),
     'examples/desk/src/screen.rt', 'bench/routes/BUILD.bazel', 'bench/routes/src/main.rt', 'tests/serve.mjs',
     'bench/service/codec/BUILD.bazel', 'bench/service/codec/src/main.rt',
-    ...['auth', 'board', 'browser', 'catalog', 'export', 'fieldnotes', 'files', 'gateway', 'http', 'live', 'new', 'operations', 'policy', 'release', 'security', 'tools',
+    ...['auth', 'board', 'browser', 'catalog', 'export', 'fieldnotes', 'files', 'gateway', 'generate', 'http', 'ledger', 'live', 'new', 'operations', 'policy', 'release', 'security', 'tools',
       'service', 'site', 'sql', 'state', 'store', 'streams', 'watch', 'dispatch', 'identity', 'jobs', 'native', 'postgres', 'redis',
       'package', 'pg-tunnel', 'relay', 'relay-browser', 's3', 'triage', 'triage-browser'].map(name => `tests/${name}.test.mjs`),
     'site/build.mjs', 'site/demo.mjs', 'site/dispatch.js', 'site/dispatch-worker.js', 'site/BUILD.bazel', ...assets.map(file => `site/assets/${file}`),
@@ -119,7 +120,7 @@ function build(bundleDir) {
 
 export function siteServer() {
   if (['HUM_KEYS', 'HUM_IDENTITY', 'HUM_ACCOUNTS', 'HUM_MAIL_DIR', 'HUM_REDIS', 'HUM_REDIS_NAMESPACE', 'HUM_JOB_ROLE',
-    'HUM_CORS_ORIGINS', 'HUM_STATIC_DIR', 'HUM_UPLOAD_DIR', 'HUM_S3', 'HUM_NATIVE_KEYS', 'HUM_PAGE_SCRIPT'].some(k => process.env[k] !== undefined) ||
+    'HUM_CORS_ORIGINS', 'HUM_STATIC_DIR', 'HUM_UPLOAD_DIR', 'HUM_S3', 'HUM_NATIVE_KEYS', 'HUM_PAGE_SCRIPT', 'HUM_TRUST_TRACEPARENT'].some(k => process.env[k] !== undefined) ||
       Number(process.env.HUM_READERS ?? 0) !== 0 || Number(process.env.HUM_WRITERS ?? 1) !== 1 || Number(process.env.HUM_METRICS ?? 0) !== 0) {
     throw new Error('Configured HTTP services require an HTTP router.');
   }

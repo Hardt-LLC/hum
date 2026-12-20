@@ -55,3 +55,32 @@ Change `2` to `3` and update the button label. Save the file. `./hum watch` chec
 A failed build leaves the last checked binary in place. Fix the error and save again. Hum never reloads the tab for you: refreshing discards the current model. Use Ctrl+C to stop watching, or `./hum dev` to build and serve just once.
 
 Run `./hum test` to build your app and check the library tests. Run `./hum export` to [publish the scorekeeper as static files](browser.html#export).
+
+## Generate a SQL resource instead {#generate-resource}
+
+Use an installed `hum` or the full checkout’s `./hum` from the directory that should contain your new project. A preview shows the destination, routes and files without writing them:
+
+```
+hum generate resource tickets title:text priority:integer active:bool --ci --dry-run
+hum generate resource tickets title:text priority:integer active:bool --ci
+cd tickets
+./hum doctor
+./hum test
+./hum watch
+```
+
+The generator never merges into an existing path. Choose 1–12 required fields. Names start with a lowercase ASCII letter and use letters, digits or separating underscores, up to 40 characters. `id`, `revision` and reserved names are rejected. Text is trimmed and limited to 200 Unicode characters; integers are signed 32-bit values; booleans must be JSON `true` or `false`, not strings. SQLite needs Node 24.16+ LTS or 26.1+.
+
+The service publishes its route reference at `/docs` and `/openapi.json`. Run `./hum openapi` to export it without starting the server. Try a fresh development database from another terminal:
+
+```
+base=http://127.0.0.1:4317/tickets
+curl -i -H 'Content-Type: application/json' -d '{"title":"Restock paper","priority":2,"active":true}' "$base"
+curl -s "$base?size=1"
+curl -i -X PUT -H 'Content-Type: application/json' -d '{"revision":1,"title":"Order placed","priority":1,"active":false}' "$base/1"
+curl -i -X DELETE -H 'Content-Type: application/json' -d '{"revision":2}' "$base/1"
+```
+
+Use the `id` and `revision` returned by the service, not the sample numbers, when your database already has rows. `GET /tickets/:id` reads one item. A page contains `items` and `next_after`; pass a non-null cursor as `?after=<next_after>&size=1` to continue. An outdated revision returns `409` instead of overwriting a newer edit. Deleted IDs are not reused.
+
+Edit `app/src/main.rt` for the model, validation and routes. The first table migration is `app/src/schema.sql`; after it has been applied, append a new step to `MIGRATIONS` rather than editing history. `tests/resource.test.mjs` exercises the API through the real HTTP host with a fresh in-memory database. `--ci` adds the same `./hum test` command to a GitHub Actions workflow. The generated routes have no application-specific access policy; [configure access](security.html) before publishing a writeable service.

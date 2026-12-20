@@ -45,7 +45,7 @@ export function renderDocument({title = 'Hum', lang = 'en', description, icon, s
 
 export function createServer({ command, args = [], css, title = 'Hum', lang = 'en', proxy, log,
   manifest, database, readers = 0, writers = 1, keys, identity, accounts, mailDir, sessionSeconds, redis, redisNamespace, jobRole,
-  corsOrigins, requestsPerMinute, metrics = false, staticDir, uploadDir, s3, pageScript,
+  corsOrigins, requestsPerMinute, metrics = false, trustTraceparent = false, staticDir, uploadDir, s3, pageScript,
   maxSessions = 32, maxPerUser = proxy ? 6 : maxSessions, idleTimeoutMs = 15 * 60_000,
   frameTimeoutMs = 30_000, shutdownTimeoutMs = 15_000, workerEnv = proxy ? {} : undefined }) {
   if (typeof command !== 'string' || !command || command.includes('\0') || !Array.isArray(args) ||
@@ -62,13 +62,14 @@ export function createServer({ command, args = [], css, title = 'Hum', lang = 'e
     moduleBytes = readFileSync(pageScript);
   }
   const policy = proxy === undefined ? null : createPolicy({requestsPerMinute, ...proxy});
+  if (typeof trustTraceparent !== 'boolean' || (trustTraceparent && (!policy || typeof log !== 'function')))
+    throw new TypeError('Trusting traceparent requires an authenticated proxy and request logging.');
   const shared = redis === undefined && redisNamespace === undefined ? null : createRedis(redis, redisNamespace);
   if (jobRole !== undefined && (!shared || !['producer', 'consumer', 'both'].includes(jobRole)))
     throw new TypeError('Expected a Redis job role: producer, consumer or both.');
   if (mailDir !== undefined && accounts === undefined) throw new TypeError('HUM_MAIL_DIR requires HUM_ACCOUNTS.');
   const access = keys === undefined && identity === undefined && accounts === undefined ? null :
     createAccess({keys, identity, accounts, mailDir, staticDir, uploadDir, origin: policy?.origin, secure: !!policy, sessionSeconds, maxSessions, maxPerUser, shared});
-  const security = createSecurity({policy, access, corsOrigins, requestsPerMinute, pageScript});
   const streams = createStreams();
   // The build supplies exact routes and worker arguments. A request path is
   // only ever a lookup key, never a filename or a command-line argument.
@@ -83,7 +84,9 @@ export function createServer({ command, args = [], css, title = 'Hum', lang = 'e
   const jsBytes = policy && readFileSync(client);
   const cssBytes = policy && css && readFileSync(css);
   const sessions = new Map();
-  const operations = createOperations({metrics, log, sessions});
+  const operations = createOperations({metrics, log, sessions, saturation: () => app.saturation()});
+  const security = createSecurity({policy, access, corsOrigins, requestsPerMinute, pageScript,
+    onAuthenticated: trustTraceparent ? operations.continueTrace : undefined});
   const counts = new Map();
   const workers = new Set();
   let draining, probe, app, ready = !access && !shared && s3 === undefined;
@@ -144,7 +147,7 @@ export function createServer({ command, args = [], css, title = 'Hum', lang = 'e
       return send(res, ok ? 200 : 503, 'text/plain', ok ? 'ok' : 'unavailable');
     }
     if (draining) throw error(503, 'Service is shutting down.');
-    const user = security.authorize(req, res, path, !!app);
+    const user = security.authorize(req, res, path, !!app, trace);
     if (user === null) return; // The CORS preflight has already been answered.
     const script = moduleBytes && path === '/app.js';
     if (streams.isUpgrade(res) && (!app || req.method !== 'GET' || path.startsWith('/_hum/') || path === '/app.css' || script))
@@ -327,10 +330,11 @@ async function main(argv) {
   if (!production) options.pageScript = process.env.HUM_PAGE_SCRIPT;
   options.corsOrigins = process.env.HUM_CORS_ORIGINS?.split(',').map(value => value.trim());
   if (process.env.HUM_REQUESTS_PER_MINUTE !== undefined) options.requestsPerMinute = Number(process.env.HUM_REQUESTS_PER_MINUTE);
-  for (const name of ['HUM_LOG', 'HUM_METRICS']) {
+  for (const name of ['HUM_LOG', 'HUM_METRICS', 'HUM_TRUST_TRACEPARENT']) {
     if (process.env[name] !== undefined && !/^[01]$/.test(process.env[name])) throw error(400, `Expected 0 or 1 for ${name}.`);
   }
   options.metrics = process.env.HUM_METRICS === '1';
+  options.trustTraceparent = process.env.HUM_TRUST_TRACEPARENT === '1';
   if (production || process.env.HUM_LOG === '1') options.log = entry => console.log(JSON.stringify({time: new Date().toISOString(), ...entry}));
   if (process.env.HUM_SESSION_SECONDS !== undefined) options.sessionSeconds = Number(process.env.HUM_SESSION_SECONDS);
   if (production) {

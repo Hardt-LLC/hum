@@ -1,0 +1,140 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {fileURLToPath} from 'node:url';
+import {spawnSync} from 'node:child_process';
+import {createHash} from 'node:crypto';
+
+const tool = fileURLToPath(new URL('./regression.mjs', import.meta.url));
+const sha = '9f2994eb5501d2cdd3130180899be1142ef72e28';
+const digest = 'b'.repeat(64);
+const operations = {'postgres-crud': ['create', 'read-created', 'update', 'read-updated', 'delete', 'read-deleted'],
+  'postgres-list': ['list'], 'postgres-ssr': ['render'], 'postgres-write': ['update']};
+const scenarios = ['postgres-crud', 'postgres-list', 'postgres-ssr'];
+function evidence(profile = 'measure') {
+  const smoke = profile === 'smoke', rounds = smoke ? 1 : 3;
+  const load = {clients: smoke ? 2 : 8, warmup_units: smoke ? 2 : 256, measured_units: smoke ? 4 : 2048};
+  const rows = [{type: 'baseline', revision: sha, app_sha256: digest}, {type: 'environment', ...load,
+    profile: smoke ? 'smoke' : 'run', rounds, platform: 'linux/x64', sha256: {app: digest, gin: digest, axum: digest}, client_sha256: digest}];
+  for (const revision of ['baseline', 'candidate']) rows.push({type: 'adapter', revision, scenario: 'sqlite-list',
+    rows: 16, bytes: 879, queries_per_batch: 100, ns_per_query: Array(10).fill(1000)});
+  for (let round = 1; round <= rounds; round++) {
+    function trial(type, framework, scenario, position, extra = {}) {
+      const ops = operations[scenario], requests = ops.length * load.measured_units;
+      const latency = {p50_us: 50, p95_us: 100, p99_us: 500};
+      rows.push({type, framework, scenario, round, position, ...extra, ...load, requests, seconds: requests / 100,
+        requests_per_second: 100, ...latency, operations: Object.fromEntries(ops.map(k => [k, {requests: load.measured_units, ...latency}])),
+        database: {version: '17.12', fsync: 'on', synchronous_commit: 'on'}});
+    }
+    for (let i = 0; i < 3; i++) {
+      const scenario = scenarios[(round - 1 + i) % 3], pos = {scenario_position: i + 1};
+      for (let j = 0; j < 3; j++) trial('trial', ['hum', 'gin', 'axum'][(round - 1 + j) % 3], scenario, j + 1, pos);
+      trial('native-sql', 'hum-native', scenario, 'after-pool', pos);
+      for (const framework of ['hum', 'hum-native']) {
+        trial('paired', framework, scenario, round % 2 ? 1 : 2, {...pos, revision: 'baseline'});
+        trial('paired', framework, scenario, round % 2 ? 2 : 1, {...pos, revision: 'candidate'});
+      }
+    }
+    for (const w of [1,4]) trial('pool', 'hum', 'postgres-write', (round % 2 === 1) === (w === 1) ? 1 : 2, {writer_connections: w});
+  }
+  const codec = ['prior', '.', '.', 'prior', 'prior', '.'].map(v => `${v} 16 rows, 879 bytes: 100 ns/decode, 100 ns/encode (median)`).join('\n');
+  return {rows, codec, profile, runner: `Revision: ${'a'.repeat(40)}\nProfile: ${profile}\n`};
+}
+function run(t, e, ...flags) {
+  const dir = mkdtempSync(join(tmpdir(), 'hum-perf-'));
+  t.after(() => rmSync(dir, {recursive: true, force: true}));
+  const files = {'runner.txt': e.runner, 'service-bench.jsonl': e.rows.map(r => typeof r === 'string' ? r : JSON.stringify(r)).join('\n') + '\n',
+    'codec.txt': e.codec === undefined ? undefined : e.codec + '\n'};
+  let manifest = '';
+  for (const [file, text] of Object.entries(files)) {
+    if (text === undefined) continue;
+    writeFileSync(join(dir, file), text);
+    manifest += `${createHash('sha256').update(text).digest('hex')}  ${file}\n`;
+  }
+  if (!e.interrupted) writeFileSync(join(dir, 'completed.sha256'), manifest);
+  if (e.replace) writeFileSync(join(dir, e.replace), files[e.replace].replace('a'.repeat(40), 'c'.repeat(40)) + '\n');
+  const proc = spawnSync(process.execPath, [tool, e.profile, dir, ...flags], {encoding: 'utf8'});
+  assert.ok([0,1,2].includes(proc.status), proc.stderr);
+  return {status: proc.status, log: proc.stdout + proc.stderr, json: JSON.parse(readFileSync(join(dir, 'regression.json'))),
+    markdown: readFileSync(join(dir, 'regression.md'), 'utf8')};
+}
+function paired(e) { return e.rows.filter(r => r.type === 'paired' && r.framework === 'hum' && r.scenario === 'postgres-list'); }
+function rate(row, value) { row.requests_per_second = value; row.seconds = row.requests / value; }
+
+test('one slow round or batch is not a regression; measurements on the good side of the threshold pass', t => {
+  const e = evidence();
+  for (const r of paired(e).filter(r => r.revision === 'candidate')) {
+    rate(r, r.round === 1 ? 5 : 90.001); r.operations.list.p95_us = r.p95_us = r.round === 1 ? 499 : 109.999;
+  }
+  e.rows.find(r => r.type === 'adapter' && r.revision === 'candidate').ns_per_query[0] = 10000;
+  e.codec = e.codec.replace('. 16 rows, 879 bytes: 100 ns/decode', '. 16 rows, 879 bytes: 900 ns/decode');
+  const {status, json} = run(t, e, '--enforce');
+  assert.equal(status, 0); assert.equal(json.status, 'ok'); assert.deepEqual(json.warnings, []);
+});
+
+test('matches by round, not file order or ratios of independent medians; boundary regressions warn and enforce', t => {
+  const e = evidence();
+  for (const r of paired(e)) {
+    rate(r, (r.revision === 'baseline' ? [1000,100,10] : [900,200,9])[r.round - 1]);
+    r.operations.list.p95_us = r.p95_us = (r.revision === 'baseline' ? [300,100,50] : [330,60,55])[r.round - 1];
+  }
+  e.rows.reverse();
+  for (const [flags, exit] of [[[], 0], [['--enforce'], 1]]) {
+    const {status, json, markdown, log} = run(t, e, ...flags);
+    assert.equal(status, exit); assert.equal(json.status, 'regression'); assert.equal(json.warnings.length, 2);
+    const bad = json.metrics.filter(m => m.regression);
+    assert.deepEqual(bad.map(m => [m.metric, m.median_delta_pct, m.breaches]), [['requests_per_second',-10,2], ['p95_us',10,2]]);
+    assert.match(markdown, /postgres-list/); assert.match(log, /::warning::.*postgres-list/);
+  }
+});
+
+test('codec order reverses for the middle pair; SQLite needs six of ten over threshold', t => {
+  const e = evidence();
+  e.codec = e.codec.split('\n').map((s,i) => s.replace('100 ns/encode', `${[100,120,100,50,120,120][i]} ns/encode`)).join('\n');
+  const sqlite = e.rows.find(r => r.type === 'adapter' && r.revision === 'candidate').ns_per_query;
+  sqlite.fill(1300, 0, 5);
+  const first = run(t, e).json;
+  assert.deepEqual(first.metrics.filter(m => m.regression).map(m => m.metric), ['ns_per_encode']);
+  sqlite[5] = 1100;
+  assert.deepEqual(run(t, e).json.metrics.filter(m => m.regression).map(m => m.metric).sort(), ['ns_per_encode','ns_per_query']);
+});
+
+test('complete smoke validates the actual one-round workload without issuing a performance verdict', t => {
+  const e = evidence('smoke'); rate(paired(e)[1], 1);
+  const {status, json, markdown} = run(t, e, '--enforce');
+  assert.equal(status, 0); assert.equal(json.status, 'smoke'); assert.deepEqual(json.metrics, []); assert.match(markdown, /correctness only/i);
+  e.rows.splice(e.rows.findIndex(r => r.type === 'native-sql'), 1);
+  assert.equal(run(t, e).status, 2);
+});
+
+test('invalid, truncated or incomparable evidence fails even without enforcement and leaves reports', t => {
+  for (const [label, damage] of Object.entries({
+    malformed: e => e.rows.push('{'), unknown: e => e.rows.push({type: 'extra'}),
+    missingPair: e => e.rows.splice(e.rows.indexOf(paired(e)[0]),1), duplicate: e => e.rows.push(paired(e)[0]),
+    wrongBaseline: e => { e.rows[0].revision = '0'.repeat(40); }, wrongMode: e => { e.rows[1].profile = 'smoke'; },
+    wrongRunner: e => { e.runner = 'Revision: unknown\nProfile: measure'; },
+    badP95: e => { paired(e)[0].p95_us = 0; }, shortBatch: e => { paired(e)[0].requests--; },
+    wrongOrder: e => { paired(e)[0].position = 2; }, wrongRate: e => { paired(e)[0].seconds *= 2; },
+    badAdapter: e => e.rows[2].ns_per_query.pop(), mismatchedRows: e => e.rows[2].bytes++,
+    shortCodec: e => { e.codec = e.codec.split('\n').slice(0,4).join('\n'); }, reversedCodec: e => { e.codec = e.codec.replace('prior', '.'); },
+    noCodec: e => { delete e.codec; },
+    differentLatency: e => { paired(e)[0].operations.list.p95_us *= 2; },
+  })) {
+    const e = evidence(); damage(e);
+    const {status, json, markdown} = run(t, e);
+    assert.equal(status, 2, label); assert.equal(json.status, 'invalid', label); assert.ok(json.errors.length, label);
+    assert.match(markdown, /invalid/i, label);
+  }
+});
+
+test('a final row is not proof of completion and raw evidence cannot be mixed across runs', t => {
+  for (const change of [{interrupted:true}, ...['runner.txt','codec.txt','service-bench.jsonl'].map(replace => ({replace}))]) {
+    const {status, json} = run(t, {...evidence(), ...change}, '--enforce');
+    assert.equal(status, 2);
+    assert.equal(json.status, 'invalid');
+    assert.match(json.errors[0], /completed\.sha256/);
+    assert.deepEqual(json.metrics, []);
+  }
+});

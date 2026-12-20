@@ -159,8 +159,6 @@ async function migrate(client, steps) {
   await client.query('COMMIT');
 }
 
-const text = value => value;
-const rawTypes = {getTypeParser:() => text};
 const scalarTypes = new Set([20,21,23,25,700,701,1042,1043]); // int8/2/4, text, float4/8, char, varchar
 function resultEncoder(fields) {
   for (const {dataTypeID} of fields) if (!scalarTypes.has(dataTypeID)) throw invalid();
@@ -212,23 +210,26 @@ class Statement extends Query {
   }
 }
 
-async function queryRows(client, sql, values, name, opening) {
-  // The outer bound detects overflow, not silent truncation. Stream rows rather
-  // than letting the client retain up to 257 individually large row objects.
-  const query = new Statement({text:`SELECT * FROM (${sql}) AS hum_result LIMIT ${maxRows + 1}`,
-    name, values, rowMode:'array', queryMode:'extended', types:rawTypes}, opening);
-  let rows, failed = false;
-  query.on('row', (values, result) => {
-    if (failed) return;
-    try {
-      rows ??= resultEncoder(result.fields);
-      rows.add(values);
-    } catch { failed = true; }
-  });
-  const result = await query.run(client);
-  if (failed) throw invalid();
-  // An empty result still has a schema to validate.
-  return (rows ?? resultEncoder(result.fields)).result();
+// pg's protocol decoder already gives us positional UTF-8 strings or null.
+// Consume those fields directly: no second array, per-column identity parser,
+// row event, or accumulated result. Never throw from a socket callback; drain
+// through CommandComplete and ReadyForQuery even after an invalid late row.
+class Select extends Statement {
+  handleRowDescription(message) {
+    if (this.encoder || this.failed) { this.failed = true; return; }
+    try { this.encoder = resultEncoder(message.fields); }
+    catch { this.failed = true; }
+  }
+  handleDataRow(message) {
+    if (this.failed) return;
+    try { this.encoder.add(message.fields); }
+    catch { this.failed = true; }
+  }
+  async run(client) {
+    const result = await super.run(client);
+    if (this.failed || !this.encoder || result.command !== 'SELECT') throw invalid();
+    return this.encoder.result();
+  }
 }
 
 // Only explicit server rejections establish that a transaction did not commit.
@@ -241,6 +242,7 @@ export async function openPostgres(database, migrations, disconnect, registerClo
   // A plan belongs to one server session. The transformed SQL includes the
   // binding casts; never share a name between int4, int8 and inferred types.
   const plans = new Map(), results = new Map();
+  let nextName = 0;
   function plan(mode, sql, values) {
     if (typeof sql !== 'string') throw invalid();
     let shape = mode;
@@ -248,9 +250,12 @@ export async function openPostgres(database, migrations, disconnect, registerClo
     const key = shape + ':' + sql;
     const cached = plans.get(key);
     if (cached) return cached;
-    const plan = {source: statement(mode, sql, values)};
-    if (plans.size < 64) {
-      plan.name = `hum_${plans.size}`;
+    const source = statement(mode, sql, values);
+    // The lookahead detects overflow; never silently truncate results.
+    const plan = {source: mode === 'query' ? `SELECT * FROM (${source}) AS hum_result LIMIT ${maxRows + 1}` : source};
+    // Do not freeze parse-time constants such as a timestamp literal 'now'.
+    if (nextName < 64 && !sql.includes("'")) {
+      plan.name = `hum_${nextName++}`;
       plans.set(key, plan);
     }
     return plan;
@@ -314,7 +319,7 @@ export async function openPostgres(database, migrations, disconnect, registerClo
         const opening = started ? undefined : readOnly ? 'hum_read' : 'hum_write';
         started = true;
         if (mode === 'query') {
-          const rows = await queryRows(client, source, values, name, opening);
+          const rows = await new Select({name, text:source, values, queryMode:'extended'}, opening).run(client);
           if (readOnly && results.size < 8) results.set(payload, rows);
           return rows;
         }
@@ -322,6 +327,9 @@ export async function openPostgres(database, migrations, disconnect, registerClo
         if (result.fields.length || !['INSERT','UPDATE','DELETE'].includes(result.command)) throw invalid();
         return changes(result.rowCount);
       } catch (cause) {
+        // A schema change can invalidate several projections together. Retire
+        // them all without recycling names that still exist on the server.
+        if (cause.code === '0A000' || cause.code === '26000') plans.clear();
         failed = true;
         conflicted = conflict(cause);
         return 'null';

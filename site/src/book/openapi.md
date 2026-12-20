@@ -81,7 +81,7 @@ Input fields accept the scalar types above and their list/optional forms. The sc
 
 Use `.form_body(Status::api_schema(), description)` for the same type bound with `req.bind_form::<Status>()`. Use `.query("state", String::api_schema(), false, description)` for an optional query field and `.response(204, "Task deleted")` when there is no payload. Path parameters are always required.
 
-For custom representations you can still pass an `ApiSchema` directly. For example, `ApiSchema::object(vec![("cursor", ApiSchema::String, false)])` describes a closed object with an optional string. `ApiSchema::array(item)` describes a list. With a manual schema, keep the field types and required flags in sync with the handler yourself.
+For custom representations you can still pass an `ApiSchema` directly. `ApiSchema::Integer(-20, 20)` describes an inclusive signed range. `ApiSchema::nullable(ApiSchema::U32)` accepts an unsigned number or JSON `null`; this is independent of whether the field must be present. For example, `ApiSchema::object(vec![("cursor", ApiSchema::String, false)])` describes a closed object with an optional string. `ApiSchema::array(item)` describes a list. With a manual schema, keep the field types and required flags in sync with the handler yourself.
 
 ## Know what the reference covers {#scope}
 

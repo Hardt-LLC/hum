@@ -29,7 +29,7 @@ function localOrigin(req, access) {
   return match && Number(match[1] ?? 80) === port ? new URL(`http://${host}`).origin : null;
 }
 
-export function createSecurity({policy, access, corsOrigins = [], requestsPerMinute, pageScript} = {}) {
+export function createSecurity({policy, access, corsOrigins = [], requestsPerMinute, pageScript, onAuthenticated} = {}) {
   const allowed = origins(corsOrigins);
   const admit = policy?.admit ?? (requestsPerMinute === undefined ? unrestricted : createQuota(requestsPerMinute));
 
@@ -41,7 +41,7 @@ export function createSecurity({policy, access, corsOrigins = [], requestsPerMin
     if (allowed.size) res.setHeader('Vary', 'Origin, Access-Control-Request-Method, Access-Control-Request-Headers');
   }
 
-  function authorize(req, res, path, http) {
+  function authorize(req, res, path, http, trace) {
     const h = req.headersDistinct, origin = h.origin?.[0];
     const target = !policy && localOrigin(req, access);
     if ((!policy && !target) || h.origin?.length > 1) throw denied();
@@ -76,6 +76,7 @@ export function createSecurity({policy, access, corsOrigins = [], requestsPerMin
       permittedSite(h['sec-fetch-site'], foreign, callback) ? '' : null;
     // The empty transport ID is never a valid account, including one named 'local'.
     if (user === null) throw denied();
+    if (policy) onAuthenticated?.(req, res, trace);
     if (foreign) {
       if (preflight) requestType(req); // Same empty-body and target checks as ordinary HTTP OPTIONS.
       res.setHeader('Access-Control-Allow-Origin', origin);

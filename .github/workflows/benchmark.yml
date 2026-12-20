@@ -8,12 +8,26 @@ on:
         type: choice
         default: measure
         options: [measure, smoke]
+      enforce:
+        description: Fail on repeatable service regressions (measure only; invalid evidence always fails)
+        type: boolean
+        default: false
   push:
     branches: [main]
     paths:
       - .github/workflows/benchmark.yml
       - bench/http/**
       - bench/service/**
+      - examples/native/**
+      - lib/**
+      - host/**
+      - web/**
+      - hum
+      - MODULE.bazel
+      - .bazelrc
+      - .bazelversion
+      - package.json
+      - package-lock.json
 
 permissions:
   contents: read
@@ -46,7 +60,20 @@ jobs:
           if [[ $PROFILE == smoke ]]; then args=(-rounds 1 -connections 2 -warmup 32 -requests 256); fi
           bench/http/bench.sh run "${args[@]}" > results/http-bench.jsonl
           cat results/http-bench.jsonl
+          jq -es --arg profile "$PROFILE" '
+            .[0] as $env | .[1:] as $trials |
+            (if $profile == "smoke" then [1,2,32,256] else [3,8,4096,32768] end) as $load |
+            $env.type == "environment" and $env.platform == "linux/amd64" and
+            [$env.rounds,$env.workers,$env.warmup,$env.requests] == $load and $env.requests_per_socket == 64 and
+            ([$trials[] | [.round,.framework]] | sort) ==
+              ([range(1;$env.rounds+1) as $r | ["axum","gin","hum"][] | [$r,.]]) and
+            all($trials[]; .requests == $env.requests and .connections == ($env.requests / $env.requests_per_socket) and
+              all(.seconds,.requests_per_second,.p50_us,.p95_us,.p99_us; type == "number" and . > 0) and
+              ((.requests_per_second * .seconds / .requests) as $ratio | $ratio >= 0.999999999 and $ratio <= 1.000000001) and
+              .p50_us <= .p95_us and .p95_us <= .p99_us)
+          ' results/http-bench.jsonl > /dev/null
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
         with:
           name: http-benchmark
           path: results/
@@ -55,15 +82,19 @@ jobs:
   service:
     runs-on: ubuntu-24.04
     timeout-minutes: 50
+    env:
+      PROFILE: ${{ inputs.profile || 'measure' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: 364ff745fd050ff06051330757e19b28d4dcf9e0 # v0.1.0-alpha.11
+          ref: 9f2994eb5501d2cdd3130180899be1142ef72e28 # v0.1.0-alpha.12
           path: prior
           persist-credentials: false
+      - name: Test the paired regression detector
+        run: node --test bench/service/regression.test.mjs
       - name: Build the checked SQL application and comparators
         run: |
           test "$(uname -m)" = x86_64
@@ -73,8 +104,8 @@ jobs:
           ./hum build bench/service/codec
           bench/service/bench.sh build
       - name: Measure PostgreSQL CRUD, ordered reads and escaped HTML
-        env:
-          PROFILE: ${{ inputs.profile || 'measure' }}
+        id: measure
+        shell: bash
         run: |
           mkdir results
           {
@@ -91,10 +122,27 @@ jobs:
               printf '%s ' "$version"
               (cd "$version" && ./hum worker bench/service/codec)
             done
-          } | tee results/codec.txt
+          } > results/codec.txt
+          cat results/codec.txt
           HUM_BENCH_BASELINE="$PWD/prior" bench/service/bench.sh "$mode" > results/service-bench.jsonl
           cat results/service-bench.jsonl
+      - name: Compare matched service measurements
+        if: ${{ !cancelled() }}
+        env:
+          ENFORCE: ${{ inputs.enforce || false }}
+          MEASURE_OUTCOME: ${{ steps.measure.outcome }}
+        run: |
+          args=()
+          if [[ $ENFORCE == true ]]; then args+=(--enforce); fi
+          if [[ $MEASURE_OUTCOME == success ]]; then
+            (cd results && sha256sum runner.txt service-bench.jsonl codec.txt > completed.sha256)
+          fi
+          node bench/service/regression.mjs "$PROFILE" results "${args[@]}"
+      - name: Publish service benchmark summary
+        if: ${{ !cancelled() }}
+        run: cat results/regression.md >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
         with:
           name: service-benchmark
           path: results/

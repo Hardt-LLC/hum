@@ -1,0 +1,171 @@
+// Read only completed, matched trials from one service run. Never substitute a
+// historical runner's timings for the checkout measured alongside the candidate.
+import {mkdirSync, readFileSync, writeFileSync} from 'node:fs';
+import {join} from 'node:path';
+import {createHash} from 'node:crypto';
+
+const BASELINE = '9f2994eb5501d2cdd3130180899be1142ef72e28';
+const THRESHOLD = 10; // percent in the worse direction, inclusive
+const [profile, directory, ...flags] = process.argv.slice(2);
+if (!['measure','smoke'].includes(profile) || !directory || flags.some(f => f !== '--enforce')) {
+  console.error('Usage: node bench/service/regression.mjs {measure|smoke} RESULT_DIR [--enforce]');
+  process.exit(2);
+}
+const report = {schema_version: 1, profile, baseline: BASELINE, candidate: null, enforce: flags.includes('--enforce'),
+  threshold_pct: THRESHOLD, status: 'invalid', metrics: [], warnings: [], errors: []};
+const check = (ok, message) => { if (!ok) throw new Error(message); };
+const positive = x => Number.isFinite(x) && x > 0;
+const digest = x => typeof x === 'string' && /^[a-f0-9]{64}$/.test(x);
+function read(file) {
+  try { return readFileSync(join(directory, file)); }
+  catch (err) { throw new Error(`Cannot read ${file} (${err.code}).`); }
+}
+function median(xs) {
+  const sorted = [...xs].sort((a,b) => a-b), i = Math.floor(sorted.length / 2);
+  return sorted.length % 2 ? sorted[i] : sorted[i-1] / 2 + sorted[i] / 2;
+}
+function compare(workload, metric, baseline, candidate) {
+  if (profile === 'smoke') return;
+  const delta_pct = baseline.map((b,i) => (candidate[i] - b) / b * 100);
+  check(delta_pct.every(Number.isFinite), `Unrepresentable change in ${workload} ${metric}.`);
+  const direction = metric === 'requests_per_second' ? -1 : 1;
+  const breaches = delta_pct.filter(p => direction * p >= THRESHOLD).length;
+  const regression = breaches > baseline.length / 2;
+  report.metrics.push({workload, metric, baseline, candidate, delta_pct, median_delta_pct: median(delta_pct), breaches, regression});
+}
+function indexRows(text) {
+  const rows = new Map();
+  for (const [i,line] of text.trimEnd().split('\n').entries()) {
+    let r;
+    try { r = JSON.parse(line); } catch { throw new Error(`Invalid JSON on service-bench.jsonl line ${i+1}.`); }
+    check(r && ['environment','baseline','adapter','trial','pool','native-sql','paired'].includes(r.type), `Unexpected record on line ${i+1}.`);
+    const key = JSON.stringify([r.type, r.framework, r.scenario, r.round,
+      r.type === 'baseline' ? null : r.revision, r.type === 'pool' ? r.writer_connections : null]);
+    check(!rows.has(key), `Duplicate service-bench.jsonl record on line ${i+1}.`);
+    rows.set(key, r);
+  }
+  return {
+    take(type, framework, scenario, round, revision, writers) {
+      const parts = [type,framework,scenario,round,revision,writers], key = JSON.stringify(parts);
+      const row = rows.get(key);
+      check(row, `Missing ${parts.filter(x => x != null).join(' ')} record.`);
+      rows.delete(key); return row;
+    },
+    finish() { check(!rows.size, `${rows.size} unexpected service record(s).`); },
+  };
+}
+const scenarios = ['postgres-crud','postgres-list','postgres-ssr'];
+const operations = {'postgres-crud':['create','read-created','update','read-updated','delete','read-deleted'],
+  'postgres-list':['list'], 'postgres-ssr':['render'], 'postgres-write':['update']};
+const latency = r => r && positive(r.p50_us) && Number.isFinite(r.p95_us) && Number.isFinite(r.p99_us) && r.p50_us <= r.p95_us && r.p95_us <= r.p99_us;
+// The three-server order and the three-scenario order both rotate left once per round.
+const positionOf = (index, round) => (index + 3 - (round - 1)) % 3 + 1;
+function service(text) {
+  const data = indexRows(text);
+  const base = data.take('baseline'), env = data.take('environment'), smoke = profile === 'smoke';
+  check(base.revision === BASELINE && digest(base.app_sha256), 'Missing or incorrect alpha.12 baseline identity.');
+  const [rounds,clients,warm,units] = smoke ? [1,2,2,4] : [3,8,256,2048];
+  check(env.profile === (smoke ? 'smoke' : 'run') && env.platform === 'linux/x64' && env.rounds === rounds &&
+    env.clients === clients && env.warmup_units === warm && env.measured_units === units, `Incorrect environment or workload for ${profile}.`);
+  check(['app','gin','axum'].every(k => digest(env.sha256?.[k])) && digest(env.client_sha256), 'Missing executable or client identity.');
+  let databaseVersion;
+  function trial(type, framework, scenario, round, position, revision, writers) {
+    const r = data.take(type, framework, scenario, round, revision, writers);
+    const context = `${type} ${framework} ${scenario} round ${round}${revision ? ' ' + revision : ''}`;
+    const scenarioIndex = scenarios.indexOf(scenario);
+    check(r.position === position && (type === 'pool' || r.scenario_position === positionOf(scenarioIndex, round)), `Incorrect order for ${context}.`);
+    check(r.clients === clients && r.warmup_units === warm && r.measured_units === units, `Unmatched load for ${context}.`);
+    const db = r.database;
+    check(db?.fsync === 'on' && db.synchronous_commit === 'on' && typeof db.version === 'string' && db.version.length &&
+      (!databaseVersion || db.version === databaseVersion), `Unmatched database for ${context}.`);
+    databaseVersion = db.version;
+    const ops = operations[scenario];
+    check(r.requests === units * ops.length && positive(r.seconds) && positive(r.requests_per_second) &&
+      Math.abs(r.requests_per_second * r.seconds - r.requests) <= r.requests * 1e-9 && latency(r), `Invalid throughput, count or latency for ${context}.`);
+    check(r.operations && Object.keys(r.operations).length === ops.length && ops.every(op =>
+      r.operations[op]?.requests === units && latency(r.operations[op])), `Invalid operation evidence for ${context}.`);
+    if (ops.length === 1) check(['p50_us','p95_us','p99_us'].every(key => r[key] === r.operations[ops[0]][key]),
+      `Contradictory latency for ${context}.`);
+    return r;
+  }
+  for (const scenario of scenarios) {
+    for (const framework of ['hum','hum-native']) {
+      const before = [], after = [];
+      for (let round = 1; round <= rounds; round++) {
+        before.push(trial('paired', framework, scenario, round, round % 2 ? 1 : 2, 'baseline'));
+        after.push(trial('paired', framework, scenario, round, round % 2 ? 2 : 1, 'candidate'));
+      }
+      for (const metric of ['requests_per_second','p95_us']) {
+        compare(`${framework}/${scenario}`, metric, before.map(r => r[metric]), after.map(r => r[metric]));
+      }
+    }
+    for (let r = 1; r <= rounds; r++) {
+      trial('native-sql', 'hum-native', scenario, r, 'after-pool');
+      for (const [i,framework] of ['hum','gin','axum'].entries()) trial('trial', framework, scenario, r, positionOf(i, r));
+    }
+  }
+  for (let r = 1; r <= rounds; r++) {
+    trial('pool', 'hum', 'postgres-write', r, r % 2 ? 1 : 2, undefined, 1);
+    trial('pool', 'hum', 'postgres-write', r, r % 2 ? 2 : 1, undefined, 4);
+  }
+  const samples = ['baseline','candidate'].map(revision => {
+    const r = data.take('adapter', undefined, 'sqlite-list', undefined, revision);
+    check(r.rows === 16 && r.bytes === 879 && r.queries_per_batch === 100 && Array.isArray(r.ns_per_query) &&
+      r.ns_per_query.length === 10 && r.ns_per_query.every(n => Number.isSafeInteger(n) && n > 0), `Invalid SQLite adapter evidence for ${revision}.`);
+    return r.ns_per_query;
+  });
+  compare('sqlite-list', 'ns_per_query', ...samples);
+  data.finish();
+}
+function codec(text) {
+  const lines = text.trimEnd().split(/\r?\n/), order = ['prior','.','.','prior','prior','.'];
+  check(lines.length === order.length, 'Expected three complete codec pairs.');
+  const groups = {prior: [], '.': []};
+  for (const [i,label] of order.entries()) {
+    const m = /^(prior|\.) 16 rows, 879 bytes: (\d+) ns\/decode, (\d+) ns\/encode \(median\)$/.exec(lines[i]);
+    check(m && m[1] === label && [+m[2],+m[3]].every(n => Number.isSafeInteger(n) && n > 0), `Invalid codec measurement or order on line ${i+1}.`);
+    groups[label].push({ns_per_decode: +m[2], ns_per_encode: +m[3]});
+  }
+  for (const metric of ['ns_per_decode','ns_per_encode']) compare('codec', metric, groups.prior.map(r => r[metric]), groups['.'].map(r => r[metric]));
+}
+const pct = n => `${n > 0 ? '+' : ''}${n.toFixed(2)}%`;
+function markdown() {
+  const out = ['## Hum paired service benchmark', '', `Profile: **${profile}** · Result: **${report.status}** · Policy: ${report.enforce ? 'enforce' : 'warn'}`,
+    '', `Baseline: \`${BASELINE}\` (alpha.12) · Candidate: \`${report.candidate ?? 'unavailable'}\``, ''];
+  if (report.errors.length) out.push(...report.errors.map(e => `- ${e}`), '', 'Do not use timings from this run.');
+  else if (profile === 'smoke') out.push('Correctness only. No performance verdict or publishable timings.');
+  else {
+    out.push(`A warning requires at least ${THRESHOLD}% worse in a strict majority of matched pairs. Negative Δ is worse for requests/s; positive Δ is worse for time.`, '',
+      '| Workload | Metric | Baseline median | Candidate median | Median paired Δ | Pairs at or beyond limit | Result |', '|---|---|---:|---:|---:|---:|---|');
+    for (const m of report.metrics) out.push(`| ${m.workload} | ${m.metric} | ${median(m.baseline).toFixed(2)} | ${median(m.candidate).toFixed(2)} | ${pct(m.median_delta_pct)} | ${m.breaches}/${m.baseline.length} | ${m.regression ? '**regression**' : '—'} |`);
+    out.push('', 'See `regression.json` for individual paired deltas; raw timings and runner details are in `service-benchmark`.');
+  }
+  return out.join('\n') + '\n';
+}
+mkdirSync(directory, {recursive:true});
+try {
+  // Only a successful producer writes this manifest, after its final server
+  // check. Bind the revision and profile to exactly the trials being read.
+  const manifest = read('completed.sha256').toString();
+  let expected = '';
+  const [runner, trials, timings] = ['runner.txt','service-bench.jsonl','codec.txt'].map(file => {
+    const bytes = read(file);
+    expected += `${createHash('sha256').update(bytes).digest('hex')}  ${file}\n`;
+    return bytes.toString();
+  });
+  check(manifest === expected, 'Raw evidence does not match completed.sha256.');
+  const revisions = [...runner.matchAll(/^Revision: ([a-f0-9]{40})\r?$/gm)], profiles = [...runner.matchAll(/^Profile: (.+?)\r?$/gm)];
+  check(revisions.length === 1 && profiles.length === 1 && profiles[0][1] === profile, 'Missing revision or incorrect profile in runner.txt.');
+  report.candidate = revisions[0][1];
+  service(trials); codec(timings);
+  for (const m of report.metrics.filter(m => m.regression)) report.warnings.push(`${m.workload} ${m.metric}: ${pct(m.median_delta_pct)} median paired change; ${m.breaches}/${m.baseline.length} pairs regressed.`);
+  report.status = profile === 'smoke' ? 'smoke' : report.warnings.length ? 'regression' : 'ok';
+} catch (err) {
+  report.metrics = []; // Partial timings must not look publishable.
+  report.errors.push(err.message);
+}
+writeFileSync(join(directory, 'regression.json'), JSON.stringify(report, null, 2) + '\n');
+writeFileSync(join(directory, 'regression.md'), markdown());
+for (const warning of report.warnings) console.log(`::warning::${warning.replaceAll('%','%25')}`);
+for (const error of report.errors) console.error(`::error::${error.replaceAll('%','%25').replaceAll('\r','%0D').replaceAll('\n','%0A')}`);
+process.exitCode = report.errors.length ? 2 : report.enforce && report.warnings.length ? 1 : 0;

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
@@ -6,9 +7,11 @@ import { createServer as httpServer, request } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { exportJWK, generateKeyPair, SignJWT } from 'jose';
 import { calculatePKCECodeChallenge } from 'oauth4webapi';
 import { createServer } from '../host/server.mjs';
+import { createIdentity } from '../host/identity.mjs';
 import { serve } from './serve.mjs';
 
 const session = '/_hum/session', callback = '/_hum/callback';
@@ -27,7 +30,7 @@ function authenticatesClient(header, secret) {
 }
 
 // A private test issuer with a real JWKS, code store, PKCE exchange and signed tokens.
-async function issuer(t) {
+async function issuer(t, expectedScope = 'openid') {
   const {privateKey, publicKey} = await generateKeyPair('ES256');
   const other = (await generateKeyPair('ES256')).privateKey;
   const key = {...await exportJWK(publicKey), kid: 'current', use: 'sig', alg: 'ES256'};
@@ -42,7 +45,7 @@ async function issuer(t) {
     if (path.searchParams.get('tenant') !== 'hum') return json(400, {error: 'invalid_tenant'});
     if (path.pathname === '/authorize') {
       const p = path.searchParams;
-      if (p.get('client_id') !== clientId || p.get('response_type') !== 'code' || p.get('scope') !== 'openid' ||
+      if (p.get('client_id') !== clientId || p.get('response_type') !== 'code' || p.get('scope') !== expectedScope ||
           p.get('code_challenge_method') !== 'S256' || !p.get('code_challenge') || !p.get('nonce') || !p.get('state'))
         return json(400, {error: 'invalid_request'});
       const code = randomBytes(24).toString('hex'), dest = new URL(p.get('redirect_uri'));
@@ -164,6 +167,27 @@ test('OIDC requires both the initiating browser and single-use state, then logou
   assert.equal((await send('GET', '/', {Cookie: cookie})).status, 401);
   for (const secret of [flow.binding, cookie, new URL(flow.path, origin).searchParams.get('code'), 'opaque-provider-access'])
     assert.ok(!(finish.text + JSON.stringify(logs)).includes(secret));
+});
+
+test('gateway staff publication needs a live cookie and both mapped roles; a reader can only subscribe', async t => {
+  const idp = await issuer(t);
+  idp.config.accounts[0].roles = ['editor', 'publisher'];
+  idp.config.accounts[1].roles = ['reader'];
+  const {send, origin} = await app(t, idp, {command: fileURLToPath(new URL('../hum', import.meta.url)), args: ['worker', 'examples/gateway']});
+  const path = '/staff/events', writer = bearer(await idp.issue()), reader = bearer(await idp.issue({sub:'subject-b', roles:['editor', 'publisher']}));
+  const write = headers => send('POST', path, {Origin:origin, 'Content-Type':'text/plain', ...headers}, 'notice');
+  assert.equal((await send('HEAD', path, reader)).status, 200);
+  assert.equal((await write(writer)).status, 403);
+  const cookieFor = async credentials => {
+    const login = await send('POST', session, {Origin:origin, ...credentials});
+    assert.equal(login.status, 204);
+    return {Cookie:sessionCookie(login)};
+  };
+  assert.equal((await write(await cookieFor(reader))).status, 403);
+  const cookie = await cookieFor(writer);
+  assert.equal((await write(cookie)).status, 204);
+  assert.equal((await send('DELETE', session, {Origin:origin, ...cookie})).status, 204);
+  assert.equal((await write(cookie)).status, 401);
 });
 
 test('a mapped moderator can remove an anonymous handoff through compiled Rattle routes', async t => {
@@ -314,6 +338,54 @@ test('confidential browser-only clients authenticate to the token endpoint witho
   assert.equal(loggedIn.status, 200);
   assert.equal((await send('GET', '/', {Cookie: sessionCookie(loggedIn)})).status, 200);
   assert.ok(!JSON.stringify(service.logs).includes(secret));
+});
+
+test('OIDC requests exactly the pinned scopes without granting them as Hum roles', async t => {
+  const idp = await issuer(t, 'openid profile editor'), {oauth} = idp.config;
+  oauth.scopes = ['openid', 'profile', 'editor'];
+  idp.config.accounts[0].roles = [];
+  const host = 'hum-4317.localhost:4317', identity = createIdentity(JSON.stringify(idp.config), false);
+  const {location, binding} = await identity.start('', host);
+  const authorized = await fetch(location, {redirect:'manual'});
+  assert.equal(authorized.status, 302);
+  const {account} = await identity.finish(host, new URL(authorized.headers.get('location')).searchParams, binding);
+  assert.equal(account.user, user); assert.deepEqual(account.roles, []);
+  for (const scopes of [[], ['profile'], 'openid', ['openid', 'openid'], ['openid', 'a b'], ['openid', 'a\nb'],
+    ['openid', '"'], ['openid', 'a\\b'], ['openid', 'é'], ['openid', null], ['openid', 'a'.repeat(129)],
+    ['openid', ...Array.from({length:16}, (_, i) => `scope${i}`)]]) {
+    oauth.scopes = scopes;
+    assert.throws(() => createIdentity(JSON.stringify(idp.config), false), /scopes/);
+  }
+});
+
+test('offline identity check validates deployment and reports callbacks without exposing credentials', t => {
+  const origin = 'https://app.example', env = {...process.env, HUM_PREFLIGHT_TEST_SECRET: 'private-secret-value'};
+  const config = {issuer: 'https://issuer.invalid', jwksUri: 'https://issuer.invalid/jwks?key=private-query', audience,
+    accounts: [{subject: 'private-subject', user: 'private-user', roles: []}]};
+  const oauth = {clientId: 'private-client', authorizationEndpoint: 'https://issuer.invalid/login',
+    tokenEndpoint: 'https://issuer.invalid/token', clientSecretEnv: 'HUM_PREFLIGHT_TEST_SECRET', redirectUri: origin + callback};
+  const providers = {api: config, staff: {...config, issuer: 'https://second.invalid', accounts: [{subject, user, roles: []}], oauth}};
+  function check(config, ...flags) {
+    const {status, stdout, stderr} = spawnSync('./hum', ['identity', 'check', file(t, config), ...flags], {encoding: 'utf8', env});
+    assert.doesNotMatch(stdout + stderr, /private-|SENSITIVE|at (file:|async )/);
+    return {status, stdout, stderr};
+  }
+  const release = check({providers}, '--origin', origin + ':443');
+  assert.equal(release.status, 0, release.stderr);
+  assert.match(release.stdout, /api: .*bearer/i);
+  assert.match(release.stdout, /staff: .*browser/i);
+  assert.ok(release.stdout.includes(origin + callback));
+  assert.match(check({providers}, '--origin', 'https://elsewhere.invalid').stderr, /redirectUri/);
+  assert.match(check({providers}, '--origin', origin + '/?SENSITIVE').stderr, /origin/);
+  assert.match(check({providers}).stderr, /redirectUri/);
+  delete oauth.redirectUri;
+  const dev = check({providers});
+  assert.equal(dev.status, 0, dev.stderr); assert.match(dev.stdout, /hum-4317\.localhost:4317\/_hum\/callback/);
+  delete env.HUM_PREFLIGHT_TEST_SECRET;
+  const missing = check({providers});
+  assert.notEqual(missing.status, 0); assert.equal(missing.stdout, ''); assert.match(missing.stderr, /clientSecretEnv/);
+  oauth.SENSITIVE = 'secret';
+  assert.match(check({providers}).stderr, /oauth/);
 });
 
 test('JWT-only hosts do not start browser authorization transactions', async t => {

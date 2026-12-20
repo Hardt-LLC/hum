@@ -467,6 +467,14 @@ test('native PostgreSQL binds text, rolls back refused moves and checks history 
     const session = "SELECT pid FROM pg_stat_activity WHERE application_name='hum-native'";
     const original = await db(session);
     assert.match(original, /^\d+$/);
+    // A changed result type invalidates the old plan. Do not replay the failed
+    // request, but do not strand this session on the invalid name either.
+    await db('ALTER TABLE notes ALTER COLUMN body TYPE varchar(1024)');
+    assert.equal((await exchange(port, 'GET', '', '', '/api/notes')).status, 500);
+    const refreshed = await exchange(port, 'GET', '', '', '/api/notes');
+    assert.equal(refreshed.status, 200);
+    assert.ok(JSON.parse(refreshed.body).some(n => n.body === 'Check <gate>'));
+    assert.equal(await db(session), original);
     // Hold the only lease inside COMMIT. A different worker can still serve a document,
     // but another SQL request must time out without opening an extra backend.
     await db(`CREATE FUNCTION hold_note_commit() RETURNS trigger LANGUAGE plpgsql AS $$

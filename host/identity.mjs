@@ -1,70 +1,93 @@
+import { readFileSync } from 'node:fs';
+import { pathToFileURL } from 'node:url';
 import { principal } from './policy.mjs';
 import { error } from './worker.mjs';
 
 export const callbackEndpoint = '/_hum/callback';
-const invalid = () => new TypeError('Invalid Hum identity configuration.');
+// Loopback sessions need a dedicated hostname; cookies are not scoped by port.
+export const sessionHost = port => `hum-${port}.localhost:${port}`;
+class ConfigError extends TypeError {}
+const invalid = message => new ConfigError(message);
+const hostname = /^(?:[a-z0-9_.-]+|\[[0-9a-f:]+\])$/;
+const adapterError = () => invalid('Install the identity adapters with ./hum add identity and use the supported Node version.');
 const denied = () => error(401, 'Authentication required.');
 const role = /^[A-Za-z0-9_-]{1,48}$/;
 const transactionSeconds = 300;
 export const maxTransactions = 128;
 const opaque = value => typeof value === 'string' && /^[\x21-\x7e]{1,255}$/.test(value);
-function fields(value, allowed) {
-  if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).some(k => !allowed.includes(k))) throw invalid();
+function fields(value, allowed, name) {
+  if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).some(k => !allowed.includes(k)))
+    throw invalid(`${name}: expected an object with only these fields: ${allowed.join(', ')}.`);
 }
 
 // The operator pins every endpoint, key source, client and algorithm. Users are
 // unique across the entire configuration, even when two issuers share a sub.
 function createIssuer(config, secure, origin, users) {
-  fields(config, ['issuer', 'jwksUri', 'algorithm', 'audience', 'oauth', 'accounts', 'allowLoopbackHttp']);
+  fields(config, ['issuer', 'jwksUri', 'algorithm', 'audience', 'oauth', 'accounts', 'allowLoopbackHttp'], 'provider');
   const {issuer, jwksUri, algorithm = 'RS256', audience, oauth, allowLoopbackHttp = false} = config;
-  if (typeof allowLoopbackHttp !== 'boolean' || !['RS256', 'PS256', 'ES256'].includes(algorithm) ||
-      audience === undefined && oauth === undefined || audience !== undefined && !opaque(audience)) throw invalid();
-  function url(value, endpoint = false) {
+  if (typeof allowLoopbackHttp !== 'boolean') throw invalid('allowLoopbackHttp must be a boolean.');
+  if (!['RS256', 'PS256', 'ES256'].includes(algorithm)) throw invalid('algorithm must be RS256, PS256 or ES256.');
+  if (audience === undefined && oauth === undefined) throw invalid('Configure audience for bearer tokens, oauth for browser login, or both.');
+  if (audience !== undefined && !opaque(audience)) throw invalid('audience must be 1–255 printable ASCII characters without spaces.');
+  function url(value, name, endpoint = false) {
+    const bad = () => invalid(`${name}: expected an absolute HTTPS URL without credentials or a fragment.`);
     if (typeof value !== 'string' || !/^https?:\/\//.test(value) || /[^\x21-\x7e]|[#\\]/.test(value) ||
-        !endpoint && value.includes('?')) throw invalid();
+        !endpoint && value.includes('?')) throw bad();
     let target;
-    try { target = new URL(value); } catch { throw invalid(); }
-    if (!/^(?:[a-z0-9_.-]+|\[[0-9a-f:]+\])$/.test(target.hostname) || target.username || target.password || target.protocol !== 'https:' &&
-        !(allowLoopbackHttp && target.protocol === 'http:' && ['127.0.0.1', '[::1]'].includes(target.hostname))) throw invalid();
+    try { target = new URL(value); } catch { throw bad(); }
+    if (!hostname.test(target.hostname) || target.username || target.password || target.protocol !== 'https:' &&
+        !(allowLoopbackHttp && target.protocol === 'http:' && ['127.0.0.1', '[::1]'].includes(target.hostname))) throw bad();
     return target;
   }
-  url(issuer);
-  const keys = url(jwksUri, true), accounts = new Map();
-  if (!Array.isArray(config.accounts) || !config.accounts.length) throw invalid();
-  for (const record of config.accounts) {
-    fields(record, ['subject', 'user', 'roles']);
+  url(issuer, 'issuer');
+  const keys = url(jwksUri, 'jwksUri', true), accounts = new Map();
+  if (!Array.isArray(config.accounts) || !config.accounts.length) throw invalid('accounts must contain at least one subject-to-user mapping.');
+  for (const [index, record] of config.accounts.entries()) {
+    const name = `accounts[${index}]`;
+    fields(record, ['subject', 'user', 'roles'], name);
     const {subject, user, roles} = record;
-    if (!opaque(subject) || accounts.has(subject) || typeof user !== 'string' || !principal.test(user) || users.has(user) ||
-        !Array.isArray(roles) || roles.length > 16 || roles.some(s => typeof s !== 'string' || !role.test(s)) ||
-        new Set(roles).size !== roles.length) throw invalid();
+    if (!opaque(subject) || accounts.has(subject)) throw invalid(`${name}.subject must be valid and unique within the issuer.`);
+    if (typeof user !== 'string' || !principal.test(user) || users.has(user)) throw invalid(`${name}.user must be a valid principal, unique across all providers.`);
+    if (!Array.isArray(roles) || roles.length > 16 || roles.some(s => typeof s !== 'string' || !role.test(s)) ||
+        new Set(roles).size !== roles.length) throw invalid(`${name}.roles must contain at most 16 distinct role names of 1–48 letters, digits, underscores or hyphens.`);
     accounts.set(subject, {user, roles: Object.freeze(roles)});
     users.add(user);
   }
   const metadata = {issuer, jwks_uri: jwksUri};
-  let secret;
+  let secret, scope = 'openid';
   if (oauth !== undefined) {
-    fields(oauth, ['authorizationEndpoint', 'tokenEndpoint', 'clientId', 'redirectUri', 'clientSecretEnv']);
-    const {authorizationEndpoint, tokenEndpoint, clientId, redirectUri, clientSecretEnv} = oauth;
-    if (!opaque(clientId) || clientId === audience) throw invalid();
-    const authorization = url(authorizationEndpoint, true);
+    fields(oauth, ['authorizationEndpoint', 'tokenEndpoint', 'clientId', 'redirectUri', 'clientSecretEnv', 'scopes'], 'oauth');
+    const {authorizationEndpoint, tokenEndpoint, clientId, redirectUri, clientSecretEnv, scopes} = oauth;
+    if (!opaque(clientId) || clientId === audience) throw invalid('oauth.clientId must be valid and distinct from audience.');
+    if (scopes !== undefined) {
+      // RFC 6749 scope-token excludes space, double quote and backslash. OIDC requires openid.
+      if (!Array.isArray(scopes) || scopes.length > 16 || !scopes.includes('openid') || new Set(scopes).size !== scopes.length ||
+          scopes.some(s => typeof s !== 'string' || !/^[\x21\x23-\x5b\x5d-\x7e]{1,128}$/.test(s)))
+        throw invalid('oauth.scopes must include openid and contain at most 16 distinct OAuth scope tokens, each 1–128 ASCII characters.');
+      scope = scopes.join(' ');
+    }
+    const authorization = url(authorizationEndpoint, 'oauth.authorizationEndpoint', true);
     for (const key of ['client_id', 'redirect_uri', 'response_type', 'scope', 'code_challenge_method', 'code_challenge', 'state', 'nonce']) {
-      if (authorization.searchParams.has(key)) throw invalid();
+      if (authorization.searchParams.has(key)) throw invalid(`oauth.authorizationEndpoint: remove the reserved ${key} query parameter.`);
     }
     metadata.authorization_endpoint = authorization.href;
-    metadata.token_endpoint = url(tokenEndpoint, true).href;
+    metadata.token_endpoint = url(tokenEndpoint, 'oauth.tokenEndpoint', true).href;
     if (clientSecretEnv !== undefined) {
-      if (typeof clientSecretEnv !== 'string' || !/^[A-Z_][A-Z0-9_]*$/.test(clientSecretEnv) || !(secret = process.env[clientSecretEnv])) throw invalid();
+      if (typeof clientSecretEnv !== 'string' || !/^[A-Z_][A-Z0-9_]*$/.test(clientSecretEnv)) throw invalid('oauth.clientSecretEnv must name an uppercase environment variable.');
+      if (!(secret = process.env[clientSecretEnv])) throw invalid('Set the nonempty host environment variable named by oauth.clientSecretEnv.');
     }
     if (secure) {
-      const redirect = url(redirectUri);
+      const redirect = url(redirectUri, 'oauth.redirectUri');
       if (redirect.protocol !== 'https:' || redirect.pathname !== callbackEndpoint || redirect.href !== redirectUri ||
-          origin !== undefined && redirect.origin !== new URL(origin).origin) throw invalid();
-    } else if (redirectUri !== undefined) throw invalid(); // Always derive the dedicated loopback hostname in development.
+          origin !== undefined && redirect.origin !== new URL(origin).origin) throw invalid(`Set oauth.redirectUri to the exact HTTPS app origin plus ${callbackEndpoint}.`);
+    } else if (redirectUri !== undefined) throw invalid('Omit oauth.redirectUri in development; for a release check supply --origin.');
   }
 
   // Fail at startup rather than advertising a login method we cannot serve.
-  import.meta.resolve('jose');
-  if (oauth) import.meta.resolve('oauth4webapi');
+  try {
+    import.meta.resolve('jose');
+    if (oauth) import.meta.resolve('oauth4webapi');
+  } catch { throw adapterError(); }
   let jose, jwks, client, authenticate, library;
   const loadJose = () => jose ??= import('jose');
   const loadOAuth = () => library ??= import('oauth4webapi').then(api => {
@@ -100,7 +123,7 @@ function createIssuer(config, secure, origin, users) {
     const state = api.generateRandomState(), nonce = api.generateRandomNonce(), binding = api.generateRandomState();
     const location = new URL(metadata.authorization_endpoint);
     const params = {client_id: client.client_id, redirect_uri: redirectUri, response_type: 'code',
-      scope: 'openid', code_challenge_method: 'S256', code_challenge: challenge, state, nonce};
+      scope, code_challenge_method: 'S256', code_challenge: challenge, state, nonce};
     for (const [key, value] of Object.entries(params)) location.searchParams.set(key, value);
     return {binding, location:location.href, tx:{state, nonce, verifier, redirectUri}};
   }
@@ -121,23 +144,41 @@ function createIssuer(config, secure, origin, users) {
       return {account: verifiedAccount(claims, proxyUser), sessionId: tx.sessionId};
     } catch { throw denied(); }
   }
-  return {issuer, verify, start, finish, redirectFor, oauth:!!oauth};
+  // Load the same installed adapters as a real request, without fetching keys,
+  // starting a transaction, or printing operator-supplied URLs and identifiers.
+  async function check() {
+    try {
+      // Constructing the resolver is local; only token verification fetches keys.
+      jwks ??= (await loadJose()).createRemoteJWKSet(keys);
+      if (oauth) await loadOAuth();
+    } catch { throw adapterError(); }
+    const methods = [];
+    if (oauth) methods.push(`browser (${secret === undefined ? 'public PKCE' : 'client_secret_basic + PKCE'})`);
+    if (audience) methods.push('bearer JWT');
+    return `${methods.join(' and ')}; ${algorithm}; mapped accounts: ${accounts.size}`;
+  }
+  return {issuer, verify, start, finish, redirectFor, oauth:!!oauth, check};
 }
 
 export function createIdentity(source, secure, origin, shared) {
   let config;
-  try { config = JSON.parse(source); } catch { throw invalid(); }
+  try { config = JSON.parse(source); } catch { throw invalid('Expected a valid JSON identity file.'); }
   const named = config && Object.hasOwn(config, 'providers');
   if (named) {
-    fields(config, ['providers']);
+    fields(config, ['providers'], 'configuration');
     const map = config.providers;
     if (!map || typeof map !== 'object' || Array.isArray(map) || !Object.keys(map).length || Object.keys(map).length > 16 ||
-        !Object.keys(map).every(id => /^[a-z][a-z0-9-]{0,31}$/.test(id))) throw invalid();
+        !Object.keys(map).every(id => /^[a-z][a-z0-9-]{0,31}$/.test(id))) throw invalid('Use 1–16 providers with lowercase names starting with a letter (up to 32 letters, digits or hyphens).');
   }
   const choices = [], providers = new Map(), issuers = new Map(), users = new Set();
   for (const [id, record] of named ? Object.entries(config.providers) : [['',config]]) {
-    const adapter = createIssuer(record, secure, origin, users);
-    if (issuers.has(adapter.issuer)) throw invalid();
+    let adapter;
+    try { adapter = createIssuer(record, secure, origin, users); }
+    catch (err) {
+      if (named && err instanceof ConfigError) throw invalid(`Provider ${id}: ${err.message}`);
+      throw err;
+    }
+    if (issuers.has(adapter.issuer)) throw invalid('Each configured provider must have a distinct issuer.');
     issuers.set(adapter.issuer, adapter); providers.set(id, adapter);
     if (adapter.oauth) choices.push(id);
   }
@@ -180,5 +221,45 @@ export function createIdentity(source, secure, origin, shared) {
     if (!await cancel(binding)) throw denied();
     return adapter.finish(tx, query, proxyUser);
   }
-  return {verify, start, finish, cancel, oauth:choices.length > 0, choices:named ? choices : undefined};
+  async function check() {
+    const lines = [];
+    for (const [id, provider] of providers) lines.push(`${id || 'default'}: ${await provider.check()}`);
+    if (choices.length) {
+      const host = secure ? new URL(origin).host : sessionHost(4317);
+      lines.push(`${secure ? 'Callback' : 'Callback (default development port)'}: ${providers.get(choices[0]).redirectFor(host)}`);
+      if (named) lines.push('Named browser providers must return iss in the authorization response (RFC 9207).');
+    }
+    return lines.join('\n');
+  }
+  return {verify, start, finish, cancel, check, oauth:choices.length > 0, choices:named ? choices : undefined};
+}
+
+function releaseOrigin(value) {
+  const bad = () => invalid('--origin must be the exact public HTTPS origin, without credentials, a path, query or fragment.');
+  let url;
+  try { url = new URL(value); } catch { throw bad(); }
+  if (!hostname.test(url.hostname) || url.protocol !== 'https:' ||
+      (value !== url.origin && value !== `https://${url.hostname}:443`)) throw bad();
+  return url.origin;
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const [command, path, flag, value] = process.argv.slice(2);
+  if (command !== 'check' || !path || path.startsWith('--') ||
+      !(process.argv.length === 4 || process.argv.length === 6 && flag === '--origin')) {
+    console.error('Usage: ./hum identity check <config> [--origin https://app.example]');
+    process.exitCode = 2;
+  } else {
+    try {
+      const origin = flag ? releaseOrigin(value) : undefined;
+      let source;
+      try { source = readFileSync(path, 'utf8'); } catch { throw invalid('Cannot read the identity file. Check the path and file permissions.'); }
+      const identity = createIdentity(source, origin !== undefined, origin);
+      console.log(`Identity configuration OK (offline).\n${await identity.check()}`);
+    } catch (err) {
+      // Parser, filesystem and module loader errors may contain raw configuration or paths.
+      console.error(err instanceof ConfigError ? err.message : 'Identity check failed. Check the host configuration and adapters.');
+      process.exitCode = 1;
+    }
+  }
 }

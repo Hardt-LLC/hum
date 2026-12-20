@@ -117,10 +117,10 @@ export async function startEngine(worker, decodeReply, {database, readers = 0, w
   async function run(slot, line, read, res, trace, active, prepare) {
     if (res?.destroyed) return;
     if (!available()) throw unavailable();
+    if (trace) trace.queueMs = performance.now() - trace.queued;
     if (!await active()) throw error(401, 'Session expired.');
     const {sql, pg} = slot;
-    const start = performance.now();
-    if (trace) trace.queueMs = start - trace.queued;
+    const start = trace ? performance.now() : 0;
     let reply, next, refused, deliver, transaction = false;
     try {
       if (sql || pg) {
@@ -191,7 +191,10 @@ export async function startEngine(worker, decodeReply, {database, readers = 0, w
             return {kind: 'json', status: 409, body: '{"error":"Transaction conflict. Reload and try again."}', route: reply.route};
           }
         } finally {
-          if (trace?.measureSql) trace.finishMs = performance.now() - before;
+          if (trace?.measureSql) {
+            trace.finishMs = performance.now() - before;
+            trace.finishOperation = commit ? 'commit' : 'rollback';
+          }
         }
       } else if (next !== undefined && next !== committed) {
         if (refused) await load(worker, committed);
