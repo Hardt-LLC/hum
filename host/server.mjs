@@ -4,6 +4,7 @@ import { readFile } from 'node:fs/promises';
 import { createServer as httpServer } from 'node:http';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
+import { createAccess, sessionHost } from './auth.mjs';
 import { httpApplication, requestType } from './http.mjs';
 import { createPolicy } from './policy.mjs';
 import { Worker, error, eventLine } from './worker.mjs';
@@ -20,12 +21,15 @@ function send(res, status, type, body) {
   if (!res.destroyed) res.writeHead(status, {'Content-Type': `${type}; charset=utf-8`}).end(body);
 }
 
-function localRequest(req) {
+function localRequest(req, access) {
+  const headers = req.headersDistinct;
+  if (headers.host?.length !== 1 || headers.origin?.length > 1 || headers['sec-fetch-site']?.length > 1) return false;
   const host = req.headers.host?.toLowerCase();
   const match = /^(?:localhost|127\.0\.0\.1|\[::1\])(?::(\d+))?$/.exec(host);
-  return match && Number(match[1] ?? 80) === req.socket.localPort &&
+  const local = match && Number(match[1] ?? 80) === req.socket.localPort;
+  return (local || (access && host === sessionHost(req.socket.localPort))) &&
     (!('origin' in req.headers) || req.headers.origin === new URL(`http://${host}`).origin) &&
-    req.headers['sec-fetch-site'] !== 'cross-site';
+    (!headers['sec-fetch-site'] || /^(same-origin|same-site|none)$/.test(headers['sec-fetch-site'][0]));
 }
 
 // Only the shell is host-owned. Both static output and live responses use the
@@ -46,14 +50,16 @@ export function renderDocument({title = 'Hum', lang = 'en', description, icon, s
 }
 
 export function createServer({ command, args = [], css, title = 'Hum', lang = 'en', proxy, log,
-  manifest,
+  manifest, database, readers = 0, keys, sessionSeconds,
   maxSessions = 32, maxPerUser = proxy ? 6 : maxSessions, idleTimeoutMs = 15 * 60_000,
   frameTimeoutMs = 30_000, shutdownTimeoutMs = 15_000, workerEnv = proxy ? {} : undefined }) {
   if (typeof command !== 'string' || !command || command.includes('\0') || !Array.isArray(args) ||
       !args.every(arg => typeof arg === 'string' && !arg.includes('\0'))) throw new TypeError('Expected executable and argv.');
   for (const n of [maxSessions, maxPerUser, idleTimeoutMs, frameTimeoutMs, shutdownTimeoutMs])
     if (!Number.isInteger(n) || n < 1 || n > 0x7fffffff) throw new RangeError('Invalid session limit or timeout.');
+  if (!Number.isInteger(readers) || readers < 0 || readers > 8) throw new RangeError('Expected 0 to 8 read workers.');
   const policy = proxy === undefined ? null : createPolicy(proxy);
+  const access = keys === undefined ? null : createAccess({keys, secure: !!policy, sessionSeconds, maxSessions, maxPerUser});
   // The build supplies exact routes and worker arguments. A request path is
   // only ever a lookup key, never a filename or a command-line argument.
   const bundle = manifest && JSON.parse(readFileSync(manifest, 'utf8'));
@@ -69,7 +75,7 @@ export function createServer({ command, args = [], css, title = 'Hum', lang = 'e
   const sessions = new Map();
   const counts = new Map();
   const workers = new Set();
-  let draining, probe, app, ready = true;
+  let draining, probe, app, ready = !access;
 
   function stopAll() {
     for (const worker of workers) worker.stop();
@@ -127,7 +133,7 @@ export function createServer({ command, args = [], css, title = 'Hum', lang = 'e
       return send(res, ok ? 200 : 503, 'text/plain', ok ? 'ok' : 'unavailable');
     }
     if (draining) throw error(503, 'Service is shutting down.');
-    const user = policy ? policy.authenticate(req) : localRequest(req) ? 'local' : null;
+    const user = policy ? policy.authenticate(req) : localRequest(req, access) ? 'local' : null;
     if (!user) throw error(403, 'Request not permitted.');
     if (!ready) throw error(503, 'Application unavailable.');
     if (app) {
@@ -142,7 +148,7 @@ export function createServer({ command, args = [], css, title = 'Hum', lang = 'e
         return send(res, 200, 'text/css', req.method === 'HEAD' ? undefined : cssBytes ?? await readFile(css));
       }
       admit(res, user);
-      return app.serve(req, res, policy ? user : '', type);
+      return app.serve(req, res, policy ? user : '', type, path);
     }
     const page = pages.get(path);
     const asset = assets.get(path);
@@ -222,17 +228,20 @@ export function createServer({ command, args = [], css, title = 'Hum', lang = 'e
   });
   server.maxHeadersCount = 0; // Inspect duplicates even at the end; Node's byte cap still applies.
   server.maxConnections = 128;
-  server.once('close', stopAll);
+  server.once('close', () => { if (!draining) stopAll(); });
 
   async function detect() {
     if (draining) throw error(503, 'Service is shutting down.');
     ready = false;
-    const worker = startWorker({...workerOptions, quiet: !!policy || !!log || !process.stderr.isTTY});
+    const launch = () => startWorker({...workerOptions, quiet: !!policy || !!log || !process.stderr.isTTY});
+    const worker = launch();
     try {
       const mode = await worker.probe();
       if (mode === 'http') {
-        app = httpApplication(worker, reply => renderDocument({title: reply.title || title, lang,
-          stylesheet: css ? '/app.css' : undefined}, reply.body), pageCsp);
+        app = await httpApplication(worker, reply => renderDocument({title: reply.title || title, lang,
+          stylesheet: css ? '/app.css' : undefined}, reply.body), pageCsp, {database, readers, startReader: launch, access});
+      } else if (access || readers) {
+        throw error(503, 'Access keys and read workers require an HTTP router.');
       }
       ready = true;
       return mode;
@@ -251,7 +260,8 @@ export function createServer({ command, args = [], css, title = 'Hum', lang = 'e
         server.closeAllConnections();
         stopAll();
       }, shutdownTimeoutMs).unref();
-      server.close(() => {
+      server.close(async () => {
+        await app?.settled();
         clearTimeout(deadline);
         stopAll(); // Also closes a startup worker when we never acquired a listener.
         Promise.all(Array.from(workers, worker => worker.closed)).then(resolve);
@@ -268,9 +278,14 @@ async function main(argv) {
   const {values} = parseArgs({args: argv.slice(0, sep), options: {
     port: {type: 'string', default: '4317'}, css: {type: 'string'}, title: {type: 'string'}, lang: {type: 'string'},
     production: {type: 'boolean', default: false},
+    database: {type: 'string'},
   }});
   if (!/^\d+$/.test(values.port) || Number(values.port) > 65535) throw error(400, 'Invalid port.');
   const {production, port, ...options} = values;
+  options.database = process.env.HUM_DATABASE ?? options.database ?? (production ? '/var/lib/hum/app.sqlite' : undefined);
+  options.readers = Number(process.env.HUM_READERS ?? 0);
+  options.keys = process.env.HUM_KEYS;
+  if (process.env.HUM_SESSION_SECONDS !== undefined) options.sessionSeconds = Number(process.env.HUM_SESSION_SECONDS);
   if (production) {
     const manifest = new URL('../web/routes.json', import.meta.url);
     if (existsSync(manifest)) options.manifest = manifest;

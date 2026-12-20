@@ -1,5 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { chromium } from 'playwright';
 import { serve } from './serve.mjs';
 
@@ -37,6 +41,39 @@ test('native HTML forms edit the JSON API without JavaScript or a live document'
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
   const tasks = await (await page.request.get(`${base}/api/tasks?state=done`)).json();
   assert.deepEqual(tasks.at(-1), {id: 3, title, done: true});
+});
+
+test('browser sign-in, a protected native form and sign-out need no scripts', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'hum-sign-in-'));
+  t.after(() => rmSync(dir, {recursive: true, force: true}));
+  const keys = join(dir, 'keys');
+  const key = execFileSync('./hum', ['key', 'sam', keys], {encoding: 'utf8'}).trim();
+  const base = await serve(t, 'server', undefined, {keys});
+  const browser = await chromium.launch({channel: process.env.HUM_BROWSER});
+  t.after(() => browser.close());
+  const page = await browser.newPage({javaScriptEnabled: false, viewport: {width: 375, height: 812}});
+  page.setDefaultTimeout(6000);
+  await page.goto(base);
+  const field = page.getByLabel('Access key');
+  await field.fill('incorrect');
+  await page.getByRole('button', {name: 'Sign in'}).click();
+  await page.getByRole('alert').waitFor();
+  assert.equal(await field.inputValue(), '');
+  await field.fill(key);
+  await page.getByRole('button', {name: 'Sign in'}).click();
+  await page.getByText('Signed in as sam').waitFor();
+  const {hostname, port} = new URL(page.url());
+  assert.equal(hostname, `hum-${port}.localhost`);
+  assert.equal((await page.context().cookies(base)).length, 0);
+  assert.equal((await page.context().cookies(page.url())).length, 1);
+  const task = page.getByRole('textbox', {name: 'New task'});
+  await task.fill('Private review');
+  await task.press('Enter');
+  await page.getByText('Private review', {exact: true}).waitFor();
+  await page.getByRole('button', {name: 'Sign out'}).click();
+  await field.waitFor();
+  assert.equal((await page.context().cookies(page.url())).length, 0);
+  assert.equal((await page.request.get(`${base}/api/tasks`)).status(), 401);
 });
 
 // Hold only the first real request. Following clicks still use the old DOM.

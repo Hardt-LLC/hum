@@ -1,0 +1,97 @@
+//! Bind one input source at a time. Borrowed text cannot outlive the request.
+use crate::{Data, Json, Request, Response};
+
+pub trait Bind<'a>: Sized {
+    fn bind(fields: Fields<'a>) -> Result<Self, Invalid>;
+}
+
+/// Only application-supplied names and explanations go back to the client.
+pub struct Invalid {
+    field: &'static str,
+    message: &'static str,
+}
+
+impl Invalid {
+    pub fn new(field: &'static str, message: &'static str) -> Self { Self { field, message } }
+
+    fn response(self, status: u16) -> Response {
+        Response::json(status, Json::object(vec![
+            ("error", Json::string(self.message)), ("field", Json::string(self.field)),
+        ]))
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Source<'a> { Pairs(&'a Data), Object(&'a Json) }
+
+pub struct Fields<'a>(Source<'a>);
+
+impl<'a> Fields<'a> {
+    /// Check for presence, not truthiness. Null and repeated fields are present
+    /// and must pass the same validation as required values.
+    pub fn has(&self, name: &str) -> bool {
+        match self.0 {
+            Source::Pairs(data) => data.get(name).is_some(),
+            Source::Object(value) => value.get(name).is_some(),
+        }
+    }
+
+    pub fn only(&self, names: &[&str]) -> Result<(), Invalid> {
+        let allowed = match self.0 {
+            Source::Pairs(data) => data.fields().iter().all(|(key, _)| names.contains(&key.as_str())),
+            Source::Object(Json::Object(fields)) => fields.iter().all(|(key, _)| names.contains(&key.as_str())),
+            Source::Object(_) => false,
+        };
+        if allowed { Ok(()) } else { Err(Invalid::new("", "Unexpected field")) }
+    }
+
+    /// Exactly one trimmed, nonempty string, measured in Unicode scalar values.
+    pub fn text(&self, name: &'static str, max: usize) -> Result<&'a str, Invalid> {
+        let value = match self.0 {
+            Source::Pairs(data) => data.single(name),
+            Source::Object(value) => value.get(name).and_then(Json::as_str),
+        };
+        value.map(str::trim).filter(|s| !s.is_empty() && !s.contains('\0') && s.chars().nth(max).is_none())
+            .ok_or(Invalid::new(name, "Expected one nonempty string within the length limit"))
+    }
+
+    /// Inclusive bounds. Neither JSON strings nor padded decimal form fields coerce.
+    pub fn u32(&self, name: &'static str, min: u32, max: u32) -> Result<u32, Invalid> {
+        let value = match self.0 {
+            Source::Pairs(data) => data.u32(name),
+            Source::Object(value) => value.get(name).and_then(Json::as_u32),
+        };
+        value.filter(|n| min <= *n && *n <= max).ok_or(Invalid::new(name, "Expected one integer in range"))
+    }
+
+    pub fn boolean(&self, name: &'static str) -> Result<bool, Invalid> {
+        let value = match self.0 {
+            Source::Pairs(data) => match data.single(name) {
+                Some("true") => Some(true), Some("false") => Some(false), _ => None,
+            },
+            Source::Object(value) => value.get(name).and_then(Json::as_bool),
+        };
+        value.ok_or(Invalid::new(name, "Expected one boolean"))
+    }
+}
+
+impl Request {
+    pub fn bind_params<'a, T: Bind<'a>>(&'a self) -> Result<T, Response> {
+        T::bind(Fields(Source::Pairs(self.params()))).map_err(|err| err.response(400))
+    }
+
+    pub fn bind_query<'a, T: Bind<'a>>(&'a self) -> Result<T, Response> {
+        T::bind(Fields(Source::Pairs(self.query()))).map_err(|err| err.response(400))
+    }
+
+    pub fn bind_form<'a, T: Bind<'a>>(&'a self) -> Result<T, Response> {
+        let data = self.form().ok_or_else(|| Response::error(415, "Expected a form"))?;
+        T::bind(Fields(Source::Pairs(data))).map_err(|err| err.response(422))
+    }
+
+    pub fn bind_json<'a, T: Bind<'a>>(&'a self) -> Result<T, Response> {
+        let value = self.json().ok_or_else(|| Response::error(415, "Expected JSON"))?;
+        if !matches!(value, Json::Object(_)) { return Err(Invalid::new("", "Expected an object").response(422)); }
+        T::bind(Fields(Source::Object(value))).map_err(|err| err.response(422))
+    }
+}

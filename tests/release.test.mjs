@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { chmod, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { get } from 'node:https';
@@ -21,17 +21,22 @@ function challenge(origin, ca) {
   });
 }
 
-test('released desk authenticates over TLS and binds edits and close to the document owner', async t => {
+async function release(t, image, useKeys = false) {
   const project = `hum-test-${randomUUID()}`;
   const dir = await mkdtemp(join(tmpdir(), 'hum-release-'));
   const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^(COMPOSE_|HUM_)/.test(name)));
   Object.assign(env, {
-    HUM_IMAGE: process.env.HUM_IMAGE || 'hum-desk:local', HUM_SECRETS_DIR: dir,
+    HUM_IMAGE: image, HUM_SECRETS_DIR: dir,
     HUM_HOSTNAME: 'localhost', HUM_BIND_IP: '127.0.0.1', HUM_HTTPS_PORT: '0',
   });
+  const files = ['-f', composeFile];
+  if (useKeys) {
+    files.push('-f', fileURLToPath(new URL('../deploy/keys.yaml', import.meta.url)));
+    env.HUM_READERS = '2';
+  }
   function compose(args, input) {
     const { status, stdout, stderr, error } = spawnSync('docker', [
-      'compose', '--env-file', '/dev/null', '-p', project, '-f', composeFile, ...args,
+      'compose', '--env-file', '/dev/null', '-p', project, ...files, ...args,
     ], { env, input, encoding: 'utf8', timeout: 120000 });
     if (error) throw error;
     // Never echo output from subcommands handling account credentials.
@@ -50,6 +55,12 @@ test('released desk authenticates over TLS and binds edits and close to the docu
     }
   });
 
+  let key;
+  if (useKeys) {
+    const path = join(dir, 'keys');
+    key = execFileSync('./hum', ['key', 'alice', path], {encoding: 'utf8'}).trim();
+    await chmod(path, 0o444);
+  }
   const proxyFile = join(dir, 'proxy');
   const usersFile = join(dir, 'users');
   await writeFile(proxyFile, randomBytes(32).toString('hex'), { mode: 0o400 });
@@ -84,10 +95,15 @@ test('released desk authenticates over TLS and binds edits and close to the docu
     page.setDefaultTimeout(10000);
     const response = await page.goto(origin);
     assert.equal(response.status(), 200);
-    assert.equal(await page.title(), 'Hum');
     return page;
   }
+  return {login, alice, bob, compose, origin, key};
+}
+
+test('released desk authenticates over TLS and binds edits and close to the document owner', async t => {
+  const {login, alice, bob} = await release(t, process.env.HUM_IMAGE || 'hum-desk:local');
   const owner = await login(alice);
+  assert.equal(await owner.title(), 'Hum');
   const other = await login(bob);
   const root = owner.locator('#hum-root[data-hum-session][data-hum-revision="0"]');
   const session = await root.getAttribute('data-hum-session');
@@ -115,4 +131,30 @@ test('released desk authenticates over TLS and binds edits and close to the docu
   await owner.locator('#hum-root[data-hum-revision="1"]').waitFor();
   const probes = await other.evaluate(async () => Promise.all(['/healthz', '/readyz'].map(async path => (await fetch(path)).status)));
   assert.deepEqual(probes, [404, 404]);
+});
+
+test('a replacement server keeps committed tasks but not sessions behind the TLS proxy', async t => {
+  const {login, alice, bob, compose, origin, key} = await release(t, process.env.HUM_SERVER_IMAGE || 'hum-server:local', true);
+  const signIn = async page => {
+    await page.getByLabel('Access key').fill(key);
+    await page.getByRole('button', {name: 'Sign in'}).click();
+  };
+  const other = await login(bob);
+  await signIn(other);
+  await other.getByRole('alert').waitFor();
+  const owner = await login(alice);
+  await signIn(owner);
+  await owner.getByText('Signed in as alice').waitFor();
+  const title = 'Remember the release';
+  const input = owner.getByRole('textbox', {name: 'New task'});
+  await input.fill(title);
+  await input.press('Enter');
+  await owner.getByText(title, {exact: true}).waitFor();
+  compose(['up', '-d', '--force-recreate', '--no-deps', '--wait', '--wait-timeout', '90', 'app']);
+  await owner.goto(origin);
+  await signIn(owner);
+  await owner.getByText(title, {exact: true}).waitFor();
+  await owner.getByRole('link', {name: 'View JSON'}).click();
+  const tasks = JSON.parse(await owner.locator('body').innerText());
+  assert.deepEqual(tasks.at(-1), {id: 3, title, done: false});
 });

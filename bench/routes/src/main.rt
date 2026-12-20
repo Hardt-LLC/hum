@@ -1,0 +1,39 @@
+//! In-process dispatch only. The same source runs on Hum v0.1.0-alpha.3.
+#![dialect(Rust)]
+
+use hum::{Request, Response, Router};
+use std::time::Instant;
+
+const PATHS: [&str; 64] = [
+    "/p/00", "/p/01", "/p/02", "/p/03", "/p/04", "/p/05", "/p/06", "/p/07",
+    "/p/08", "/p/09", "/p/10", "/p/11", "/p/12", "/p/13", "/p/14", "/p/15",
+    "/p/16", "/p/17", "/p/18", "/p/19", "/p/20", "/p/21", "/p/22", "/p/23",
+    "/p/24", "/p/25", "/p/26", "/p/27", "/p/28", "/p/29", "/p/30", "/p/31",
+    "/p/32", "/p/33", "/p/34", "/p/35", "/p/36", "/p/37", "/p/38", "/p/39",
+    "/p/40", "/p/41", "/p/42", "/p/43", "/p/44", "/p/45", "/p/46", "/p/47",
+    "/p/48", "/p/49", "/p/50", "/p/51", "/p/52", "/p/53", "/p/54", "/p/55",
+    "/p/56", "/p/57", "/p/58", "/p/59", "/p/60", "/p/61", "/p/62", "/p/63",
+];
+
+fn measure(app: &mut Router<()>, count: usize, path: &str, expected: u16) {
+    const N: u64 = 500;
+    let mut samples = [0u64; 5];
+    for _ in 0..32 { assert_eq!(app.handle("GET", path, "", "").status(), expected); }
+    for sample in &mut samples {
+        let start = Instant::now();
+        for _ in 0..N { assert_eq!(app.handle("GET", path, "", "").status(), expected); }
+        *sample = start.elapsed().as_nanos() as u64 / N;
+    }
+    samples.sort_unstable();
+    println!("{} literals + 1 capture, GET {}: {} ns/dispatch (median)", count, path, samples[2]);
+}
+
+fn main() {
+    for count in [1, PATHS.len()] {
+        let mut app = Router::new(());
+        app.get("/p/:id", |_, _| Response::empty(200));
+        for path in &PATHS[..count] { app.get(path, |_, _| Response::empty(204)); }
+        measure(&mut app, count, PATHS[count - 1], 204);
+        measure(&mut app, count, "/p/99", 200);
+    }
+}

@@ -10,7 +10,12 @@
 * { box-sizing: border-box; }
 body { margin: auto; width: min(43rem, 100% - 2.5rem); }
 header, footer, .add { display: flex; align-items: center; justify-content: space-between; gap: .75rem; }
-header { padding: 1.5rem 0; border-bottom: 1px solid var(--line); }
+header { flex-wrap: wrap; padding: 1.5rem 0; border-bottom: 1px solid var(--line); }
+header small, .access p { overflow-wrap: anywhere; }
+header form { margin-left: auto; font-size: .9rem; }
+.access { max-width: 32rem; margin: 0 auto; }
+.access label { display: block; margin-top: 2rem; font-weight: 550; }
+.access label + .add { margin-top: .5rem; }
 small, li a { font: .875rem/1.4 Menlo, Consolas, monospace; }
 h1 { font: 400 clamp(2.7rem, 9vw, 4.25rem)/1.1 Georgia, serif; letter-spacing: -.05em; margin: clamp(2.5rem, 7vw, 4rem) 0 .5rem; }
 p, footer, small, .done span { color: var(--muted); margin: 0; }

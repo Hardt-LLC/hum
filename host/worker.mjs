@@ -4,6 +4,8 @@ import { decodeFrame, encodeEvent, frameLimit } from '../web/wire.mjs';
 const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 const bodyLimit = 65536;
 const httpGreeting = Buffer.from('http\t1');
+const sessionGreeting = Buffer.from('http\t1\tsession');
+const storedGreeting = Buffer.from('http\t2');
 const grouped = process.platform !== 'win32';
 // The local Docker CLI needs its own configuration, not the general host environment.
 export const devEnv = () => Object.fromEntries(['PATH', 'HOME', 'DOCKER_CONFIG', 'DOCKER_CONTEXT', 'DOCKER_HOST',
@@ -68,7 +70,9 @@ export class Worker {
 
   async startup() {
     const frame = await this.exchange(undefined, bytes => {
-      if (!bytes.equals(httpGreeting)) return decodeFrame(bytes);
+      this.stored = bytes.equals(storedGreeting);
+      this.sessionField = this.stored || bytes.equals(sessionGreeting);
+      if (!this.sessionField && !bytes.equals(httpGreeting)) return decodeFrame(bytes);
       this.idleTimeoutMs = 0; // One stateful application, not an idle document session.
       return 'http';
     });

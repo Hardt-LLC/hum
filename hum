@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
-# Interpret a new project's path relative to the caller, not the template.
+# Resolve output paths relative to the caller, not the template.
+if [[ ${1:-} = key ]]; then
+    shift
+    exec node "$(dirname "$0")/host/auth.mjs" "$@"
+fi
 if [[ ${1:-} = new && -f $(dirname "$0")/host/new.mjs ]]; then
     shift
     exec node "$(dirname "$0")/host/new.mjs" "$@"
@@ -19,6 +23,7 @@ if [[ -f host/new.mjs ]]; then default=examples/desk; fi
 usage() {
     echo 'Usage: ./hum {dev|watch|serve} [package] [port] | ./hum {build|export} [package] | ./hum worker [package] [args...] | ./hum test | ./hum release [package] [image:tag]' >&2
     if [[ -f host/new.mjs ]]; then echo 'Create a standalone app: ./hum new [--server] <destination>' >&2; fi
+    echo 'Issue an HTTP access key: ./hum key USER KEY_FILE' >&2
     echo "Default package: $default. A package and its rattle_binary have the same name." >&2
     exit 2
 }
@@ -79,7 +84,7 @@ release() (
     stage=$(mktemp -d)
     trap 'rm -rf -- "$stage"' EXIT
     mkdir "$stage/host" "$stage/web"
-    cp host/{server,worker,policy,http}.mjs "$stage/host/"
+    cp host/{server,worker,policy,http,engine,store,auth}.mjs "$stage/host/"
     cp web/{hum.js,wire.mjs} "$out/rattle-licenses.tar.gz" LICENSE "$stage/web/"
     if [[ $package = site && -f site/build.mjs ]]; then node site/build.mjs --bundle "$stage/web"; fi
     cp "$binary" "$stage/app"
@@ -95,8 +100,8 @@ if [[ $command = worker && -n ${HUM_CANDIDATE:-} ]]; then binary=$HUM_CANDIDATE;
 case "$command" in
     test)
         if [[ $default = app ]]; then build test app; exit; fi
-        build test examples/desk examples/counter examples/server site
-        exec node --test tests/{http,live,new,policy,service,watch}.test.mjs ;;
+        build test examples/desk examples/counter examples/server site bench/routes
+        exec node --test tests/{auth,http,live,new,policy,service,state,store,watch}.test.mjs ;;
     watch)
         [[ $# -le 3 ]] || usage
         exec node host/watch.mjs "$package" "${@:3}" ;;
@@ -122,7 +127,7 @@ worker=("${container[@]}" --init -i --network none --read-only --pids-limit 32 -
     -v "$binary:/app:ro" "$image" /app)
 if [[ $command = worker ]]; then exec "${worker[@]}" "${@:3}"; fi
 if [[ $package = site && -f site/build.mjs ]]; then exec node site/build.mjs --serve "${3:-4321}"; fi
-options=(--port "${3:-4317}")
+options=(--port "${3:-4317}" --database ".hum/data/$package.sqlite")
 css=${HUM_WATCH_DIR:-$package}/app.css
 if [[ -f $css ]]; then options+=(--css "$css"); fi
 exec node host/server.mjs "${options[@]}" -- "${worker[@]}"

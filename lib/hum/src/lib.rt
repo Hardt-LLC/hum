@@ -1,10 +1,12 @@
 //! HTTP handlers and message-driven interfaces with a shared HTML renderer.
 #![dialect(Rust)]
 
+mod bind;
 mod dispatch;
 mod http;
 mod json;
 mod route;
+mod store;
 mod view;
 mod wire;
 #[cfg(test)]
@@ -12,9 +14,11 @@ mod tests;
 #[cfg(test)]
 mod http_tests;
 
+pub use bind::{Bind, Fields, Invalid};
 pub use http::{Page, Request, Response, Router};
 pub use json::Json;
 pub use route::Route;
+pub use store::Snapshot;
 pub use view::{Attr, Element, Tag, View};
 pub use wire::{Data, run};
 

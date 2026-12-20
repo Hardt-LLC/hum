@@ -1,0 +1,274 @@
+//! Durable router state. The host owns persistence and must commit a returned
+//! snapshot before exposing its response or serving the next request.
+use crate::{Json, Response, Router};
+use std::io::{self, BufRead, Write};
+
+const REPLY_LIMIT: usize = 2 * 1024 * 1024;
+
+/// Serialize all durable state deterministically. Restoring a snapshot must
+/// reproduce the same state and JSON (including field order and number spelling).
+/// Read handlers and guards must not mutate durable state through shared references.
+pub trait Snapshot: Sized {
+    fn snapshot(&self) -> Json;
+    fn restore(value: &Json) -> Option<Self>;
+}
+
+fn restore_value<S: Snapshot>(value: &Json) -> Option<S> {
+    let state = S::restore(value)?;
+    if state.snapshot() == *value { Some(state) } else { None }
+}
+
+fn restore_text<S: Snapshot>(text: &str) -> Option<S> {
+    let value = Json::parse(text)?;
+    if value.encode() != text { return None; }
+    restore_value(&value)
+}
+
+fn snapshot_text<S: Snapshot>(state: &S) -> Option<String> {
+    let value = state.snapshot();
+    let text = value.encode();
+    // Parsing enforces the 65,536-byte and nesting limits. Comparing values
+    // also catches duplicate object fields discarded by the compact encoder.
+    let parsed = Json::parse(&text)?;
+    if parsed != value { return None; }
+    restore_value::<S>(&parsed)?;
+    Some(text)
+}
+
+fn invalid_snapshot() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "Invalid state snapshot")
+}
+
+impl<S: Snapshot> Router<S> {
+    /// Serve the stored HTTP protocol on stdio. Every GET (including HEAD)
+    /// must use `read`. EOF immediately after the greeting permits inspection.
+    pub fn run_stored(mut self) -> io::Result<()> {
+        self.serve_stored(io::stdin().lock(), io::stdout().lock())
+    }
+
+    fn serve_stored(&mut self, mut input: impl BufRead, mut out: impl Write) -> io::Result<()> {
+        assert!(self.reads_only(), "Stored routers must register GET handlers with read");
+        out.write_all(b"http\t2\n")?;
+        out.flush()?;
+
+        // No JSON document is empty. Keep the last validated text for rollback;
+        // no serialization, parsing or copying of state on the normal read path.
+        let mut committed = String::new();
+        let mut frame = String::new();
+        let mut line = String::new();
+        loop {
+            line.clear();
+            if input.read_line(&mut line)? == 0 { return Ok(()); }
+            let Some(request) = line.strip_suffix('\n') else {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "Incomplete stored frame"));
+            };
+            if let Some(raw) = request.strip_prefix("LOAD\t") {
+                if !raw.is_empty() {
+                    self.state = restore_text(raw).ok_or_else(invalid_snapshot)?;
+                    committed.clear();
+                    committed.push_str(raw);
+                } else if committed.is_empty() {
+                    committed = snapshot_text(&self.state).ok_or_else(invalid_snapshot)?;
+                }
+                writeln!(out, "{}", committed)?;
+            } else {
+                if committed.is_empty() || request == "LOAD" {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "Expected LOAD frame"));
+                }
+                if self.stored_request(request, &mut committed, &mut frame)? {
+                    out.write_all(committed.as_bytes())?;
+                }
+                out.write_all(b"\t")?;
+                out.write_all(frame.as_bytes())?;
+            }
+            out.flush()?;
+        }
+    }
+
+    // True only if the host must commit `committed` before replying. Validate
+    // the literal method before receive unescapes and dispatches any fields.
+    fn stored_request(&mut self, line: &str, committed: &mut String, frame: &mut String) -> io::Result<bool> {
+        let write = match line.split_once('\t').map(|(method, _)| method) {
+            Some("POST" | "PUT" | "PATCH" | "DELETE") => true,
+            // Unsupported verbs still need route lookup for 404 vs 405 and Allow.
+            Some(method) if !method.is_empty() && method.bytes().all(|b| b.is_ascii_uppercase() || b == b'-') => false,
+            _ => {
+                Response::error(400, "Invalid request frame").frame(frame);
+                return Ok(false);
+            },
+        };
+        let Some(response) = self.receive(line) else {
+            Response::error(400, "Invalid request frame").frame(frame);
+            return Ok(false);
+        };
+        let fits = response.frame(frame);
+        if frame.len() >= REPLY_LIMIT {
+            // Even a read response needs the empty snapshot's tab separator.
+            Response::error(500, "Response too large").frame(frame);
+        } else if write && fits && response.status() < 400 {
+            if let Some(next) = snapshot_text(&self.state) {
+                if next.len() + 1 + frame.len() <= REPLY_LIMIT {
+                    *committed = next;
+                    return Ok(true);
+                }
+                Response::error(500, "Response too large").frame(frame);
+            } else {
+                Response::error(500, "Invalid state snapshot").frame(frame);
+            }
+        }
+        if write {
+            // An application may have mutated state even if it returned an error.
+            self.state = restore_text(committed).ok_or_else(invalid_snapshot)?;
+        }
+        Ok(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Snapshot;
+    use crate::{Json, Request, Response, Router};
+    use std::io;
+
+    struct Note(String);
+
+    impl Snapshot for Note {
+        fn snapshot(&self) -> Json {
+            if self.0 == "duplicate" {
+                return Json::Object(vec![("k".to_string(), Json::Null), ("k".to_string(), Json::Null)]);
+            }
+            if self.0 == "deduped" { return Json::object(vec![("k", Json::Null)]); }
+            Json::string(&self.0)
+        }
+
+        fn restore(value: &Json) -> Option<Self> {
+            if value.get("k") == Some(&Json::Null) { return Some(Note("deduped".to_string())); }
+            let text = value.as_str()?;
+            Some(Note(if text == "lossy" { String::new() } else { text.to_string() }))
+        }
+    }
+
+    fn show(state: &Note, _req: &Request) -> Response { Response::text(200, &state.0) }
+
+    fn change(state: &mut Note, req: &Request) -> Response {
+        state.0 = req.path()[1..].to_string();
+        match req.path() {
+            "/reject" => Response::error(409, "No change"),
+            "/oversize" => {
+                state.0 = "é".repeat(32768);
+                Response::empty(204)
+            },
+            "/response" => Response::text(200, &"\n".repeat(1024 * 1024)),
+            "/combined" => {
+                state.0 = "s".repeat(8192);
+                Response::text(200, &"r".repeat(2 * 1024 * 1024 - 4096))
+            },
+            _ => Response::redirect("/"),
+        }
+    }
+
+    fn router() -> Router<Note> {
+        let mut app = Router::new(Note("seed".to_string()));
+        app.read("/", show);
+        app.post("/:value", change);
+        app
+    }
+
+    fn reply(line: &str, snapshot: &str, status: u32) -> Json {
+        let (prefix, json) = line.split_once('\t').unwrap();
+        assert_eq!(prefix, snapshot);
+        let value = Json::parse(json).unwrap();
+        assert_eq!(value.get("status").unwrap().as_u32(), Some(status));
+        value
+    }
+
+    #[test]
+    fn failed_writes_leave_the_last_success_visible() {
+        for (path, status) in [("reject", 409), ("lossy", 500), ("duplicate", 500),
+                               ("oversize", 500), ("response", 500), ("combined", 500)] {
+            let input = format!("LOAD\t\nPOST\t/good\t\t\t\nPOST\t/{}\t\t\t\nGET\t/\t\t\t\n", path);
+            let mut output = Vec::new();
+            router().serve_stored(input.as_bytes(), &mut output).unwrap();
+            let text = String::from_utf8(output).unwrap();
+            let mut lines = text.lines();
+            assert_eq!(lines.next(), Some("http\t2"));
+            assert_eq!(lines.next(), Some("\"seed\""));
+            reply(lines.next().unwrap(), "\"good\"", 303);
+            reply(lines.next().unwrap(), "", status);
+            let read = reply(lines.next().unwrap(), "", 200);
+            assert_eq!(read.get("body").unwrap().as_str(), Some("good"));
+            assert!(lines.next().is_none());
+        }
+    }
+
+    #[test]
+    fn inspection_and_loading_existing_data_do_not_serialize_a_bad_seed() {
+        let mut app = Router::new(Note("lossy".to_string()));
+        let mut output = Vec::new();
+        app.serve_stored("".as_bytes(), &mut output).unwrap();
+        assert_eq!(output.as_slice(), b"http\t2\n");
+        output.clear();
+        assert!(app.serve_stored("LOAD\t\n".as_bytes(), &mut output).is_err());
+        assert_eq!(output.as_slice(), b"http\t2\n");
+        output.clear();
+        // Quotes add two bytes; this snapshot fits exactly, even with multibyte text.
+        let snapshot = format!("\"{}\"", "é".repeat(32767));
+        let input = format!("LOAD\t{}\n", snapshot);
+        app.serve_stored(input.as_bytes(), &mut output).unwrap();
+        assert_eq!(String::from_utf8(output).unwrap(), format!("http\t2\n{}\n", snapshot));
+    }
+
+    #[test]
+    fn read_frame_limit_counts_the_empty_prefix_separator_and_newline() {
+        let mut app = router();
+        app.read("/large", |_state, req| {
+            let mut envelope = String::new();
+            Response::text(200, "").frame(&mut envelope);
+            let extra = req.query().u32("extra").unwrap() as usize;
+            Response::text(200, &"r".repeat(2 * 1024 * 1024 - envelope.len() - 1 + extra))
+        });
+        let input = "LOAD\t\nGET\t/large?extra=0\t\t\t\nGET\t/large?extra=1\t\t\t\n";
+        let mut output = Vec::new();
+        app.serve_stored(input.as_bytes(), &mut output).unwrap();
+        let text = String::from_utf8(output).unwrap();
+        let replies = text.strip_prefix("http\t2\n\"seed\"\n").unwrap();
+        let (largest, overflow) = replies.split_once('\n').unwrap();
+        assert!(largest.starts_with('\t'));
+        assert_eq!(largest.len() + 1, 2 * 1024 * 1024);
+        reply(overflow, "", 500);
+    }
+
+    #[test]
+    fn missing_corrupt_and_lossy_loads_never_fall_back_to_the_seed() {
+        for input in ["GET\t/\t\t\t\n", "LOAD\n", "LOAD\t[\n", "LOAD\t0\n", "LOAD\t\"lossy\"\n",
+                      "LOAD\t \"v\"\n", "LOAD\t\"v\"\r\n", "LOAD\t\"v\"\t\n", "LOAD\t\"\\u0076\"\n", "LOAD\t\"v\""] {
+            let mut output = Vec::new();
+            let err = router().serve_stored(input.as_bytes(), &mut output).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(output.as_slice(), b"http\t2\n");
+        }
+        let mut output = Vec::new();
+        let input = "LOAD\t\"old\"\nLOAD\tbad\nGET\t/\t\t\t\n";
+        assert!(router().serve_stored(input.as_bytes(), &mut output).is_err());
+        assert_eq!(output.as_slice(), b"http\t2\n\"old\"\n");
+    }
+
+    #[test]
+    fn reload_replaces_state_and_only_literal_methods_dispatch() {
+        let input = concat!("LOAD\t\nLOAD\t\"replica\"\n", "P%4FST\t/no\t\t\t\n", "GET%09POST\t/no\t\t\t\n",
+                            "POST\t/no\t\t\textra\tfield\n", "GET\t/\t\t\t\n", "HEAD\t/\t\t\t\n", "OPTIONS\t/\t\t\t\n");
+        let mut output = Vec::new();
+        router().serve_stored(input.as_bytes(), &mut output).unwrap();
+        let text = String::from_utf8(output).unwrap();
+        let mut lines = text.lines();
+        assert_eq!(lines.next(), Some("http\t2"));
+        assert_eq!(lines.next(), Some("\"seed\""));
+        assert_eq!(lines.next(), Some("\"replica\""));
+        for _ in 0..3 { reply(lines.next().unwrap(), "", 400); }
+        let read = reply(lines.next().unwrap(), "", 200);
+        assert_eq!(read.get("body").unwrap().as_str(), Some("replica"));
+        reply(lines.next().unwrap(), "", 200);
+        reply(lines.next().unwrap(), "", 204);
+        assert!(lines.next().is_none());
+    }
+}

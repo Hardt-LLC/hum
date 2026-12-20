@@ -12,9 +12,11 @@ Run these commands from the project root. The default package is `app` in a star
 : Build an experimental [browser export](browser.html#export) for a static host. `./hum export site` builds the overview, guide, demos and downloads.
 
 `./hum dev [package] [port]`
-: Build and serve the package on loopback, without authentication. `Router::run` starts a shared HTTP application; `run(model)` starts a separate model per document.
+: Build and serve on loopback, without authentication by default. `Router::run` keeps the shared model in memory. `Router::run_stored` uses [SQLite](state.html). `run(model)` starts a separate model per document.
+`./hum key USER KEY_FILE`
+: Add a generated [access key](state.html#keys) for an HTTP router. The file path is relative to the caller. Keep it outside the build workspace.
 `./hum watch [package] [port]`
-: Build, serve and recheck after saves in the package, `lib/`, the launcher or root Bazel settings. A failed build leaves the last checked app available. A successful check restarts an HTTP router and clears its state. For a live document, refresh to start a new model. Stop with Ctrl+C.
+: Build, serve and recheck after saves in the package, `lib/`, the launcher or root Bazel settings. A failed build leaves the last checked app available. A successful check restarts an HTTP router and reopens any stored model. For a live document, refresh to start a new model. Stop with Ctrl+C.
 `./hum build [package]`
 : Compile into `.hum/bin/`. Set `HUM_BAZEL_CACHE` to choose a Docker volume for Bazel.
 `./hum serve [package] [port]`
@@ -43,10 +45,11 @@ Without Chrome, run `npx playwright install chromium` after `npm ci` and omit `H
 
 > Do not expose the Hum server to the public internet. Release mode does not resolve the known issues in [Rattle and AnTT](https://github.com/anthropics/rattle#security-considerations). Use trusted users, code, machines and caches. Keep secrets outside the checkout.
 
-On a trusted build host, package the checklist and run the release test with temporary accounts:
+On a trusted build host, package both examples and run the release tests with temporary accounts:
 
 ```
 ./hum release examples/desk hum-desk:local
+./hum release examples/server hum-server:local
 HUM_BROWSER=chrome npm run test:release
 ```
 
@@ -56,12 +59,14 @@ For a private, interactive copy of this guide, run `./hum release site hum-site:
 
 For deployment, use x86-64-v3 Linux with Docker Engine 25 or later and Compose v2. Follow **Run on a private network** in the README included with the [source download](../hum.tar.gz) to set up proxy credentials, TLS, startup checks and rollback. The supplied Compose file publishes only Caddy, on loopback by default.
 
+For the server example set `HUM_IMAGE=hum-server:local`. Leave `app_data` in place across upgrades. It holds `/var/lib/hum/app.sqlite`. The proxy supplies `req.user()` by default. Add `-f deploy/keys.yaml` after `-f deploy/compose.yaml` and mount a key file as described in the README to require a [second sign-in](state.html#sessions).
+
 ## Limits and shutdown {#limits}
 
-By default a release host allows 240 app requests per user per minute. An [HTTP router](http.html#process) has one shared worker and room for 32 concurrent requests. Behind the proxy, methods other than GET, HEAD and OPTIONS require the configured HTTPS origin in the `Origin` header.
+By default a release host allows 240 app requests per user per minute. An [HTTP router](http.html#process) has one writer, up to eight optional [read workers](state.html#readers) and room for 32 concurrent requests. Behind the proxy, methods other than GET, HEAD and OPTIONS require the configured HTTPS origin in the `Origin` header.
 
 A live app allows 32 documents, 6 per user by default. The per-user limits return `429`; a full instance rejects new documents with `503`.
 
 Idle document workers expire after 15 minutes. A subsequent event returns `410`. A router has no idle timeout. In either mode a frame taking longer than 30 seconds returns `504`. Do not automatically retry actions with unknown outcomes.
 
-On shutdown the host allows 15 seconds for in-flight requests. Replacing the instance discards every in-memory model. Notify users before deploying.
+On shutdown the host allows 15 seconds for in-flight requests. Replacing the instance ends all sessions and discards in-memory models. Stored models reopen from the last committed snapshot. Notify users before deploying.

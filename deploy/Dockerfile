@@ -5,6 +5,7 @@ COPY --chmod=0444 app.css ./app.css
 # COPY also applies its mode to newly created destination directories.
 COPY --chmod=0555 host/ ./host/
 COPY --chmod=0555 web/ ./web/
+RUN mkdir -p /var/lib/hum && chown 1000:1000 /var/lib/hum && chmod 0700 /var/lib/hum
 ENV NODE_ENV=production
 USER 1000:1000
 EXPOSE 4317

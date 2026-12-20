@@ -4,7 +4,7 @@ Start a website and JSON API, or try an interactive app in a browser tab.
 
 ## Try it now {#try}
 
-For a website or API, follow [Websites and APIs](http.html). The [server starter](../hum-server.tar.gz) has a native HTML form, a JSON API and one shared list. It needs a local server.
+For a website or API, follow [Websites and APIs](http.html). The [server starter](../hum-server.tar.gz) has a native HTML form and a JSON API backed by one SQLite database. Run it locally, then [require an access key](state.html#keys).
 
 [Run the counter](https://hardt-llc.github.io/hum/try/counter/) or [edit a checklist](https://hardt-llc.github.io/hum/try/desk/). Both examples run the Rattle executable in your tab. The [browser guide](browser.html) explains how it works and what the emulator can’t do.
 
@@ -12,7 +12,7 @@ To change the code, [download the starter](../hum-starter.tar.gz) and follow [Yo
 
 ## Build prerequisites {#prerequisites}
 
-- Bash, `tar`, and Node.js 22 or later
+- Bash, `tar`, and Node.js 22.13 or later with `node:sqlite`
 - Docker with `linux/amd64` and AVX2 support
 - At least 8 GiB of memory available to Docker
 
@@ -32,7 +32,7 @@ Build the example and start the development server:
 
 The first build downloads the pinned toolchain image and Bazel dependencies. When the server prints `http://127.0.0.1:4318`, open that address in your browser. You should see a zero and two buttons.
 
-> Hum is experimental. The development server has no authentication. Keep it on loopback and use trusted code and build caches. [Rattle’s authors advise against production use.](https://github.com/anthropics/rattle#security-considerations)
+> Hum is experimental. Local development is unauthenticated by default. Keep it on loopback and use trusted code and build caches. [Rattle’s authors advise against production use.](https://github.com/anthropics/rattle#security-considerations)
 
 ## Follow a click {#click}
 

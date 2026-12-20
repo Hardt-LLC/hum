@@ -5,7 +5,7 @@
   "homepage": "https://hardt-llc.github.io/hum/",
   "repository": "github:Hardt-LLC/hum",
   "type": "module",
-  "engines": { "node": ">=22" },
+  "engines": { "node": ">=22.13" },
   "scripts": {
     "dev": "./hum dev",
     "docs": "./hum dev site",

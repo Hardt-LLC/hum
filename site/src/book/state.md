@@ -1,0 +1,111 @@
+# State and access
+
+Keep a small Rattle model across restarts, run reads in parallel and give each request an authenticated user. The server starter uses SQLite by default. Access keys are optional.
+
+## Restart without losing an edit {#restart}
+
+In the [server starter](http.html#start), run `./hum dev`. Add a task, stop the server with Ctrl+C, then run `./hum serve`. Reload the page. Both the task and its ID survive. Deleting a task never makes its ID available again.
+
+The starter stores the board in `.hum/data/app.sqlite`. In the full checkout, `./hum dev examples/server` uses `.hum/data/examples/server.sqlite`. Set `HUM_DATABASE` to a private path for a different file, or start with `HUM_DATABASE=:memory: ./hum dev` for a disposable board. A relative path starts at the project root. The database is separate from the binary and is never part of a starter download.
+
+> Only one host can own the file. Use a local filesystem with SQLite locks, hard links and durable syncs. Stop the server before copying or replacing the database. Never delete a journal to force a restart.
+
+## Define a snapshot {#snapshot}
+
+Use `run()` for a stateless or in-memory service. Use `run_stored()` when one small, shared model must survive a restart. Here is a complete counter for `app/src/main.rt`. Use a new database, not the task board’s file.
+
+```rt app/src/main.rt
+#![dialect(Rust)]
+
+use hum::{Json, Request, Response, Router, Snapshot};
+
+struct Count(u32);
+
+impl Snapshot for Count {
+    fn snapshot(&self) -> Json { Json::u32(self.0) }
+
+    fn restore(value: &Json) -> Option<Self> {
+        Some(Count(value.as_u32()?))
+    }
+}
+
+fn show(count: &Count, _: &Request) -> Response {
+    Response::json(200, count.snapshot())
+}
+
+fn increment(count: &mut Count, req: &Request) -> Response {
+    count.0 = count.0.saturating_add(1);
+    show(count, req)
+}
+
+fn main() -> std::io::Result<()> {
+    let mut app = Router::new(Count(0));
+    app.read("/count", show);
+    app.post("/count", increment);
+    app.run_stored()
+}
+```
+
+```
+HUM_DATABASE=.hum/data/count.sqlite ./hum dev
+```
+
+In a second terminal, run `curl -X POST http://127.0.0.1:4317/count`. Restart with the same database path and request `GET /count`. The number is unchanged.
+
+A snapshot is a single compact JSON value, at most 65,536 UTF-8 bytes and 32 containers deep. This is not a table mapper or a query API. Include all state that affects later requests, such as the next unused ID. `restore` must reject invalid values and reproduce the same JSON, including field order and number spelling. The [task example](https://github.com/Hardt-LLC/hum/blob/main/examples/server/src/main.rt) includes a schema version and checks the order of IDs.
+
+New databases start with the value passed to `Router::new`. An existing database takes precedence. An invalid, incompatible or locked database prevents startup instead of resetting the app. Back up the file before changing the format. There is no automatic migration.
+
+## When a write commits {#commit}
+
+1. The writer runs the handler and the [middleware](http.html#guards). The final response determines the outcome.
+2. For a write with a `2xx` or `3xx` response, Hum checks that the new snapshot can be restored and that the reply fits the frame. The host commits any change to SQLite before sending the response.
+3. A `4xx` or `5xx` response, a lossy snapshot or an oversized reply restores the previous model. A failed database commit stops the application. Inspect the database and restart it explicitly.
+
+This covers only the model served by `run_stored()`. The in-process `handle()` method does not open a database or roll back changes. A file write, email or remote request cannot be undone. A disconnected client may miss a successful commit. Check the result before retrying a write.
+
+## Parallel reads {#readers}
+
+Register GET handlers on a stored router with `read`, not `get`. A read receives `&State` instead of `&mut State`. Keep reads, guards and middleware free of side effects, including mutation through shared references. A stored router rejects mutable GET handlers at startup.
+
+```
+HUM_READERS=2 ./hum serve
+```
+
+By default one worker handles everything. With `HUM_READERS` set to 1 through 8, separate Rattle workers handle GET, HEAD and OPTIONS. Writes still run one at a time. A reader refreshes its copy from committed state on demand. A read that overlaps a write can see the old value. A read started after a successful write sees that change or a later commit.
+
+More readers cost memory and may slow down small requests. They do not make SQLite commits asynchronous. In a framework checkout, run `./hum test` and then `./hum worker bench/routes` to time in-process dispatch separately from HTTP, storage and worker startup.
+
+## Require an access key {#keys}
+
+In a server starter, stop the running server and issue a key outside the project directory. Use a private directory and keep the printed key in a password manager. The file holds user IDs and digests, not the original keys.
+
+```
+keys=$(mktemp -d)/accounts
+./hum key alice "$keys"
+HUM_KEYS="$keys" ./hum dev
+```
+
+Open `http://127.0.0.1:4317/`. Hum redirects HTML visitors to `http://hum-4317.localhost:4317/_hum/session`. Enter the key. The board shows **Signed in as alice**. Choose **Sign out** to revoke this session. The form works without JavaScript.
+
+The dedicated hostname keeps the cookie off `127.0.0.1` and `localhost`. Browsers do not isolate cookies by port. Use a browser that resolves subdomains of `localhost` to loopback, and do not run unrelated services on the same hostname. Keep the development server private.
+
+For an API client, use the same key as a Bearer token. In Bash, read it without echoing or putting the value in the curl arguments:
+
+```
+read -rsp 'Access key: ' key; printf '\n'
+printf 'Authorization: Bearer %s\n' "$key" | curl -i -H @- http://127.0.0.1:4317/api/tasks
+unset key
+```
+
+An unauthenticated API call gets `401`. With `HUM_KEYS` set, the host checks access before dispatching to any application handler. The stylesheet and local health probes remain available. A missing, empty or malformed key file prevents startup. Add another key with `./hum key`, or remove an account’s lines to revoke its keys, then restart. Do not use passwords in place of generated keys.
+
+## Sessions and permissions {#sessions}
+
+`req.user()` gives the verified ID, not a key or cookie. `req.has_session()` distinguishes a browser session from a Bearer key or a proxy alone. The example shares one board across all authenticated users. Check resource permissions in your own [guards and handlers](http.html#guards).
+
+With keys enabled, `/_hum/session` belongs to the host. On the dedicated browser origin, POST with a Bearer key and an empty body to issue or rotate a session. GET with a cookie returns the current user as JSON unless the client requests HTML. DELETE revokes the cookie. Session changes and writes with a cookie require a matching `Origin`. Do not send a Bearer key and a cookie together on application requests.
+
+Cookies are host-only, `HttpOnly` and `SameSite=Strict`, plus `Secure` behind the HTTPS proxy. Sessions expire after one hour by default, regardless of activity. Set `HUM_SESSION_SECONDS` to 1 through 86,400 to change it. Restarting the host ends all sessions, but does not revoke keys or clear committed data.
+
+For a [private deployment](deployment.html#release), the proxy still authenticates every user. An optional key must identify the same account. Caddy consumes HTTP Basic credentials and strips `Authorization`; use the browser form for a second check with this proxy. Signing out of Hum does not sign out of the proxy.
