@@ -214,7 +214,7 @@ fn main() -> std::io::Result<()> {
     app.delete("/${name}/:id", typed!(remove; path, json));
     app.openapi("${name} API", "1.0", operations());
     match Native::from_args()? {
-        Some(native) => native.serve_postgres(app, "hum", "hum", MIGRATIONS),
+        Some(native) => native.stylesheet(include_str!("app.css")).serve_postgres(app, "hum", "hum", MIGRATIONS),
         None => app.run_sql(MIGRATIONS),
     }
 }
@@ -235,6 +235,7 @@ ${lines(f => `        ("${f.name}", ApiSchema::${f.type === 'text' ? 'String' : 
     let page = ApiSchema::object(vec![("items", ApiSchema::array(record.clone()), true),
         ("next_after", ApiSchema::nullable(positive.clone()), true)]);
     vec![
+        ApiOperation::new(Get, "/", "Service overview").response(200, "Collection URL and usage in plain text"),
         ApiOperation::new(Get, "/${name}", "List records by ascending ID")
             .query("size", ApiSchema::Integer(1, ${pageSize}), false, "Page size: 1 to ${pageSize}.")
             .query("after", positive.clone(), false, "Resume after the previous page's next_after ID.")
@@ -361,15 +362,16 @@ function run(args) {
   const spec = parse(args), dest = resolve(spec.name);
   if (lstatSync(dest, {throwIfNoEntry:false})) throw new Error(`Destination already exists: ${dest}`);
   if (spec.dryRun) {
-    console.log(`Would create ${dest} from the API starter.\nGET, POST /${spec.name}; GET, PUT, DELETE /${spec.name}/:id\nFields: ${spec.fields.map(f => `${f.name}:${f.type}`).join(', ')}\nPage size: 1–${spec.pageSize}\napp/BUILD.bazel\napp/src/main.rt\napp/src/schema.sql\ntests/resource.test.mjs${spec.ci ? '\n.github/workflows/hum.yml' : ''}`);
+    console.log(`Would create ${dest}.\nGET, POST /${spec.name}; GET, PUT, DELETE /${spec.name}/:id\nFields: ${spec.fields.map(f => `${f.name}:${f.type}`).join(', ')}\nPage size: 1–${spec.pageSize}\napp/BUILD.bazel\napp/app.css\napp/src/main.rt\napp/src/schema.sql\ntests/resource.test.mjs${spec.ci ? '\n.github/workflows/hum.yml' : ''}`);
     return;
   }
-  createProject(dest, 'api', spec.ci, project => {
+  // The server starter supplies the reference stylesheet and its native include link.
+  createProject(dest, 'server', spec.ci, project => {
     writeFileSync(join(project, 'app/BUILD.bazel'), build);
     writeFileSync(join(project, 'app/src/main.rt'), application(spec));
     writeFileSync(join(project, 'app/src/schema.sql'), schema(spec), {flag:'wx'});
     writeFileSync(join(project, 'tests/resource.test.mjs'), httpTests(spec), {flag:'wx'});
-    unlinkSync(join(project, 'tests/records.test.mjs'));
+    unlinkSync(join(project, 'tests/board.test.mjs'));
   });
   console.log(`Created ${dest}\nRun: cd ${spec.name} && ./hum doctor && ./hum test\nStart with ./hum watch, then GET http://127.0.0.1:4317/${spec.name}. SQLite needs Node 24.16+ LTS or 26.1+.`);
 }

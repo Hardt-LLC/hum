@@ -91,6 +91,9 @@ test('the installed CLI creates an independent service with HTTP tests and a con
   accessSync(join(dir, 'hum'), constants.X_OK);
   assert.deepEqual(readdirSync(join(dir, 'tests')), ['resource.test.mjs']);
   assert.ok(lstatSync(join(dir, '.github/workflows/hum.yml')).isFile());
+  // Editing the hosted reference must update the native build input even after uninstall.
+  writeFileSync(join(dir, 'app/app.css'), 'body { color: navy; }');
+  assert.equal(readFileSync(join(dir, 'app/src/app.css'), 'utf8'), 'body { color: navy; }');
   const db = new DatabaseSync(':memory:');
   t.after(() => db.close());
   db.exec(readFileSync(join(dir, 'app/src/schema.sql'), 'utf8'));

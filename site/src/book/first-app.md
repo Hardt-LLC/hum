@@ -71,7 +71,7 @@ cd tickets
 
 The generator never merges into an existing path. Choose 1–12 required fields. Names start with a lowercase ASCII letter and use letters, digits or separating underscores, up to 40 characters. `id`, `revision` and reserved names are rejected. Text is trimmed and limited to 200 Unicode characters; integers are signed 32-bit values; booleans must be JSON `true` or `false`, not strings. SQLite needs Node 24.16+ LTS or 26.1+.
 
-The service publishes its route reference at `/docs` and `/openapi.json`. Run `./hum openapi` to export it without starting the server. Try a fresh development database from another terminal:
+Open `/docs` and expand a response schema to see the fields, types and limits. Edit `app/app.css` to style the reference. The hosted server reads this file; the native server embeds it at build time. For tooling, fetch `/openapi.json` or run `./hum openapi` without starting the server. Try a fresh development database from another terminal:
 
 ```
 base=http://127.0.0.1:4317/tickets

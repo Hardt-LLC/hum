@@ -26,8 +26,16 @@ header a { display: inline-flex; align-items: center; min-height: 2.75rem; }
 .api-operation dl { margin: 0; }
 .api-operation dt { font: .95rem/1.6 Menlo, Consolas, monospace; }
 .api-operation dd { margin: .15rem 0 1rem; }
-.api-operation pre { white-space: pre-wrap; padding: .85rem 1rem; margin: .6rem 0 0; background: #eeede6; }
 .api-operation code { font: .9rem/1.65 Menlo, Consolas, monospace; }
+.api-operation summary { cursor: pointer; color: var(--copper); font-weight: 550; padding: .65rem 0; }
+.api-operation summary:hover { color: #68250d; }
+.api-operation details[open] { margin-bottom: .75rem; }
+.api-operation .api-fields { margin-top: .6rem; padding: .25rem 1rem; background: #eeede6; }
+.api-fields dt { padding-top: .65rem; border-top: 1px solid var(--line); color: inherit; }
+.api-fields dt:first-child { border: none; }
+.api-fields small { color: var(--muted); font: .85rem/1.5 system-ui, sans-serif; }
+.api-fields dd { color: var(--muted); margin-bottom: .65rem; }
+.api-fields .api-fields { padding: 0 0 0 .75rem; border-left: 2px solid var(--line); }
 @media (min-width: 38rem) {
   .api-operation h4:last-of-type + dl { display: grid; grid-template-columns: 4rem minmax(0, 1fr); }
   .api-operation h4:last-of-type + dl dd { margin-top: 0; }

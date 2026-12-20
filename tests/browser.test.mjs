@@ -43,6 +43,14 @@ test('native HTML forms edit the JSON API without JavaScript or a live document'
   assert.deepEqual(tasks.at(-1), {id: 3, title, done: true});
   await page.getByRole('link', {name: 'API reference'}).click();
   await page.getByRole('heading', {name: '/api/tasks/{id}', exact: true}).waitFor();
+  const list = page.getByRole('article').filter({has: page.getByRole('heading', {name: 'GET · List tasks', exact: true})});
+  const schema = list.getByText('application/json schema', {exact: true}).first();
+  await schema.focus();
+  await page.keyboard.press('Enter');
+  const description = await list.innerText();
+  assert.match(description, /array[\s\S]*object/);
+  assert.match(description, /id\s+required\s+integer\s+0 to 4294967295/);
+  assert.match(description, /done\s+required\s+boolean/);
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
   await page.getByRole('link', {name: 'OpenAPI JSON'}).click();
   assert.ok(JSON.parse(await page.locator('body').innerText()).paths['/api/tasks/{id}'].patch);

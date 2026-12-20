@@ -16,6 +16,8 @@ On a fresh board this returns the updated task. A well-formed ID that does not e
 curl -fsS http://127.0.0.1:4317/openapi.json -o tasks-api.json
 ```
 
+The reference lists each field, its type and whether it is required. Expand a response’s **application/json schema** to inspect nested objects, array items and integer bounds. Request schemas start open. A required field marked `nullable` must still be present; an optional field may be omitted. These controls work without scripts.
+
 ## Export without running a server {#export}
 
 From a checkout, build the task board and capture its document. In a server starter, omit `examples/server`.

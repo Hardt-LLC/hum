@@ -222,11 +222,50 @@ fn members(object: &Json) -> &[(String, Json)] {
 
 fn text<'a>(value: &'a Json, key: &str) -> &'a str { value.get(key).unwrap().as_str().unwrap() }
 
-fn show_content(ui: &mut Page, response: &Json) {
-    if let Some(content) = response.get("content") {
+// Render the subset produced by ApiSchema, without a second copy of the JSON document.
+fn show_schema(ui: &mut Page, schema: &Json) {
+    if let Some(Json::Array(choices)) = schema.get("anyOf") {
+        ui.text("nullable ");
+        return show_schema(ui, &choices[0]);
+    }
+    let kind = text(schema, "type");
+    ui.text(kind);
+    if let (Some(Json::Number(min)), Some(Json::Number(max))) = (schema.get("minimum"), schema.get("maximum")) {
+        ui.text(" ");
+        ui.text(min.as_str());
+        ui.text(" to ");
+        ui.text(max.as_str());
+    } else if let Some(item) = schema.get("items") {
+        ui.text(" · items: ");
+        show_schema(ui, item);
+    } else if let Some(properties) = schema.get("properties") {
+        ui.text(" · no extra fields");
+        // ApiSchema emits required names in property order. Walk both lists once.
+        let mut required = match schema.get("required") { Some(Json::Array(names)) => names.as_slice(), _ => &[] };
+        ui.el(Dl).class("api-fields").with(|ui| {
+            for (name, field) in members(properties) {
+                let mandatory = required.first().and_then(Json::as_str) == Some(name.as_str());
+                if mandatory { required = &required[1..]; }
+                ui.el(Dt).with(|ui| {
+                    ui.el(Code).text(name);
+                    ui.text(" ");
+                    ui.el(Small).text(if mandatory { "required" } else { "optional" });
+                });
+                ui.el(Dd).with(|ui| show_schema(ui, field));
+            }
+        });
+    }
+}
+
+fn show_content(ui: &mut Page, message: &Json, expanded: bool) {
+    if let Some(content) = message.get("content") {
         for (media, body) in members(content) {
-            ui.el(P).text(media);
-            ui.el(Pre).with(|ui| ui.el(Code).text(&body.get("schema").unwrap().encode()));
+            let details = ui.el(Details);
+            let details = if expanded { details.attr(crate::Attr::Open, "") } else { details };
+            details.with(|ui| {
+                ui.el(Summary).with(|ui| { ui.text(media); ui.text(" schema"); });
+                show_schema(ui, body.get("schema").unwrap());
+            });
         }
     }
 }
@@ -244,7 +283,7 @@ fn show_operation(ui: &mut Page, method: &str, op: &Json) {
                     if p.get("required").unwrap().as_bool() == Some(true) { "required" } else { "optional" }));
                 ui.el(Dd).with(|ui| {
                     if let Some(description) = p.get("description").and_then(Json::as_str) { ui.el(P).text(description); }
-                    ui.el(Code).text(&p.get("schema").unwrap().encode());
+                    show_schema(ui, p.get("schema").unwrap());
                 });
             }
         });
@@ -252,13 +291,13 @@ fn show_operation(ui: &mut Page, method: &str, op: &Json) {
     if let Some(body) = op.get("requestBody") {
         ui.el(H4).text("Request body (required)");
         ui.el(P).text(text(body, "description"));
-        show_content(ui, body);
+        show_content(ui, body, true);
     }
     ui.el(H4).text("Responses");
     ui.el(Dl).with(|ui| {
         for (status, response) in members(op.get("responses").unwrap()) {
             ui.el(Dt).text(status);
-            ui.el(Dd).with(|ui| { ui.el(P).text(text(response, "description")); show_content(ui, response); });
+            ui.el(Dd).with(|ui| { ui.el(P).text(text(response, "description")); show_content(ui, response, false); });
         }
     });
 }
