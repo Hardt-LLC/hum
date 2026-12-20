@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -12,27 +12,34 @@ const watch = fileURLToPath(new URL('../host/watch.mjs', import.meta.url));
 
 // Replace the external toolchain at its process boundary. A build captures its input
 // and waits for a verdict from the test, so edits can land inside it without sleeps.
-const commands = `const { existsSync, mkdirSync, readFileSync, writeFileSync } = require('node:fs');
+const commands = `const { existsSync, readFileSync, writeFileSync } = require('node:fs');
 const { createServer } = require('node:http');
 const [command, pkg, port] = process.argv.slice(2);
 const emit = (type, data) => console.log(JSON.stringify({type, pid: process.pid, ...data}));
+const dir = process.env.HUM_WATCH_DIR;
+const checked = '.hum/bin/' + pkg + '/' + pkg.split('/').pop();
 if (command === 'build') {
-  const version = readFileSync(pkg + '/src/main.rt', 'utf8');
+  const source = readFileSync(pkg + '/src/main.rt', 'utf8');
+  const version = source.includes('include_str!("app.css")') ? readFileSync(pkg + '/app.css', 'utf8') : source;
   emit('build', {version});
   process.stdin.once('data', verdict => {
     if (verdict.toString() === '+') {
-      mkdirSync('.hum', {recursive: true});
-      writeFileSync('.hum/checked', version);
-      writeFileSync(process.env.HUM_WATCH_DIR + '/mode', version.startsWith('http') ? 'http' : 'live');
-    }
+      writeFileSync(dir + '/app', version);
+      writeFileSync(dir + '/rattle-licenses.tar.gz', 'notices: ' + version);
+      writeFileSync(dir + '/mode', version.startsWith('http') ? 'http' : 'live');
+    } else console.error(pkg + '/src/main.rt:7:3: expected a verdict');
     process.exit(verdict.toString() === '+' ? 0 : 1);
   });
 } else if (command === 'serve') {
   if (existsSync('refuse-port')) process.exit(23);
-  const css = existsSync(pkg + '/app.css');
+  const css = existsSync(dir + '/app.css');
   const server = createServer((req, res) => res.end(JSON.stringify({
-    pid: process.pid, css, version: readFileSync('.hum/checked', 'utf8'),
+    pid: process.pid, css: css ? readFileSync(dir + '/app.css', 'utf8') : null, version: readFileSync(checked, 'utf8'),
   })));
+  if (existsSync('pause-drain')) process.once('SIGTERM', () => {
+    process.once('SIGUSR1', () => process.exit(0));
+    emit('draining', {});
+  });
   server.listen(Number(port), '127.0.0.1', () => emit('serve', {port: server.address().port}));
 } else process.exit(2);
 `;
@@ -57,6 +64,7 @@ exit $?
     const child = spawn(process.execPath, [watch, pkg, '0'], {cwd: root, stdio: 'pipe'});
     const lines = createInterface({input: child.stdout})[Symbol.asyncIterator]();
     const closed = once(child, 'close');
+    const diagnostics = createInterface({input: child.stderr})[Symbol.asyncIterator]();
     let errors = '';
     child.stderr.setEncoding('utf8').on('data', chunk => { errors += chunk; });
     t.after(async () => { child.kill('SIGTERM'); await closed; });
@@ -67,7 +75,14 @@ exit $?
       assert.equal(event.type, type);
       return event;
     }
-    return {next, verdict: value => child.stdin.write(value), stop: signal => child.kill(signal), closed};
+    async function message(pattern) {
+      for (;;) {
+        const {value, done} = await diagnostics.next();
+        assert.ok(!done, `Watch exited before ${pattern}: ${errors}`);
+        if (pattern.test(value)) return value;
+      }
+    }
+    return {next, message, verdict: value => child.stdin.write(value), stop: signal => child.kill(signal), closed};
   }
   return {root, save, source, start};
 }
@@ -82,21 +97,26 @@ test('saves during a failed first build recover, and later failures preserve the
   source('intermediate');
   source('fixed');
   loop.verdict('-');
+  await loop.message(/app\/src\/main\.rt:7:3: expected a verdict/);
+  await loop.message(/no app is serving/i);
   assert.equal((await loop.next('build')).version, 'fixed');
   loop.verdict('+');
   const server = await loop.next('serve');
+  await loop.message(/recovered/i);
 
   source('invalid');
   await loop.next('build');
   loop.verdict('-');
+  await loop.message(/still serving the last checked app/i);
   source('recovered');
   assert.equal((await loop.next('build')).version, 'recovered');
-  assert.deepEqual(await refresh(server), {pid: server.pid, css: false, version: 'fixed'});
+  assert.deepEqual(await refresh(server), {pid: server.pid, css: null, version: 'fixed'});
   loop.verdict('+');
+  await loop.message(/recovered/i);
   source('pending');
   const build = await loop.next('build');
   assert.equal(build.version, 'pending');
-  assert.deepEqual(await refresh(server), {pid: server.pid, css: false, version: 'recovered'});
+  assert.deepEqual(await refresh(server), {pid: server.pid, css: null, version: 'recovered'});
 
   loop.stop('SIGINT');
   assert.deepEqual(await loop.closed, [130, null]);
@@ -119,27 +139,25 @@ test('saving a local library rebuilds the app and a terminal hangup reaps both c
   gone(build.pid);
 });
 
-test('adding or removing the CLI stylesheet restarts the server but editing its contents does not', {timeout: 12_000}, async t => {
+test('stylesheet-only saves need no compiler; byte-identical source saves do not invalidate the app', {timeout: 12_000}, async t => {
   const {root, save, start} = project(t);
   const loop = start();
   await loop.next('build');
   loop.verdict('+');
   const plain = await loop.next('serve');
+  save('replacement', 'first');
+  renameSync(join(root, 'replacement'), join(root, 'app/src/main.rt'));
   save('app/app.css', 'body { color: navy }');
-  await loop.next('build');
-  loop.verdict('+');
   const styled = await loop.next('serve');
   gone(plain.pid);
-  assert.equal((await refresh(styled)).css, true);
+  assert.equal((await refresh(styled)).css, 'body { color: navy }');
+  await loop.message(/updated app\.css/i);
 
   save('app/app.css', 'body { color: black }');
-  await loop.next('build');
-  loop.verdict('+');
+  await loop.message(/updated app\.css/i);
+  assert.deepEqual(await refresh(styled), {pid: styled.pid, css: 'body { color: black }', version: 'first'});
   rmSync(join(root, 'app/app.css'));
-  await loop.next('build');
-  assert.equal((await refresh(styled)).pid, styled.pid);
-  loop.verdict('+');
-  assert.equal((await refresh(await loop.next('serve'))).css, false);
+  assert.equal((await refresh(await loop.next('serve'))).css, null);
   gone(styled.pid);
 });
 
@@ -150,11 +168,103 @@ test('a stylesheet added during the first build can be removed again after serve
   save('app/app.css', 'body {}');
   loop.verdict('+');
   const server = await loop.next('serve');
+  assert.equal((await refresh(server)).css, 'body {}');
   rmSync(join(root, 'app/app.css'));
-  assert.equal((await refresh(server)).css, true);
+  assert.equal((await refresh(await loop.next('serve'))).css, null);
+});
+
+test('successful but obsolete candidates never reach either a new server or the running app', {timeout: 12_000}, async t => {
+  const {root, source, start} = project(t);
+  const binary = join(root, '.hum/bin/app/app');
+  const notices = join(root, '.hum/bin/rattle-licenses.tar.gz');
+  const loop = start();
+  await loop.next('build');
+  source('intermediate');
+  source('first'); // Same bytes as the start, but the compiler may have seen either save.
+  loop.verdict('+');
+  assert.equal((await loop.next('build')).version, 'first');
+  assert.equal(existsSync(binary), false);
+  assert.equal(existsSync(notices), false);
+  loop.verdict('+');
+  const server = await loop.next('serve');
+  source('http-obsolete');
+  await loop.next('build');
+  source('not valid');
+  loop.verdict('+');
+  assert.equal((await loop.next('build')).version, 'not valid');
+  loop.verdict('-');
+  await loop.message(/still serving the last checked app/i);
+  assert.equal((await refresh(server)).version, 'first');
+  assert.equal(readFileSync(binary, 'utf8'), 'first');
+  assert.equal(readFileSync(notices, 'utf8'), 'notices: first');
+});
+
+test('a save during HTTP drain restores the checked router instead of publishing the superseded one', {timeout: 8000}, async t => {
+  const {root, save, source, start} = project(t);
+  source('http first');
+  save('pause-drain', '');
+  const loop = start();
   await loop.next('build');
   loop.verdict('+');
-  assert.equal((await refresh(await loop.next('serve'))).css, false);
+  const old = await loop.next('serve');
+  source('http intermediate');
+  await loop.next('build');
+  loop.verdict('+');
+  assert.equal((await loop.next('draining')).pid, old.pid);
+  source('broken');
+  rmSync(join(root, 'pause-drain'));
+  process.kill(old.pid, 'SIGUSR1');
+  const restored = await loop.next('serve');
+  assert.equal((await refresh(restored)).version, 'http first');
+  assert.equal((await loop.next('build')).version, 'broken');
+  loop.verdict('-');
+  await loop.message(/still serving the last checked app/i);
+  assert.equal((await refresh(restored)).version, 'http first');
+});
+
+test('embedding app.css keeps the served style and the binary on the same successful check', {timeout: 8000}, async t => {
+  const {save, source, start} = project(t);
+  source('include_str!("app.css")');
+  save('app/app.css', 'body {}');
+  const loop = start();
+  await loop.next('build');
+  loop.verdict('+');
+  const server = await loop.next('serve');
+  save('app/app.css', 'main { color: red }');
+  await loop.next('build');
+  loop.verdict('-');
+  await loop.message(/still serving the last checked app/i);
+  assert.deepEqual(await refresh(server), {pid: server.pid, css: 'body {}', version: 'body {}'});
+  save('app/app.css', 'main { color: navy }');
+  await loop.next('build');
+  loop.verdict('+');
+  await loop.message(/recovered/i);
+  assert.deepEqual(await refresh(server), {pid: server.pid, css: 'main { color: navy }', version: 'main { color: navy }'});
+});
+
+test('an external stylesheet link leaves the served stylesheet untouched', {timeout: 8000}, async t => {
+  const {root, save, start} = project(t);
+  save('app/app.css', 'body {}');
+  const loop = start();
+  await loop.next('build');
+  loop.verdict('+');
+  const server = await loop.next('serve');
+  const outside = mkdtempSync(join(tmpdir(), 'hum-outside-'));
+  t.after(() => rmSync(outside, {recursive: true, force: true}));
+  writeFileSync(join(outside, 'private'), 'must not be served');
+  symlinkSync(join(outside, 'private'), join(root, 'link'));
+  renameSync(join(root, 'link'), join(root, 'app/app.css'));
+  await loop.message(/app\.css.*workspace/i);
+  assert.equal((await refresh(server)).css, 'body {}');
+
+  symlinkSync('app.css', join(root, 'link'));
+  renameSync(join(root, 'link'), join(root, 'app/app.css'));
+  await loop.message(/app\.css.*ELOOP/);
+  assert.equal((await refresh(server)).css, 'body {}');
+  save('replacement', 'main {}');
+  renameSync(join(root, 'replacement'), join(root, 'app/app.css'));
+  await loop.message(/recovered/i);
+  assert.equal((await refresh(server)).css, 'main {}');
 });
 
 test('site watches its linked source and keeps the old manifest until a successful check', {timeout: 12_000}, async t => {

@@ -117,6 +117,32 @@ test('failed or refused requests discard earlier writes even if the handler igno
   } finally { db.close(); }
 });
 
+test('reused statements cannot inherit bindings, bypass read-only mode or reuse stale rows', () => {
+  const db = openSql(':memory:', schema);
+  const select = 'SELECT body FROM notes WHERE body = ?';
+  try {
+    db.begin(false);
+    assert.equal(insert(db, 'original'), 1);
+    assert.deepEqual(call(db, 'query', select, ['original']), [{body: 'original'}]);
+    assert.equal(db.finish(true), true);
+    for (const reject of [() => call(db, 'query', select), () => call(db, 'query', select, ['original', null]),
+      () => call(db, 'execute', select, ['original']), () => call(db, 'query', 'INSERT INTO notes(body) VALUES (?)', ['new']),
+      () => insert(db, 'read-only')]) {
+      db.begin(true);
+      assert.equal(reject(), null);
+      assert.equal(db.finish(true), false);
+    }
+    db.begin(false);
+    assert.equal(insert(db, 'new'), 1);
+    assert.deepEqual(call(db, 'query', select, ['new']), [{body: 'new'}]);
+    assert.equal(db.finish(false), false);
+    db.begin(true);
+    assert.deepEqual(call(db, 'query', select, ['new']), []);
+    assert.deepEqual(rows(db), [{body: 'original'}]);
+    assert.equal(db.finish(true), true);
+  } finally { db.close(); }
+});
+
 test('deferred constraint failure at commit is surfaced, not acknowledged or persisted', t => {
   const path = pathFor(t);
   const migrations = [...schema, {id:'links', sql:'CREATE TABLE links(n INTEGER REFERENCES notes(id) DEFERRABLE INITIALLY DEFERRED)'}];

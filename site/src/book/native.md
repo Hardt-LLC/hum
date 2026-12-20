@@ -1,6 +1,6 @@
 # Native HTTP listener
 
-Run the counter directly over TCP. The compiled Rattle process accepts the connection, dispatches a Hum route, and writes the response. No Node process sits between curl and the application.
+Run a website and JSON API directly over TCP. The compiled Rattle process accepts a connection, dispatches a Hum route, and writes the response. No Node process sits between the browser and the application. Choose the counter for a minimal example or the [task board](#board) for forms, a stylesheet and an API reference.
 
 ## Start the counter {#start}
 
@@ -22,13 +22,50 @@ curl "$base/api/count"
 
 On a fresh process the response bodies are `0`, `1`, and `1`: JSON numbers, not strings or objects. All clients share the same in-memory counter. Stop the listener with Ctrl-C; restarting resets it. To use a different host port, change the last argument to `./hum native` and use that port in the URL.
 
+## Run the task board {#board}
+
+Use a different port so the counter can keep running. Build once, then launch four workers sharing one board:
+
+```
+./hum build examples/server
+HUM_NATIVE_WORKERS=4 ./hum native examples/server 4318
+```
+
+In a generated `--server` starter, use `app` instead of `examples/server`. Open `http://127.0.0.1:4318/`. The native server delivers the HTML form and its `/app.css` stylesheet. Follow **API reference** for `/docs`, or fetch `/openapi.json` for the machine-readable operations. **Native changes are shared in memory, not saved.** Restarting restores the two example tasks. The [hosted task board](http.html#start) still uses SQLite and does not share data with the native process.
+
+On a fresh board, add a task with the form, then complete it with JSON. Create a second task through the API and complete it through the form endpoint:
+
+```
+base=http://127.0.0.1:4318
+curl -i --data-urlencode 'title=Check the links' "$base/tasks"
+curl -i -X PATCH --json '{"done":true}' "$base/api/tasks/3"
+curl -i --json '{"title":"Check the stylesheet"}' "$base/api/tasks"
+curl -i -d 'done=true' "$base/tasks/4"
+curl "$base/api/tasks?state=done"
+```
+
+The form submissions return `303 See Other` with `Location: /`; the API update returns `200` and creation returns `201`. Reload the page to see both tasks crossed out. An empty title is a `422` validation error and does not add a task. `curl -I "$base/app.css"` reports the stylesheet’s type and byte length without sending the bytes; a normal GET returns the compiled CSS.
+
 ## Use an existing router {#router}
 
-Register routes once, then choose a transport. The example uses `app.run()` for the normal worker protocol, `app.run_native()` for `--hum-native`, and `app.run_native_workers(n)` for `--hum-native N`. Both native methods consume the router and return `std::io::Result<()>`. They use the same route selection, guards and middleware as `Router::handle`. `req.user()` is absent and `req.has_session()` is false. Socket operations are unconfined effects; the program uses the TCP implementation from [pinned Rattle](https://github.com/anthropics/rattle/blob/3237c1496/rattle/library/third_party/rust/std/src/net/tcp.rt), not a new verified HTTP stack.
+Register the routes once. Import `hum::Native` and select the transport at the end of `main`:
+
+```rt
+match Native::from_args()? {
+    Some(native) => native.stylesheet(include_str!("app.css")).serve(app),
+    None => app.run_stored(),
+}
+```
+
+No arguments selects the hosted branch. Use `app.run()` there for a router without snapshots. `--hum-native` selects one native worker; `--hum-native N` accepts a single digit from 1 through 8. Unknown flags, invalid counts and extra arguments return `InvalidInput` rather than starting either transport. `Native::new(n)?` selects a worker count directly if your application handles its own arguments.
+
+The stylesheet is optional: `native.serve(app)` serves HTML without a style link. Rattle resolves `include_str!` inside the crate root directory. The server starter links `src/app.css` to `../app.css` so both modes use one file. For an existing hosted app, run `ln -s ../app.css src/app.css` from its package directory, then rebuild. Edit the original `app.css` and rebuild to change the compiled style. `stylesheet` registers `GET /app.css`; leave that route free. It uses the router’s normal path validation, `HEAD`, `OPTIONS` and global middleware. The socket writer borrows the static bytes rather than cloning the file for each request. No request path is resolved against a directory. Pages may load a same-origin stylesheet, not inline styles or scripts.
+
+The native entry point consumes the router and returns `std::io::Result<()>`. Routes, guards and middleware use the same dispatch as `Router::handle`. `req.user()` is absent and `req.has_session()` is false. Socket operations are unconfined effects; the program uses the TCP implementation from [pinned Rattle](https://github.com/anthropics/rattle/blob/3237c1496/rattle/library/third_party/rust/std/src/net/tcp.rt), not a new verified HTTP stack.
 
 ## Use multiple workers {#workers}
 
-By default one socket loop serves every client; it accepts state that is neither `Send` nor `Sync`. To opt into multiple workers, start the example with:
+By default one socket loop serves every client. For state that is neither `Send` nor `Sync`, use `app.run_native()` directly. The configurable `Native::serve` entry point requires `S: Send + Sync`. To opt into multiple workers, start the example with:
 
 ```
 HUM_NATIVE_WORKERS=4 ./hum native examples/native 4317
@@ -58,4 +95,4 @@ The request head is limited to 8,192 bytes including its terminator, 32 headers,
 
 An idle socket closes silently after five seconds. Once reading a request starts, the whole head and body share a five-second budget; sending another byte does not renew it. A partial request that expires receives `408` and closes. Each response gets a separate two-second write budget. A disconnect or missed write deadline discards that client’s pending output, not the router’s state.
 
-Native responses support JSON, text, rendered HTML, redirects and empty replies. HTML pages load without host scripts or styles. An application body larger than 2 MiB or a title larger than 4,096 bytes is replaced with an error. Database adapters, static files, uploads, downloads, SSE, WebSockets, host diagnostics and production deployment features require the [hosted server](http.html); the native listener does not provide them.
+Native responses support JSON, text, rendered HTML, redirects, empty replies and one optional compiled stylesheet. A stylesheet larger than 2 MiB is rejected before the listener binds. An application body larger than 2 MiB or a title larger than 4,096 bytes is replaced with an error. Database adapters, static directories, uploads, downloads, SSE, WebSockets, host diagnostics and production deployment features require the [hosted server](http.html); the native listener does not provide them.

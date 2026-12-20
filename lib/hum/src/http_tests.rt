@@ -85,6 +85,28 @@ fn static_paths_win_for_the_requested_method_in_either_order() {
 }
 
 #[test]
+fn head_uses_the_get_routes_guard_but_a_method_miss_only_advertises_routes() {
+    let mut app = Router::new(());
+    app.post("/items/top", featured);
+    app.group("/items", |items| {
+        items.guard(|_, req| {
+            if req.method() == "HEAD" { Some(Response::empty(403)) } else { None }
+        });
+        items.get("/:name", item);
+    });
+    assert_eq!(app.handle("GET", "/items/top", "", "").body(), "top");
+    assert_eq!(app.handle("HEAD", "/items/top", "", "").status(), 403);
+    for (method, status) in [("OPTIONS", 204), ("HEAD-X", 405), ("options", 405)] {
+        let hit = app.handle(method, "/items/top", "", "");
+        assert_eq!(hit.status(), status);
+        assert_eq!(hit.allow(), "GET, HEAD, POST, OPTIONS");
+        let miss = app.handle(method, "/missing", "", "");
+        assert_eq!(miss.status(), 404);
+        assert_eq!(miss.allow(), "");
+    }
+}
+
+#[test]
 fn bodyless_methods_do_not_parse_an_empty_json_document() {
     let mut app = Router::new(());
     app.get("/posts/top", featured);

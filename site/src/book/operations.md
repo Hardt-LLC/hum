@@ -33,6 +33,18 @@ The host generates the ID; a client cannot choose it with a header. The handler 
 : Time waiting for a worker, then time inside the exchange, including any snapshot refresh or database work. The same values are available as `queue` and `worker` in `Server-Timing`. Requests handled entirely by the host have no worker timings.
 `statements` and `sessions`
 : SQL calls made in the exchange and live document sessions at close. Sessions are not a count of signed-in accounts.
+`sqlMs` and `finishMs`
+: Time waiting for SQL calls, including transaction start on the first call, then time waiting for commit or rollback. Both include communication with the SQL process and are **inside** `workerMs`. Logs include time spent waiting on a failed exchange, but only for phases that started. The host does not send these breakdowns as HTTP headers. A request that never calls the database has `statements: 0` and no SQL timings.
+
+To see the difference, start `HUM_LOG=1 HUM_DATABASE=:memory: ./hum dev examples/ledger`. Submit a valid entry and then one that would overspend. Both perform SQL; only the first commits. An invalid type is rejected before the first call.
+
+```
+curl --json '{"memo":"Paper","cents":750}' "$base/entries"
+curl --json '{"memo":"Over budget","cents":9500}' "$base/entries"
+curl --json '{"memo":"Invalid","cents":"5"}' "$base/entries"
+```
+
+A large `queueMs` points to contention for a worker. A large `finishMs` points to transaction finalization, not the handler. The rest of `workerMs` includes Rattle work, serialization, worker communication and host-side preparation. It is not a CPU measurement.
 
 WebSocket messages share the upgrade's request ID. They are not counted as separate HTTP requests. Host request logs omit account names, headers, query strings, SQL and bodies. Application logs, access logs from another proxy and client-side reporting need their own privacy review.
 

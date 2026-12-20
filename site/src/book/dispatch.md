@@ -25,15 +25,19 @@ The `accepted` postcondition rules out other successes. The `complete` postcondi
 
 ## HTTP route selection {#routes}
 
-Two more total functions check steps in the [HTTP router](http.html#routes). Hum starts a rank at one, then appends a bit for each segment. A literal adds a one; a capture adds a zero. For example, `/teams/new` has rank seven (binary `111`), while `/teams/:id` has rank six (`110`). Both match `/teams/new`, but the literal wins when both support the requested method.
+Hum starts a rank at one in the [HTTP router](http.html#routes), then appends a bit for each segment. A literal adds a one; a capture adds a zero. For example, `/teams/new` has rank seven (binary `111`), while `/teams/:id` has rank six (`110`). Both match `/teams/new`, but the literal wins when both support the requested method.
 
-`extend` returns twice the old rank plus the bit if and only if the bit is zero or one and the old rank is below 2³¹. That keeps the leading bit intact through 31 segments. `prefer` returns a candidate if and only if the method matches and its rank is strictly higher than the previous best. These contracts do not prove that a path was parsed or matched correctly.
+`extend` returns twice the old rank plus the bit if and only if the bit is zero or one and the old rank is below 2³¹. That keeps the leading bit intact through 31 segments. `prefer` returns a candidate if and only if the method matches and its rank is strictly higher than the previous best. The router looks up `HEAD` as `GET`, but a selected guard and handler still see `HEAD`.
+
+If no handler wins, `method_miss` decides whether to advertise the methods collected for that path. An empty set gives `404` without `Allow`, even for `OPTIONS`. A nonempty set gives `204` for `OPTIONS` and `405` for anything else, both with `Allow`. For example, with a literal `POST /teams/new` and a captured `GET /teams/:id`, `OPTIONS /teams/new` advertises `GET, HEAD, POST, OPTIONS`. These contracts check decisions over the supplied method set and ranks; they do not prove path matching, header formatting or guard behavior.
 
 ## Stored state changes {#commit}
 
-`commit_size` accepts a proposed [snapshot replacement](state.html#commit) if and only if its response status is 200–399, the snapshot has 1–65,536 bytes, and the snapshot and encoded reply fit in 2 MiB with their separating tab. The result is the exact combined byte count. The reply already includes its newline. A rejected proposal cannot be emitted as a new snapshot by this check.
+The stored worker decides whether to serialize a [replacement snapshot](state.html#commit) **after** middleware returns. `snapshot_stage` admits a candidate exactly when the literal method was classified as a write, the original response encoded without being replaced by a size error, its status is 200–399, and its frame is smaller than 2 MiB. The strict limit reserves one byte for the tab, even on a read. A `GET` or `HEAD` can therefore return `200` without serializing or publishing a replacement. A handler that edits state and returns `201` does not publish that edit if middleware changes the final status to `400`.
 
-This arithmetic proof does not establish the meaning of an application's snapshot, the rollback implementation, SQL transaction semantics or durability on disk. Those boundaries also need integration tests.
+Before publication, Hum parses the candidate snapshot and checks that restoring it reproduces the same JSON. `commit_size` then accepts if and only if the status is 200–399, the snapshot has 1–65,536 bytes, and the snapshot and reply fit in 2 MiB including the tab. The reply already includes its newline. Exactly 2 MiB fits; one extra byte rejects the write and the worker restores the previous snapshot.
+
+The proofs cover the decisions on the supplied flags and lengths, not the correctness of the encoder, application snapshot, rollback implementation or disk commit. Those boundaries also need integration tests.
 
 ## Identity, roles and SQL decisions {#access}
 

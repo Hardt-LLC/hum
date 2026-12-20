@@ -87,16 +87,25 @@ export async function startEngine(worker, decodeReply, {database, readers, start
     const {sql} = slot;
     const start = performance.now();
     if (trace) trace.queueMs = start - trace.queued;
-    let reply, next, refused, deliver;
+    let reply, next, refused, deliver, transaction = false;
     try {
       if (sql) {
-        if (await sql.exchange(read ? 'read\n' : 'write\n', decodeText) !== 'started') throw unavailable();
+        // Begin on the first statement, not on dispatch. Rejections and
+        // documentation routes need neither a transaction nor a pipe trip.
         let failed = false;
         reply = await slot.worker.exchange(line, decodeReply, async payload => {
+          const op = transaction ? 'SQL' : read ? 'read' : 'write';
+          const before = trace?.measureSql ? performance.now() : 0;
           if (trace) trace.statements++;
-          const result = await sql.exchange('SQL\t' + payload + '\n', decodeText);
-          if (result === 'null') failed = true;
-          return result;
+          try {
+            const result = await sql.exchange(op + '\t' + payload + '\n', decodeText);
+            if (result === 'failed') throw unavailable();
+            transaction = true;
+            if (result === 'null') failed = true;
+            return result;
+          } finally {
+            if (trace?.measureSql) trace.sqlMs = (trace.sqlMs ?? 0) + (performance.now() - before);
+          }
         });
         if (failed && reply.status < 400) {
           reply = {kind: 'json', status: 500, body: '{"error":"Transaction rolled back."}', route: reply.route};
@@ -123,10 +132,15 @@ export async function startEngine(worker, decodeReply, {database, readers, start
         try { deliver = await prepare(reply); }
         catch (cause) { refused = cause; }
       }
-      if (sql) {
+      if (transaction) {
         const commit = !refused && reply.status < 400;
-        const result = await sql.exchange(commit ? 'commit\n' : 'rollback\n', decodeText);
-        if (result !== (commit ? 'committed' : 'discarded')) throw unavailable();
+        const before = trace?.measureSql ? performance.now() : 0;
+        try {
+          const result = await sql.exchange(commit ? 'commit\n' : 'rollback\n', decodeText);
+          if (result !== (commit ? 'committed' : 'discarded')) throw unavailable();
+        } finally {
+          if (trace?.measureSql) trace.finishMs = performance.now() - before;
+        }
       } else if (next !== undefined && next !== committed) {
         if (refused) await load(worker, committed);
         else {

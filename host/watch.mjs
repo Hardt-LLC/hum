@@ -1,57 +1,119 @@
 import { spawn, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { once } from 'node:events';
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync,
+  readlinkSync, readSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { constants } from 'node:os';
-import { join } from 'node:path';
+import { basename, join, sep } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 
-// Poll only the build inputs, not the checkout. Watching individual inodes misses
-// atomic editor saves; polling also works on Docker/shared filesystems and after a
-// missing package or directory is created. Never read or hash asset contents.
-function snapshot(pkg) {
-  const entries = [];
-  let site = false, css = false;
+// Poll paths, not inodes: editors replace files and Docker mounts may not emit
+// events. Cache fingerprints by stat identity; most polls need no file reads.
+function observe(pkg) {
   const stylesheet = join(pkg, 'app.css');
+  const workspace = realpathSync('.') + sep;
   const options = {bigint: true, throwIfNoEntry: false};
-  function file(path, linked = false) {
-    // Replacing a broken include with a link to the original file is a save too.
-    if (linked) {
-      const link = lstatSync(path, options);
-      if (link) entries.push(`${path}\0link:${link.ino}:${link.ctimeNs}`);
-    }
+  const buffer = Buffer.allocUnsafe(64 * 1024);
+  let cache = new Map();
+
+  function fingerprint(path, linked) {
+    const link = linked ? lstatSync(path, options) : undefined;
     const stat = statSync(path, options);
-    if (!stat?.isFile()) return '';
-    const stamp = `${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
-    entries.push(`${path}\0${stamp}`);
-    if (path === stylesheet) css = true;
-    if (pkg === 'site' && path === 'site/build.mjs') site = true;
-    return stamp;
-  }
-  function tree(dir) {
-    let children;
-    try { children = readdirSync(dir, {withFileTypes: true}); }
-    catch (err) { if (err.code === 'ENOENT' || err.code === 'ENOTDIR') return; throw err; }
-    for (const child of children) {
-      if (child.name === '.hum' || child.name === '.git' || child.name === 'node_modules') continue;
-      const path = join(dir, child.name);
-      if (child.isDirectory()) tree(path);
-      else file(path, child.isSymbolicLink()); // Follow file links, never directory links.
+    if (!stat?.isFile() && !link?.isSymbolicLink()) return;
+    const stamp = `${stat?.dev}:${stat?.ino}:${stat?.size}:${stat?.mtimeNs}:${stat?.ctimeNs}/${link?.ino}:${link?.ctimeNs}`;
+    const hit = cache.get(path);
+    if (hit?.stamp === stamp) return hit;
+    let target = '';
+    if (link?.isSymbolicLink()) {
+      try { target = readlinkSync(path); }
+      catch (err) { if (err.code === 'EINVAL') return; throw err; } // Replaced with a regular file.
     }
+    if (!stat?.isFile()) return {stamp, id: `link:${target}`};
+    const resolved = realpathSync(path);
+    // Do not open files outside the project, even through a linked parent.
+    if (!resolved.startsWith(workspace)) return {stamp, id: `outside:${stamp}`, unavailable: true};
+    const hash = createHash('sha256');
+    let bytes, embeds = false;
+    if (path === stylesheet || path.endsWith('.rt')) {
+      const contents = readFileSync(resolved);
+      hash.update(contents);
+      if (path === stylesheet) bytes = contents;
+      else embeds = contents.includes('include_str') || contents.includes('include_bytes');
+    } else {
+      // Included data and site assets need not fit into memory.
+      const fd = openSync(resolved, 'r');
+      try {
+        let length;
+        while ((length = readSync(fd, buffer)) > 0) hash.update(buffer.subarray(0, length));
+      } finally { closeSync(fd); }
+    }
+    return {stamp, id: `${target}\0${stat.mode & 0o111n}:${hash.digest('hex')}`, embeds, bytes};
   }
-  if (pkg !== 'lib' && !pkg.startsWith('lib/')) tree(pkg);
-  tree('lib');
-  for (const path of ['.bazelrc', '.bazelversion', 'MODULE.bazel', 'BUILD', 'BUILD.bazel']) file(path);
-  const cli = file('hum');
-  return {version: entries.sort().join('\0'), site, options: `${cli}/${site}/${css}`};
+
+  return function snapshot() {
+    const seen = new Map(), entries = [], stamps = [];
+    let css, problem, embeds = false, site = false;
+    function record(path, item) {
+      entries.push(`${path}\0${item.id}`);
+      stamps.push(`${path}\0${item.stamp}`);
+    }
+    function inaccessible(err, path) {
+      if (!['EACCES', 'EPERM', 'ELOOP'].includes(err.code)) throw err;
+      problem ??= `Cannot read watch input ${JSON.stringify(path)} (${err.code}).`;
+      record(path, {id: 'unreadable', stamp: 'unreadable'});
+    }
+    function file(path, linked = false) {
+      let item;
+      try { item = fingerprint(path, linked); }
+      catch (err) {
+        // An atomic save can remove a path between readdir, stat and open.
+        if (err.code === 'ENOENT' || err.code === 'ENOTDIR' || err.code === 'EISDIR') return;
+        return inaccessible(err, path);
+      }
+      if (!item) return;
+      seen.set(path, item);
+      if (path === stylesheet) css = item;
+      else record(path, item);
+      if (item.embeds || (item.unavailable && path.endsWith('.rt'))) embeds = true;
+      if (pkg === 'site' && path === 'site/build.mjs') site = true;
+      return item.id;
+    }
+    function tree(dir) {
+      let children;
+      try { children = readdirSync(dir, {withFileTypes: true}); }
+      catch (err) {
+        if (err.code === 'ENOENT' || err.code === 'ENOTDIR') return;
+        return inaccessible(err, dir);
+      }
+      for (const child of children) {
+        if (child.name === '.hum' || child.name === '.git' || child.name === 'node_modules') continue;
+        const path = join(dir, child.name);
+        if (child.isDirectory()) tree(path);
+        else file(path, child.isSymbolicLink()); // Follow file links, never descend directory links.
+      }
+    }
+    if (pkg !== 'lib' && !pkg.startsWith('lib/')) tree(pkg);
+    tree('lib');
+    for (const path of ['.bazelrc', '.bazelversion', 'MODULE.bazel', 'BUILD', 'BUILD.bazel']) file(path);
+    const cli = file('hum');
+    // An embedded stylesheet is compiler input, not just a host asset. Be
+    // conservative rather than attempting to parse includes or expand macros.
+    if (css && (site || embeds)) record(stylesheet, css);
+    cache = seen;
+    if (css?.unavailable) problem = 'Cannot serve app.css from outside the workspace.';
+    return {build: entries.sort().join('\0'), revision: stamps.sort().join('\0'), css, site, cli, problem};
+  };
 }
 
-async function nextSave(pkg, built, signal) {
+const sameInputs = (a, b) => a && b.build === a.build && b.css?.id === a.css?.id;
+
+async function nextSave(snapshot, handled, signal) {
   let previous;
   for (;;) {
     await delay(250, undefined, {signal});
-    const next = snapshot(pkg);
-    if (next.version !== built && next.version === previous) return next;
-    previous = next.version;
+    const next = snapshot();
+    if (!sameInputs(handled, next) && sameInputs(previous, next)) return next;
+    previous = next;
   }
 }
 
@@ -106,7 +168,7 @@ function launch(args, signal, dir) {
 async function watch(pkg, port) {
   const controller = new AbortController();
   const {signal} = controller;
-  let server, options, exitCode = 0;
+  let server, checked, failed = false, failedBuild, exitCode = 0;
   function quit(code, message) {
     if (signal.aborted) return;
     if (message) console.error(message);
@@ -121,49 +183,100 @@ async function watch(pkg, port) {
   process.on('SIGHUP', hangup);
   process.on('SIGINT', interrupt);
   process.on('SIGTERM', terminate);
-  try {
-    let inputs = snapshot(pkg);
-    while (!signal.aborted) {
-      let built = inputs.version;
-      console.error(`Checking ${pkg}…`);
-      // A replacement gets its own assets. A bad guide or stylesheet must not
-      // overwrite files still being served by the last successful build.
-      const restart = !server || server.http || inputs.site || inputs.options !== options;
-      const dir = restart ? mkdtempSync(join(staging, 'assets-')) : server.dir;
-      const status = await launch(['build', pkg], signal, dir).done;
-      if (signal.aborted) break;
-      if (status !== 0) {
-        if (restart) rmSync(dir, {recursive: true, force: true});
-        console.error(`Build failed (${status}). Waiting for a save.`);
-      } else {
-        // Live documents start a process on each page open. A router keeps one
-        // shared process, so switching into or out of that mode needs a restart.
-        const http = !inputs.site && readFileSync(join(dir, 'mode'), 'utf8') === 'http';
-        if (server && (restart || http)) {
-          const old = server;
-          server = undefined;
-          old.stop();
-          await old.done;
-          if (old.dir !== dir) rmSync(old.dir, {recursive: true, force: true});
+  const snapshot = observe(pkg);
+  function serve(dir) {
+    const child = launch(port === undefined ? ['serve', pkg] : ['serve', pkg, port], signal, dir);
+    server = child;
+    child.done.then(code => {
+      if (server === child) quit(code || 1, `Server exited (${code}). Stopping watch.`);
+    }, err => quit(1, err.message));
+  }
+  function failure(reason) {
+    failed = true;
+    console.error(`${reason} ${server ? 'Still serving the last checked app.' : 'No app is serving yet.'} Fix the error and save to retry.`);
+  }
+  async function check(inputs) {
+    if (inputs.problem) {
+      failure(inputs.problem);
+      return inputs;
+    }
+    const compile = checked?.build !== inputs.build;
+    if (compile && inputs.build === failedBuild) return inputs;
+    const candidate = compile ? mkdtempSync(join(staging, 'candidate-')) : undefined;
+    try {
+      let mode = checked?.mode;
+      if (compile) {
+        console.error(`Checking ${pkg}…`);
+        // stderr stays attached to the terminal, including compiler file:line
+        // diagnostics. The launcher writes only into the private candidate.
+        const status = await launch(['build', pkg], signal, candidate).done;
+        if (signal.aborted) return;
+        if (status !== 0) {
+          failure(`Check failed for ${pkg} (exit ${status}).`);
+          if (snapshot().revision !== inputs.revision) return;
+          failedBuild = inputs.build;
+          return inputs;
         }
-        if (signal.aborted) break;
-        if (!server) {
-          // The CLI selects CSS and site mode when serve starts, not when the
-          // build started. Recheck a changed configuration even if it reverts.
-          options = snapshot(pkg).options;
-          if (options !== inputs.options) built = undefined;
-          const child = launch(port === undefined ? ['serve', pkg] : ['serve', pkg, port], signal, dir);
-          child.http = http;
-          server = child;
-          child.done.then(code => {
-            if (server === child) quit(code || 1, `Server exited (${code}). Stopping watch.`);
-          }, err => quit(1, err.message));
-        }
-        console.error(`Checked ${pkg}. ${http ? 'Starting a new HTTP application.' : 'Refresh to open a new session.'}`);
       }
-      // Compare against the inputs from BEFORE the build, including failed ones.
-      // A save while the compiler ran needs another check, not another user edit.
-      inputs = await nextSave(pkg, built, signal);
+      let current = compile ? snapshot() : inputs;
+      // Contents alone cannot distinguish A -> B -> A while the compiler
+      // was reading B. Check stat revisions across the compile/drain window.
+      const stale = () => current.revision !== inputs.revision || current.problem;
+      const discard = () => { console.error('Inputs changed during the check. Checking the latest save.'); };
+      if (stale()) return discard();
+      if (compile) {
+        mode = inputs.site ? 'site' : readFileSync(join(candidate, 'mode'), 'utf8');
+        if (!['live', 'http', 'site'].includes(mode)) throw new Error(`Invalid checked app mode for ${pkg}.`);
+      }
+      const restart = !server || (compile && (mode !== 'live' || checked.mode !== 'live' || current.cli !== checked.cli)) ||
+        !!current.css?.bytes !== !!checked.css?.bytes;
+      if (server && restart) {
+        const old = server;
+        server = undefined;
+        old.stop();
+        await old.done;
+        if (signal.aborted) return;
+        current = snapshot();
+        if (stale()) {
+          serve(checked.dir);
+          return discard();
+        }
+      }
+      // Only this synchronous publication step can change files used by
+      // serve. New live documents see the binary via its stable path.
+      const dir = server?.dir ?? candidate ?? checked.dir;
+      const styleChanged = current.css?.id !== checked?.css?.id;
+      if (!current.site && (dir !== checked?.dir || styleChanged)) {
+        const dest = join(dir, 'app.css');
+        if (current.css?.bytes) {
+          writeFileSync(dest + '.new', current.css.bytes);
+          renameSync(dest + '.new', dest);
+        } else rmSync(dest, {force: true});
+      }
+      if (compile) {
+        const output = join('.hum/bin', pkg);
+        mkdirSync(output, {recursive: true});
+        renameSync(join(candidate, 'rattle-licenses.tar.gz'), '.hum/bin/rattle-licenses.tar.gz');
+        renameSync(join(candidate, 'app'), join(output, basename(pkg)));
+      }
+      if (!server) serve(dir);
+      if (checked && dir !== checked.dir) rmSync(checked.dir, {recursive: true, force: true});
+      checked = {...current, dir, mode};
+      if (failed) console.error(`Recovered: ${pkg} is checked again.`);
+      failed = false;
+      failedBuild = undefined;
+      if (compile) console.error(`Checked ${pkg}. ${mode === 'http' ? 'Starting a new HTTP application.' : 'Refresh to open a new session.'}`);
+      else if (styleChanged) console.error('Updated app.css. Refresh to see the stylesheet.');
+      return current;
+    } finally {
+      if (candidate && candidate !== checked?.dir) rmSync(candidate, {recursive: true, force: true});
+    }
+  }
+  try {
+    let inputs = snapshot();
+    while (!signal.aborted) {
+      const handled = await check(inputs);
+      if (!signal.aborted) inputs = await nextSave(snapshot, handled, signal);
     }
   } catch (err) {
     if (!(signal.aborted && err.name === 'AbortError')) throw err;

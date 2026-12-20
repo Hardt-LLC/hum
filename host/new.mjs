@@ -1,4 +1,4 @@
-import { chmodSync, copyFileSync, lstatSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, lstatSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
@@ -15,7 +15,7 @@ export const template = [
   ['deploy', ['Caddyfile', 'compose.yaml', 'keys.yaml', 'identity.yaml', 'Dockerfile']],
   ['host', ['worker.mjs', 'policy.mjs', 'server.mjs', 'http.mjs', 'auth.mjs', 'engine.mjs', 'store.mjs', 'sql.mjs', 'sql-worker.mjs',
     'identity.mjs', 'database.mjs', 'postgres.mjs', 'redis.mjs', 'adapters.mjs', 'doctor.mjs', 'migrate.mjs',
-    'security.mjs', 'files.mjs', 'streams.mjs', 'operations.mjs', 'inspect.mjs', 'export.mjs', 'watch.mjs']],
+    'security.mjs', 'files.mjs', 'streams.mjs', 'operations.mjs', 'inspect.mjs', 'export.mjs', 'watch.mjs', 'testing.mjs']],
   ['web', ['hum.js', 'wire.mjs', 'local.js', 'machine.js', 'process.js', 'elf-license.txt']],
 ];
 
@@ -25,6 +25,7 @@ function appFiles(example) {
   return [
     [`examples/${example}`, example === 'jobs' ? ['BUILD.bazel'] : ['BUILD.bazel', 'app.css'], 'app'],
     [`examples/${example}/src`, ['main.rt'], 'app/src'],
+    ...(example === 'server' ? [['tests', ['board.test.mjs']]] : []),
   ];
 }
 // The installed generator reads the same regular files as a checkout. Never package a whole directory.
@@ -62,6 +63,8 @@ export function createProject(destination, example = 'counter') {
         }
       }
     }
+    // include_str! resolves inside src/. Keep one editable stylesheet for both transports.
+    if (example === 'server') symlinkSync('../app.css', join(project, 'app/src/app.css'));
     const lock = JSON.parse(readFileSync(join(root, 'package-lock.json'), 'utf8'));
     delete lock.packages[''].devDependencies;
     for (const [key, pkg] of Object.entries(lock.packages)) if (pkg.dev) delete lock.packages[key];

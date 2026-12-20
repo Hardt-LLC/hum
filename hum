@@ -64,11 +64,11 @@ build() (
             HUM_CANDIDATE="$stage/site/site" node site/build.mjs --bundle "$HUM_WATCH_DIR"
         else
             node host/inspect.mjs "$package" "$stage/$package/${package##*/}" > "$HUM_WATCH_DIR/mode"
-            if [[ -f $package/app.css ]]; then
-                cp "$package/app.css" "$stage/app.css"
-                mv -f "$stage/app.css" "$HUM_WATCH_DIR/"
-            fi
         fi
+        # Only the watcher knows whether the inputs are still current.
+        mv -f "$stage/$package/${package##*/}" "$HUM_WATCH_DIR/app"
+        mv -f "$stage/rattle-licenses.tar.gz" "$HUM_WATCH_DIR/rattle-licenses.tar.gz"
+        return 0
     fi
     mv -f "$stage/rattle-licenses.tar.gz" "$out/"
     shift
@@ -106,9 +106,15 @@ binary="$out/$package/${package##*/}"
 if [[ $command = worker && -n ${HUM_CANDIDATE:-} ]]; then binary=$HUM_CANDIDATE; fi
 case "$command" in
     test)
-        if [[ $default = app ]]; then build test app; exit; fi
-        build test examples/desk examples/counter examples/server examples/ledger examples/gateway examples/native examples/dispatch examples/jobs site bench/routes bench/service/app
-        exec node --test tests/{auth,dispatch,files,gateway,http,identity,jobs,live,native,new,operations,policy,postgres,redis,security,service,sql,state,store,streams,watch}.test.mjs ;;
+        if [[ $default = app ]]; then
+            build test app
+            shopt -s nullglob
+            tests=(tests/*.test.mjs)
+            if (( ${#tests[@]} )); then exec node --test "${tests[@]}"; fi
+            exit 0
+        fi
+        build test examples/desk examples/counter examples/server examples/ledger examples/gateway examples/native examples/dispatch examples/jobs examples/catalog site bench/routes bench/service/app bench/service/codec
+        exec node --test tests/{auth,board,catalog,dispatch,files,gateway,http,identity,jobs,live,native,new,operations,policy,postgres,redis,security,service,sql,state,store,streams,watch}.test.mjs ;;
     watch)
         [[ $# -le 3 ]] || usage
         exec node host/watch.mjs "$package" "${@:3}" ;;

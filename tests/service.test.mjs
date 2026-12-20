@@ -208,7 +208,7 @@ test('a long SQL statement cannot block the worker deadline or commit earlier wr
   t.after(() => rmSync(dir, {recursive: true, force: true}));
   const database = join(dir, 'data.sqlite');
   const migrations = [{id:'items', sql:'CREATE TABLE items(n INTEGER)'}];
-  const {server, send} = await service(t, {database, frameTimeoutMs: 700, command: process.execPath, args: ['-e', `
+  const {server, send, logs} = await service(t, {database, frameTimeoutMs: 700, command: process.execPath, args: ['-e', `
     console.log('http\\t3\\t' + JSON.stringify(${JSON.stringify(migrations)}));
     require('node:readline').createInterface({input: process.stdin}).on('line', line => {
       if (line.startsWith('POST')) console.log('SQL\\t["execute","INSERT INTO items VALUES (1)",[]]');
@@ -220,6 +220,10 @@ test('a long SQL statement cannot block the worker deadline or commit earlier wr
   await server.probe();
   assert.equal((await send('/slow', 'lee', 'write', {}, '{}')).status, 504);
   assert.equal((await send('/healthz')).status, 200);
+  const attempt = logs.find(event => event.status === 504);
+  assert.equal(attempt.statements, 2);
+  assert.ok(attempt.sqlMs > attempt.workerMs / 2, 'include the stalled statement, not only the fast insert');
+  assert.equal(attempt.finishMs, undefined);
   await server.drain();
   const {openSql} = await import('../host/sql.mjs');
   const db = openSql(database, migrations);

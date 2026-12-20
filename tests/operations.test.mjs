@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { serve } from './serve.mjs';
+import { testClient } from '../host/testing.mjs';
 
 const endpoint = '/_hum/metrics';
 
@@ -30,6 +31,29 @@ test('request IDs follow the worker, not a caller-provided ID, path parameter or
   }
   assert.doesNotMatch(JSON.stringify(log), /secret-one|secret-two|confidential/);
   assert.equal((await fetch(base + endpoint)).status, 404);
+});
+
+test('SQL timings distinguish rejected input, commits and rollbacks without recording values', async t => {
+  const events = [];
+  const client = await testClient(t, {pkg: 'examples/ledger', log: event => events.push(event)});
+  const memo = 'private ledger entry';
+  for (const [cents, status, calls] of [['1', 422, 0], [8000, 201, 3], [3000, 409, 2]]) {
+    const response = await client.json('POST', '/entries', {memo, cents});
+    assert.equal(response.status, status);
+    await response.text();
+    const entry = events.find(e => e.requestId === response.headers.get('x-request-id'));
+    assert.equal(entry.statements, calls);
+    if (calls === 0) {
+      assert.equal(entry.sqlMs, undefined);
+      assert.equal(entry.finishMs, undefined);
+    } else {
+      assert.ok(entry.sqlMs >= 0 && entry.finishMs >= 0);
+      assert.ok(entry.sqlMs + entry.finishMs <= entry.workerMs + 0.002);
+    }
+  }
+  const list = await client.request('/entries');
+  assert.deepEqual(await list.json(), [{id: 1, memo, cents: 8000}]);
+  assert.doesNotMatch(JSON.stringify(events), /private ledger entry|SELECT|INSERT|UPDATE|"cents"/);
 });
 
 test('metrics require the same credentials as application requests and expose bounded labels only', async t => {

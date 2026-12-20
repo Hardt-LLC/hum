@@ -63,6 +63,7 @@ jobs:
         run: |
           test "$(uname -m)" = x86_64
           ./hum build bench/service/app
+          ./hum build bench/service/codec
           bench/service/bench.sh build
       - name: Measure PostgreSQL CRUD, ordered reads and escaped HTML
         env:
@@ -78,6 +79,7 @@ jobs:
             docker info --format 'Storage: {{.Driver}}, CPUs: {{.NCPU}}, kernel: {{.KernelVersion}}'
           } > results/runner.txt
           mode=run; if [[ $PROFILE == smoke ]]; then mode=smoke; fi
+          ./hum worker bench/service/codec | tee results/codec.txt
           bench/service/bench.sh "$mode" > results/service-bench.jsonl
           cat results/service-bench.jsonl
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

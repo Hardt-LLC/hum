@@ -5,6 +5,9 @@ use std::collections::HashSet;
 
 const MAX_INPUT_BYTES: usize = 65536;
 const MAX_DEPTH: usize = 32;
+// Common SQL rows have only a few fields. Bound the linear scan; larger
+// objects still use a set so untrusted input cannot force quadratic work.
+const SMALL_OBJECT: usize = 8;
 
 /// The original spelling of a JSON number; only validated text gets stored.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -42,7 +45,7 @@ impl Json {
         out
     }
 
-    fn write_to(&self, out: &mut String) {
+    pub(crate) fn write_to(&self, out: &mut String) {
         match self {
             Self::Null => out.push_str("null"),
             Self::Bool(value) => out.push_str(if *value { "true" } else { "false" }),
@@ -59,9 +62,12 @@ impl Json {
             Self::Object(fields) => {
                 out.push('{');
                 let mut seen = HashSet::new();
-                for (key, value) in fields {
-                    if seen.insert(key.as_str()) {
-                        if seen.len() > 1 { out.push(','); }
+                for (i, (key, value)) in fields.iter().enumerate() {
+                    let unique = if fields.len() <= SMALL_OBJECT {
+                        !fields[..i].iter().any(|(previous, _)| previous == key)
+                    } else { seen.insert(key.as_str()) };
+                    if unique {
+                        if i != 0 { out.push(','); }
                         write_string(out, key);
                         out.push(':');
                         value.write_to(out);
@@ -113,24 +119,28 @@ impl Json {
 pub(crate) fn write_string(out: &mut String, value: &str) {
     let hex = b"0123456789abcdef";
     out.push('"');
-    for ch in value.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\x08' => out.push_str("\\b"),
-            '\x0c' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\0'..='\x1f' => {
-                let code = ch as usize;
+    // Only ASCII bytes need escaping, so each cut is a UTF-8 boundary.
+    let mut start = 0;
+    for (i, byte) in value.bytes().enumerate() {
+        if byte >= b' ' && byte != b'"' && byte != b'\\' { continue; }
+        out.push_str(&value[start..i]);
+        start = i + 1;
+        match byte {
+            b'"' => out.push_str("\\\""),
+            b'\\' => out.push_str("\\\\"),
+            8 => out.push_str("\\b"),
+            12 => out.push_str("\\f"),
+            b'\n' => out.push_str("\\n"),
+            b'\r' => out.push_str("\\r"),
+            b'\t' => out.push_str("\\t"),
+            _ => {
                 out.push_str("\\u00");
-                out.push(hex[code >> 4] as char);
-                out.push(hex[code & 15] as char);
+                out.push(hex[(byte >> 4) as usize] as char);
+                out.push(hex[(byte & 15) as usize] as char);
             }
-            _ => out.push(ch),
         }
     }
+    out.push_str(&value[start..]);
     out.push('"');
 }
 
@@ -213,7 +223,7 @@ impl<'a> Reader<'a> {
         if !self.take("\"") { return None; }
         let mut out = String::new();
         loop {
-            let end = self.rest.find(|ch| ch == '"' || ch == '\\' || ch < ' ')?;
+            let end = self.rest.bytes().position(|byte| byte == b'"' || byte == b'\\' || byte < b' ')?;
             out.push_str(&self.rest[..end]);
             self.rest = &self.rest[end..];
             match self.next_char()? {
@@ -259,9 +269,11 @@ impl<'a> Reader<'a> {
                 self.whitespace();
             }
         }
-        // Borrow keys after the vector stops growing: no cloned names or
-        // repeated linear searches over attacker-controlled field lists.
-        if fields.len() > 1 {
+        if fields.len() <= SMALL_OBJECT {
+            for (i, (key, _)) in fields.iter().enumerate() {
+                if fields[..i].iter().any(|(other, _)| other == key) { return None; }
+            }
+        } else {
             let mut seen = HashSet::with_capacity(fields.len());
             for (key, _) in &fields {
                 if !seen.insert(key.as_str()) { return None; }
@@ -321,6 +333,21 @@ mod tests {
         let value = Json::object(vec![("k", Json::u32(7)), ("k", Json::Null), ("v", Json::string("ok"))]);
         assert_eq!(value.get("k").unwrap().as_u32(), Some(7));
         assert_eq!(value.encode(), r#"{"k":7,"v":"ok"}"#);
+    }
+
+    #[test]
+    fn escaped_bytes_between_utf8_runs_and_duplicate_keys_in_large_objects() {
+        let input = "雪\0\u{1f}𐀀\u{c}\u{8}\"\\\n\r\tend";
+        let encoded = Json::string(input).encode();
+        assert_eq!(encoded, r#""雪\u0000\u001f𐀀\f\b\"\\\n\r\tend""#);
+        assert_eq!(Json::parse(&encoded).unwrap().as_str(), Some(input));
+        let mut fields = Vec::new();
+        for i in 0..12 { fields.push((i.to_string(), Json::u32(i))); }
+        fields.push(("0".to_string(), Json::Null));
+        let text = Json::Object(fields).encode();
+        assert_eq!(Json::parse(&text).unwrap().get("0").unwrap().as_u32(), Some(0));
+        let duplicate = format!("{},\"\\u0030\":null}}", &text[..text.len() - 1]);
+        assert!(Json::parse(&duplicate).is_none());
     }
 
     #[test]

@@ -5,7 +5,8 @@
 [Try Dispatch](https://hardt-llc.github.io/hum/try/dispatch/) · [Build a server](https://hardt-llc.github.io/hum/docs/http.html) · [Download the server starter](https://hardt-llc.github.io/hum/hum-server.tar.gz) · [Read the guide](https://hardt-llc.github.io/hum/docs/)
 
 ```rust
-let mut app = Router::new(Board::new());
+let native = Native::from_args()?;
+let mut app = Router::new(Board::new(native.is_some()));
 app.read("/", home);
 app.post("/tasks", submit);
 app.post("/tasks/:id", set_status);
@@ -17,10 +18,13 @@ app.group("/api/tasks", |tasks| {
     tasks.delete("/:id", remove);
 });
 app.openapi("Release tasks", "1.0", operations());
-app.run_stored()
+match native {
+    Some(native) => native.stylesheet(include_str!("app.css")).serve(app),
+    None => app.run_stored(),
+}
 ```
 
-In the [task server](examples/server/src/main.rt), the native form and the JSON API share a `Board` and the same input types. Read handlers borrow `&Board`; writes take `&mut Board`. Rattle owns routing, validation, state and HTML rendering. The Node host handles sockets, credentials and SQLite commits. The form works without JavaScript.
+In the [task server](examples/server/src/main.rt), the HTML form and JSON API share a `Board` and the same input types. Read handlers borrow `&Board`; writes take `&mut Board`. The default Node host handles sockets, credentials and SQLite commits. In [native mode](https://hardt-llc.github.io/hum/docs/native.html#board), Rattle itself serves the site, stylesheet, API and reference over HTTP, with in-memory state only. Neither mode needs client JavaScript.
 
 > **Experimental.** [Rattle's authors advise against production use](https://github.com/anthropics/rattle#security-considerations) because of known issues in Rattle and AnTT. Keep the Hum server private, with trusted users, code and build caches. A browser export is public code and data, not a place for credentials or access control. Hum is independent of Anthropic.
 
@@ -47,6 +51,8 @@ curl -i "$base/api/tasks?state=done"
 ```
 
 Refresh the page, stop the server and run `./hum serve`. The edit survives. The starter saves a snapshot in `.hum/data/app.sqlite`. `./hum watch` reopens it on a successful rebuild. Use `HUM_DATABASE=:memory: ./hum dev` for a disposable board.
+
+Run `./hum test` in the starter to exercise the same form and API with an [isolated HTTP test client](https://hardt-llc.github.io/hum/docs/http.html#testing). Edit `tests/board.test.mjs` alongside the routes. To run the built board without Node, use `HUM_NATIVE_WORKERS=4 ./hum native app 4318` with Docker Engine 28+. Native mode has no authentication or TLS and resets the board on restart.
 
 Open [the API reference](http://127.0.0.1:4317/docs) or fetch [the OpenAPI 3.1 document](http://127.0.0.1:4317/openapi.json). Hum takes paths and methods from the router. `#[derive(ApiInput)]` generates the request binder and schema; `#[derive(ApiObject)]` generates the JSON encoder and schema. [Operations](https://hardt-llc.github.io/hum/docs/openapi.html) associate those schemas with each route, status and media type.
 
@@ -95,6 +101,8 @@ From the framework checkout, run one example at a time on port 4317:
 ```
 
 The [ledger](examples/ledger/src/main.rt) starts with 10,000 cents. `curl --json '{"memo":"Paper","cents":750}' http://127.0.0.1:4317/entries` records a purchase. A second purchase over the balance returns `409` and rolls back the new entry. Use [SQL routers](https://hardt-llc.github.io/hum/docs/sql.html) for tables, migrations and bound statements, and keep their database separate from the snapshot file.
+
+Run `./hum dev examples/catalog` to [import a shipment](https://hardt-llc.github.io/hum/docs/sql.html#batches) in one bound statement. The [catalog](examples/catalog/src/main.rt) uses a typed left join for optional brand names and pages through tied display ranks with an exclusive `(rank, id)` cursor. With `HUM_LOG=1`, [request logs](https://hardt-llc.github.io/hum/docs/operations.html#timing) distinguish queue, worker, SQL and commit or rollback time without recording the statement or bindings.
 
 ```sh
 npm ci --ignore-scripts           # WebSockets need ws; plain HTTP and SSE do not
@@ -173,7 +181,7 @@ From the framework checkout, not the starter:
 ./hum serve examples/desk
 ```
 
-For automatic rebuilds, use `./hum watch examples/desk` or `./hum watch examples/counter 4318`. A failed check leaves the previous binary in place. After a successful check, refresh to open the new binary. An existing tab keeps its own process and model until you refresh. Changing the CLI, adding or removing `app.css`, or rebuilding the guide with `./hum watch site` restarts the server. Stop with Ctrl+C.
+For automatic rebuilds, use `./hum watch examples/desk` or `./hum watch examples/counter 4318`. A failed or superseded check leaves the last published binary in place. Refresh after a successful check to use the new binary. Editing a hosted `app.css` needs only a refresh unless the app embeds files, as the native board does. Changing the CLI, adding or removing `app.css`, or rebuilding the guide with `./hum watch site` restarts the server. Stop with Ctrl+C.
 
 Watch covers the selected package, local libraries under `lib/`, the launcher and root Bazel settings. It doesn't discover arbitrary external dependencies. Binaries live in `.hum/bin/`. Bazel uses the `hum-bazel-3237c14` Docker volume unless you set `HUM_BAZEL_CACHE`.
 
@@ -192,7 +200,7 @@ HUM_BROWSER=chrome npm run test:export
 
 If you don't have Chrome, run `npx playwright install chromium` and omit `HUM_BROWSER=chrome`.
 
-Set `HUM_BROWSER=chrome` on `./hum test` for browser-based OIDC. For the full integration run, use **three separate empty disposable PostgreSQL databases** (`HUM_TEST_POSTGRES`, `HUM_TEST_DISPATCH`, `HUM_TEST_JOBS`) and a disposable Redis server (`HUM_TEST_REDIS`). Supply connection URLs, never application databases: the tests create and drop tables and write expiring Redis keys. Omit a variable to skip its integration checks. CI supplies all four URLs and Chrome.
+Set `HUM_BROWSER=chrome` on `./hum test` for browser-based OIDC. For the full integration run, use **four separate empty disposable PostgreSQL databases** (`HUM_TEST_POSTGRES`, `HUM_TEST_DISPATCH`, `HUM_TEST_CATALOG`, `HUM_TEST_JOBS`) and a disposable Redis server (`HUM_TEST_REDIS`). Supply connection URLs, never application databases: the tests create and drop tables and write expiring Redis keys. Omit a variable to skip its integration checks. CI supplies all five URLs and Chrome.
 
 After `./hum test`, run `./hum worker bench/routes` for a [routing microbenchmark](bench/routes/src/main.rt). It times `Router::handle` over five batches of 500 GETs after warmup, with one or 64 literal paths and one overlapping capture. The median includes target parsing and an empty response, not sockets, worker startup, authentication or SQLite. It does not measure HTTP throughput.
 

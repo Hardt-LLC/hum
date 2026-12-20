@@ -3,8 +3,6 @@
 use crate::{Json, Response, Router, dispatch};
 use std::io::{self, BufRead, Write};
 
-const REPLY_LIMIT: usize = 2 * 1024 * 1024;
-
 /// Serialize all durable state deterministically. Restoring a snapshot must
 /// reproduce the same state and JSON (including field order and number spelling).
 /// Read handlers and guards must not mutate durable state through shared references.
@@ -102,19 +100,20 @@ impl<S: Snapshot> Router<S> {
             return Ok(false);
         };
         let fits = response.frame(frame);
-        if frame.len() >= REPLY_LIMIT {
-            // Even a read response needs the empty snapshot's tab separator.
-            Response::error(500, "Response too large").frame(frame);
-        } else if write && fits && response.status() < 400 {
-            if let Some(next) = snapshot_text(&self.state) {
-                if dispatch::commit_size(response.status(), next.len(), frame.len()).is_some() {
-                    *committed = next;
-                    return Ok(true);
+        match dispatch::snapshot_stage(write, fits, response.status(), frame.len()) {
+            None => { Response::error(500, "Response too large").frame(frame); }
+            Some(true) => {
+                if let Some(next) = snapshot_text(&self.state) {
+                    if dispatch::commit_size(response.status(), next.len(), frame.len()).is_some() {
+                        *committed = next;
+                        return Ok(true);
+                    }
+                    Response::error(500, "Response too large").frame(frame);
+                } else {
+                    Response::error(500, "Invalid state snapshot").frame(frame);
                 }
-                Response::error(500, "Response too large").frame(frame);
-            } else {
-                Response::error(500, "Invalid state snapshot").frame(frame);
             }
+            Some(false) => {}
         }
         if write {
             // An application may have mutated state even if it returned an error.
@@ -199,6 +198,53 @@ mod tests {
             assert_eq!(read.get("body").unwrap().as_str(), Some("good"));
             assert!(lines.next().is_none());
         }
+    }
+
+    #[test]
+    fn final_middleware_status_controls_publication_and_rollback() {
+        let mut app = router();
+        app.middleware(|_, _| None, |_, req, response| match req.path() {
+            "/keep" => Response::empty(399),
+            "/discard" => Response::empty(400),
+            _ => response,
+        });
+        let input = concat!("LOAD\t\nPOST\t/keep\t\t\t\nPOST\t/discard\t\t\t\n",
+                            "HEAD\t/\t\t\t\nOPTIONS\t/\t\t\t\nGET\t/\t\t\t\n");
+        let mut output = Vec::new();
+        app.serve_stored(input.as_bytes(), &mut output).unwrap();
+        let text = String::from_utf8(output).unwrap();
+        let mut lines = text.strip_prefix("http\t2\ttrace\troles\n\"seed\"\n").unwrap().lines();
+        reply(lines.next().unwrap(), "\"keep\"", 399);
+        reply(lines.next().unwrap(), "", 400);
+        reply(lines.next().unwrap(), "", 200);
+        reply(lines.next().unwrap(), "", 204);
+        assert_eq!(reply(lines.next().unwrap(), "", 200).get("body").unwrap().as_str(), Some("keep"));
+        assert!(lines.next().is_none());
+    }
+
+    #[test]
+    fn replacement_at_the_wire_limit_commits_but_one_more_byte_rolls_back() {
+        let mut app = router();
+        app.put("/:value", |state, req| {
+            state.0 = req.params().single("value").unwrap().to_string();
+            let mut envelope = String::new();
+            Response::text(200, "").frame(&mut envelope);
+            // Both candidate snapshots are six bytes (four letters in quotes).
+            let room = 2 * 1024 * 1024 - 6 - 1 - envelope.len();
+            let extra = req.query().u32("extra").unwrap() as usize;
+            Response::text(200, &"r".repeat(room + extra))
+        });
+        let input = "LOAD\t\nPUT\t/kept?extra=0\t\t\t\nPUT\t/lost?extra=1\t\t\t\nGET\t/\t\t\t\n";
+        let mut output = Vec::new();
+        app.serve_stored(input.as_bytes(), &mut output).unwrap();
+        let text = String::from_utf8(output).unwrap();
+        let mut lines = text.strip_prefix("http\t2\ttrace\troles\n\"seed\"\n").unwrap().lines();
+        let largest = lines.next().unwrap();
+        assert!(largest.starts_with("\"kept\"\t"));
+        assert_eq!(largest.len() + 1, 2 * 1024 * 1024);
+        reply(lines.next().unwrap(), "", 500);
+        assert_eq!(reply(lines.next().unwrap(), "", 200).get("body").unwrap().as_str(), Some("kept"));
+        assert!(lines.next().is_none());
     }
 
     #[test]

@@ -22,6 +22,48 @@ const READ_SECONDS: u64 = 5;
 const WRITE_SECONDS: u64 = 2;
 const DRAIN_MILLIS: u64 = 250;
 
+/// Options for a loopback-published native HTTP site. No host services are enabled.
+pub struct Native {
+    workers: usize,
+    stylesheet: Option<&'static str>,
+}
+
+impl Native {
+    pub fn new(workers: usize) -> io::Result<Self> {
+        if !(1..=MAX_WORKERS).contains(&workers) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "Expected 1 to 8 native workers"));
+        }
+        Ok(Self { workers, stylesheet: None })
+    }
+
+    /// No arguments selects the hosted worker. Only --hum-native [1..8] selects native HTTP.
+    pub fn from_args() -> io::Result<Option<Self>> {
+        let mut args = std::env::args();
+        let _program = args.next_bytes();
+        Self::parse(|| args.next_bytes())
+    }
+
+    fn parse<'a>(mut next: impl FnMut() -> Option<&'a [u8]>) -> io::Result<Option<Self>> {
+        let Some(flag) = next() else { return Ok(None); };
+        let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "Expected --hum-native [1..8]");
+        if flag != b"--hum-native" { return Err(invalid()); }
+        let workers = match next() {
+            None => 1,
+            Some(count) => {
+                if count.len() != 1 || !count[0].is_ascii_digit() || next().is_some() { return Err(invalid()); }
+                (count[0] - b'0') as usize
+            },
+        };
+        Ok(Some(Self::new(workers)?))
+    }
+
+    /// Link a compiled stylesheet from native HTML. Reserves the GET /app.css route.
+    pub fn stylesheet(mut self, css: &'static str) -> Self {
+        self.stylesheet = Some(css);
+        self
+    }
+}
+
 struct Head<'a> {
     method: &'a str,
     target: &'a str,
@@ -106,7 +148,7 @@ fn reason(status: u16) -> &'static str {
     match status {
         200 => "OK", 201 => "Created", 204 => "No Content", 205 => "Reset Content", 303 => "See Other", 304 => "Not Modified",
         400 => "Bad Request", 403 => "Forbidden", 404 => "Not Found", 405 => "Method Not Allowed",
-        408 => "Request Timeout", 413 => "Content Too Large", 414 => "URI Too Long", 415 => "Unsupported Media Type",
+        408 => "Request Timeout", 409 => "Conflict", 413 => "Content Too Large", 414 => "URI Too Long", 415 => "Unsupported Media Type", 422 => "Unprocessable Content",
         431 => "Request Header Fields Too Large", 500 => "Internal Server Error", 501 => "Not Implemented", _ => "",
     }
 }
@@ -123,14 +165,15 @@ struct Reply {
 }
 
 impl Reply {
-    fn new(head_only: bool, response: Response, close: bool) -> Self {
-        let supported = matches!(response.kind(), "html" | "json" | "text" | "empty" | "redirect");
+    fn new(head_only: bool, response: Response, close: bool, styled: bool) -> Self {
+        let supported = matches!(response.kind(), "html" | "json" | "text" | "empty" | "redirect" | "native-css");
         let response = if !supported { Response::error(501, "Response kind requires the Hum host") }
             else if response.body().len() > MAX_REPLY || response.title().len() > 4096 { Response::error(500, "Response too large") }
             else { response };
         let status = response.status();
         let connection = if close { "close" } else { "keep-alive" };
-        let mut head = format!("HTTP/1.1 {} {}\r\nConnection: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: same-origin\r\nContent-Security-Policy: default-src 'none'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'\r\n", status, reason(status), connection);
+        let style_policy = if styled { " style-src 'self';" } else { "" };
+        let mut head = format!("HTTP/1.1 {} {}\r\nConnection: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: same-origin\r\nContent-Security-Policy: default-src 'none';{} form-action 'self'; frame-ancestors 'none'; base-uri 'none'\r\n", status, reason(status), connection, style_policy);
         for (name, value) in [("Allow", response.allow()), ("Location", response.location())] {
             if !value.is_empty() { head.push_str(name); head.push_str(": "); head.push_str(value); head.push_str("\r\n"); }
         }
@@ -144,10 +187,12 @@ impl Reply {
                 "html" => {
                     let mut title = Page::new();
                     title.text(response.title());
-                    prefix = format!("<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{}</title><body>", title.html());
+                    let link = if styled { "<link rel=\"stylesheet\" href=\"/app.css\">" } else { "" };
+                    prefix = format!("<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{}</title>{}<body>", title.html(), link);
                     suffix = "</body></html>";
                     "text/html; charset=utf-8"
                 },
+                "native-css" => "text/css; charset=utf-8",
                 "json" => "application/json", _ => "text/plain; charset=utf-8",
             };
             let length = prefix.len() + response.body().len() + suffix.len();
@@ -199,12 +244,18 @@ enum App<'a, S> {
     Shared(&'a Routes<S>, &'a RwLock<S>),
 }
 
-impl<S> App<'_, S> {
-    fn handle(&mut self, head: &Head<'_>, body: &str) -> Response {
-        match self {
-            Self::Local(app) => app.handle(head.method, head.target, head.media, body),
-            Self::Shared(routes, state) => routes.handle_native(*state, head.method, head.target, head.media, body),
-        }
+struct Site<'a, S> {
+    app: App<'a, S>,
+    styled: bool,
+}
+
+impl<S> Site<'_, S> {
+    fn reply(&mut self, head: &Head<'_>, body: &str, close: bool) -> Reply {
+        let response = match &mut self.app {
+            App::Local(app) => app.handle(head.method, head.target, head.media, body),
+            App::Shared(routes, state) => routes.handle_native(*state, head.method, head.target, head.media, body),
+        };
+        Reply::new(head.method == "HEAD", response, close, self.styled)
     }
 }
 
@@ -241,7 +292,7 @@ impl Client {
     }
 
     #[unconfined]
-    fn read<S>(&mut self, app: &mut App<'_, S>, scratch: &mut [u8], now: Instant) -> Result<Turn, u16> {
+    fn read<S>(&mut self, site: &mut Site<'_, S>, scratch: &mut [u8], now: Instant) -> Result<Turn, u16> {
         if now.duration_since(self.since) >= Duration::from_secs(READ_SECONDS) {
             return if self.input.len() == self.start { Ok(Turn::Done) } else { Err(408) };
         }
@@ -280,9 +331,8 @@ impl Client {
             return Ok(Turn::Progress);
         }
         let body = std::str::from_utf8(&bytes[end..frame_len]).map_err(|_| 400u16)?;
-        let response = app.handle(&head, body);
         self.requests += 1;
-        self.phase = Phase::Writing(Reply::new(head.method == "HEAD", response, head.close || self.requests == MAX_REQUESTS));
+        self.phase = Phase::Writing(site.reply(&head, body, head.close || self.requests == MAX_REQUESTS));
         self.since = Instant::now();
         self.start += frame_len;
         self.scanned = 0;
@@ -293,13 +343,13 @@ impl Client {
     }
 
     #[unconfined]
-    fn tick<S>(&mut self, app: &mut App<'_, S>, scratch: &mut [u8], now: Instant) -> Turn {
+    fn tick<S>(&mut self, site: &mut Site<'_, S>, scratch: &mut [u8], now: Instant) -> Turn {
         match &mut self.phase {
-            Phase::Reading => match self.read(app, scratch, now) {
+            Phase::Reading => match self.read(site, scratch, now) {
                 Ok(turn) => turn,
                 Err(status) => {
                     let head_only = self.input[self.start..].starts_with(b"HEAD ");
-                    self.phase = Phase::Writing(Reply::new(head_only, Response::error(status, reason(status)), true));
+                    self.phase = Phase::Writing(Reply::new(head_only, Response::error(status, reason(status)), true, site.styled));
                     self.since = now;
                     Turn::Progress
                 },
@@ -378,7 +428,7 @@ fn bind() -> io::Result<TcpListener> {
 }
 
 #[unconfined]
-fn serve<S>(listener: &TcpListener, mut app: App<'_, S>, capacity: usize, stopping: &AtomicBool) -> io::Result<()> {
+fn serve<S>(listener: &TcpListener, mut site: Site<'_, S>, capacity: usize, stopping: &AtomicBool) -> io::Result<()> {
     let mut clients: Vec<Client> = Vec::with_capacity(capacity);
     let mut scratch = [0u8; READ_CHUNK];
     while !stopping.load(Ordering::Relaxed) {
@@ -395,7 +445,7 @@ fn serve<S>(listener: &TcpListener, mut app: App<'_, S>, capacity: usize, stoppi
         let mut progress = false;
         let mut index = 0;
         while index < clients.len() {
-            match clients[index].tick(&mut app, &mut scratch, Instant::now()) {
+            match clients[index].tick(&mut site, &mut scratch, Instant::now()) {
                 Turn::Done => { clients.swap_remove(index); progress = true; },
                 Turn::Progress => { index += 1; progress = true; },
                 Turn::Wait => { index += 1; },
@@ -409,22 +459,40 @@ fn serve<S>(listener: &TcpListener, mut app: App<'_, S>, capacity: usize, stoppi
 impl<S> Router<S> {
     /// Serve inside the CLI's loopback-published container. State need not be Send or Sync.
     #[unconfined]
-    pub fn run_native(mut self) -> io::Result<()> {
+    pub fn run_native(self) -> io::Result<()> { self.serve_local(false) }
+
+    #[unconfined]
+    fn serve_local(mut self, styled: bool) -> io::Result<()> {
         let listener = bind()?;
-        serve(&listener, App::Local(&mut self), MAX_CLIENTS, &AtomicBool::new(false))
+        serve(&listener, Site { app: App::Local(&mut self), styled }, MAX_CLIENTS, &AtomicBool::new(false))
     }
 }
 
 impl<S: Send + Sync> Router<S> {
     /// Serve with 1..=8 socket workers sharing one application state. One uses the local loop.
     #[unconfined]
-    pub fn run_native_workers(self, workers: usize) -> io::Result<()> {
-        if !(1..=MAX_WORKERS).contains(&workers) {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "Expected 1 to 8 native workers"));
+    pub fn run_native_workers(self, workers: usize) -> io::Result<()> { Native::new(workers)?.serve(self) }
+}
+
+impl Native {
+    fn mount<S>(&self, app: &mut Router<S>) -> io::Result<()> {
+        if let Some(css) = self.stylesheet {
+            if css.len() > MAX_REPLY { return Err(io::Error::new(io::ErrorKind::InvalidInput, "Native stylesheet exceeds 2 MiB")); }
+            // Middleware and the socket writer see the same borrowed bytes.
+            app.document("/app.css", Response::new(200, "native-css", css));
         }
-        if workers == 1 { return self.run_native(); }
+        Ok(())
+    }
+
+    /// Serve one router and its optional embedded stylesheet. All workers share the same state.
+    #[unconfined]
+    pub fn serve<S: Send + Sync>(self, mut app: Router<S>) -> io::Result<()> {
+        self.mount(&mut app)?;
+        let workers = self.workers;
+        let styled = self.stylesheet.is_some();
+        if workers == 1 { return app.serve_local(styled); }
         let listener = bind()?;
-        let (state, routes) = self.into_parts();
+        let (state, routes) = app.into_parts();
         let state = RwLock::new(state);
         let stopping = AtomicBool::new(false);
         thread::scope(|scope| {
@@ -433,7 +501,7 @@ impl<S: Send + Sync> Router<S> {
                 let capacity = MAX_CLIENTS / workers + if index < MAX_CLIENTS % workers { 1 } else { 0 };
                 let (listener, routes, state, stopping) = (&listener, &routes, &state, &stopping);
                 let started = thread::Builder::new().spawn_scoped(scope, move || {
-                    let result = serve(listener, App::Shared(routes, state), capacity, stopping);
+                    let result = serve(listener, Site { app: App::Shared(routes, state), styled }, capacity, stopping);
                     if result.is_err() { stopping.store(true, Ordering::Relaxed); }
                     result
                 });
@@ -452,6 +520,37 @@ impl<S: Send + Sync> Router<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn listener_is_opt_in_and_invalid_arguments_do_not_fall_back_to_hosted() {
+        fn parse(args: &[&str]) -> io::Result<Option<Native>> {
+            let mut args = args.iter();
+            Native::parse(|| args.next().map(|value| value.as_bytes()))
+        }
+        assert!(parse(&[]).unwrap().is_none());
+        assert_eq!(parse(&["--hum-native"]).unwrap().unwrap().workers, 1);
+        assert_eq!(parse(&["--hum-native", "8"]).unwrap().unwrap().workers, 8);
+        let mut invalid_utf8 = [b"--hum-native".as_slice(), &[0xff]].into_iter();
+        assert!(matches!(Native::parse(|| invalid_utf8.next()), Err(error) if error.kind() == io::ErrorKind::InvalidInput));
+        for args in [&["unknown"][..], &["--hum-nativ"], &["--hum-native", "0"], &["--hum-native", "9"],
+                     &["--hum-native", "01"], &["--hum-native", "+1"], &["--hum-native", "1", "unexpected"]] {
+            assert!(matches!(parse(args), Err(error) if error.kind() == io::ErrorKind::InvalidInput));
+        }
+    }
+    #[test]
+    fn stylesheet_is_visible_to_response_middleware() {
+        let mut app = Router::new(());
+        app.middleware(|_, _| None, |_, _, res| {
+            if res.status() == 200 && res.body().is_empty() { Response::empty(204) } else { res }
+        });
+        let native = Native::new(1).unwrap().stylesheet("body { color: navy; }");
+        native.mount(&mut app).unwrap();
+        for method in ["GET", "HEAD"] {
+            let res = app.handle(method, "/app.css", "", "");
+            assert_eq!(res.status(), 200);
+            assert_eq!(res.body(), "body { color: navy; }");
+        }
+    }
 
     #[test]
     fn invalid_worker_counts_fail_before_listening() {
