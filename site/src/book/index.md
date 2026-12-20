@@ -8,13 +8,15 @@ For a website or API, follow [Websites and APIs](http.html). The [server starter
 
 [Try Dispatch](https://hardt-llc.github.io/hum/try/dispatch/) in this tab or [run it as a service](dispatch-app.html#start) on SQLite or PostgreSQL. The [catalog](sql.html#relations) joins tables and pages through tied results, the [SQL ledger](sql.html#ledger) demonstrates rollback, and the [reports example](jobs.html) runs background jobs. The [gateway](files.html#send) shows how to upload files, [send live updates](streams.html) and [trace a request](operations.html).
 
+For password signup, private drafts, publishing and search, [start a Fieldnotes journal](fieldnotes.html#start). Compare its [permissions and revision checks](dispatch.html#access) with the SQL updates that enforce them.
+
 [Run the counter](https://hardt-llc.github.io/hum/try/counter/) or [edit a checklist](https://hardt-llc.github.io/hum/try/desk/). Both examples run the Rattle executable in your tab. The [browser guide](browser.html) explains how it works and what the emulator can’t do.
 
 To change the code without installing a CLI, [download the counter starter](../hum-starter.tar.gz) and follow [Your first app](first-app.html). To trace an HTTP request in a checkout, use the full source below.
 
 ## Start a project {#new}
 
-[Install the user-local CLI](deployment.html#install) to create projects without a checkout. Choose `hum new my-app` for the counter, `--server` for a website and API, `--sql` for Dispatch, or `--jobs` for a report queue. The destination must be new; its parent must already exist.
+[Install the user-local CLI](deployment.html#install) to create projects without a checkout. Choose `hum new my-app` for the counter, `--server` for a website and API, `--sql` for Dispatch, `--fieldnotes` for a journal, or `--jobs` for a report queue. The destination must be new; its parent must already exist.
 
 ```
 hum new --jobs my-reports

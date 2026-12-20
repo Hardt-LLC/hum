@@ -106,6 +106,40 @@ pub(crate) fn grants(user: usize, index: usize, role: &str, wanted: &str) -> boo
     role == wanted
 }
 
+/// An empty principal never owns a row, including a row with an empty owner.
+/// Only an authenticated role grant can bypass exact owner equality.
+#[total]
+pub(crate) fn manage(user: &str, owner: &str, elevated: bool) -> bool
+    ensures accepted {
+        result ≡ true → (0 < length user.now) × (elevated ≡ false → user.now ≡ owner.now)
+    }
+    ensures owned { 0 < length user.now → user.now ≡ owner.now → result ≡ true }
+    ensures privileged { 0 < length user.now → elevated ≡ true → result ≡ true }
+{
+    if user.len() == 0 { return false; }
+    if elevated { return true; }
+    user == owner
+}
+
+/// Publication consumes an observed draft revision. Reserve room to advance
+/// it by one in both SQLite and PostgreSQL's signed INTEGER column.
+#[total]
+pub(crate) fn publish(allowed: bool, published: bool, revision: u32, expected: u32) -> Option<u32>
+    ensures accepted {
+        (next : ℕ) → result ≡ Some next → (allowed ≡ true) × (published ≡ false) ×
+        (revision ≡ expected) × (0 < revision) × (next ≡ revision + 1) × (next < 2147483648)
+    }
+    ensures complete {
+        allowed ≡ true → published ≡ false → revision ≡ expected → 0 < revision →
+        revision < 2147483647 → result ≡ Some (revision + 1)
+    }
+{
+    if !allowed || published || revision != expected || revision == 0 || revision >= 2147483647 {
+        return None;
+    }
+    Some(revision + 1)
+}
+
 /// A poisoned transaction must not return a commit-eligible response, even if
 /// application code ignored the error. Preserve explicit error responses.
 #[total]

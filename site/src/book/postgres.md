@@ -29,7 +29,17 @@ HUM_READERS=2 ./hum serve
 
 This opens three long-lived database sessions. The writer handles mutations and background work. Each extra worker owns a connection to the same database, not a lagging replica. Hum sends GET, HEAD and OPTIONS to the least busy reader. Every statement in a request uses that worker's connection until commit or rollback. An overlapping read can see an older committed snapshot. A new request after a successful write sees that change or a later commit.
 
-Set `HUM_READERS` to 0–8. Budget one writer plus that many readers **per host**, including during rolling upgrades. Each connection also needs a SQL process and a Rattle worker. Connect directly or use a session-mode proxy. If any worker or database connection fails, Hum withdraws readiness rather than silently replaying a transaction. Restart the affected host.
+For independent writes, set `HUM_WRITERS` to the **total** number of writers (1–8, default 1). Set `HUM_READERS` to the number of extra read-only workers (0–8, default 0). For example, `HUM_WRITERS=4 HUM_READERS=2 ./hum serve` opens six connections. Each connection needs a SQL process and a Rattle worker. Budget these **per host**, including during rolling upgrades. Connect directly or use a session-mode proxy.
+
+Mutations go to a writer with the fewest outstanding requests. Without dedicated readers, reads use that same pool but still run in read-only transactions. The first writer alone schedules jobs. Shutdown waits for every lane, even when a client disconnects. A lost worker or connection withdraws readiness; restart the affected host. SQLite, snapshot and non-SQL routers reject multiple writers.
+
+## Handle conflicting writes {#conflicts}
+
+The default conflict body is JSON. A form handler can attach `response.on_conflict(|ui| { ui.text("Not saved. Reload before trying again."); })` to supply a `409` page instead. It is rendered before the commit decision, counts toward the response frame limit and must not rely on any changes having succeeded. See [the journal’s edit flow](fieldnotes.html#conflicts).
+
+Two simultaneous requests can read the same draft. If they both try to publish it, a serializable transaction can fail during a statement **or at commit**. A confirmed PostgreSQL serialization failure (`40001`), deadlock (`40P01`) or lock timeout (`55P03`) returns `409` with a transaction conflict error. Hum rolls back the rejected change, suppresses its channel publication and keeps the connection available. No handler is replayed.
+
+Read the latest state before deciding whether to resubmit. A network failure during commit is different: the outcome may be unknown. Do not assume that a missing reply, a `503`, or a lost connection means the write did not happen. Use stable operation IDs for external effects. Increasing the pool can help disjoint rows, but will not make a shared sequence row or a contested balance independent.
 
 Each connection prepares up to 64 different statements, including any casts needed for integer parameters. Later statements still run without a saved name. Each read-only transaction also caches its first eight distinct successful queries, including bindings. A repeated, byte-identical call uses the cached result and still counts toward the 128-call limit. Commit and rollback discard these results. Write transactions never cache rows, so a second query can see the handler's own changes. This is not an HTTP response cache.
 

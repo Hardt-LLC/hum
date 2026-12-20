@@ -74,6 +74,36 @@ app.run_schema(&[
 
 Already deployed a migration list? Put `Migration::History(MIGRATIONS)` first and append steps for **new** changes. Do not regenerate historical SQL, even if it would create the same table. Freeze the definition array and column names used by each published `Create` step. Later changes get their own ID and statement. `run_schema_jobs` accepts the same steps and a job handler; include `Migration::History(JOB_MIGRATIONS)` at its original position.
 
+## Declare a model {#models}
+
+A model pairs a Rattle field with a typed column. Declare the projection once, then select or insert whole records. `String` maps to a text column, `i64` to an integer. `Option` makes a field nullable. An unexpected type, missing column or out-of-range integer fails the request rather than silently filling in a default.
+
+```rt
+use hum::query::Model;
+
+hum::model! {
+    struct Note(NOTES) { id: i64 => ID, body: String => BODY }
+}
+```
+
+```rt Inside a write handler returning Result<_, Response>
+let note = Note { id: 42, body: "Mark the crossing".to_string() };
+db.insert_model(&note)?;
+let notes = db.select(Note::select().filter(ID.ge(40)).limit(10))?;
+```
+
+A model does not modify a schema. Keep the original `Create` step unchanged and append one named step per change. A nullable addition uses `column.add_nullable()`. For a required column use `add_default` with a literal of the right type so existing rows can be upgraded. SQLite uses its 64-bit `INTEGER` spelling for integer additions, including on `STRICT` tables. PostgreSQL uses `BIGINT`.
+
+```rt After the original table definition
+const RANK: Integer = NOTES.integer("display_rank");
+app.run_schema(&[
+    Migration::Create("notes-v1", NOTES, NOTES_V1),
+    Migration::Sql("notes-body-index", "CREATE INDEX notes_body ON notes(body)"),
+    Migration::AddColumn("rank", NOTES, RANK.add_default(0)),
+    Migration::Index("rank-id", "notes_rank_id", NOTES, &[RANK.column(), ID.column()]),
+])
+```
+
 ## Query with typed columns {#queries}
 
 ```rt Inside handlers returning Result<_, Response>
@@ -139,7 +169,21 @@ curl 'http://127.0.0.1:4317/items?size=1&after_rank=1&after_id=4'
 curl 'http://127.0.0.1:4317/items/branded?order=desc'
 ```
 
-The first page contains **Loose leaf** with a null `brand_name`; the next contains **Almanac** from Field Press. `/items/branded` excludes unbranded items. The example accepts pages up to 256 items, fetching at most 64 rows per call within the same read transaction so even fully escaped names fit the SQL reply limit. The same example and migration history run on [PostgreSQL](postgres.html).
+The first page contains **Loose leaf** with a null `brand_name`; the next contains **Almanac** from Field Press. `/items/branded` excludes unbranded items. The example accepts pages up to 256 items, fetching at most 32 rows per call within the same read transaction so even fully escaped names fit the SQL reply limit. The same example and migration history run on [PostgreSQL](postgres.html).
+
+## Join models and calculate totals {#groups}
+
+The [catalog source](https://github.com/Hardt-LLC/hum/blob/main/examples/catalog/src/main.rt) declares `Item` and `Brand` models. Try `/items/related` for nested records, `/brands` for the parent list and `/items/stats?min_rank=1` for totals by brand.
+
+```rt In the catalog
+let pairs = db.select(ITEMS.left_join(BRANDS, ITEM_BRAND.matches(BRAND_ID))
+    .models::<Item, Brand>().limit(32))?;
+let groups = db.select(ITEM_BRAND.group_stats(RANK).filter(RANK.ge(1)).limit(32))?;
+```
+
+The join returns one `(Item, Option<Brand>)` per SQL row in a single query. Both models must include their join keys. A missing right-hand key means `None` on a left join; a nullable attribute alone never does.
+
+Group on an integer or text column. Each group has `key`, `rows`, `count`, `min`, `max` and `total`. `rows` counts all rows; `count` counts non-null measures. A group with no measures has null extrema and total. Null keys sort first. Totals accumulate exactly before the final safe-integer check. Filter before grouping, order by the group key and use `limit`, not a row cursor.
 
 ## Bind values and read rows {#binding}
 
@@ -158,7 +202,7 @@ Keep SQL in the application source. Do not format request data into statements. 
 
 ## Know the transaction boundary {#transactions}
 
-Register GET handlers with `read`, not `get`. With SQLite, one Rattle worker handles requests in order and the host sets the database to query-only for reads. A separate process owns the SQLite connection so that a slow statement cannot block the HTTP event loop. With PostgreSQL, you can add [parallel read connections](postgres.html#pool). A worker timeout retires the service; check for a possible commit before retrying.
+Register GET handlers with `read`, not `get`. With SQLite, one Rattle worker handles requests in order and the host sets the database to query-only for reads. A separate process owns the SQLite connection so that a slow statement cannot block the HTTP event loop. With PostgreSQL, you can add [parallel readers and writers](postgres.html#pool). A confirmed transaction conflict returns `409` without replaying the request. A worker timeout retires the service; check for a possible commit before retrying.
 
 Requests that do not reach SQL skip transaction setup entirely. SQLite reuses up to 64 prepared statements per connection, not result rows. All statements from a write handler and its middleware share one transaction. A final status below `400` proposes a commit. An error response, a failed SQL call, or a refused host action rolls the transaction back. An ignored SQL error cannot turn a partial update into a successful response. A failed commit is not acknowledged. A lost connection after commit can still hide a successful write from the caller; check the ledger before retrying.
 

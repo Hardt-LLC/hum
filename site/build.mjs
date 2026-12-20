@@ -27,16 +27,16 @@ function archive(chapters, output) {
   const source = [
     ...template.flatMap(([dir, files]) => files.map(file => join(dir, file))),
     'README.md', 'package.json', 'package-lock.json', 'host/new.mjs', 'install-hum.py',
-    ...['counter', 'desk', 'server', 'gateway', 'ledger', 'native', 'jobs', 'dispatch', 'catalog'].flatMap(app =>
+    ...['counter', 'desk', 'server', 'gateway', 'ledger', 'native', 'jobs', 'dispatch', 'catalog', 'fieldnotes'].flatMap(app =>
       ['BUILD.bazel', 'src/main.rt'].map(file => `examples/${app}/${file}`)),
-    ...['counter', 'desk', 'server', 'gateway', 'dispatch'].map(app => `examples/${app}/app.css`),
+    ...['counter', 'desk', 'server', 'gateway', 'dispatch', 'fieldnotes'].map(app => `examples/${app}/app.css`),
     ...['Dockerfile', '.dockerignore', 'bench.sh', 'client/main.go', 'client/main_test.go', 'gin/go.mod', 'gin/go.sum',
       'gin/main.go', 'axum/Cargo.toml', 'axum/Cargo.lock', 'axum/src/main.rs'].map(file => `bench/http/${file}`),
     ...['Dockerfile', 'bench.sh', 'client.mjs', 'client.test.mjs', 'app/BUILD.bazel', 'app/src/main.rt', 'gin/go.mod',
       'gin/go.sum', 'gin/main.go', 'axum/Cargo.toml', 'axum/Cargo.lock', 'axum/src/main.rs'].map(file => `bench/service/${file}`),
     'examples/desk/src/screen.rt', 'bench/routes/BUILD.bazel', 'bench/routes/src/main.rt', 'tests/serve.mjs',
     'bench/service/codec/BUILD.bazel', 'bench/service/codec/src/main.rt',
-    ...['auth', 'board', 'browser', 'catalog', 'export', 'files', 'gateway', 'http', 'live', 'new', 'operations', 'policy', 'release', 'security',
+    ...['auth', 'board', 'browser', 'catalog', 'export', 'fieldnotes', 'files', 'gateway', 'http', 'live', 'new', 'operations', 'policy', 'release', 'security', 'tools',
       'service', 'site', 'sql', 'state', 'store', 'streams', 'watch', 'dispatch', 'identity', 'jobs', 'native', 'postgres', 'redis'].map(name => `tests/${name}.test.mjs`),
     'site/build.mjs', 'site/demo.mjs', 'site/dispatch.js', 'site/dispatch-worker.js', 'site/BUILD.bazel', ...assets.map(file => `site/assets/${file}`),
     ...['main', 'home', 'docs', 'book', 'prose', 'listing'].map(name => `site/src/${name}.rt`),
@@ -58,7 +58,7 @@ function archive(chapters, output) {
   execFileSync('tar', ['-czf', join(output, 'hum-cli.tar.gz'), '--', ...cliFiles], {cwd: root, env});
   const temp = mkdtempSync(join(tmpdir(), 'hum-download-'));
   try {
-    for (const [name, example] of [['starter', 'counter'], ['server', 'server'], ['sql', 'dispatch'], ['jobs', 'jobs']]) {
+    for (const [name, example] of [['starter', 'counter'], ['server', 'server'], ['sql', 'dispatch'], ['jobs', 'jobs'], ['fieldnotes', 'fieldnotes']]) {
       const cwd = createProject(join(temp, name), example);
       execFileSync('tar', ['-czf', join(output, `hum-${name}.tar.gz`), '.'], {cwd, env});
     }
@@ -101,16 +101,16 @@ function build(bundleDir) {
     return;
   }
   const files = [...assets.map(name => '/assets/' + name), '/hum.tar.gz', '/hum-starter.tar.gz', '/hum-server.tar.gz',
-    '/hum-sql.tar.gz', '/hum-jobs.tar.gz', '/hum-cli.tar.gz'];
+    '/hum-sql.tar.gz', '/hum-jobs.tar.gz', '/hum-fieldnotes.tar.gz', '/hum-cli.tar.gz'];
   const manifest = pathToFileURL(join(output, 'routes.json'));
   writeFileSync(manifest, JSON.stringify({pages: [...pages], assets: files.map(path => [path, types[extname(path)]])}));
   return manifest;
 }
 
 export function siteServer() {
-  if (['HUM_KEYS', 'HUM_IDENTITY', 'HUM_REDIS', 'HUM_REDIS_NAMESPACE', 'HUM_JOB_ROLE',
+  if (['HUM_KEYS', 'HUM_IDENTITY', 'HUM_ACCOUNTS', 'HUM_REDIS', 'HUM_REDIS_NAMESPACE', 'HUM_JOB_ROLE',
     'HUM_CORS_ORIGINS', 'HUM_STATIC_DIR', 'HUM_UPLOAD_DIR'].some(k => process.env[k] !== undefined) ||
-      Number(process.env.HUM_READERS ?? 0) !== 0 || Number(process.env.HUM_METRICS ?? 0) !== 0) {
+      Number(process.env.HUM_READERS ?? 0) !== 0 || Number(process.env.HUM_WRITERS ?? 1) !== 1 || Number(process.env.HUM_METRICS ?? 0) !== 0) {
     throw new Error('Configured HTTP services require an HTTP router.');
   }
   const dir = process.env.HUM_WATCH_DIR;

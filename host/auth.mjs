@@ -2,6 +2,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { appendFileSync, existsSync, readFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { callbackEndpoint, createIdentity, maxTransactions } from './identity.mjs';
+import { accountForm, openAccounts } from './accounts.mjs';
 import { principal } from './policy.mjs';
 import { error } from './worker.mjs';
 
@@ -56,10 +57,14 @@ function form(user, invalid, provider) {
   return `<main class="access"><header><small>Hum / Private server</small></header>${content}</main>`;
 }
 
-export function createAccess({keys, identity, secure, origin, shared, sessionSeconds = 3600, maxSessions = 32, maxPerUser = maxSessions}) {
-  if ((keys === undefined) === (identity === undefined)) throw new TypeError('Configure exactly one Hum credential source.');
+export function createAccess({keys, identity, accounts: accountPath, secure, origin, shared, sessionSeconds = 3600, maxSessions = 32, maxPerUser = maxSessions}) {
+  if ([keys, identity, accountPath].filter(value => value !== undefined).length !== 1)
+    throw new TypeError('Configure exactly one Hum credential source.');
+  const local = accountPath !== undefined;
+  if (local && shared) throw new TypeError('Local password accounts cannot share sessions across hosts.');
+  let passwords;
   if (!Number.isSafeInteger(sessionSeconds) || sessionSeconds < 1 || sessionSeconds > 86400) throw configError();
-  const source = readFileSync(keys ?? identity, 'utf8');
+  const source = local ? null : readFileSync(keys ?? identity, 'utf8');
   // Never authorize a session minted under a different issuer, key file, role
   // mapping or transport policy. Pin the same bytes that were actually parsed.
   const scope = shared && digest(JSON.stringify([origin, secure, sessionSeconds, keys !== undefined, source]));
@@ -70,7 +75,7 @@ export function createAccess({keys, identity, secure, origin, shared, sessionSec
   const live = entry => entry !== undefined && (shared || performance.now() < entry.until) &&
     (entry.expires === undefined || Date.now() < entry.expires);
   function lookup(key, proxyUser) {
-    if (!key || !/^[A-Za-z0-9_-]{43}$/.test(key)) return;
+    if (!users || !key || !/^[A-Za-z0-9_-]{43}$/.test(key)) return;
     const user = users.get(digest(key));
     if (user && (!secure || user === proxyUser)) return {user, roles: noRoles};
   }
@@ -88,7 +93,7 @@ export function createAccess({keys, identity, secure, origin, shared, sessionSec
     const redirect = location => { res.writeHead(303, {Location: location}).end(); };
     const login = () => redirect(dedicated ? endpoint : `http://${sessionHost(req.socket.localPort)}${endpoint}`);
     const deny = () => {
-      res.setHeader('WWW-Authenticate', 'Bearer realm="Hum"');
+      if (!local) res.setHeader('WWW-Authenticate', 'Bearer realm="Hum"');
       throw error(401, 'Authentication required.');
     };
     const setCookie = (key, value, seconds, sameSite) => res.appendHeader('Set-Cookie',
@@ -99,7 +104,7 @@ export function createAccess({keys, identity, secure, origin, shared, sessionSec
       if (!provider) return lookup(key, proxyUser);
       try { return await provider.verify(key, proxyUser); } catch (cause) { if (cause.status === 401) return deny(); throw cause; }
     };
-    async function issueSession(account, replaceId) {
+    async function issueSession(account, replaceId, register) {
       const duration = Math.floor(Math.min(sessionSeconds * 1000, account.expires === undefined ? Infinity : account.expires - Date.now()));
       if (duration <= 0) return deny();
       const fresh = token();
@@ -115,10 +120,13 @@ export function createAccess({keys, identity, secure, origin, shared, sessionSec
         if (replaceId && !sessions.has(replaceId)) return deny();
         if (count >= maxPerUser) throw error(429, 'Too many sessions for this account.');
         if (!replaceId && sessions.size >= maxSessions) throw error(503, 'Session limit reached.');
+        // No await between the capacity check, the insert and session issuance.
+        if (register && !register()) return false;
         sessions.delete(replaceId);
         sessions.set(digest(fresh), {...account, until: performance.now() + duration});
       }
       setCookie(name, fresh, Math.ceil(duration / 1000), 'Strict');
+      return true;
     }
     if (provider?.oauth && path === callbackEndpoint) {
       if (req.method !== 'GET') { res.setHeader('Allow', 'GET'); throw error(405, 'Method not allowed.'); }
@@ -138,7 +146,11 @@ export function createAccess({keys, identity, secure, origin, shared, sessionSec
     }
     if (provider && auth && id !== undefined) return deny();
     if (path === endpoint) {
-      if (req.method === 'GET' && wantsPage) return dedicated ? show(form(current?.user, false, provider), 200) : login();
+      if (req.method === 'GET' && wantsPage) {
+        if (!dedicated) return login();
+        if (local && !current) return show(accountForm(req.url === endpoint + '?signup'), 200);
+        return show(form(current?.user, false, provider), 200);
+      }
       if (req.method === 'POST' || req.method === 'DELETE') {
         if (!dedicated) throw error(403, 'Use the dedicated session hostname.');
         const native = req.method === 'POST' && type === 'application/x-www-form-urlencoded';
@@ -154,6 +166,21 @@ export function createAccess({keys, identity, secure, origin, shared, sessionSec
           setCookie(name, '', 0, 'Strict');
           if (native) redirect(endpoint); else res.writeHead(204).end();
           return;
+        }
+        if (local) {
+          if (!native || auth) return deny();
+          const result = await passwords.authenticate(body, secure ? proxyUser : undefined);
+          if (!result.user) {
+            if (wantsPage) return show(accountForm(result.signup, result.message), result.status);
+            throw error(result.status, result.message);
+          }
+          const issued = await issueSession({user: result.user, principal: result.principal, roles: noRoles}, current ? id : undefined, result.register);
+          if (!issued) {
+            const message = 'That username is taken. Choose another or sign in.';
+            if (wantsPage) return show(accountForm(true, message), 409);
+            throw error(409, message);
+          }
+          return redirect('/');
         }
         if (native && provider?.oauth && body === 'login=1') {
           const flow = await provider.start(req.headers.host, cookie(req, bindingName), proxyUser, current ? id : undefined);
@@ -194,8 +221,9 @@ export function createAccess({keys, identity, secure, origin, shared, sessionSec
     // the replacement. Check it again after queuing and on each stream delivery.
     const active = !auth ? async () => live(await sessions.get(id))
       : account.expires === undefined ? undefined : () => Date.now() < account.expires;
-    return {user, roles, session: !auth, active};
+    return {user: local ? account.principal : user, roles, session: !auth, active};
   }
+  if (local) access.open = async () => { passwords = await openAccounts(accountPath); return passwords.close; };
   access.callback = !!provider?.oauth;
   access.account = path => path === endpoint || access.callback && path === callbackEndpoint;
   return access;

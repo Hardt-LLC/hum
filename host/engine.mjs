@@ -19,13 +19,13 @@ function lane(worker) {
   return {worker, tail: Promise.resolve(), pending: 0, snapshot: undefined};
 }
 
-export async function startEngine(worker, decodeReply, {database, readers, startReader, startWorker}) {
-  const writer = lane(worker), pool = [];
+export async function startEngine(worker, decodeReply, {database, readers = 0, writers = 1, startPeer, startWorker}) {
+  const writer = lane(worker), all = [writer], writePool = [writer], readPool = [];
   let store, committed, retired = false;
   function retire() {
     if (retired) return;
     retired = true;
-    for (const slot of [writer, ...pool]) {
+    for (const slot of all) {
       slot.worker.stop(unavailable());
       if (slot.sql?.pending) slot.sql.signal('SIGKILL');
       slot.sql?.stop(unavailable());
@@ -48,6 +48,8 @@ export async function startEngine(worker, decodeReply, {database, readers, start
   try {
     if (!worker.migrations && /^[a-z][a-z0-9+.-]*:\/\//i.test(database))
       throw error(503, 'Database URLs require a SQL router.');
+    if (writers > 1 && (!worker.migrations || !/^postgres(?:ql)?:\/\//i.test(database)))
+      throw error(503, 'Parallel writes require a PostgreSQL router.');
     if (worker.stored) {
       const {openStore} = await import('./store.mjs');
       if (retired) throw unavailable();
@@ -60,18 +62,19 @@ export async function startEngine(worker, decodeReply, {database, readers, start
       await connect(writer);
     } else if (readers) throw error(503, 'Read workers require a stored or PostgreSQL router.');
     if (retired) throw unavailable();
-    for (let i = 0; i < readers; i++) {
-      const reader = lane(startReader());
-      pool.push(reader);
-      reader.worker.closed.then(retire);
+    while (all.length < writers + readers) {
+      const slot = lane(startPeer());
+      (all.length < writers ? writePool : readPool).push(slot);
+      all.push(slot);
+      slot.worker.closed.then(retire);
     }
-    await Promise.all(pool.map(async reader => {
-      const peer = reader.worker;
+    await Promise.all(all.slice(1).map(async slot => {
+      const peer = slot.worker;
       if (await peer.probe() !== 'http' || peer.stored !== worker.stored || peer.traced !== worker.traced ||
           peer.roles !== worker.roles || peer.jobs !== worker.jobs ||
           JSON.stringify(peer.migrations) !== JSON.stringify(worker.migrations)) throw unavailable();
-      if (store) reader.snapshot = await load(peer, committed);
-      else await connect(reader);
+      if (store) slot.snapshot = await load(peer, committed);
+      else await connect(slot);
     }));
   } catch (cause) {
     retire();
@@ -79,7 +82,7 @@ export async function startEngine(worker, decodeReply, {database, readers, start
   }
 
   const healthy = slot => !slot.worker.stopped && !slot.sql?.stopped;
-  const available = () => !retired && healthy(writer) && pool.every(healthy);
+  const available = () => !retired && all.every(healthy);
   async function run(slot, line, read, res, trace, active, prepare) {
     if (res?.destroyed) return;
     if (!available()) throw unavailable();
@@ -137,6 +140,13 @@ export async function startEngine(worker, decodeReply, {database, readers, start
         const before = trace?.measureSql ? performance.now() : 0;
         try {
           const result = await sql.exchange(commit ? 'commit\n' : 'rollback\n', decodeText);
+          if (result === 'conflict') {
+            // Return before any queued publication. No automatic replay: a
+            // handler may also have performed work outside this transaction.
+            if (!read && reply.conflict !== undefined)
+              return {kind: 'html', status: 409, title: 'Transaction conflict', body: reply.conflict, route: reply.route};
+            return {kind: 'json', status: 409, body: '{"error":"Transaction conflict. Reload and try again."}', route: reply.route};
+          }
           if (result !== (commit ? 'committed' : 'discarded')) throw unavailable();
         } finally {
           if (trace?.measureSql) trace.finishMs = performance.now() - before;
@@ -171,7 +181,7 @@ export async function startEngine(worker, decodeReply, {database, readers, start
   return {
     available,
     // Disconnected callers can have a write in flight after the HTTP listener closes.
-    settled: () => Promise.all([writer.tail, ...pool.map(reader => reader.tail)]),
+    settled: () => Promise.all(all.map(slot => slot.tail)),
     // Queue the entire tick, including Redis acquisition and post-commit
     // publication. Shutdown must not split either from the SQL transaction.
     schedule(task, prepare) {
@@ -184,11 +194,9 @@ export async function startEngine(worker, decodeReply, {database, readers, start
     exchange(method, line, res, trace, active, prepare) {
       const read = !['POST', 'PUT', 'PATCH', 'DELETE'].includes(method);
       if (trace) trace.queued = performance.now();
-      let slot = writer;
-      if (read && pool.length) {
-        slot = pool[0];
-        for (const reader of pool) if (reader.pending < slot.pending) slot = reader;
-      }
+      const pool = read && readPool.length ? readPool : writePool;
+      let slot = pool[0];
+      for (let i = 1; i < pool.length; i++) if (pool[i].pending < slot.pending) slot = pool[i];
       return enqueue(slot, () => run(slot, line, read, res, trace, active, prepare));
     },
   };

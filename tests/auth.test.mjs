@@ -40,7 +40,7 @@ async function privateApp(t, options = {}) {
     const cookie = res.headers['set-cookie']?.[0];
     return {status: res.statusCode, text, cookie, id: cookie?.split(';')[0]};
   };
-  return {send, origin, port, alice, bob, logs};
+  return {send, origin, port, alice, bob, logs, server};
 }
 
 const session = '/_hum/session';
@@ -137,6 +137,129 @@ test('proxy identity cannot be switched by a different access key or session coo
   assert.match(auth.cookie, /; Secure/);
   assert.equal((await send('GET', '/', {...trusted, Cookie: auth.id, 'X-Hum-User': 'bob'})).status, 401);
   assert.equal((await send('GET', '/', {...trusted, Cookie: auth.id})).status, 200);
+});
+
+test('password accounts persist, not sessions; duplicate or malformed signup cannot replace a password', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'hum-password-'));
+  t.after(() => rmSync(dir, {recursive: true, force: true}));
+  const accounts = join(dir, 'private', 'users.sqlite');
+  const password = 'spaces + & café safely';
+  const body = (action, secret = password) => new URLSearchParams({action, username: 'alice', password: secret}).toString();
+  const start = async t => {
+    const server = await privateApp(t, {keys: undefined, accounts});
+    const post = (fields, headers) => server.send('POST', session,
+      {'Content-Type': 'application/x-www-form-urlencoded', Origin: server.origin, ...headers}, fields);
+    return {...server, post};
+  };
+  let first;
+  await t.test('only a strict same-origin signup issues a session', async t => {
+    const {post, send, logs} = await start(t);
+    const html = {Accept: 'text/html'};
+    assert.match((await send('GET', session + '?signup', html)).text, /autocomplete="new-password"/);
+    assert.equal((await post(body('signup'), {Origin: 'https://example.test'})).status, 403);
+    for (const invalid of [body('signup', 'short'), body('signup', 'x'.repeat(129)), body('signup') + '&username=bob',
+      body('signup') + '&roles=moderator', body('signup') + '%FF', body('signup') + '%00', body('replace')]) {
+      const res = await post(invalid, html);
+      assert.equal(res.status, 422);
+      assert.ok(!res.cookie && !res.text.includes(password));
+    }
+    const signup = await post(body('signup'));
+    assert.equal(signup.status, 303);
+    first = signup.id;
+    assert.equal((await post(body('signup', 'not the right password'))).status, 409);
+    assert.deepEqual(JSON.parse((await send('GET', session, {Cookie: first})).text), {user: 'alice'});
+    assert.equal((await send('GET', '/', bearer('a'.repeat(43)))).status, 401);
+    assert.ok(!JSON.stringify(logs).includes(password));
+  });
+  assert.equal(readFileSync(accounts).includes(password), false);
+  await t.test('a restart requires the original password', async t => {
+    const {post, send} = await start(t);
+    assert.equal((await send('GET', session, {Cookie: first})).status, 401);
+    const failure = await post(body('login', 'not the right password'), {Accept: 'text/html'});
+    assert.equal(failure.status, 401);
+    assert.ok(!failure.cookie && !failure.text.includes('not the right password'));
+    const login = await post(body('login'));
+    assert.equal(login.status, 303);
+    assert.equal((await send('GET', '/api/tasks', {Cookie: login.id})).status, 200);
+    assert.equal((await post('logout=1', {Cookie: login.id})).status, 303);
+    assert.equal((await send('GET', session, {Cookie: login.id})).status, 401);
+  });
+});
+
+test('graceful drain includes an accepted signup after its client disconnects', {timeout:15000}, async t => {
+  const {createHook} = await import('node:async_hooks');
+  const accounts = credentials(t).keys + '.accounts';
+  const config = {keys:undefined, accounts};
+  const {server, origin, port} = await privateApp(t, config);
+  const fields = 'username=writer&password=save+this+account';
+  const started = Promise.withResolvers();
+  const hook = createHook({init(_, type) { if (type === 'SCRYPTREQUEST') started.resolve(); }});
+  const req = request({host:'127.0.0.1', port, method:'POST', path:session, headers:{Host:new URL(origin).host,
+    Origin:origin, 'Content-Type':'application/x-www-form-urlencoded'}});
+  req.on('error', err => { if (err.code !== 'ECONNRESET') started.reject(err); });
+  hook.enable();
+  try {
+    req.end('action=signup&' + fields);
+    await started.promise;
+  } finally { hook.disable(); req.destroy(); }
+  await server.drain();
+  const next = await privateApp(t, config);
+  const login = await next.send('POST', session, {Origin:next.origin, 'Content-Type':'application/x-www-form-urlencoded'}, 'action=login&' + fields);
+  assert.equal(login.status, 303);
+});
+
+test('signup at session capacity leaves the username available', async t => {
+  const {keys} = credentials(t);
+  const {send, origin} = await privateApp(t, {keys: undefined, accounts: keys + '.sqlite', maxSessions: 1});
+  const headers = {Origin: origin, 'Content-Type': 'application/x-www-form-urlencoded'};
+  const signup = username => send('POST', session, headers, `action=signup&username=${username}&password=fresh+test+words`);
+  const first = await signup('first');
+  assert.equal(first.status, 303);
+  assert.equal((await signup('second')).status, 503);
+  assert.equal((await send('DELETE', session, {Origin: origin, Cookie: first.id})).status, 204);
+  assert.equal((await signup('second')).status, 303);
+});
+
+test('a replacement account store cannot claim a private draft under a reused username', async t => {
+  const {keys} = credentials(t);
+  const database = keys + '.journal';
+  const login = async (t, store, action) => {
+    const {send, origin} = await privateApp(t, {args:['worker','examples/fieldnotes'], keys:undefined, accounts:keys + store, database});
+    const result = await send('POST', session, {Origin:origin, 'Content-Type':'application/x-www-form-urlencoded'},
+      `action=${action}&username=alice&password=private+field+notes`);
+    assert.equal(result.status, 303);
+    return (method, path, value) => send(method, path, {Origin:origin, Cookie:result.id, 'Content-Type':'application/json'}, JSON.stringify(value));
+  };
+  let path;
+  await t.test('original writer saves', async t => {
+    const call = await login(t, '.original', 'signup');
+    const result = await call('POST', '/api/posts', {title:'Original', body:'Private text'});
+    assert.equal(result.status, 201);
+    path = '/api/posts/' + JSON.parse(result.text).id;
+  });
+  await t.test('a fresh account with the same name has no access', async t => {
+    const call = await login(t, '.other', 'signup');
+    assert.equal((await call('GET', path)).status, 404);
+    assert.deepEqual(JSON.parse((await call('GET', '/api/drafts')).text).posts, []);
+    assert.equal((await call('POST', path + '/publish', {revision:1})).status, 404);
+  });
+  const call = await login(t, '.original', 'login');
+  assert.equal(JSON.parse((await call('GET', path)).text).body, 'Private text');
+});
+
+test('local signup cannot claim another proxy principal or mix credential sources', async t => {
+  const {keys} = credentials(t);
+  const accounts = keys + '.sqlite';
+  assert.throws(() => createServer({command: 'hum', keys, accounts}), /credential source/);
+  const proxy = {origin: 'https://field.test', secret: randomBytes(32).toString('hex')};
+  const {send} = await privateApp(t, {keys: undefined, accounts, proxy});
+  const headers = {'Content-Type': 'application/x-www-form-urlencoded', Origin: proxy.origin,
+    'X-Hum-Proxy': proxy.secret, 'X-Hum-User': 'bob'};
+  const signup = 'action=signup&username=alice&password=my+new+password';
+  assert.equal((await send('POST', session, headers, signup)).status, 401);
+  const own = await send('POST', session, {...headers, 'X-Hum-User': 'alice'}, signup);
+  assert.equal(own.status, 303);
+  assert.match(own.cookie, /; Secure/);
 });
 
 test('malformed or missing access key configuration never starts an anonymous server', t => {

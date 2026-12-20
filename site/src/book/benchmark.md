@@ -29,9 +29,19 @@ Before timing, the driver checks field validation, duplicate keys and missing mu
 
 Each closed-loop client sends one HTTP/1.1 request at a time over keep-alive. Batches start with fresh sockets. Server order rotates by round, as does scenario order; startup, seeding, correctness probes, warm-up and final database checks are not timed. A service result is not framework-only overhead: it includes network, pooling, serialization, validation, PostgreSQL, storage and the service's runtime. CPU contention between database and client, shared VM hardware, warm caches and durable-write latency can affect the results. A growing production dataset, a remote database and open-loop arrivals are different workloads.
 
+## Isolate writer concurrency {#writers}
+
+The service script also runs two **Hum-only** trials per round, separate from the three-server comparison. `type: pool` records time `PATCH` requests against distinct, preloaded keys. Each client has its own range of 2,048 seeded rows, with untouched rows separating active keys so writers need not modify the same index leaf. Each trial starts a new host with two readers and either one or four writers on the same CPU budget. The order alternates by round. The client checks the connection count, warms up on separate keys and verifies every changed and unchanged row through a separate database connection. A conflict invalidates the trial; there are no retries.
+
+```
+jq -r 'select(.type == "pool") | [.round,.writer_connections,.requests_per_second,.p50_us,.p95_us] | @tsv' .hum/service-bench.jsonl
+```
+
+Compare writer counts on the same machine. These are independent updates, not simultaneous edits to one row, six-request CRUD cycles or a comparison to a differently sized Gin or Axum pool.
+
 ## Read service evidence {#service-results}
 
-The [alpha.8 release](https://github.com/Hardt-LLC/hum/releases/tag/v0.1.0-alpha.8) pairs the service results with raw trials and runner details. Use the hosted comparison for a SQL service and the separate native measurement for the single JSON counter route. Different runner hardware can change the numbers even when the code is unchanged.
+The [alpha.9 release](https://github.com/Hardt-LLC/hum/releases/tag/v0.1.0-alpha.9) pairs the service results with raw trials and runner details. Use the hosted comparison for a SQL service and the separate native measurement for the single JSON counter route. Different runner hardware can change the numbers even when the code is unchanged.
 
 For a narrower measurement, build `./hum build bench/service/codec` and run `./hum worker bench/service/codec`. It checks a 16-row JSON round trip, then times decoding and encoding separately over five batches of 100 operations. The medians include allocation and dropping the decoded rows or encoded string, not the database, process communication or HTTP. The service artifact includes this output as `codec.txt`. See [request timings](operations.html#timing) to separate SQL calls and finalization on a running server.
 

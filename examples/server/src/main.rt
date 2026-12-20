@@ -6,7 +6,8 @@ use hum::{ApiError, ApiInput, ApiMethod, ApiObject, ApiOperation, ApiValue};
 
 fn main() -> std::io::Result<()> {
     let native = Native::from_args()?;
-    let mut app = Router::new(Board::new(native.is_some()));
+    let memory = native.as_ref().is_some_and(|options| !options.is_stored());
+    let mut app = Router::new(Board::new(memory));
     app.read("/", home);
     app.post("/tasks", submit);
     app.post("/tasks/:id", set_status);
@@ -19,7 +20,7 @@ fn main() -> std::io::Result<()> {
     });
     app.openapi("Release tasks", "1.0", operations());
     match native {
-        Some(native) => native.stylesheet(include_str!("app.css")).serve(app),
+        Some(native) => native.stylesheet(include_str!("app.css")).serve_stored(app),
         None => app.run_stored(),
     }
 }
@@ -79,7 +80,7 @@ struct Task {
 }
 
 struct Board {
-    native: bool,
+    memory: bool,
     tasks: Vec<Task>,
     next_id: u32,
 }
@@ -109,7 +110,7 @@ impl Snapshot for Board {
             last = id;
         }
         if next_id <= last { return None; }
-        Some(Board { tasks, next_id, native: false })
+        Some(Board { tasks, next_id, memory: false })
     }
 }
 
@@ -118,8 +119,8 @@ fn valid_title(title: &str) -> bool {
 }
 
 impl Board {
-    fn new(native: bool) -> Self {
-        Board { native, next_id: 3, tasks: vec![
+    fn new(memory: bool) -> Self {
+        Board { memory, next_id: 3, tasks: vec![
             Task { id: 1, title: "Check the release notes".to_string(), done: false },
             Task { id: 2, title: "Run the library tests".to_string(), done: true },
         ] }
@@ -254,8 +255,8 @@ fn page(board: &Board, req: &Request, draft: &str, error: Option<&str>) -> Respo
                 }
             });
             ui.el(Footer).with(|ui| {
-                ui.text(if board.native { "This list is shared in memory. Changes reset when the native server restarts." }
-                        else { "Everyone on this server shares the same list. Changes are saved in SQLite." });
+                ui.text(if board.memory { "This list is shared in memory. Changes reset when the native server restarts." }
+                        else { "Everyone on this server shares the same list. Changes are saved between restarts." });
                 ui.el(A).href("https://hardt-llc.github.io/hum/docs/http.html").text("Read the HTTP guide");
             });
         });

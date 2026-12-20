@@ -88,7 +88,10 @@ async function prepare(db) {
   } finally { a.destroy(); }
 }
 
-async function batch(scenario, units, clients, measure) {
+// Leave a full B-tree leaf and heap page between concurrent clients even
+// for tiny trials. Distinct rows on one index page can still conflict at SSI.
+const writerStride = 2048;
+async function batch(scenario, units, clients, measure, offset = 0) {
   const agents = Array.from({length: clients}, agent), byOperation = new Map();
   let stopped = false;
   const started = measure && performance.now();
@@ -106,6 +109,10 @@ async function batch(scenario, units, clients, measure) {
       for (let i = lane; i < units; i += clients) {
         if (scenario === 'postgres-list') await issue('list', 'GET', '/notes', 200, rows(fixture));
         else if (scenario === 'postgres-ssr') await issue('render', 'GET', '/board', 200, {type: 'text/html', check: page});
+        else if (scenario === 'postgres-write') {
+          const id = 1000 + lane * writerStride + offset + Math.floor(i / clients);
+          await issue('update', 'PATCH', `/notes/${id}`, 204, {draft: {body: `Saved ${id}`}});
+        }
         else {
           const id = 1000 + i, path = `/notes/${id}`, before = `Shift ${id} <open>`, after = `Shift ${id} & done`;
           await issue('create', 'POST', path, 201, {draft: {body: before}});
@@ -130,7 +137,7 @@ async function batch(scenario, units, clients, measure) {
 
 async function trial() {
   const {Client} = await import('pg');
-  const [framework, roundText, positionText, clientsText, warmText, unitsText] = process.argv.slice(2);
+  const [framework, roundText, positionText, clientsText, warmText, unitsText, writerText] = process.argv.slice(2);
   const [round, position, clients, warm, units] = [roundText, positionText, clientsText, warmText, unitsText].map(Number);
   const db = new Client({connectionString: process.env.HUM_DATABASE});
   await db.connect();
@@ -142,6 +149,33 @@ async function trial() {
     await prepare(db);
     const verify = async () => assert.deepEqual((await db.query('SELECT id,body FROM notes ORDER BY id')).rows, allRows);
     await verify();
+    if (writerText) {
+      const writers = Number(writerText), scenario = 'postgres-write';
+      const connections = await db.query("SELECT count(*)::int AS n FROM pg_stat_activity WHERE datname=current_database() AND application_name='hum'");
+      assert.equal(connections.rows[0].n, writers + 2);
+      // Seed enough records for point lookups even in a smoke run. Each PATCH
+      // owns one distinct key so that a missed update cannot be overwritten.
+      assert.equal(warm % clients, 0);
+      assert.equal(units % clients, 0);
+      assert.ok((warm + units) / clients <= writerStride - 1024);
+      const size = clients * writerStride;
+      await db.query("INSERT INTO notes SELECT id, 'pending' FROM generate_series(1000, $1::integer) AS id", [999 + size]);
+      await db.query('ANALYZE notes');
+      const check = async end => {
+        const result = await db.query('SELECT id,body FROM notes ORDER BY id');
+        assert.deepEqual(result.rows.slice(0, allRows.length), allRows);
+        assert.equal(result.rows.length, allRows.length + size);
+        for (let i = 0; i < size; i++) {
+          const id = 1000 + i;
+          assert.deepEqual(result.rows[allRows.length + i], {id, body: i % writerStride < end / clients ? `Saved ${id}` : 'pending'});
+        }
+      };
+      await batch(scenario, warm, clients, false); await check(warm);
+      const m = await batch(scenario, units, clients, true, warm / clients); await check(warm + units);
+      console.log(JSON.stringify({type: 'pool', framework, scenario, round, position, writer_connections: writers,
+        database, clients, warmup_units: warm, measured_units: units, ...m}));
+      return;
+    }
     const scenarios = ['postgres-crud', 'postgres-list', 'postgres-ssr'];
     for (let i = 0; i < scenarios.length; i++) {
       const scenario = scenarios[(round - 1 + i) % scenarios.length];

@@ -72,6 +72,19 @@ impl<'a> Fields<'a> {
             .ok_or(Invalid::new(name, "Expected one nonempty string within the length limit"))
     }
 
+    /// Signed decimal input without a leading plus, redundant zeros or whitespace.
+    pub fn i64(&self, name: &'static str, min: i64, max: i64) -> Result<i64, Invalid> {
+        let value = match self.single(name) {
+            Some(Value::Text(text)) => {
+                if text.starts_with('+') || text.starts_with("-0") || (text.starts_with('0') && text.len() != 1) { None }
+                else { text.parse::<i64>().ok() }
+            }
+            Some(Value::Json(json)) => json.as_i64(),
+            None => None,
+        };
+        value.filter(|n| min <= *n && *n <= max).ok_or(Invalid::new(name, "Expected one integer in range"))
+    }
+
     /// Inclusive bounds. Neither JSON strings nor padded decimal form fields coerce.
     pub fn u32(&self, name: &'static str, min: u32, max: u32) -> Result<u32, Invalid> {
         let value = match self.single(name) {

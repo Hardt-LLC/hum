@@ -43,6 +43,17 @@ impl Request {
         self.roles.split(',').enumerate().any(|(index, role)| dispatch::grants(self.user.len(), index, role, name))
     }
 
+    /// Check the stored owner or an application-selected role, never a submitted user ID.
+    pub fn can_manage(&self, owner: &str, elevated_role: &str) -> bool {
+        dispatch::manage(&self.user, owner, self.has_role(elevated_role))
+    }
+
+    /// Check authority and the draft revision. Repeat the revision and draft
+    /// condition in the UPDATE and require exactly one affected row.
+    pub fn can_publish(&self, owner: &str, elevated_role: &str, published: bool, revision: u32, expected: u32) -> bool {
+        dispatch::publish(self.can_manage(owner, elevated_role), published, revision, expected).is_some()
+    }
+
     /// True for a host-managed browser session, not a bearer key or proxy alone.
     pub fn has_session(&self) -> bool { self.session }
 
@@ -87,12 +98,13 @@ pub struct Response {
     allow: String,
     location: String,
     pattern: String,
+    conflict: Option<String>,
 }
 
 impl Response {
     pub(crate) fn new(status: u16, kind: &'static str, body: impl Into<CowStr<'static>>) -> Self {
         assert!((200..=599).contains(&status), "expected a final HTTP status");
-        Response { status, kind, body: body.into(), title: String::new(), allow: String::new(), location: String::new(), pattern: String::new() }
+        Response { status, kind, body: body.into(), title: String::new(), allow: String::new(), location: String::new(), pattern: String::new(), conflict: None }
     }
 
     pub fn status(&self) -> u16 { self.status }
@@ -124,6 +136,15 @@ impl Response {
 
     pub fn page(status: u16, title: &str, layout: &impl Layout, content: impl FnOnce(&mut Page)) -> Self {
         Self::html(status, title, |ui| layout.render(ui, title, content))
+    }
+
+    /// Optional HTML for a confirmed SQL write conflict, including at COMMIT.
+    /// Render only information that remains valid if the transaction rolls back.
+    pub fn on_conflict(mut self, render: impl FnOnce(&mut Page)) -> Self {
+        let mut page = Page::new();
+        render(&mut page);
+        self.conflict = Some(page.into_html());
+        self
     }
 
     pub fn empty(status: u16) -> Self { Self::new(status, "empty", String::new()) }
@@ -160,6 +181,10 @@ impl Response {
             frame.push_str(key);
             frame.push_str("\":");
             json::write_string(frame, value);
+        }
+        if let Some(html) = &self.conflict {
+            frame.push_str(",\"conflict\":");
+            json::write_string(frame, html);
         }
         if !self.pattern.is_empty() {
             frame.push_str(",\"route\":");
@@ -401,7 +426,7 @@ impl<S> Routes<S> {
 impl<S> Router<S> {
     /// Dispatch without a socket. Supply the bare media type, not its charset parameters.
     pub fn handle(&mut self, method: &str, target: &str, content_type: &str, body: &str) -> Response {
-        self.dispatch(method, target, "", false, "", "", content_type, body)
+        self.routes.handle_local(&mut self.state, method, target, content_type, body)
     }
 
     fn dispatch(&mut self, method: &str, target: &str, user: &str, session: bool, roles: &str, id: &str, content_type: &str, body: &str) -> Response {
@@ -410,6 +435,10 @@ impl<S> Router<S> {
 }
 
 impl<S> Routes<S> {
+    pub(crate) fn handle_local(&self, state: &mut S, method: &str, target: &str, content_type: &str, body: &str) -> Response {
+        self.dispatch(State::Local(state), method, target, "", false, "", "", content_type, body)
+    }
+
     pub(crate) fn handle_native(&self, state: &RwLock<S>, method: &str, target: &str, content_type: &str, body: &str) -> Response {
         self.dispatch(State::Shared(state), method, target, "", false, "", "", content_type, body)
     }

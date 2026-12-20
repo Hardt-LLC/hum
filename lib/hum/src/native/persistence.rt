@@ -1,0 +1,171 @@
+//! Native storage has one owner: the process holding flock on the mounted directory.
+//! A successful write is visible to socket readers only after the rename is durable.
+use super::{Handler, Head, checked};
+use crate::{Json, Response, Router, Snapshot};
+use crate::http::Routes;
+use crate::store::{checked_text, invalid_snapshot, restore_document};
+use std::fs::{self, File, OpenOptions, TryLockError};
+use std::io::{self, Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::sync::{Mutex, RwLock};
+
+const DIR: &str = "/state";
+const SNAPSHOT: &str = "/state/snapshot.json";
+const TEMP: &str = "/state/snapshot.tmp";
+const LIMIT: u64 = 65536;
+// Linux open(2): never follow an entry out of the store or block opening a FIFO.
+const NOFOLLOW: i32 = 0o400000;
+const NONBLOCK: i32 = 0o4000;
+const DIRECTORY: i32 = 0o200000;
+
+struct Disk { directory: File }
+
+impl Disk {
+    #[unconfined]
+    fn lock() -> io::Result<Self> {
+        let directory = OpenOptions::new().read(true).custom_flags(DIRECTORY | NOFOLLOW).open(DIR)?;
+        match directory.try_lock() {
+            Ok(()) => {},
+            Err(TryLockError::WouldBlock) => return Err(io::Error::new(io::ErrorKind::WouldBlock, "Native store is already in use")),
+            Err(TryLockError::Error(error)) => return Err(error),
+        }
+        // Never unlink an owner token: the directory inode and kernel lock survive
+        // every replacement of snapshot.json. Process death releases the lock.
+        Ok(Self { directory })
+    }
+
+    #[unconfined]
+    fn discard_staging(&self) -> io::Result<()> {
+        match fs::symlink_metadata(TEMP) {
+            Ok(metadata) if metadata.is_file() => fs::remove_file(TEMP),
+            Ok(_) => Err(invalid_snapshot()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
+    #[unconfined]
+    fn load(&self) -> io::Result<Option<String>> {
+        // Inspect the entry before opening it: even opening a device can have side effects.
+        match fs::symlink_metadata(SNAPSHOT) {
+            Ok(meta) if meta.is_file() => {},
+            Ok(_) => return Err(invalid_snapshot()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                // Only seed a fresh store. A misspelled filename or the wrong mount
+                // must not silently replace a prior installation with the defaults.
+                // At most one name can match before we stop, even in a huge directory.
+                for entry in fs::read_dir(DIR)? {
+                    if entry?.file_name().as_os_str().as_bytes() != b"snapshot.tmp" { return Err(invalid_snapshot()); }
+                }
+                return Ok(None);
+            },
+            Err(error) => return Err(error),
+        }
+        let file = OpenOptions::new().read(true).custom_flags(NOFOLLOW | NONBLOCK).open(SNAPSHOT)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() || meta.len() == 0 || meta.len() > LIMIT { return Err(invalid_snapshot()); }
+        let mut bytes = Vec::with_capacity(meta.len() as usize);
+        file.take(LIMIT + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 != meta.len() { return Err(invalid_snapshot()); }
+        let text = String::from_utf8(bytes).map_err(|_| invalid_snapshot())?;
+        // Do not start if the backing filesystem cannot acknowledge directory durability.
+        self.directory.sync_all()?;
+        Ok(Some(text))
+    }
+
+    #[unconfined]
+    fn install(text: &str) -> io::Result<()> {
+        let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(TEMP)?;
+        let result = (|| {
+            file.write_all(text.as_bytes())?;
+            file.sync_all()?;
+            file.close()?;
+            let renamed = fs::rename(TEMP, SNAPSHOT);
+            // Linux EIO is ambiguous: the replacement may already be visible.
+            // A definite 500 here could contradict the next process's snapshot.
+            if let Err(error) = &renamed {
+                if error.raw_os_error() == Some(5) {
+                    eprintln!("Native snapshot rename is uncertain; stopping without acknowledging the write");
+                    std::process::exit(1);
+                }
+            }
+            renamed
+        })();
+        // Only clean up a file that this call created. Startup discards an interrupted stage.
+        if result.is_err() { let _ = fs::remove_file(TEMP); }
+        result
+    }
+
+    #[unconfined]
+    fn save(&self, next: &str, previous: Option<&Json>) -> io::Result<()> {
+        Self::install(next)?;
+        if let Err(error) = self.directory.sync_all() {
+            // The rename happened, but its durability is unknown. Only return a
+            // definite rejection if the previous commit has been durably reinstated.
+            let undo = match previous {
+                Some(old) => Self::install(&old.encode()),
+                None => fs::remove_file(SNAPSHOT),
+            };
+            if undo.is_err() || self.directory.sync_all().is_err() {
+                eprintln!("Native snapshot durability is uncertain; stopping without acknowledging the write");
+                std::process::exit(1);
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+}
+
+pub(super) struct Stored<S> {
+    routes: Routes<S>,
+    live: RwLock<S>,
+    // Serializes writers, not readers. Readers can still use the last committed
+    // state while a slow filesystem writes and syncs a private candidate.
+    committed: Mutex<Json>,
+    disk: Disk,
+}
+
+impl<S: Snapshot> Stored<S> {
+    #[unconfined]
+    pub(super) fn open(app: Router<S>) -> io::Result<Self> {
+        let disk = Disk::lock()?;
+        let (seed, routes) = app.into_parts();
+        let (state, value) = match disk.load()? {
+            Some(text) => {
+                let loaded = restore_document(&text).ok_or_else(invalid_snapshot)?;
+                disk.discard_staging()?;
+                loaded
+            },
+            None => {
+                let value = seed.snapshot();
+                let text = checked_text::<S>(&value).ok_or_else(invalid_snapshot)?;
+                disk.discard_staging()?;
+                disk.save(&text, None)?;
+                (seed, value)
+            },
+        };
+        Ok(Self { routes, live: RwLock::new(state), committed: Mutex::new(value), disk })
+    }
+}
+
+impl<S: Snapshot> Handler for &Stored<S> {
+    #[unconfined]
+    fn response(&mut self, head: &Head<'_>, body: &str) -> Response {
+        if matches!(head.method, "GET" | "HEAD" | "OPTIONS") {
+            return checked(self.routes.handle_native(&self.live, head.method, head.target, head.media, body));
+        }
+        let mut committed = self.committed.lock().unwrap();
+        // Restore a candidate, never mutate the published state and then try to undo it.
+        let Some(mut next) = S::restore(&committed) else { return Response::error(500, "Invalid state snapshot"); };
+        let response = checked(self.routes.handle_local(&mut next, head.method, head.target, head.media, body));
+        if response.status() >= 400 { return response; }
+        let value = next.snapshot();
+        if value != *committed {
+            let Some(text) = checked_text::<S>(&value) else { return Response::error(500, "Invalid state snapshot"); };
+            if self.disk.save(&text, Some(&committed)).is_err() { return Response::error(500, "Cannot save state snapshot"); }
+            *committed = value;
+        }
+        *self.live.write().unwrap() = next;
+        response
+    }
+}

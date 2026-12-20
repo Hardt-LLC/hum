@@ -41,11 +41,13 @@ The proofs cover the decisions on the supplied flags and lengths, not the correc
 
 ## Identity, roles and SQL decisions {#access}
 
-Three total functions check decisions at the boundary between an HTTP worker and the host:
+These total functions check decisions at the boundary between an HTTP worker and the host:
 
 - `identity` accepts an anonymous request only if its session flag is false and its role field is empty. A nonempty user ID may take up to 128 bytes and the combined roles up to 783 bytes. The decoder separately validates the characters and individual fields.
 - `grants` accepts a particular role exactly when there is a principal, the zero-based slot is below 16, the role occupies 1–48 bytes and its bytes equal the requested role. `req.has_role` checks the roles supplied by the host, not the form or query string.
 - `sql_status` preserves a clean response and any explicit error. A failed transaction paired with a status below 400 becomes 500. A handler cannot restore a commit-eligible status by ignoring an error recorded by the SQL handle.
+- `manage` requires a nonempty principal. It accepts the exact owner or a principal with an elevated role grant. An anonymous request cannot manage a record even if the stored owner is empty.
+- `publish` accepts only an authorized, unpublished draft whose submitted revision matches the current one. The revision must be positive and leave space for a signed 32-bit increment. A success returns exactly the next revision. [Fieldnotes](fieldnotes.html#conflicts) also tests the revision in the database update so a stale form cannot publish a later edit.
 
 These are predicates over the values passed to them. They do not prove that the host verified a credential, supplied the right roles, or committed the requested database operation. Check [identity policy](identity.html) and [transaction behavior](sql.html#transactions) separately.
 

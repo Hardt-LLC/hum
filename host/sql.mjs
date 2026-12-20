@@ -9,7 +9,10 @@ const appId = 0x48756d33; // Hum3, deliberately incompatible with snapshot datab
 const ledger = 'CREATE TABLE hum_migrations (step INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, sql TEXT NOT NULL) STRICT';
 
 function statement(db, mode, sql, count) {
-  const {source} = staticStatement(mode, sql, count);
+  let {source} = staticStatement(mode, sql, count);
+  // SQLite INTEGER already stores signed 64-bit values. STRICT tables reject
+  // BIGINT. Translate only the additive declaration, never the ledger text.
+  if (mode === 'migrate') source = source.replace(/^(ALTER TABLE [a-z_][a-z_0-9]* ADD COLUMN [a-z_][a-z_0-9]* )BIGINT(?= NOT NULL DEFAULT -?\d+$|$)/i, '$1INTEGER');
   const stmt = db.prepare(source);
   if (stmt.sourceSQL.trim() !== source) throw invalid();
   if (mode === 'query') {
@@ -35,6 +38,17 @@ function connect(path, fresh, steps) {
     if (!db.setAuthorizer || db.prepare('SELECT char(65,0,66) AS sample').get().sample !== 'A\0B') {
       throw new Error('SQL routers require Node 24.16+ LTS or 26.1+.', {cause: 'unsupported'});
     }
+    // SQLite SUM can overflow before later rows cancel. Keep the accumulator
+    // exact; reject non-integer inputs and unsafe totals at the typed boundary.
+    db.aggregate('hum_sum', {
+      directOnly: true, useBigIntArguments: true, start: null,
+      step(total, value) {
+        if (value === null) return total;
+        if (total === false || typeof value !== 'bigint') return false;
+        return (total ?? 0n) + value;
+      },
+      result: total => typeof total === 'bigint' && total >= -9007199254740991n && total <= 9007199254740991n ? total : null,
+    });
     db.exec('PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL; PRAGMA fullfsync=ON; PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE');
     if (fresh) db.exec(`PRAGMA application_id=${appId}; ${ledger}`);
     else if (db.prepare('PRAGMA application_id').get().application_id !== appId ||

@@ -1,7 +1,7 @@
 //! Synchronous, request-scoped SQL over the host's existing worker pipe.
 use crate::{Json, Response, Router};
 use crate::jobs::{Dispatcher, Job, JOB_MIGRATIONS};
-use crate::query::{Assignment, Migration, Predicate, Select, Statement, Table};
+use crate::query::{Assignment, Migration, Model, Predicate, Select, Statement, Table};
 use std::collections::HashSet;
 use std::cell::Cell;
 use std::io::{self, Write};
@@ -46,11 +46,11 @@ impl Database {
         Json::parse(reply.strip_suffix('\n')?)
     }
 
-    fn read_rows(&self, sql: &str, params: Vec<Json>) -> Result<Vec<Json>, Response> {
-        if let Some(Json::Array(rows)) = self.call("query", sql, params) {
-            self.blocked.set(false);
-            Ok(rows)
-        } else { Err(sql_error()) }
+    fn read_rows(&self, sql: &str, params: Vec<Json>) -> Option<Vec<Json>> {
+        let Json::Array(rows) = self.call("query", sql, params)? else { return None; };
+        if rows.len() > 256 { return None; }
+        self.blocked.set(false);
+        Some(rows)
     }
 
     fn write_rows(&mut self, sql: &str, params: Vec<Json>) -> Result<u32, Response> {
@@ -62,7 +62,7 @@ impl Database {
 
     /// Read named rows from one static SELECT, binding `?` slots left to right.
     pub fn query(&self, sql: &'static str, params: Vec<Json>) -> Result<Vec<Json>, Response> {
-        self.read_rows(sql, params)
+        self.read_rows(sql, params).ok_or_else(sql_error)
     }
 
     /// Run one static INSERT, UPDATE or DELETE, returning directly changed rows.
@@ -74,9 +74,13 @@ impl Database {
         statement.ok_or_else(|| { self.blocked.set(true); sql_error() })
     }
 
-    pub fn select(&self, select: Select<'_>) -> Result<Vec<Json>, Response> {
-        let stmt = self.checked(select.build())?;
-        self.read_rows(&stmt.sql, stmt.params)
+    pub fn select<T>(&self, select: Select<'_, T>) -> Result<Vec<T>, Response> {
+        select.run(|stmt| self.read_rows(&stmt.sql, stmt.params))
+            .ok_or_else(|| { self.blocked.set(true); sql_error() })
+    }
+
+    pub fn insert_model<M: Model>(&mut self, row: &M) -> Result<u32, Response> {
+        self.change(crate::query::insert_model_stmt(row))
     }
 
     fn change(&mut self, statement: Option<Statement>) -> Result<u32, Response> {
@@ -135,6 +139,14 @@ fn migration_steps(migrations: &[Migration<'_>], jobs: bool) -> io::Result<Strin
             Migration::Sql(id, sql) => append(id, sql)?,
             Migration::Create(id, table, definitions) => {
                 let sql = table.create_sql(definitions).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Invalid table definition"))?;
+                append(id, &sql)?;
+            }
+            Migration::AddColumn(id, table, column) => {
+                let sql = column.sql(*table).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Invalid added column"))?;
+                append(id, &sql)?;
+            }
+            Migration::Index(id, name, table, columns) => {
+                let sql = table.index_sql(name, columns).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Invalid index definition"))?;
                 append(id, &sql)?;
             }
         }

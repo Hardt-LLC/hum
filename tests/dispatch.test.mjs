@@ -47,6 +47,32 @@ for (const driver of ['SQLite', 'PostgreSQL']) {
       const existing = await admin.query("SELECT 1 FROM pg_class WHERE relnamespace = 'public'::regnamespace LIMIT 1");
       assert.equal(existing.rowCount, 0, 'HUM_TEST_DISPATCH must point to a separate, empty disposable database');
       empty = true;
+      await t.test('competing writers return one conflict without replaying or retiring the service', async t => {
+        const base = await serve(t, 'dispatch', undefined, {database, writers: 2});
+        const update = () => fetch(base + '/api/notes/1', json('PATCH', {status: 'resolved'}));
+        await admin.query('BEGIN');
+        const writes = [];
+        try {
+          // Both UPDATEs must have taken snapshots before we release the row.
+          await admin.query('SELECT id FROM notes WHERE id=1 FOR UPDATE');
+          writes.push(update(), update());
+          const deadline = Date.now() + 3500;
+          for (;;) {
+            const result = await admin.query(`SELECT count(*)::int AS n FROM pg_stat_activity
+              WHERE datname=current_database() AND application_name='hum' AND wait_event_type='Lock'
+                AND query LIKE 'UPDATE notes SET status%'`);
+            if (result.rows[0].n === 2) break;
+            assert.ok(Date.now() < deadline, 'both writers should be in PostgreSQL');
+            await admin.query('SELECT pg_stat_clear_snapshot()');
+            await new Promise(resolve => setTimeout(resolve, 20));
+          }
+        } finally { await admin.query('ROLLBACK'); }
+        const replies = await Promise.all(writes);
+        assert.deepEqual(replies.map(r => r.status).sort(), [204, 409]);
+        assert.match((await replies.find(r => r.status === 409).json()).error, /conflict/i);
+        assert.equal((await update()).status, 204);
+        assert.equal((await fetch(base + '/readyz')).status, 200);
+      });
       await t.test('two read connections can wait on the same table without sharing a transaction', async t => {
         const base = await serve(t, 'dispatch', undefined, {database, readers: 2});
         await admin.query('BEGIN');

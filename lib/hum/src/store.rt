@@ -1,5 +1,4 @@
-//! Durable router state. The host owns persistence and must commit a returned
-//! snapshot before exposing its response or serving the next request.
+//! Shared Snapshot validation and the hosted worker's durable-state protocol.
 use crate::{Json, Response, Router, dispatch};
 use std::io::{self, BufRead, Write};
 
@@ -16,24 +15,31 @@ fn restore_value<S: Snapshot>(value: &Json) -> Option<S> {
     if state.snapshot() == *value { Some(state) } else { None }
 }
 
-fn restore_text<S: Snapshot>(text: &str) -> Option<S> {
+pub(crate) fn restore_document<S: Snapshot>(text: &str) -> Option<(S, Json)> {
     let value = Json::parse(text)?;
     if value.encode() != text { return None; }
-    restore_value(&value)
+    Some((restore_value(&value)?, value))
 }
 
-fn snapshot_text<S: Snapshot>(state: &S) -> Option<String> {
-    let value = state.snapshot();
+fn restore_text<S: Snapshot>(text: &str) -> Option<S> {
+    restore_document(text).map(|(state, _)| state)
+}
+
+pub(crate) fn checked_text<S: Snapshot>(value: &Json) -> Option<String> {
     let text = value.encode();
     // Parsing enforces the 65,536-byte and nesting limits. Comparing values
     // also catches duplicate object fields discarded by the compact encoder.
     let parsed = Json::parse(&text)?;
-    if parsed != value { return None; }
+    if parsed != *value { return None; }
     restore_value::<S>(&parsed)?;
     Some(text)
 }
 
-fn invalid_snapshot() -> io::Error {
+fn snapshot_text<S: Snapshot>(state: &S) -> Option<String> {
+    checked_text::<S>(&state.snapshot())
+}
+
+pub(crate) fn invalid_snapshot() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "Invalid state snapshot")
 }
 

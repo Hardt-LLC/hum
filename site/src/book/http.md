@@ -104,7 +104,7 @@ Hum compares paths for the requested method. A literal wins over a capture at th
 
 - `HEAD` runs the GET handler and the host suppresses the body. Keep GET handlers free of mutations.
 - `OPTIONS` returns `204` and an `Allow` header for a known path. A different unsupported method gets `405` and the same header. An unknown path gets `404`.
-- The host reserves `/app.css`, `/healthz` and `/readyz`. Access keys and [identity providers](identity.html) reserve `/_hum/session`. Browser authorization also reserves `/_hum/callback`. [Metrics](operations.html) reserve `/_hum/metrics`, and an optional [static directory](files.html#static) reserves `/static/`.
+- The host reserves `/app.css`, `/healthz` and `/readyz`. Access keys, [local accounts](fieldnotes.html#accounts) and [identity providers](identity.html) reserve `/_hum/session`. Browser authorization also reserves `/_hum/callback`. [Metrics](operations.html) reserve `/_hum/metrics`, and an optional [static directory](files.html#static) reserves `/static/`.
 
 The [Rattle contracts](dispatch.html#routes) check how each segment extends the rank and how the router chooses a higher-ranked match for the requested method. They do not prove the pattern parser, authorization or any handler correct. To share the routes with a client, [publish an OpenAPI reference](openapi.html).
 
@@ -122,6 +122,10 @@ The [Rattle contracts](dispatch.html#routes) check how each segment extends the 
 : The `text/plain` body, without trimming.
 `req.user()`
 : The ID authenticated by the [private proxy](deployment.html#release), a [key or a session](state.html#keys), or `None` on an anonymous local server. A client-supplied identity header does not sign a user in.
+`req.can_manage(owner, role)`
+: True for an authenticated owner or a principal with this exact role. Compare the full stored principal, not a display name.
+`req.can_publish(owner, role, published, revision, expected)`
+: Also requires an unpublished row, matching positive revisions and room for a signed 32-bit increment. Use the same preconditions in the [database update](fieldnotes.html#conflicts).
 
 Except for [binary or multipart uploads](files.html), a body must be UTF-8, at most 65,536 bytes and uncompressed. GET, HEAD and OPTIONS take no body. For writes use `application/json`, `application/x-www-form-urlencoded` or `text/plain`. A malformed body gets `400`, an oversized one `413`, and an unsupported encoding or nonempty media type outside that list `415`. Check the expected type and validate fields before mutating state. The task API uses `422` for a well-formed document with an invalid title or status.
 
@@ -215,7 +219,7 @@ Automatic OPTIONS, routing failures and malformed bodies bypass this chain. Auth
 
 An HTTP router can also [read and write SQL](sql.html), [send live updates](streams.html) and [trace requests](operations.html). Configure [browser origins and request limits](security.html) on the host. For a website and API without the host, see the [native task board](native.html#board).
 
-The Node host handles HTTP, authentication, database connections and timeouts. Rattle handles routing, validation and application state. By default one worker handles complete requests in sequence. Add parallel readers to a [snapshot router](state.html#readers) or a [PostgreSQL router](postgres.html#pool). Up to 32 requests can be in flight, including bodies still arriving. More get `503`. The host does not replay a request or silently replace a failed worker. Check readiness and restart explicitly.
+The Node host handles HTTP, authentication, database connections and timeouts. Rattle handles routing, validation and application state. By default one worker handles complete requests in sequence. A [snapshot router](state.html#readers) supports parallel reads. A [PostgreSQL router](postgres.html#pool) also supports parallel writes. Up to 32 requests can be in flight, including bodies still arriving. More get `503`. The host does not replay a request or silently replace a failed worker. Check readiness and restart explicitly.
 
 `./hum watch` keeps the last working app after a failed build. A successful rebuild restarts the router. `run_stored()` reopens its database. `run()` starts fresh. Keep initialization repeatable: watch probes the candidate before publishing it. Reserve stdout for Hum’s protocol.
 

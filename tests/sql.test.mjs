@@ -16,6 +16,25 @@ function pathFor(t) {
   return join(dir, 'private', 'ledger.sqlite');
 }
 
+test('64-bit additions upgrade STRICT tables and retain the original migration ledger', t => {
+  const path = pathFor(t);
+  const db = openSql(path, schema);
+  db.begin(false);
+  assert.equal(insert(db, 'original'), 1);
+  assert.equal(db.finish(true), true);
+  db.close();
+  const upgraded = [...schema, {id:'rank', sql:'ALTER TABLE notes ADD COLUMN rank BIGINT NOT NULL DEFAULT -9007199254740991'},
+    {id:'parent', sql:'ALTER TABLE notes ADD COLUMN parent BIGINT'}];
+  for (let i = 0; i < 2; i++) {
+    const next = openSql(path, upgraded);
+    try {
+      next.begin(true);
+      assert.deepEqual(call(next, 'query', 'SELECT rank,parent FROM notes'), [{rank:-9007199254740991, parent:null}]);
+      assert.equal(next.finish(true), true);
+    } finally { next.close(); }
+  }
+});
+
 test('bound values keep their SQLite types and exact Unicode contents after restart', t => {
   const path = pathFor(t);
   const memo = "Ben's note; SELECT 2 — 雪\n\t";

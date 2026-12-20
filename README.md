@@ -6,7 +6,8 @@
 
 ```rust
 let native = Native::from_args()?;
-let mut app = Router::new(Board::new(native.is_some()));
+let memory = native.as_ref().is_some_and(|options| !options.is_stored());
+let mut app = Router::new(Board::new(memory));
 app.read("/", home);
 app.post("/tasks", submit);
 app.post("/tasks/:id", set_status);
@@ -19,12 +20,12 @@ app.group("/api/tasks", |tasks| {
 });
 app.openapi("Release tasks", "1.0", operations());
 match native {
-    Some(native) => native.stylesheet(include_str!("app.css")).serve(app),
+    Some(native) => native.stylesheet(include_str!("app.css")).serve_stored(app),
     None => app.run_stored(),
 }
 ```
 
-In the [task server](examples/server/src/main.rt), the HTML form and JSON API share a `Board` and the same input types. Read handlers borrow `&Board`; writes take `&mut Board`. The default Node host handles sockets, credentials and SQLite commits. In [native mode](https://hardt-llc.github.io/hum/docs/native.html#board), Rattle itself serves the site, stylesheet, API and reference over HTTP, with in-memory state only. Neither mode needs client JavaScript.
+In the [task server](examples/server/src/main.rt), the HTML form and JSON API share a `Board` and the same input types. Read handlers borrow `&Board`; writes take `&mut Board`. The default Node host handles sockets, credentials and SQLite commits. In [native mode](https://hardt-llc.github.io/hum/docs/native.html#board), Rattle itself serves the site, stylesheet, API and reference over HTTP, with in-memory state or an optional [durable snapshot](https://hardt-llc.github.io/hum/docs/native.html#store). Neither mode needs client JavaScript.
 
 > **Experimental.** [Rattle's authors advise against production use](https://github.com/anthropics/rattle#security-considerations) because of known issues in Rattle and AnTT. Keep the Hum server private, with trusted users, code and build caches. A browser export is public code and data, not a place for credentials or access control. Hum is independent of Anthropic.
 
@@ -39,7 +40,7 @@ cd board
 ./hum dev
 ```
 
-Prefer not to clone the repository? [Install the project generator](https://hardt-llc.github.io/hum/docs/deployment.html#install) and run `hum new --server board`. Use `--sql` for a SQL-backed team board, `--jobs` for a report queue, or omit the flag for an interactive counter. Each project includes its own `./hum`.
+Prefer not to clone the repository? [Install the project generator](https://hardt-llc.github.io/hum/docs/deployment.html#install) and run `hum new --server board`. Use `--sql` for a SQL-backed team board, `--fieldnotes` for a journal with local accounts, `--jobs` for a report queue, or omit the flag for an interactive counter. Each project includes its own `./hum`.
 
 Open [127.0.0.1:4317](http://127.0.0.1:4317/). In a second terminal, add a task and mark it complete on a fresh server:
 
@@ -52,14 +53,16 @@ curl -i "$base/api/tasks?state=done"
 
 Refresh the page, stop the server and run `./hum serve`. The edit survives. The starter saves a snapshot in `.hum/data/app.sqlite`. `./hum watch` reopens it on a successful rebuild. Use `HUM_DATABASE=:memory: ./hum dev` for a disposable board.
 
-Run `./hum test` in the starter to exercise the same form and API with an [isolated HTTP test client](https://hardt-llc.github.io/hum/docs/http.html#testing). Edit `tests/board.test.mjs` alongside the routes. To run the built board without Node, use `HUM_NATIVE_WORKERS=4 ./hum native app 4318` with Docker Engine 28+. Native mode has no authentication or TLS and resets the board on restart.
+Run `./hum test` in the starter to exercise the same form and API with an [isolated HTTP test client](https://hardt-llc.github.io/hum/docs/http.html#testing). Edit `tests/board.test.mjs` alongside the routes. To run the built board without Node, use `HUM_NATIVE_WORKERS=4 ./hum native app 4318` with Docker Engine 28+. Native mode has no authentication or TLS. It resets on restart unless you create a private, empty directory and set `HUM_NATIVE_STORE` to its absolute path. Never point it at the hosted SQLite database.
 
 Open [the API reference](http://127.0.0.1:4317/docs) or fetch [the OpenAPI 3.1 document](http://127.0.0.1:4317/openapi.json). Hum takes paths and methods from the router. `#[derive(ApiInput)]` generates the request binder and schema; `#[derive(ApiObject)]` generates the JSON encoder and schema. [Operations](https://hardt-llc.github.io/hum/docs/openapi.html) associate those schemas with each route, status and media type.
+
+Run `./hum check` for the compiler verdict and library tests, `./hum fmt` to format the app, `./hum fmt --check` to check formatting without writing, and `./hum openapi > board.json` to export the contract without starting a listener or opening a database.
 
 ### State, inputs and access
 
 - **Storage.** `run()` keeps state in memory. With [`run_stored()`](https://hardt-llc.github.io/hum/docs/state.html#snapshot), implement `Snapshot` for one small model. The host commits changes before replying. A failed write rolls back the model, not external side effects. The compact JSON snapshot must fit in 64 KiB. This is not a general-purpose SQL API.
-- **Concurrency.** Writes run in order on one worker. Start with `HUM_READERS=2 ./hum serve` for two extra read workers on a stored router. A read started after a write succeeds sees that change or a later commit. Overlapping reads can see the previous snapshot.
+- **Concurrency.** Snapshot writes run in order on one worker. Start with `HUM_READERS=2 ./hum serve` for two extra read workers on a stored router. A read started after a write succeeds sees that change or a later commit. Overlapping reads can see the previous snapshot.
 - **Validation.** Implement `Bind` once and call `req.bind_json::<NewTask>()` or `req.bind_form::<NewTask>()`. [Validate one source at a time](https://hardt-llc.github.io/hum/docs/http.html#binding), including parameters and query fields. A title can borrow from the request until you decide to store it.
 - **Permissions.** An authenticated account is not an authorization policy. The example shares all tasks. Use [groups, guards and middleware](https://hardt-llc.github.io/hum/docs/http.html#guards) to enforce access before a handler runs.
 
@@ -92,6 +95,18 @@ The [walkthrough](https://hardt-llc.github.io/hum/docs/dispatch-app.html) covers
 
 On PostgreSQL, `HUM_READERS=2 ./hum serve` runs two [parallel readers](https://hardt-llc.github.io/hum/docs/postgres.html#pool) and a writer on three connections. Only identical reads inside one read-only transaction share cached rows. The [typed SQL builder](https://hardt-llc.github.io/hum/docs/sql.html#queries) binds runtime values and requires a predicate on updates and deletes. `run_schema` accepts generated table definitions and existing migration history together.
 
+For independent PostgreSQL writes, set `HUM_WRITERS=4` to run four writers instead of one. Confirmed serialization conflicts, deadlocks and lock timeouts return `409` without replay. A lost connection during commit has an unknown outcome: check the stored state before resubmitting.
+
+### Publish a journal
+
+```sh
+./hum new --fieldnotes ../journal
+cd ../journal
+HUM_ACCOUNTS=.hum/data/accounts.sqlite ./hum dev
+```
+
+Open [the dedicated session host](http://hum-4317.localhost:4317/), create an account and save a draft. [Fieldnotes](https://hardt-llc.github.io/hum/docs/fieldnotes.html) serves HTML and JSON from [the same program](examples/fieldnotes/src/main.rt). Writers can find, edit and publish their own drafts. Two competing edits cannot both advance a revision. The losing form keeps its submitted copy. A published post appears in the searchable reading room. Back up the account store and the application database together. Without an authentication source, local visitors can only read published posts.
+
 ### Choose a service example
 
 From the framework checkout, run one example at a time on port 4317:
@@ -102,7 +117,7 @@ From the framework checkout, run one example at a time on port 4317:
 
 The [ledger](examples/ledger/src/main.rt) starts with 10,000 cents. `curl --json '{"memo":"Paper","cents":750}' http://127.0.0.1:4317/entries` records a purchase. A second purchase over the balance returns `409` and rolls back the new entry. Use [SQL routers](https://hardt-llc.github.io/hum/docs/sql.html) for tables, migrations and bound statements, and keep their database separate from the snapshot file.
 
-Run `./hum dev examples/catalog` to [import a shipment](https://hardt-llc.github.io/hum/docs/sql.html#batches) in one bound statement. The [catalog](examples/catalog/src/main.rt) uses a typed left join for optional brand names and pages through tied display ranks with an exclusive `(rank, id)` cursor. With `HUM_LOG=1`, [request logs](https://hardt-llc.github.io/hum/docs/operations.html#timing) distinguish queue, worker, SQL and commit or rollback time without recording the statement or bindings.
+Run `./hum dev examples/catalog` to [import a shipment](https://hardt-llc.github.io/hum/docs/sql.html#batches) in one bound statement. The [catalog](examples/catalog/src/main.rt) uses [declared models](https://hardt-llc.github.io/hum/docs/sql.html#models), maps optional brands in one query, groups rank totals and pages through ties with an exclusive `(rank, id)` cursor. The original schema upgrades through additive column and index migrations. With `HUM_LOG=1`, [request logs](https://hardt-llc.github.io/hum/docs/operations.html#timing) distinguish queue, worker, SQL and commit or rollback time without recording the statement or bindings.
 
 ```sh
 npm ci --ignore-scripts           # WebSockets need ws; plain HTTP and SSE do not
@@ -200,7 +215,7 @@ HUM_BROWSER=chrome npm run test:export
 
 If you don't have Chrome, run `npx playwright install chromium` and omit `HUM_BROWSER=chrome`.
 
-Set `HUM_BROWSER=chrome` on `./hum test` for browser-based OIDC. For the full integration run, use **four separate empty disposable PostgreSQL databases** (`HUM_TEST_POSTGRES`, `HUM_TEST_DISPATCH`, `HUM_TEST_CATALOG`, `HUM_TEST_JOBS`) and a disposable Redis server (`HUM_TEST_REDIS`). Supply connection URLs, never application databases: the tests create and drop tables and write expiring Redis keys. Omit a variable to skip its integration checks. CI supplies all five URLs and Chrome.
+Set `HUM_BROWSER=chrome` on `./hum test` for browser-based OIDC. For the full integration run, use **five separate empty disposable PostgreSQL databases** (`HUM_TEST_POSTGRES`, `HUM_TEST_DISPATCH`, `HUM_TEST_CATALOG`, `HUM_TEST_FIELDNOTES`, `HUM_TEST_JOBS`) and a disposable Redis server (`HUM_TEST_REDIS`). Supply connection URLs, never application databases: the tests create and drop tables and write expiring Redis keys. Omit a variable to skip its integration checks. CI supplies all six URLs and Chrome.
 
 After `./hum test`, run `./hum worker bench/routes` for a [routing microbenchmark](bench/routes/src/main.rt). It times `Router::handle` over five batches of 500 GETs after warmup, with one or 64 literal paths and one overlapping capture. The median includes target parsing and an empty response, not sockets, worker startup, authentication or SQLite. It does not measure HTTP throughput.
 
@@ -280,7 +295,7 @@ The [event resolver](lib/hum/src/dispatch.rt) is a `#[total]` function. Its two 
 
 For HTTP routes, `extend` checks each bit appended to a path rank without overflow, and `prefer` accepts a candidate if and only if the method matches and the rank is strictly higher. For a stored write, `commit_size` accepts exactly a 200–399 response and a nonempty snapshot of at most 64 KiB that fits beside its reply in a 2 MiB frame. These [total functions](https://hardt-llc.github.io/hum/docs/dispatch.html) do not prove URL decoding, handler behavior, SQL transactions, disk durability or authorization.
 
-Three more [checked decisions](https://hardt-llc.github.io/hum/docs/dispatch.html#access) reject session or role metadata without a principal, require an exact role match in a bounded slot, and prevent a failed SQL transaction from returning a commit-eligible status. These checks do not verify an identity provider, an application's choice of permissions or the database engine.
+The [access and transaction contracts](https://hardt-llc.github.io/hum/docs/dispatch.html#access) reject session or role metadata without a principal, require an exact role match in a bounded slot, and prevent a failed SQL transaction from returning a commit-eligible status. `manage` requires an authenticated owner or an elevated grant. `publish` requires authorization, a draft and a matching positive revision with space to advance. These predicates do not verify the credential source, the application's choice of permissions or the database engine.
 
 The `hum` script pins an [unofficial toolchain image](https://github.com/martinshane/rattle-toolchain) by digest, based on [upstream revision 3237c1496](https://github.com/anthropics/rattle/tree/3237c1496bb7566637d2bacf51c67d8c984d4e56). The default `checked=take` trusts prechecked upstream logic and standard library results. The build checks this project's contracts and proofs locally.
 
@@ -377,13 +392,15 @@ Methods other than `GET`, `HEAD` and `OPTIONS` require an `Origin` matching `HUM
 | `HUM_MAX_PER_USER` | 6 | Additional documents or sign-ins for that user get `429`. |
 | `HUM_SESSION_SECONDS` | 3600 | Key-based sessions expire after this fixed lifetime (1 to 86400 seconds). |
 | `HUM_READERS` | 0 | Add up to 8 read workers on a snapshot or PostgreSQL router. |
+| `HUM_WRITERS` | 1 | Set the total writer count, 1–8. Multiple writers require PostgreSQL. |
+| `HUM_ACCOUNTS` | unset | Enable local password registration on one host with a separate private SQLite path. Do not combine with keys, an identity provider or Redis. |
 | `HUM_REDIS`, `HUM_REDIS_NAMESPACE` | unset | Configure both for shared HTTP sessions or PostgreSQL job dispatch. Connection loss withdraws readiness. |
 | `HUM_JOB_ROLE` | both | With Redis jobs, use `producer` to reserve work or `consumer` to execute it. |
 | `HUM_REQUESTS_PER_MINUTE` | 240 | App requests share a 60-second window starting at the user's first request. Excess requests get `429` with `Retry-After`. |
 | `HUM_IDLE_TIMEOUT_MS` | 900000 | The idle document worker exits. Further events get `410`. |
 | `HUM_FRAME_TIMEOUT_MS` | 30000 | The host stops the unresponsive worker and returns `504`. |
 
-The idle timeout applies only to live documents. A router admits up to 32 requests, including bodies in transit. Overload returns `503`. A failed worker or failed database commit makes `/readyz` return `503` until restart. The host never replays writes or silently resets the application.
+The idle timeout applies only to live documents. A router admits up to 32 requests, including bodies in transit. Overload returns `503`. A failed worker or uncertain database commit makes `/readyz` return `503` until restart. The host never replays writes or silently resets the application.
 
 The browser asks the host to close a document on navigation. If the document enters the back/forward cache or the request never arrives, the worker can live until the idle timeout.
 

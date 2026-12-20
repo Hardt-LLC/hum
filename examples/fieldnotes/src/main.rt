@@ -1,0 +1,422 @@
+//! A small editorial journal. HTML and JSON share one transactional draft-to-print workflow.
+#![dialect(Rust)]
+
+use hum::{Attr, Bind, Database, Fields, Invalid, Json, Layout, Page, Request, Response, Router, Tag::*};
+
+const MAX_REV: u32 = 2147483647;
+const PAGE_SIZE: usize = 12;
+const MIGRATIONS: &[(&str, &str)] = &[
+    ("posts", "CREATE TABLE fieldnotes_posts(id INTEGER PRIMARY KEY, author TEXT NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL, status TEXT NOT NULL CHECK(status IN ('draft','published')), revision INTEGER NOT NULL CHECK(revision BETWEEN 1 AND 2147483647))"),
+    ("public-index", "CREATE INDEX fieldnotes_press ON fieldnotes_posts(status,id)"),
+    ("desk-index", "CREATE INDEX fieldnotes_desk ON fieldnotes_posts(author,status,id)"),
+    ("sequence", "CREATE TABLE fieldnotes_sequence(next_id INTEGER NOT NULL)"),
+    ("first-id", "INSERT INTO fieldnotes_sequence VALUES (4)"),
+    ("first-edition", "INSERT INTO fieldnotes_posts(id,author,title,body,status,revision) VALUES (1,'June','The pocket atlas','My grandfather drew a map of the lane on the back of a gas bill. The post office is a square, the alder a star. There is no scale. You can tell how long the walk takes by where he put the bench.','published',1),(2,'Robin','Listening at low tide','The harbor goes quiet in layers. First the ferry backs away, then the chain settles against the wall. Under the lowest step I could hear the small, steady work of water moving pebbles.','published',1),(3,'Mara','Where the river keeps its old name','On the new map the blue line runs straight through the east meadow. On foot it is another story: a bend around the millstone, a pause beneath the willow, a second channel that fills only after rain.\n\nAt the footbridge I asked a man mending a basket what the stream was called. He pointed upstream. That part had one name, he said. Here it had another. I crossed out the line in my notebook and started again.','published',1)"),
+];
+
+fn main() -> std::io::Result<()> {
+    let mut app = Router::new(Database::new());
+    app.read("/", browse);
+    app.read("/desk", browse);
+    app.read("/write", new_page);
+    app.read("/posts/:id", detail);
+    app.read("/posts/:id/edit", edit_page);
+    app.post("/posts", create);
+    app.post("/posts/:id/edit", edit);
+    app.post("/posts/:id/publish", publish);
+    app.read("/api/posts", browse);
+    app.read("/api/drafts", browse);
+    app.read("/api/posts/:id", detail);
+    app.post("/api/posts", create);
+    app.patch("/api/posts/:id", edit);
+    app.post("/api/posts/:id/publish", publish);
+    app.run_sql(MIGRATIONS)
+}
+
+struct Draft<'a> { title: &'a str, body: &'a str }
+struct Edit<'a> { draft: Draft<'a>, revision: u32 }
+struct Version { revision: u32 }
+
+fn draft_fields<'a>(f: &Fields<'a>) -> Result<Draft<'a>, Invalid> {
+    Ok(Draft { title: f.text("title", 120)?, body: f.text("body", 4000)? })
+}
+impl<'a> Bind<'a> for Draft<'a> {
+    fn bind(f: Fields<'a>) -> Result<Self, Invalid> { f.only(&["title", "body"])?; draft_fields(&f) }
+}
+impl<'a> Bind<'a> for Edit<'a> {
+    fn bind(f: Fields<'a>) -> Result<Self, Invalid> {
+        f.only(&["title", "body", "revision"])?;
+        Ok(Self { draft: draft_fields(&f)?, revision: f.u32("revision", 1, MAX_REV)? })
+    }
+}
+impl<'a> Bind<'a> for Version {
+    fn bind(f: Fields<'a>) -> Result<Self, Invalid> {
+        f.only(&["revision"])?;
+        Ok(Self { revision: f.u32("revision", 1, MAX_REV)? })
+    }
+}
+
+fn api(req: &Request) -> bool { req.path().starts_with("/api/") }
+fn input<'a, T: Bind<'a>>(req: &'a Request) -> Result<T, Response> {
+    if api(req) { req.bind_json::<T>() } else { req.bind_form::<T>() }
+}
+fn text<'a>(row: &'a Json, key: &str) -> &'a str { row.get(key).unwrap().as_str().unwrap() }
+fn number(row: &Json, key: &str) -> u32 { row.get(key).unwrap().as_u32().unwrap() }
+fn is_published(row: &Json) -> bool { text(row, "status") == "published" }
+// Only bylines abbreviate the local account principal. Permissions and
+// database predicates always use the full immutable value.
+fn byline(author: &str) -> &str {
+    if let Some((id, name)) = author.strip_prefix("local.").and_then(|s| s.split_once('.')) {
+        if id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()) { return name; }
+    }
+    author
+}
+fn post_path(id: u32) -> String { format!("/posts/{}", id) }
+fn hidden(ui: &mut Page, name: &str, value: &str) {
+    ui.el(Input).attr(Attr::Type, "hidden").attr(Attr::Name, name).attr(Attr::Value, value).empty();
+}
+fn problem(req: &Request, status: u16, message: &str) -> Response {
+    if api(req) { return Response::error(status, message); }
+    Response::page(status, "From the desk", &Shell { req }, |ui| {
+        ui.el(Section).class("intro compact").with(|ui| {
+            ui.el(P).class("kicker").text(&format!("Fieldnotes / {}", status));
+            ui.el(H1).text(message);
+            if status == 401 { access_note(ui); }
+            ui.el(A).class("back").href("/").text("Back to the reading room");
+        });
+    })
+}
+fn account<'a>(req: &'a Request) -> Result<&'a str, Response> {
+    req.user().ok_or_else(|| {
+        if api(req) { Response::error(401, "Sign in to write. If accounts are not configured, start Hum with HUM_ACCOUNTS pointing to an accounts database.") }
+        else { problem(req, 401, "Sign in to use the writing desk.") }
+    })
+}
+fn find(db: &Database, id: u32) -> Result<Option<Json>, Response> {
+    Ok(db.query("SELECT id,author,title,body,status,revision FROM fieldnotes_posts WHERE id = ?", vec![Json::u32(id)])?.pop())
+}
+fn visible(db: &Database, req: &Request, manage: bool) -> Result<Json, Response> {
+    if manage { account(req)?; }
+    let id = req.params().u32("id").filter(|id| *id > 0 && *id < MAX_REV)
+        .ok_or_else(|| problem(req, 400, "Invalid post number."))?;
+    let Some(row) = find(db, id)? else { return Err(problem(req, 404, "Post not found.")); };
+    if !req.can_manage(text(&row, "author"), "moderator") {
+        // A draft must be indistinguishable from a nonexistent post, even on write routes.
+        if !is_published(&row) { return Err(problem(req, 404, "Post not found.")); }
+        if manage { return Err(problem(req, 403, "Only the author or a moderator may manage this post.")); }
+    }
+    Ok(row)
+}
+fn saved(db: &Database, req: &Request, id: u32, status: u16) -> Result<Response, Response> {
+    if !api(req) { return Ok(Response::redirect(&post_path(id))); }
+    let row = find(db, id)?.ok_or_else(|| Response::error(500, "Could not read the saved post"))?;
+    Ok(Response::json(status, row))
+}
+fn create(db: &mut Database, req: &Request) -> Response {
+    let author = match account(req) { Ok(user) => user, Err(error) => return error };
+    let draft = match input::<Draft>(req) {
+        Ok(draft) => draft, Err(error) => return form_error(req, error, None),
+    };
+    let result = (|| {
+        let changed = db.execute("UPDATE fieldnotes_sequence SET next_id = next_id + 1 WHERE next_id < 2147483647", vec![])?;
+        if changed != 1 { return Err(problem(req, 409, "The journal has run out of post numbers.")); }
+        let seq = db.query("SELECT next_id - 1 AS id FROM fieldnotes_sequence", vec![])?;
+        let id = number(&seq[0], "id");
+        db.execute("INSERT INTO fieldnotes_posts(id,author,title,body,status,revision) VALUES (?,?,?,?,'draft',1)",
+            vec![Json::u32(id), Json::string(author), Json::string(draft.title), Json::string(draft.body)])?;
+        saved(db, req, id, 201)
+    })();
+    recover(req, result)
+}
+fn recovery_page(ui: &mut Page, req: &Request) {
+    ui.el(Section).class("intro compact").with(|ui| {
+        ui.el(P).class("kicker").text("Writing desk / Revision conflict");
+        ui.el(H1).text("Your change was not saved.");
+        ui.el(P).attr(Attr::Role, "alert").text("Another write took priority. Copy your text before reopening the editor.");
+        if let Some(form) = req.form() {
+            if let Some(body) = form.single("body") {
+                ui.el(Section).class("proof").with(|ui| {
+                    ui.el(H2).text("Your submitted copy");
+                    ui.el(Strong).text(form.single("title").unwrap_or(""));
+                    ui.el(P).class("prose").text(body);
+                });
+            }
+        }
+        if let Some(id) = req.params().u32("id") {
+            ui.el(A).class("button").href(&post_path(id)).text("Open the latest post");
+        } else { ui.el(A).class("button").href("/write").text("Open a new draft"); }
+    });
+}
+fn recover(req: &Request, result: Result<Response, Response>) -> Response {
+    let response = match result { Ok(r) | Err(r) => r };
+    if api(req) || !matches!(response.status(), 303 | 500) { return response; }
+    response.on_conflict(|ui| Shell { req }.render(ui, "Revision conflict", |ui| recovery_page(ui, req)))
+}
+fn conflict(req: &Request) -> Response {
+    if api(req) { return Response::error(409, "This revision is no longer editable. Open the latest post before continuing."); }
+    Response::page(409, "Revision conflict", &Shell { req }, |ui| recovery_page(ui, req))
+}
+fn transition(db: &mut Database, req: &Request, print: bool) -> Result<Response, Response> {
+    let row = visible(db, req, true)?;
+    let id = number(&row, "id");
+    let author = text(&row, "author");
+    let revision = number(&row, "revision");
+    let (expected, draft) = if print {
+        let version = input::<Version>(req).map_err(|error| {
+            if api(req) { error } else { problem(req, error.status(), "Open the draft and use its Publish post button to publish a saved revision.") }
+        })?;
+        (version.revision, None)
+    } else {
+        let change = input::<Edit>(req).map_err(|error| form_error(req, error, Some(&row)))?;
+        (change.revision, Some(change.draft))
+    };
+    if print {
+        if !req.can_publish(author, "moderator", is_published(&row), revision, expected) { return Err(conflict(req)); }
+    } else if is_published(&row) || revision != expected || revision >= MAX_REV - 1 {
+        // Leave one revision available for publication; a final edit must not strand a draft.
+        return Err(conflict(req));
+    }
+    // Another writer may commit between the read and update. Check the same state in SQL;
+    // neither a stale editor nor a duplicate publication can change a newer revision.
+    let changed = match draft {
+        Some(draft) => db.execute("UPDATE fieldnotes_posts SET title = ?, body = ?, revision = revision + 1 WHERE id = ? AND author = ? AND status = 'draft' AND revision = ? AND revision < 2147483646",
+            vec![Json::string(draft.title), Json::string(draft.body), Json::u32(id), Json::string(author), Json::u32(expected)])?,
+        None => db.execute("UPDATE fieldnotes_posts SET status = 'published', revision = revision + 1 WHERE id = ? AND author = ? AND status = 'draft' AND revision = ? AND revision < 2147483647",
+            vec![Json::u32(id), Json::string(author), Json::u32(expected)])?,
+    };
+    if changed != 1 { return Err(conflict(req)); }
+    saved(db, req, id, 200)
+}
+fn edit(db: &mut Database, req: &Request) -> Response {
+    recover(req, transition(db, req, false))
+}
+fn publish(db: &mut Database, req: &Request) -> Response {
+    recover(req, transition(db, req, true))
+}
+
+struct Search<'a> { term: &'a str, before: u32 }
+fn search(req: &Request) -> Result<Search<'_>, Response> {
+    let fields = req.query();
+    if fields.fields().iter().any(|(key, _)| !matches!(key.as_str(), "q" | "before")) {
+        return Err(problem(req, 400, "Use only q and before to search."));
+    }
+    let term = if fields.get("q").is_some() {
+        fields.single("q").filter(|s| s.chars().nth(120).is_none())
+            .ok_or_else(|| problem(req, 400, "Enter one search term of up to 120 characters."))?
+    } else { "" };
+    let before = if fields.get("before").is_some() {
+        fields.u32("before").filter(|n| *n > 0 && *n <= MAX_REV).ok_or_else(|| problem(req, 400, "Invalid page cursor."))?
+    } else { MAX_REV };
+    Ok(Search { term, before })
+}
+fn pattern(term: &str) -> String {
+    let mut s = String::with_capacity(term.len() + 2);
+    s.push('%');
+    for ch in term.chars() {
+        if matches!(ch, '!' | '%' | '_') { s.push('!'); }
+        s.push(ch);
+    }
+    s.push('%');
+    s
+}
+fn browse(db: &Database, req: &Request) -> Response {
+    let desk = matches!(req.path(), "/desk" | "/api/drafts");
+    if desk { if let Err(error) = account(req) { return error; } }
+    let query = match search(req) { Ok(query) => query, Err(error) => return error };
+    let all = !desk || req.has_role("moderator");
+    let needle = Json::string(&pattern(query.term));
+    // Summaries, not complete manuscripts, keep each page within the SQL frame budget.
+    let mut rows = match db.query("SELECT id,author,title,substring(body,1,180) AS excerpt,status,revision FROM fieldnotes_posts WHERE status = ? AND (? = 1 OR author = ?) AND id < ? AND (? = 1 OR lower(title) LIKE lower(?) ESCAPE '!' OR lower(body) LIKE lower(?) ESCAPE '!') ORDER BY id DESC LIMIT 13",
+        vec![Json::string(if desk { "draft" } else { "published" }), Json::u32(if all { 1 } else { 0 }), Json::string(req.user().unwrap_or("")), Json::u32(query.before), Json::u32(if query.term.is_empty() { 1 } else { 0 }), needle.clone(), needle]) {
+        Ok(rows) => rows, Err(error) => return error,
+    };
+    let next = if rows.len() > PAGE_SIZE {
+        rows.pop();
+        Some(number(rows.last().unwrap(), "id"))
+    } else { None };
+    if api(req) { return Response::json(200, Json::object(vec![("posts", Json::Array(rows)), ("next_before", next.map(Json::u32).unwrap_or(Json::Null))])); }
+    index_page(req, desk, &query, &rows, next)
+}
+
+struct Shell<'a> { req: &'a Request }
+impl Layout for Shell<'_> {
+    fn render<C: FnOnce(&mut Page)>(&self, ui: &mut Page, _: &str, content: C) {
+        ui.el(A).class("skip").href("#content").text("Skip to content");
+        ui.el(Header).class("masthead").with(|ui| {
+            ui.el(A).class("brand").href("/").text("Fieldnotes");
+            ui.el(Nav).label("Main navigation").with(|ui| {
+                ui.el(A).href("/").text("Reading room");
+                ui.el(A).href("/desk").text("Writing desk");
+                if self.req.has_session() {
+                    ui.post("/_hum/session").with(|ui| {
+                        ui.el(Button).class("quiet").attr(Attr::Name, "logout").attr(Attr::Value, "1").text("Sign out");
+                    });
+                }
+            });
+        });
+        ui.el(Main).attr(Attr::Id, "content").attr(Attr::TabIndex, "-1").with(content);
+        ui.el(Footer).class("colophon").with(|ui| {
+            ui.el(Strong).text("Fieldnotes");
+            ui.el(Span).text("An independent journal of everyday observations.");
+            if let Some(user) = self.req.user() { ui.el(Small).text(&format!("Signed in as {}", byline(user))); }
+        });
+    }
+}
+fn access_note(ui: &mut Page) {
+    ui.el(P).text("The reading room is open. To keep a private draft or publish a post, you need an account on this journal.");
+    ui.el(Details).class("setup").with(|ui| {
+        ui.el(Summary).text("Running this journal yourself?");
+        ui.el(P).with(|ui| {
+            ui.text("Enable accounts by setting "); ui.el(Code).text("HUM_ACCOUNTS=/path/to/accounts.sqlite");
+            ui.text(" before starting the server. Open the dedicated hum-PORT.localhost:PORT address to sign in. Without authentication, the journal is read-only.");
+        });
+    });
+}
+fn index_page(req: &Request, desk: bool, query: &Search, rows: &[Json], next: Option<u32>) -> Response {
+    let heading = if desk { "The writing desk" } else { "The reading room" };
+    Response::page(200, heading, &Shell { req }, |ui| {
+        ui.el(Section).class("intro index-intro").with(|ui| {
+            ui.el(Div).with(|ui| {
+                ui.el(P).class("kicker").text(if desk { "02 / Manuscripts" } else { "01 / The journal" });
+                ui.el(H1).text(heading);
+                ui.el(P).class("deck").text(if desk && req.has_role("moderator") { "Unpublished work from every writer, ready for editorial review." }
+                    else if desk { "Your unpublished work. Revisit a draft, make a correction, or send it to the reading room." }
+                    else { "Notes from the places we pass through and the things we stop to notice." });
+            });
+            ui.el(Aside).class("margin-note").with(|ui| {
+                ui.el(Small).class("kicker").text(if desk { "On the desk" } else { "A note to readers" });
+                ui.el(P).text(if desk { "Every post begins as a private draft." } else { "Read slowly. Take something with you." });
+                ui.el(A).href(if desk { "/write" } else { "/desk" }).text(if desk { "Write a new post" } else { "Visit the writing desk" });
+            });
+        });
+        ui.el(Section).class("index").with(|ui| {
+            ui.el(Div).class("index-head").with(|ui| {
+                ui.el(H2).text(if !query.term.is_empty() { "Search results" } else if desk { "Drafts in progress" } else { "Published posts" });
+                // A form without method or action uses GET on the current list, including /desk.
+                ui.el(Form).class("search").attr(Attr::Role, "search").with(|ui| {
+                    ui.el(Label).attr(Attr::For, "q").text(if desk { "Find a draft" } else { "Search the journal" });
+                    ui.el(Div).with(|ui| {
+                        ui.el(Input).attr(Attr::Id, "q").attr(Attr::Name, "q").attr(Attr::Type, "search")
+                            .attr(Attr::Value, query.term).attr(Attr::Placeholder, "Title or passage").empty();
+                        ui.el(Button).text("Search");
+                    });
+                });
+            });
+            if !query.term.is_empty() || query.before != MAX_REV {
+                ui.el(A).class("back").href(if desk { "/desk" } else { "/" }).text(if desk { "Show all drafts" } else { "Show all posts" });
+            }
+            if rows.is_empty() {
+                ui.el(P).class("empty-state").text(if !query.term.is_empty() { "No matches. Try a different word or a shorter passage." }
+                    else if desk { "A fresh page. Write a new post to start your first draft." } else { "There are no posts on this page." });
+            } else {
+                ui.el(Ol).class("entries").with(|ui| {
+                    for row in rows {
+                        let id = number(row, "id");
+                        ui.el(Li).with(|ui| {
+                            ui.el(Span).class("folio").text(&format!("No. {:03}", id));
+                            ui.el(Div).with(|ui| {
+                                ui.el(H3).with(|ui| { ui.el(A).href(&post_path(id)).text(text(row, "title")); });
+                                ui.el(P).class("extract").text(text(row, "excerpt"));
+                                ui.el(Small).class("byline").text(&format!("By {} · {}", byline(text(row, "author")), if desk { "Private draft" } else { "Published" }));
+                            });
+                        });
+                    }
+                });
+            }
+            if let Some(before) = next {
+                ui.el(Form).class("pager").with(|ui| {
+                    hidden(ui, "before", &before.to_string());
+                    if !query.term.is_empty() { hidden(ui, "q", query.term); }
+                    ui.el(Button).class("secondary").text(if desk { "Older drafts" } else { "Older posts" });
+                });
+            }
+        });
+    })
+}
+fn detail(db: &Database, req: &Request) -> Response {
+    let row = match visible(db, req, false) { Ok(row) => row, Err(error) => return error };
+    if api(req) { return Response::json(200, row); }
+    let id = number(&row, "id");
+    let rev = number(&row, "revision");
+    let author = text(&row, "author");
+    let published = is_published(&row);
+    let path = post_path(id);
+    Response::page(200, text(&row, "title"), &Shell { req }, |ui| {
+        ui.el(Article).class("manuscript").with(|ui| {
+            ui.el(A).class("back").href(if published { "/" } else { "/desk" }).text(if published { "Back to the reading room" } else { "Back to the writing desk" });
+            ui.el(P).class("kicker").text(&format!("{} / No. {:03}", if published { "Published post" } else { "Private draft" }, id));
+            ui.el(H1).text(text(&row, "title"));
+            ui.el(P).class("byline").text(&format!("By {} · Revision {}", byline(author), rev));
+            ui.el(P).class("prose").text(text(&row, "body"));
+        });
+        if !published && req.can_manage(author, "moderator") {
+            ui.el(Section).class("proof").with(|ui| {
+                ui.el(P).class("kicker").text("Before publication");
+                ui.el(H2).text("Ready for readers?");
+                ui.el(P).text("Only the author and the journal’s moderators can see this draft. Publishing makes this revision visible to readers and closes it to further edits.");
+                ui.el(Div).class("actions").with(|ui| {
+                    if rev < MAX_REV - 1 { ui.el(A).class("button secondary").href(&format!("{}/edit", path)).text("Edit draft"); }
+                    if req.can_publish(author, "moderator", published, rev, rev) {
+                        ui.post(&format!("{}/publish", path)).with(|ui| {
+                            hidden(ui, "revision", &rev.to_string()); ui.el(Button).text("Publish post");
+                        });
+                    }
+                });
+            });
+        }
+    })
+}
+fn form_error(req: &Request, error: Response, row: Option<&Json>) -> Response {
+    if api(req) || error.status() != 422 { return error; }
+    let Some(form) = req.form() else { return error; };
+    // Never promote a stale or malformed submitted revision to the current one, even after a validation error.
+    if let Some(post) = row {
+        let rev = number(post, "revision");
+        if is_published(post) || rev >= MAX_REV - 1 || form.u32("revision") != Some(rev) { return conflict(req); }
+    }
+    let info = Json::parse(error.body());
+    let field = info.as_ref().and_then(|json| json.get("field")).and_then(Json::as_str).unwrap_or("");
+    editor(req, row, form.single("title").unwrap_or(""), form.single("body").unwrap_or(""), Some(field))
+}
+fn new_page(_: &Database, req: &Request) -> Response {
+    match account(req) { Ok(_) => editor(req, None, "", "", None), Err(error) => error }
+}
+fn edit_page(db: &Database, req: &Request) -> Response {
+    let row = match visible(db, req, true) { Ok(row) => row, Err(error) => return error };
+    if is_published(&row) || number(&row, "revision") >= MAX_REV - 1 { return conflict(req); }
+    editor(req, Some(&row), text(&row, "title"), text(&row, "body"), None)
+}
+fn editor(req: &Request, row: Option<&Json>, title: &str, body: &str, error: Option<&str>) -> Response {
+    let heading = if row.is_some() { "Edit draft" } else { "Write a new post" };
+    let path = row.map(|post| post_path(number(post, "id"))).unwrap_or_else(|| "/desk".to_string());
+    let action = if row.is_some() { format!("{}/edit", path) } else { "/posts".to_string() };
+    Response::page(if error.is_some() { 422 } else { 200 }, heading, &Shell { req }, |ui| {
+        ui.el(Section).class("workbench").with(|ui| {
+            ui.el(P).class("kicker").text("Writing desk / Private manuscript");
+            ui.el(H1).text(heading);
+            ui.el(P).class("deck").text("Save your words here. You can review the finished draft before publishing.");
+            ui.post(&action).class("editor").with(|ui| {
+                if let Some(post) = row { hidden(ui, "revision", &number(post, "revision").to_string()); }
+                if let Some(field) = error {
+                    ui.el(P).class("notice").attr(Attr::Role, "alert").text(match field {
+                        "title" => "Enter a title of 1 to 120 characters.", "body" => "Enter a post of 1 to 4,000 characters.",
+                        _ => "This form contains unexpected fields. Review the draft and try again.",
+                    });
+                }
+                ui.el(Label).attr(Attr::For, "title").text("Title");
+                ui.el(Small).attr(Attr::Id, "title-help").text("Up to 120 characters.");
+                let heading = ui.el(Input).attr(Attr::Name, "title").attr(Attr::Id, "title").attr(Attr::Value, title)
+                    .attr(Attr::AriaDescribedBy, "title-help").attr(Attr::Required, "");
+                if error == Some("title") { heading.attr(Attr::AriaInvalid, "true").empty(); } else { heading.empty(); }
+                ui.el(Label).attr(Attr::For, "body").text("Post");
+                ui.el(Small).attr(Attr::Id, "body-help").text("Plain text, up to 4,000 characters. Blank lines separate paragraphs.");
+                let copy = ui.el(Textarea).attr(Attr::Name, "body").attr(Attr::Id, "body").attr(Attr::Rows, "12")
+                    .attr(Attr::AriaDescribedBy, "body-help").attr(Attr::Required, "");
+                if error == Some("body") { copy.attr(Attr::AriaInvalid, "true").text(body); } else { copy.text(body); }
+                ui.el(Div).class("actions").with(|ui| {
+                    ui.el(Button).text("Save draft"); ui.el(A).class("back").href(&path).text("Cancel");
+                });
+            });
+        });
+    })
+}

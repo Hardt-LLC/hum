@@ -1,8 +1,11 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { readFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { createConnection, createServer } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { promisify } from 'node:util';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 
@@ -66,7 +69,7 @@ async function exchange(port, method, fields = '', payload = '', path = '/api/co
   } finally { client.socket.destroy(); }
 }
 
-async function startNative(t, workers, example = 'native') {
+async function startNative(t, workers, example = 'native', store) {
   const reservation = createServer();
   reservation.listen(0, host);
   await once(reservation, 'listening');
@@ -75,6 +78,7 @@ async function startNative(t, workers, example = 'native') {
   // Host service settings must not change this native-only fixture. Preserve Docker's environment.
   const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith('HUM_')));
   if (workers !== undefined) env.HUM_NATIVE_WORKERS = String(workers);
+  if (store !== undefined) env.HUM_NATIVE_STORE = store;
   const child = spawn('./hum', ['native', `examples/${example}`, String(port)], {env, stdio: ['ignore', 'ignore', 'pipe']});
   let log = '';
   child.stderr.setEncoding('utf8').on('data', chunk => { log = (log + chunk).slice(-4096); });
@@ -95,6 +99,7 @@ async function startNative(t, workers, example = 'native') {
       await delay(50);
     }
   }
+  if (child.exitCode !== null || child.signalCode !== null) await stopped;
   throw new Error(`Native listener did not start: ${log}`);
 }
 
@@ -279,4 +284,93 @@ test('native task board serves its compiled stylesheet, forms and API on four wo
   for (const task of [apiTask, formTask]) assert.deepEqual(done.find(row => row.id === task.id), {...task, done: true});
   assert.deepEqual(JSON.parse((await get('/api/tasks')).body).map(task => task.id), all.map(task => task.id));
   assert.match((await get('/')).body, /Review &amp; ship/);
+});
+
+async function tempStore(t) {
+  const dir = await mkdtemp(join(tmpdir(), 'hum-native-store-'));
+  t.after(() => rm(dir, {force: true, recursive: true}));
+  return dir;
+}
+
+const docker = promisify(execFile);
+async function crashNative(port) {
+  // Kill the app's container, not the attached Docker client (which would leave it running).
+  const {stdout} = await docker('docker', ['ps', '--format', '{{.ID}}\t{{.Ports}}']);
+  const rows = stdout.trim().split('\n').filter(row => row.split('\t')[1]?.split(', ').includes(`127.0.0.1:${port}->4317/tcp`));
+  assert.equal(rows.length, 1, `expected one container publishing ${port}`);
+  await docker('docker', ['kill', rows[0].split('\t')[0]]);
+}
+
+function postTask(port, title) {
+  const body = JSON.stringify({title});
+  return exchange(port, 'POST', `Content-Type: application/json\r\nContent-Length: ${Buffer.byteLength(body)}\r\n`, body, '/api/tasks');
+}
+
+test('native storage resolves a symlinked parent before a dot-dot segment', {timeout: 25000}, async t => {
+  const root = await tempStore(t);
+  await mkdir(join(root, 'target', 'child'), {recursive:true});
+  await mkdir(join(root, 'target', 'data'));
+  await mkdir(join(root, 'data'));
+  await symlink(join(root, 'target', 'child'), join(root, 'link'));
+  const port = await startNative(t, 1, 'server', `${root}/link/../data`);
+  assert.equal((await postTask(port, 'Physical store')).status, 201);
+  assert.match(await readFile(join(root, 'target', 'data', 'snapshot.json'), 'utf8'), /Physical store/);
+  await assert.rejects(readFile(join(root, 'data', 'snapshot.json')), {code:'ENOENT'});
+});
+
+test('native snapshot commits are exclusive, survive a crash and never publish failed writes', {timeout: 50000}, async t => {
+  const store = await tempStore(t);
+  const file = join(store, 'snapshot.json');
+  const port = await startNative(t, 4, 'server', store);
+  const read = p => exchange(p, 'GET', '', '', '/api/tasks').then(r => JSON.parse(r.body));
+  const added = await Promise.all(['Alpha', 'Beta', 'Gamma'].map(title => postTask(port, title)));
+  assert.deepEqual(added.map(r => r.status), [201, 201, 201]);
+  assert.deepEqual(added.map(r => JSON.parse(r.body).id).sort((a, b) => a - b), [3, 4, 5]);
+  const saved = await readFile(file, 'utf8');
+  const before = await read(port);
+  assert.deepEqual(JSON.parse(saved).tasks, before);
+  await assert.rejects(startNative(t, 1, 'server', store), /already in use/i);
+  assert.equal((await postTask(port, ' ')).status, 422);
+  // Block staging after a handler has added a valid task. Even concurrent reads and
+  // the next accepted write must observe the last commit, not the failed mutation.
+  await mkdir(join(store, 'snapshot.tmp'));
+  assert.equal((await postTask(port, 'Must not leak')).status, 500);
+  assert.deepEqual(await read(port), before);
+  assert.equal(await readFile(file, 'utf8'), saved);
+  await rm(join(store, 'snapshot.tmp'), {recursive: true});
+  // An interrupted staging write is never authoritative, even when its JSON is invalid.
+  await writeFile(join(store, 'snapshot.tmp'), '{"part');
+  await crashNative(port);
+  const resumed = await startNative(t, 1, 'server', store);
+  assert.deepEqual(await read(resumed), before);
+  const home = await exchange(resumed, 'GET', '', '', '/');
+  assert.doesNotMatch(home.body, /reset.*restart|saved in SQLite/i);
+  const next = await postTask(resumed, 'After restart');
+  assert.deepEqual([next.status, JSON.parse(next.body).id], [201, 6]);
+});
+
+test('native snapshot startup rejects corrupt, noncanonical, oversized and special files', {timeout: 65000}, async t => {
+  const store = await tempStore(t);
+  const file = join(store, 'snapshot.json');
+  for (const contents of ['{', '{"version":1,"next_id":0,"tasks":[]}',
+    '{"version":1,"next_id":1,"tasks":[]}\n', Buffer.alloc(65537, 32), Buffer.from([0xff])]) {
+    await writeFile(file, contents);
+    await assert.rejects(startNative(t, 2, 'server', store), /invalid state snapshot/i);
+    assert.deepEqual(await readFile(file), Buffer.from(contents));
+  }
+  await rm(file);
+  await symlink('missing', file);
+  await assert.rejects(startNative(t, 2, 'server', store), /invalid state snapshot/i);
+  await rm(file);
+  await mkdir(file);
+  await assert.rejects(startNative(t, 2, 'server', store), /invalid state snapshot/i);
+  await rm(file, {recursive: true});
+  await writeFile(join(store, 'snapshot.tmp'), 'unfinished');
+  await writeFile(join(store, 'old.json'), 'wrong mount');
+  await assert.rejects(startNative(t, 2, 'server', store), /invalid state snapshot/i);
+  assert.equal(await readFile(join(store, 'snapshot.tmp'), 'utf8'), 'unfinished');
+});
+
+test('the in-memory counter refuses a configured native store', {timeout: 25000}, async t => {
+  await assert.rejects(startNative(t, 1, 'native', await tempStore(t)), /does not support.*store/i);
 });

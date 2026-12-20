@@ -1,15 +1,30 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { serve } from './serve.mjs';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { openDatabase } from '../host/database.mjs';
+
+// The shipped four-step ledger is an upgrade fixture, not today's schema.
+const original = [
+  ['brands', 'CREATE TABLE catalog_brands(id BIGINT PRIMARY KEY NOT NULL,name TEXT NOT NULL)'],
+  ['items', 'CREATE TABLE catalog_items(id BIGINT PRIMARY KEY NOT NULL, name TEXT NOT NULL, display_rank BIGINT NOT NULL, brand_id BIGINT REFERENCES catalog_brands(id))'],
+  ['browse-index', 'CREATE INDEX catalog_display ON catalog_items(display_rank,id)'],
+  ['first-brand', "INSERT INTO catalog_brands(id,name) VALUES (1,'Field Press')"],
+].map(([id, sql]) => ({id, sql}));
 
 for (const driver of ['SQLite', 'PostgreSQL']) {
   test(`catalog batches and pages joined rows on ${driver}`, {
     skip: driver === 'PostgreSQL' && !process.env.HUM_TEST_CATALOG,
   }, async t => {
-    const database = driver === 'SQLite' ? ':memory:' : process.env.HUM_TEST_CATALOG;
+    const dir = await mkdtemp(join(tmpdir(), 'hum-catalog-'));
+    t.after(() => rm(dir, {recursive:true, force:true}));
+    const database = driver === 'SQLite' ? join(dir, 'catalog.db') : process.env.HUM_TEST_CATALOG;
+    let admin;
     if (driver === 'PostgreSQL') {
       const { Client } = await import('pg');
-      const admin = new Client({ connectionString: database });
+      admin = new Client({ connectionString: database });
       await admin.connect();
       let ours = false;
       t.after(async () => {
@@ -21,6 +36,12 @@ for (const driver of ['SQLite', 'PostgreSQL']) {
       assert.equal(existing.rowCount, 0, 'HUM_TEST_CATALOG requires a dedicated disposable database with an empty public schema');
       ours = true;
     }
+    const previous = await openDatabase(database, original);
+    try {
+      await previous.begin(false);
+      assert.equal(await previous.request(JSON.stringify(['execute', 'INSERT INTO catalog_brands(id,name) VALUES (?,?)', [7, 'Archive']])), '1');
+      assert.equal(await previous.finish(true), true);
+    } finally { await previous.close(); }
     await t.test('import, join, and seek', async t => {
       const events = [];
       const base = await serve(t, 'catalog', event => events.push(event), { database });
@@ -34,11 +55,39 @@ for (const driver of ['SQLite', 'PostgreSQL']) {
       const item = (id, name, rank, brand_id) => ({ id, name, rank, brand_id });
       const a = item(4, 'Loose leaf', 1, null), b = item(17, "Mica's ?; 雪", 1, 1), c = item(2, 'Almanac', 2, 1);
       const A = { ...a, brand_name: null }, B = { ...b, brand_name: 'Field Press' }, C = { ...c, brand_name: 'Field Press' };
+      assert.deepEqual(await list('/brands'), [
+        {id:1, name:'Field Press', imprint:'Independent'}, {id:7, name:'Archive', imprint:'Independent'},
+      ]);
+      const addBrand = data => fetch(base + '/brands', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(data)});
+      const brand = {id:8, name:"Ink's ?; 雪", imprint:'Small press'};
+      const added = await addBrand(brand);
+      assert.equal(added.status, 201);
+      assert.deepEqual(await added.json(), brand);
+      assert.equal((await addBrand(brand)).status, 500);
+      for (const patch of [{id:0}, {id:9007199254740992}, {imprint:null}, {name:'A\0B'}, {extra:'no'}]) {
+        assert.equal((await addBrand({...brand, ...patch})).status, 422);
+      }
+      assert.deepEqual(await list('/brands?after_id=7&size=1'), [brand]);
+      assert.deepEqual(await list('/items/stats'), []);
       const inserted = await post([c, b, a]);
       assert.equal(inserted.status, 201);
       assert.deepEqual(await inserted.json(), { inserted: 3 });
       assert.deepEqual(await list('/items'), [A, B, C]);
       assert.deepEqual(await list('/items/branded'), [B, C]);
+      assert.deepEqual(await list('/items/related?size=2'), [
+        {id:4, name:'Loose leaf', rank:1, brand:null},
+        {id:17, name:"Mica's ?; 雪", rank:1, brand:{id:1, name:'Field Press', imprint:'Independent'}},
+      ]);
+      assert.deepEqual(await list('/items/stats'), [
+        {brand_id:null, items:1, ranked:1, min:1, max:1, total:1},
+        {brand_id:1, items:2, ranked:2, min:1, max:2, total:3},
+      ]);
+      assert.deepEqual(await list('/items/stats?min_rank=2&size=1'), [
+        {brand_id:1, items:1, ranked:1, min:2, max:2, total:2},
+      ]);
+      for (const args of ['size=0', 'size=257', 'min_rank=-1', 'size=2&size=3', 'group=brand_id']) {
+        assert.equal((await fetch(`${base}/items/stats?${args}`)).status, 400, args);
+      }
       assert.deepEqual(await list('/items?size=1'), [A]);
       assert.deepEqual(await list('/items?size=2&after_rank=1&after_id=4'), [B, C]);
       assert.deepEqual(await list('/items?after_rank=2&after_id=2'), []);
@@ -71,6 +120,45 @@ for (const driver of ['SQLite', 'PostgreSQL']) {
       const expected = wide.map(row => ({...row, brand_name: 'Field Press'}));
       assert.deepEqual(await list('/items?size=256&after_rank=4&after_id=65'), expected);
       assert.deepEqual(await list('/items/branded?size=96&order=desc'), expected.reverse());
+    });
+    await t.test('safe stored integers stay exact; an unsafe sum fails only this request', async t => {
+      // Model a preexisting DB with legal BIGINTs outside the shipment API's u32 range.
+      const seed = `INSERT INTO catalog_brands(id,name) VALUES (-9007199254740991,'South'),(9007199254740991,'North');
+        INSERT INTO catalog_items(id,name,display_rank,brand_id) VALUES (300,'Exact',9007199254740991,7),(301,'Together',6,7),(-9007199254740991,'First',-9007199254740991,8)`;
+      if (admin) await admin.query(seed);
+      else {
+        const {DatabaseSync} = await import('node:sqlite');
+        const db = new DatabaseSync(database);
+        try { db.exec(seed); } finally { db.close(); }
+      }
+      const base = await serve(t, 'catalog', undefined, {database});
+      assert.equal((await fetch(base + '/items/stats?min_rank=6')).status, 500);
+      const next = await fetch(base + '/items/related?size=1&order=desc');
+      assert.equal(next.status, 200);
+      assert.deepEqual(await next.json(), [{id:300, name:'Exact', rank:9007199254740991,
+        brand:{id:7, name:'Archive', imprint:'Independent'}}]);
+      const page = await fetch(base + '/items/related?after_rank=9007199254740991&after_id=300&size=1&order=desc');
+      assert.equal((await page.json())[0].id, 301);
+      assert.equal((await (await fetch(base + '/items?size=1&after_rank=-9007199254740991&after_id=-9007199254740991')).json())[0].id, 3);
+      assert.deepEqual(await (await fetch(base + '/brands?after_id=9007199254740991')).json(), []);
+      assert.equal((await (await fetch(base + '/brands?after_id=-9007199254740991&size=1')).json())[0].id, 1);
+      for (const key of ['9007199254740992', '-9007199254740992', '01', '-0', '%2B1', '1.0', '1e2', '1&after_id=2']) {
+        assert.equal((await fetch(`${base}/brands?after_id=${key}`)).status, 400, key);
+      }
+    });
+    await t.test('an exact grouped total can cancel after intermediate signed 64-bit overflow', async t => {
+      const values = Array.from({length:2050}, (_, i) => `(${i + 500},'Page',${i < 1025 ? '-' : ''}9007199254740991,1)`);
+      const seed = `DELETE FROM catalog_items; INSERT INTO catalog_items(id,name,display_rank,brand_id) VALUES ${values.join(',')}`;
+      if (admin) await admin.query(seed);
+      else {
+        const {DatabaseSync} = await import('node:sqlite');
+        const db = new DatabaseSync(database);
+        try { db.exec(seed); } finally { db.close(); }
+      }
+      const base = await serve(t, 'catalog', undefined, {database});
+      const response = await fetch(base + '/items/stats');
+      assert.equal(response.status, 200);
+      assert.deepEqual(await response.json(), [{brand_id:1, items:2050, ranked:2050, min:-9007199254740991, max:9007199254740991, total:0}]);
     });
   });
 }
