@@ -1,0 +1,9 @@
+[package]
+name = "axum-count"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+axum = { version = "=0.8.8", default-features = false, features = ["http1", "json", "tokio"] }
+tokio = { version = "=1.49.0", features = ["macros", "rt-multi-thread", "net"] }

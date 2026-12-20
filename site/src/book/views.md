@@ -1,6 +1,6 @@
 # Views and elements
 
-A component is a function. It borrows a view, writes HTML, and binds messages as it goes.
+A component borrows a view, writes HTML, and can bind messages as it goes. Use a function for a single control or a named type for a reusable part.
 
 ## Write a component {#component}
 
@@ -28,6 +28,41 @@ fn action<M: Copy>(ui: &mut View<M>, label: &str, message: M) {
 ```
 
 A counter can call `action(ui, "Add one", Msg::Add)`. A checklist can pass `Msg::Save(id)` to a control that edits a specific task. The [checklist source](https://github.com/Hardt-LLC/hum/blob/main/examples/desk/src/screen.rt) uses one generic `title_form` for both adding and editing, with an optional cancel message.
+
+## Compose parts and layouts {#parts}
+
+A struct can borrow its input for just one render. Implement `Component<M>` to render it inside another view. A part that does not bind messages can work with any `M: Copy`, including a server-rendered `Page`:
+
+```rt A shared label
+struct Label<'a>(&'a str);
+
+impl<M: Copy> Component<M> for Label<'_> {
+    fn render(&self, ui: &mut View<M>) {
+        ui.el(Tag::Strong).text(self.0);
+    }
+}
+```
+
+A `Layout` wraps a server-rendered page. It receives the same title as the document and a `FnOnce` that can write the body at most once. The closure can borrow handler data without a static lifetime:
+
+```rt A page shell
+struct Site;
+
+impl Layout for Site {
+    fn render<C: FnOnce(&mut Page)>(&self, ui: &mut Page, title: &str, content: C) {
+        ui.el(Tag::H1).text(title);
+        ui.el(Tag::Main).with(content);
+    }
+}
+
+fn home() -> Response {
+    Response::page(200, "Dispatch", &Site, |ui| {
+        ui.component(&Label("Shift handoff"));
+    })
+}
+```
+
+Import `Component`, `Layout`, `Page`, `Response`, `Tag` and `View` from `hum`. Text is escaped at the point of rendering. For one-off markup, `Response::html` still accepts a closure directly. See [Dispatch](dispatch-app.html#layout) for a layout that changes navigation when a session is present.
 
 ## Finish each element {#linear}
 

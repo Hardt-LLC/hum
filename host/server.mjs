@@ -42,7 +42,7 @@ export function renderDocument({title = 'Hum', lang = 'en', description, icon, s
 }
 
 export function createServer({ command, args = [], css, title = 'Hum', lang = 'en', proxy, log,
-  manifest, database, readers = 0, keys, sessionSeconds,
+  manifest, database, readers = 0, keys, identity, sessionSeconds,
   corsOrigins, requestsPerMinute, metrics = false, staticDir, uploadDir,
   maxSessions = 32, maxPerUser = proxy ? 6 : maxSessions, idleTimeoutMs = 15 * 60_000,
   frameTimeoutMs = 30_000, shutdownTimeoutMs = 15_000, workerEnv = proxy ? {} : undefined }) {
@@ -52,7 +52,8 @@ export function createServer({ command, args = [], css, title = 'Hum', lang = 'e
     if (!Number.isInteger(n) || n < 1 || n > 0x7fffffff) throw new RangeError('Invalid session limit or timeout.');
   if (!Number.isInteger(readers) || readers < 0 || readers > 8) throw new RangeError('Expected 0 to 8 read workers.');
   const policy = proxy === undefined ? null : createPolicy({requestsPerMinute, ...proxy});
-  const access = keys === undefined ? null : createAccess({keys, secure: !!policy, sessionSeconds, maxSessions, maxPerUser});
+  const access = keys === undefined && identity === undefined ? null :
+    createAccess({keys, identity, origin: proxy?.origin, secure: !!policy, sessionSeconds, maxSessions, maxPerUser});
   const security = createSecurity({policy, access, corsOrigins, requestsPerMinute});
   const streams = createStreams();
   // The build supplies exact routes and worker arguments. A request path is
@@ -239,6 +240,7 @@ export function createServer({ command, args = [], css, title = 'Hum', lang = 'e
           stylesheet: css ? '/app.css' : undefined}, reply.body), pageCsp,
           {database, readers, startReader: launch, startWorker, access, staticDir, uploadDir, streams, operations, admit});
         worker.closed.then(() => streams.close());
+        if (draining) app.stopScheduling();
       } else if (access || readers || staticDir || uploadDir || metrics || corsOrigins?.length) {
         throw error(503, 'Configured HTTP services require an HTTP router.');
       }
@@ -254,6 +256,7 @@ export function createServer({ command, args = [], css, title = 'Hum', lang = 'e
   server.drain = () => {
     if (draining) return draining;
     log?.({event: 'draining', sessions: sessions.size});
+    app?.stopScheduling();
     streams.close();
     draining = new Promise(resolve => {
       const deadline = setTimeout(() => {
@@ -285,6 +288,7 @@ async function main(argv) {
   options.database = process.env.HUM_DATABASE ?? options.database ?? (production ? '/var/lib/hum/app.sqlite' : undefined);
   options.readers = Number(process.env.HUM_READERS ?? 0);
   options.keys = process.env.HUM_KEYS;
+  options.identity = process.env.HUM_IDENTITY;
   options.staticDir = process.env.HUM_STATIC_DIR;
   options.uploadDir = process.env.HUM_UPLOAD_DIR;
   options.corsOrigins = process.env.HUM_CORS_ORIGINS?.split(',').map(value => value.trim());

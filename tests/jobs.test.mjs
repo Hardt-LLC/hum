@@ -1,0 +1,148 @@
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { test } from 'node:test';
+import { Worker } from '../host/worker.mjs';
+import { openSql } from '../host/sql.mjs';
+import { serve } from './serve.mjs';
+
+// Use the actual compiled example and SQLite adapter with a controlled tick clock.
+// Restarting drops all worker memory and reopens the same file.
+async function application(t, database = ':memory:') {
+  const worker = new Worker({command:resolve('hum'), args:['worker', 'examples/jobs']});
+  let db;
+  t.after(async () => { worker.stop(); await worker.closed; db?.close(); });
+  assert.equal(await worker.probe(), 'http');
+  db = openSql(database, worker.migrations);
+  async function send(line, read = false) {
+    db.begin(read);
+    let commit = false;
+    try {
+      const reply = await worker.exchange(line + '\n', bytes => JSON.parse(bytes.toString()), async payload => db.request(payload));
+      commit = reply.status < 400;
+      return {status:reply.status, body:reply.body ? JSON.parse(reply.body) : undefined};
+    } finally { assert.equal(db.finish(commit), commit); }
+  }
+  return {
+    get: path => send(`GET\t${path}\t\t\t`, true),
+    post: (path, body) => send(`POST\t${path}\t\tapplication/json\t${JSON.stringify(body)}`),
+    remove: path => send(`DELETE\t${path}\t\t\t`),
+    tick: now => send(`TICK\t${now}`),
+  };
+}
+
+test('enqueue shares the request commit, duplicate IDs keep their original work, and only due work runs', async t => {
+  const app = await application(t);
+  assert.equal((await app.post('/reports', {id:'orphan', source:'missing'})).status, 422);
+  assert.equal((await app.get('/jobs/orphan')).status, 404);
+  assert.equal((await app.post('/reports', {id:'late', source:'sales', at:100})).status, 202);
+  assert.equal((await app.post('/reports', {id:'late', source:'forecast'})).status, 409);
+  assert.equal((await app.tick('100\t/forged\t\t\t')).status, 400);
+  await app.tick(99);
+  assert.equal((await app.get('/jobs/late')).body.attempt, 0);
+  await app.tick(100);
+  await app.tick(101);
+  assert.deepEqual((await app.get('/reports')).body, [{id:'late', source:'sales'}]);
+  assert.equal((await app.get('/jobs/late')).body.state, 'done');
+});
+
+test('a lost claim consumes an attempt, and a retried job commits its SQL effect once after restart', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'hum-jobs-'));
+  t.after(() => rmSync(dir, {recursive:true, force:true}));
+  const database = join(dir, 'reports.sqlite');
+  await t.test('stop between claim and work', async t => {
+    const app = await application(t, database);
+    assert.equal((await app.post('/reports', {id:'restart', source:'forecast'})).status, 202);
+    await app.tick(100);
+    assert.equal((await app.get('/jobs/restart')).body.state, 'running');
+  });
+  await t.test('recover, roll back an unavailable source, and publish it before the last attempt', async t => {
+    const app = await application(t, database);
+    await app.tick(101);
+    assert.equal((await app.get('/jobs/restart')).body.attempt, 1);
+    await app.tick(200);
+    assert.equal((await app.tick(201)).status, 409);
+    assert.deepEqual((await app.get('/reports')).body, []);
+    assert.equal((await app.post('/sources/forecast/publish', {})).status, 204);
+    await app.tick(300);
+    await app.tick(301);
+    const row = (await app.get('/jobs/restart')).body;
+    assert.equal(row.attempt, 3);
+    assert.equal(row.state, 'done');
+  });
+  await t.test('completed work does not run again', async t => {
+    const app = await application(t, database);
+    await app.tick(1000);
+    assert.deepEqual((await app.get('/reports')).body, [{id:'restart', source:'forecast'}]);
+    assert.equal((await app.get('/jobs/restart')).body.state, 'done');
+  });
+});
+
+test('one tick cannot drain a burst or start jobs ahead of an earlier eligible job', async t => {
+  const app = await application(t);
+  for (const [id, at] of [['later', 5], ['first', 2], ['middle', 3]]) {
+    assert.equal((await app.post('/reports', {id, at, source:'sales'})).status, 202);
+  }
+  await app.tick(10);
+  const jobs = [];
+  for (const id of ['first', 'middle', 'later']) jobs.push((await app.get(`/jobs/${id}`)).body);
+  assert.deepEqual(jobs.map(job => [job.state, job.attempt]), [['running', 1], ['queued', 0], ['queued', 0]]);
+  await app.tick(11);
+  assert.deepEqual((await app.get('/reports')).body, [{id:'first', source:'sales'}]);
+});
+
+test('expired attempts terminate without running or partially writing a fourth time', async t => {
+  const app = await application(t);
+  await app.post('/reports', {id:'exhausted', source:'forecast'});
+  for (const time of [10, 100, 1000]) {
+    await app.tick(time);
+    assert.equal((await app.tick(time + 1)).status, 409);
+  }
+  await app.tick(2000);
+  await app.post('/sources/forecast/publish', {});
+  await app.tick(3000);
+  await app.tick(3001);
+  const row = (await app.get('/jobs/exhausted')).body;
+  assert.equal(row.attempt, 3);
+  assert.equal(row.state, 'failed');
+  assert.deepEqual((await app.get('/reports')).body, []);
+});
+
+test('overdue schedules retain their anchor across restart and cancellation keeps existing occurrences', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'hum-schedules-'));
+  t.after(() => rmSync(dir, {recursive:true, force:true}));
+  const database = join(dir, 'schedules.sqlite');
+  await t.test('materialize only the latest slot', async t => {
+    const app = await application(t, database);
+    assert.equal((await app.post('/schedules', {id:'weekly', source:'sales', at:10, every:7})).status, 201);
+    await app.tick(32); // Slots 10, 17 and 24 were missed, 31 is the latest due.
+    await app.tick(33);
+    assert.deepEqual((await app.get('/reports')).body, [{id:'weekly:31', source:'sales'}]);
+  });
+  await t.test('reopen, reject a replacement, then cancel after the next slot was queued', async t => {
+    const app = await application(t, database);
+    assert.equal((await app.post('/schedules', {id:'weekly', source:'forecast', at:0, every:1})).status, 409);
+    await app.tick(37);
+    await app.tick(38);
+    assert.equal((await app.remove('/schedules/weekly')).status, 204);
+    await app.tick(39);
+    await app.tick(1000);
+    await app.tick(1001);
+    assert.deepEqual((await app.get('/reports')).body, [{id:'weekly:31', source:'sales'}, {id:'weekly:38', source:'sales'}]);
+  });
+});
+
+test('serving the example drives report generation without an HTTP tick endpoint', async t => {
+  const base = await serve(t, 'jobs');
+  assert.equal((await fetch(base + '/tick', {method:'POST'})).status, 404);
+  const created = await fetch(base + '/reports', {method:'POST', headers:{'content-type':'application/json'}, body:JSON.stringify({id:'today', source:'sales'})});
+  assert.equal(created.status, 202);
+  const deadline = Date.now() + 8000;
+  do {
+    const reports = await (await fetch(base + '/reports')).json();
+    if (reports.some(row => row.id === 'today' && row.source === 'sales')) return;
+    await new Promise(resolve => setTimeout(resolve, 100));
+  } while (Date.now() < deadline);
+  assert.fail('The host timer did not dispatch the queued report');
+});

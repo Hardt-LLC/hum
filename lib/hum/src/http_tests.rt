@@ -156,6 +156,40 @@ fn trace_fields_do_not_replace_authentication_or_enable_spoofed_metadata() {
 }
 
 #[test]
+fn roles_are_exact_authenticated_host_fields_not_request_data() {
+    let mut app = Router::new(());
+    app.read("/", |_, req| Response::empty(if req.has_role("editor") { 204 } else { 403 }));
+    assert_eq!(app.handle("GET", "/?roles=editor", "", "").status(), 403);
+    let id = "trace=a0123456789abcdef0123456789abcde";
+    for (roles, status) in [("editor", 204), ("reader,editor", 204), ("Editor", 403), ("editorial", 403)] {
+        assert_eq!(app.receive(&format!("GET\t/\tlee\t\t\tsession\troles={}\t{}", roles, id)).unwrap().status(), status);
+    }
+    for fields in ["\t\t\troles=editor", "lee\t\t\troles=", "lee\t\t\troles=x,,y", "lee\t\t\troles=editor\troles=x"] {
+        assert!(app.receive(&format!("GET\t/\t{}\t{}", fields, id)).is_none());
+    }
+}
+
+#[test]
+fn a_layout_and_borrowed_component_share_one_escaping_boundary() {
+    struct Frame;
+    impl crate::Layout for Frame {
+        fn render<C: FnOnce(&mut crate::Page)>(&self, ui: &mut crate::Page, title: &str, content: C) {
+            ui.el(Tag::H1).text(title);
+            ui.el(Tag::Main).with(content);
+        }
+    }
+    struct Note<'a>(&'a str);
+    impl<M: Copy> crate::Component<M> for Note<'_> {
+        fn render(&self, ui: &mut crate::View<M>) { ui.el(Tag::P).text(self.0); }
+    }
+    let draft = String::from("<b>\"hi\"</b>");
+    let page = Response::page(422, "Notes & more", &Frame, |ui| ui.component(&Note(&draft)));
+    assert_eq!(page.status(), 422);
+    assert_eq!(page.title(), "Notes & more");
+    assert_eq!(page.body(), "<h1>Notes &amp; more</h1><main><p>&lt;b&gt;&quot;hi&quot;&lt;/b&gt;</p></main>");
+}
+
+#[test]
 fn nested_groups_inherit_layers_and_unwind_only_entered_middleware() {
     let mut app = Router::new(0u32);
     app.middleware(ok, outer);

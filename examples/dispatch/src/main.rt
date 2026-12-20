@@ -1,0 +1,200 @@
+//! One shift log, shared by HTML forms and an HTTP API on SQLite or PostgreSQL.
+#![dialect(Rust)]
+
+use hum::{Attr, Bind, Component, Database, Fields, Invalid, Json, Layout, Page, Request, Response, Router, Tag::*, View};
+
+const MIGRATIONS: &[(&str, &str)] = &[
+    ("notes", "CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT NOT NULL, author TEXT, status TEXT NOT NULL CHECK(status IN ('open','resolved')))"),
+    ("sequence", "CREATE TABLE note_sequence(next_id INTEGER NOT NULL)"),
+    ("first-id", "INSERT INTO note_sequence VALUES (4)"),
+    ("handoff", "INSERT INTO notes(id,body,status) VALUES (1,'Confirm the overnight backup finished.','resolved'),(2,'Send the new runbook to the weekend crew.','open'),(3,'Check the west entrance sensor after the rain stops.','open')"),
+];
+
+fn main() -> std::io::Result<()> {
+    let mut app = Router::new(Database::new());
+    app.read("/", |db, req| board(db, req, "", None));
+    app.post("/notes", submit);
+    app.post("/notes/:id", update);
+    app.post("/notes/:id/remove", remove);
+    app.group("/api/notes", |notes| {
+        notes.read("/", list);
+        notes.post("/", create);
+        notes.patch("/:id", update);
+        notes.delete("/:id", remove);
+    });
+    app.run_sql(MIGRATIONS)
+}
+
+struct Draft<'a> { body: &'a str }
+impl<'a> Bind<'a> for Draft<'a> {
+    fn bind(fields: Fields<'a>) -> Result<Self, Invalid> {
+        fields.only(&["body"])?;
+        Ok(Self { body: fields.text("body", 180)? })
+    }
+}
+
+struct Change<'a> { status: &'a str }
+impl<'a> Bind<'a> for Change<'a> {
+    fn bind(fields: Fields<'a>) -> Result<Self, Invalid> {
+        fields.only(&["status"])?;
+        let status = fields.text("status", 8)?;
+        if !matches!(status, "open" | "resolved") { return Err(Invalid::new("status", "Use open or resolved")); }
+        Ok(Self { status })
+    }
+}
+
+fn notes(db: &Database) -> Result<Vec<Json>, Response> {
+    db.query("SELECT id,body,author,status FROM notes ORDER BY status,id DESC LIMIT 32", vec![])
+}
+
+fn list(db: &Database, _: &Request) -> Response {
+    match notes(db) { Ok(rows) => Response::json(200, Json::Array(rows)), Err(error) => error }
+}
+
+fn insert(db: &mut Database, req: &Request, draft: Draft<'_>) -> Result<Json, Response> {
+    // Allocate an ID in the same transaction as the insert. A removed ID must
+    // never point at somebody else's note when an old form is submitted.
+    let changed = db.execute("UPDATE note_sequence SET next_id = next_id + 1 WHERE next_id < 2147483647 AND (SELECT count(*) FROM notes) < 32", vec![])?;
+    if changed != 1 { return Err(Response::error(409, "Log full. Remove a resolved note first.")); }
+    let author = req.user().map(Json::string).unwrap_or(Json::Null);
+    db.execute("INSERT INTO notes(id,body,author,status) SELECT next_id - 1,?,?,'open' FROM note_sequence",
+        vec![Json::string(draft.body), author])?;
+    db.query("SELECT id,body,author,status FROM notes WHERE id = (SELECT next_id - 1 FROM note_sequence)", vec![])?
+        .pop().ok_or_else(|| Response::error(500, "Could not read the new note"))
+}
+
+fn create(db: &mut Database, req: &Request) -> Response {
+    match req.bind_json::<Draft>().and_then(|draft| insert(db, req, draft)) {
+        Ok(note) => Response::json(201, note), Err(error) => error,
+    }
+}
+
+fn submit(db: &mut Database, req: &Request) -> Response {
+    match req.bind_form::<Draft>().and_then(|draft| insert(db, req, draft)) {
+        Ok(_) => Response::redirect("/"),
+        Err(error) if matches!(error.status(), 409 | 422) => {
+            let draft = req.form().and_then(|form| form.single("body")).unwrap_or("");
+            board(db, req, draft, Some(error.status()))
+        },
+        Err(error) => error,
+    }
+}
+
+fn note_id(req: &Request) -> Result<Json, Response> {
+    match req.params().u32("id") {
+        Some(id) if id > 0 && id < 2147483647 => Ok(Json::u32(id)),
+        _ => Err(Response::error(400, "Invalid note ID")),
+    }
+}
+
+fn changed(req: &Request, result: Result<u32, Response>) -> Response {
+    match result {
+        Ok(1) if req.method() == "POST" => Response::redirect("/"),
+        Ok(1) => Response::empty(204),
+        Ok(_) => Response::error(404, "Note not found"),
+        Err(error) => error,
+    }
+}
+
+fn update(db: &mut Database, req: &Request) -> Response {
+    let input = if req.method() == "POST" { req.bind_form::<Change>() } else { req.bind_json::<Change>() };
+    changed(req, input.and_then(|change| {
+        db.execute("UPDATE notes SET status = ? WHERE id = ?", vec![Json::string(change.status), note_id(req)?])
+    }))
+}
+
+fn can_remove(req: &Request, row: &Json) -> bool {
+    req.has_role("moderator") || req.user() == row.get("author").and_then(Json::as_str)
+}
+
+fn resolved(row: &Json) -> bool { row.get("status").and_then(Json::as_str) == Some("resolved") }
+
+fn delete_note(db: &mut Database, req: &Request) -> Result<u32, Response> {
+    let id = note_id(req)?;
+    let mut rows = db.query("SELECT author,status FROM notes WHERE id = ?", vec![id.clone()])?;
+    let Some(row) = rows.pop() else { return Ok(0); };
+    if !can_remove(req, &row) { return Err(Response::error(403, "Only the author or a moderator may remove a note")); }
+    if !resolved(&row) { return Err(Response::error(409, "Resolve the note first")); }
+    db.execute("DELETE FROM notes WHERE id = ? AND status = 'resolved'", vec![id])
+}
+
+fn remove(db: &mut Database, req: &Request) -> Response { changed(req, delete_note(db, req)) }
+
+struct Shell<'a> { request: &'a Request }
+impl Layout for Shell<'_> {
+    fn render<C: FnOnce(&mut Page)>(&self, ui: &mut Page, title: &str, content: C) {
+        ui.el(Header).with(|ui| {
+            ui.el(Strong).text("Dispatch");
+            ui.el(Nav).label("Workspace").with(|ui| {
+                ui.el(A).href("/api/notes").text("View JSON");
+                if self.request.has_session() {
+                    ui.post("/_hum/session").with(|ui| {
+                        ui.el(Button).attr(Attr::Name, "logout").attr(Attr::Value, "1").text("Sign out");
+                    });
+                }
+            });
+        });
+        ui.el(Main).with(|ui| {
+            ui.el(H1).text(title);
+            content(ui);
+        });
+        ui.el(Footer).with(|ui| {
+            if let Some(user) = self.request.user() { ui.el(Span).text(&format!("Signed in as {}", user)); }
+            ui.el(A).href("https://hardt-llc.github.io/hum/docs/dispatch-app.html").text("Build this app with Hum");
+        });
+    }
+}
+
+struct Note<'a> { row: &'a Json, removable: bool }
+impl<M: Copy> Component<M> for Note<'_> {
+    fn render(&self, ui: &mut View<M>) {
+        let id = self.row.get("id").unwrap().as_u32().unwrap();
+        let path = format!("/notes/{}", id);
+        let done = resolved(self.row);
+        ui.el(Li).class(if done { "resolved" } else { "open" }).with(|ui| {
+            ui.el(Div).with(|ui| {
+                ui.el(Small).text(&format!("#{:03} / {}", id, if done { "Resolved" } else { "Open" }));
+                if let Some(user) = self.row.get("author").and_then(Json::as_str) { ui.el(Small).text(user); }
+                ui.el(P).text(self.row.get("body").unwrap().as_str().unwrap());
+            });
+            ui.el(Div).class("actions").with(|ui| {
+                ui.post(&path).with(|ui| {
+                    ui.el(Button).attr(Attr::Name, "status").attr(Attr::Value, if done { "open" } else { "resolved" })
+                        .text(if done { "Reopen" } else { "Resolve" });
+                });
+                if done && self.removable {
+                    ui.post(&format!("{}/remove", path)).with(|ui| { ui.el(Button).class("remove").text("Remove"); });
+                }
+            });
+        });
+    }
+}
+
+fn board(db: &Database, req: &Request, draft: &str, error: Option<u16>) -> Response {
+    let rows = match notes(db) { Ok(value) => value, Err(error) => return error };
+    let open = rows.iter().filter(|row| !resolved(row)).count();
+    Response::page(error.unwrap_or(200), "Shift handoff", &Shell { request: req }, |ui| {
+        ui.el(P).class("summary").text(&format!("{} open · {} resolved", open, rows.len() - open));
+        ui.post("/notes").class("compose").with(|ui| {
+            ui.el(Label).attr(Attr::For, "note").text("Handoff note");
+            let field = ui.el(Textarea).attr(Attr::Id, "note").attr(Attr::Name, "body").attr(Attr::Rows, "3")
+                .attr(Attr::Required, "").attr(Attr::AriaDescribedBy, "hint").attr(Attr::Placeholder, "What should the next shift know?");
+            if error.is_some() { field.attr(Attr::AriaInvalid, "true").text(draft); } else { field.text(draft); }
+            ui.el(Div).with(|ui| {
+                let hint = ui.el(Span).attr(Attr::Id, "hint");
+                match error {
+                    Some(409) => hint.attr(Attr::Role, "alert").text("Log full. Remove a resolved note first."),
+                    Some(_) => hint.attr(Attr::Role, "alert").text("Enter a note of 1 to 180 characters."),
+                    None => hint.text("Up to 180 characters"),
+                }
+                ui.el(Button).text("Add note");
+            });
+        });
+        if rows.is_empty() { ui.el(P).text("No handoffs yet. Leave a note for the next shift."); }
+        else {
+            ui.el(Ul).label("Handoffs").with(|ui| {
+                for row in &rows { ui.component(&Note { row, removable: can_remove(req, row) }); }
+            });
+        }
+    })
+}

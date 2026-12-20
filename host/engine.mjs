@@ -33,6 +33,8 @@ export async function startEngine(worker, decodeReply, {database, readers, start
   }
   worker.closed.then(retire);
   try {
+    if (!worker.migrations && /^[a-z][a-z0-9+.-]*:\/\//i.test(database))
+      throw error(503, 'Database URLs require a SQL router.');
     if (worker.stored) {
       const {openStore} = await import('./store.mjs');
       if (retired) throw unavailable();
@@ -46,13 +48,14 @@ export async function startEngine(worker, decodeReply, {database, readers, start
         reader.worker.closed.then(retire);
       }
       await Promise.all(pool.map(async reader => {
-        if (await reader.worker.probe() !== 'http' || !reader.worker.stored || reader.worker.traced !== worker.traced) throw unavailable();
+        if (await reader.worker.probe() !== 'http' || !reader.worker.stored || reader.worker.traced !== worker.traced ||
+            reader.worker.roles !== worker.roles) throw unavailable();
         reader.snapshot = await load(reader.worker, committed);
       }));
     } else if (readers) throw error(503, 'Read workers require a stored router.');
     else if (worker.migrations) {
       sql = startWorker({command: process.execPath, args: [fileURLToPath(new URL('./sql-worker.mjs', import.meta.url))],
-        frameTimeoutMs: worker.frameTimeoutMs, idleTimeoutMs: 0, env: {}});
+        frameTimeoutMs: worker.frameTimeoutMs, idleTimeoutMs: 0, env: {NODE_EXTRA_CA_CERTS: process.env.NODE_EXTRA_CA_CERTS}});
       sql.closed.then(retire);
       const result = await sql.exchange(JSON.stringify([database, worker.migrations]) + '\n', decodeText);
       if (result === 'unsupported') throw error(503, 'SQL routers require Node 24.16+ LTS or 26.1+.');

@@ -30,6 +30,17 @@ test('the CLI creates an independent starter relative to the caller', t => {
   }
 });
 
+test('a SQL starter rejects unknown adapters without sending them to npm', t => {
+  const cwd = workspace(t);
+  const hum = fileURLToPath(new URL('../hum', import.meta.url));
+  execFileSync(hum, ['new', '--sql', 'shift'], {cwd});
+  const project = join(cwd, 'shift');
+  assert.throws(() => execFileSync('./hum', ['add', 'pg@latest'], {cwd: project, stdio: 'pipe'}), {status: 2});
+  assert.throws(() => lstatSync(join(project, 'host/package.json')), {code: 'ENOENT'});
+  assert.throws(() => execFileSync(hum, ['new', '--sql', '--server', 'another'], {cwd, stdio: 'pipe'}), {status: 1});
+  assert.throws(() => lstatSync(join(cwd, 'another')), {code: 'ENOENT'});
+});
+
 test('a symlinked checkout runs the generator instead of silently exiting', t => {
   const cwd = workspace(t);
   const checkout = join(cwd, 'Hum checkout');

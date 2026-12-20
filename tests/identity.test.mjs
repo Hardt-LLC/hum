@@ -1,0 +1,283 @@
+import assert from 'node:assert/strict';
+import { randomBytes } from 'node:crypto';
+import { once } from 'node:events';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer as httpServer, request } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { exportJWK, generateKeyPair, SignJWT } from 'jose';
+import { calculatePKCECodeChallenge } from 'oauth4webapi';
+import { createServer } from '../host/server.mjs';
+import { serve } from './serve.mjs';
+
+const session = '/_hum/session', callback = '/_hum/callback';
+const user = 'alex', subject = 'issuer-account-09', audience = 'urn:hum:tasks', clientId = 'hum-browser';
+const epoch = () => Math.floor(Date.now() / 1000);
+const bearer = token => ({Authorization: `Bearer ${token}`});
+const form = {'Content-Type': 'application/x-www-form-urlencoded'};
+const navigation = {'Sec-Fetch-Site': 'cross-site', 'Sec-Fetch-Mode': 'navigate', 'Sec-Fetch-Dest': 'document'};
+
+// RFC 6749 §2.3.1 form-encodes each credential before Basic authentication.
+function authenticatesClient(header, secret) {
+  if (!header?.startsWith('Basic ')) return false;
+  const parts = Buffer.from(header.slice(6), 'base64').toString().split(':');
+  const decode = value => decodeURIComponent(value.replaceAll('+', ' '));
+  return parts.length === 2 && decode(parts[0]) === clientId && decode(parts[1]) === secret;
+}
+
+// A private test issuer with a real JWKS, code store, PKCE exchange and signed tokens.
+async function issuer(t) {
+  const {privateKey, publicKey} = await generateKeyPair('ES256');
+  const other = (await generateKeyPair('ES256')).privateKey;
+  const key = {...await exportJWK(publicKey), kid: 'current', use: 'sig', alg: 'ES256'};
+  const grants = new Map();
+  let url, next = {};
+  const sign = (payload, typ, signingKey = privateKey) => new SignJWT(payload)
+    .setProtectedHeader({alg: 'ES256', kid: 'current', typ}).sign(signingKey);
+  const server = httpServer(async (req, res) => {
+    const path = new URL(req.url, url);
+    const json = (code, value) => res.writeHead(code, {'Content-Type': 'application/json'}).end(JSON.stringify(value));
+    if (path.pathname === '/keys') return json(200, {keys: [key]});
+    if (path.searchParams.get('tenant') !== 'hum') return json(400, {error: 'invalid_tenant'});
+    if (path.pathname === '/authorize') {
+      const p = path.searchParams;
+      if (p.get('client_id') !== clientId || p.get('response_type') !== 'code' || p.get('scope') !== 'openid' ||
+          p.get('code_challenge_method') !== 'S256' || !p.get('code_challenge') || !p.get('nonce') || !p.get('state'))
+        return json(400, {error: 'invalid_request'});
+      const code = randomBytes(24).toString('hex'), dest = new URL(p.get('redirect_uri'));
+      grants.set(code, {p, options: next}); next = {};
+      dest.search = new URLSearchParams({code, state: p.get('state'), iss: url});
+      return res.writeHead(302, {Location: dest.href}).end();
+    }
+    if (path.pathname !== '/token' || req.method !== 'POST') return json(404, {});
+    let text = '';
+    for await (const chunk of req) text += chunk;
+    const body = new URLSearchParams(text), code = body.get('code'), grant = grants.get(code);
+    grants.delete(code);
+    const requiredSecret = grant?.options.secret;
+    const authenticated = requiredSecret === undefined ? body.get('client_id') === clientId && !req.headers.authorization
+      : authenticatesClient(req.headers.authorization, requiredSecret);
+    if (!grant || body.get('grant_type') !== 'authorization_code' || !authenticated ||
+        body.get('redirect_uri') !== grant.p.get('redirect_uri') || !body.get('code_verifier') ||
+        await calculatePKCECodeChallenge(body.get('code_verifier')) !== grant.p.get('code_challenge'))
+      return json(400, {error: 'invalid_grant'});
+    const {claims, wrongKey} = grant.options;
+    const id = await sign({iss: url, aud: clientId, sub: subject, exp: epoch() + 300, iat: epoch(),
+      nonce: grant.p.get('nonce'), roles: ['admin'], ...claims}, 'JWT', wrongKey ? other : privateKey);
+    return json(200, {id_token: id, access_token: 'opaque-provider-access', token_type: 'Bearer'});
+  });
+  server.listen(0, '127.0.0.1'); await once(server, 'listening');
+  t.after(() => new Promise(resolve => { server.close(resolve); server.closeAllConnections(); }));
+  url = `http://127.0.0.1:${server.address().port}`;
+  return {
+    config: {issuer: url, jwksUri: url + '/keys', allowLoopbackHttp: true, algorithm: 'ES256', audience,
+      oauth: {authorizationEndpoint: url + '/authorize?tenant=hum', tokenEndpoint: url + '/token?tenant=hum', clientId},
+      accounts: [{subject, user, roles: ['editor']}, {subject: 'subject-b', user: 'bob', roles: []}]},
+    issue: (claims = {}, typ = 'at+jwt', wrongKey = false) => sign({iss: url, sub: subject, aud: audience,
+      exp: epoch() + 300, iat: epoch(), roles: ['admin'], ...claims}, typ, wrongKey ? other : privateKey),
+    respondWith: options => { next = options; },
+  };
+}
+
+function file(t, config) {
+  const dir = mkdtempSync(join(tmpdir(), 'hum-identity-'));
+  t.after(() => rmSync(dir, {force: true, recursive: true}));
+  const path = join(dir, 'identity.json');
+  writeFileSync(path, JSON.stringify(config));
+  return path;
+}
+
+async function app(t, {config}, options = {}) {
+  const logs = [];
+  const server = createServer({identity: file(t, config), command: process.execPath, log: entry => logs.push(entry),
+    args: ['-e', `process.stdout.write('http\\t1\\tsession\\ttrace\\troles\\n');
+      require('node:readline').createInterface({input:process.stdin}).on('line', line => {
+        const fields = line.split('\\t'), roles = fields.slice(5).find(field => field.startsWith('roles='));
+        console.log(JSON.stringify({status:200, kind:'json', title:'', allow:'', location:'',
+          body:JSON.stringify({user:fields[2], session:fields.slice(5).includes('session'), roles:roles?.slice(6).split(',') ?? []})}));
+      });`], ...options});
+  t.after(() => server.drain());
+  await server.probe(); server.listen(0, '127.0.0.1'); await once(server, 'listening');
+  const port = server.address().port, origin = options.proxy?.origin ?? `http://hum-${port}.localhost:${port}`;
+  const send = async (method, path, headers = {}, body = '') => {
+    const req = request({host: '127.0.0.1', port, path, method, headers: {Host: new URL(origin).host, ...headers}});
+    const pending = once(req, 'response'); req.end(body);
+    const [res] = await pending;
+    let text = '';
+    for await (const chunk of res) text += chunk;
+    return {status: res.statusCode, text, location: res.headers.location, cookies: res.headers['set-cookie'] ?? []};
+  };
+  return {send, origin, logs};
+}
+
+async function begin({send, origin}, headers = {}) {
+  const start = await send('POST', session, {...form, Origin: origin, ...headers}, 'login=1');
+  assert.equal(start.status, 200);
+  const binding = start.cookies.find(c => c.includes('SameSite=Lax'));
+  assert.match(binding, /HttpOnly/);
+  const link = start.text.match(/<a rel="noreferrer" href="([^"]+)">/)[1].replaceAll('&amp;', '&');
+  const authorized = await fetch(link, {redirect: 'manual'});
+  assert.equal(authorized.status, 302);
+  const result = new URL(authorized.headers.get('location'));
+  assert.equal(result.origin, origin); assert.equal(result.pathname, callback);
+  return {path: result.pathname + result.search, binding: binding.split(';')[0]};
+}
+
+const sessionCookie = response => response.cookies.find(c => c.includes('SameSite=Strict'))?.split(';')[0];
+
+test('only issuer-verified API tokens convey operator-mapped roles to a worker', async t => {
+  const idp = await issuer(t), {send} = await app(t, idp);
+  const token = await idp.issue();
+  const success = await send('GET', '/', {...bearer(token), 'X-Hum-User': 'root', 'X-Hum-Roles': 'admin'});
+  assert.equal(success.status, 200);
+  assert.deepEqual(JSON.parse(success.text), {user, session: false, roles: ['editor']});
+  for (const claims of [{iss: 'https://other.test'}, {aud: clientId}, {sub: 'unmapped'}, {exp: epoch() - 1},
+    {exp: undefined}, {nbf: epoch() + 600}, {cnf: {jkt: 'sender-bound'}}])
+    assert.equal((await send('GET', '/', bearer(await idp.issue(claims)))).status, 401);
+  for (const invalid of [await idp.issue({}, 'JWT'), await idp.issue({}, 'at+jwt', true), 'not-a-token'])
+    assert.equal((await send('GET', '/', bearer(invalid))).status, 401);
+  assert.equal((await send('GET', '/', {Authorization: [`Bearer ${token}`, `Bearer ${token}`]})).status, 401);
+});
+
+test('OIDC requires both the initiating browser and single-use state, then logout revokes the local session', async t => {
+  const idp = await issuer(t), service = await app(t, idp), {send, origin, logs} = service;
+  assert.equal((await send('POST', session, form, 'login=1')).status, 403);
+  const page = await send('GET', session, {Accept: 'text/html'});
+  assert.equal(page.status, 200); assert.match(page.text, /Sign in with identity provider/);
+  const flow = await begin(service), other = await begin(service);
+  for (const headers of [{}, {Cookie: other.binding}])
+    assert.equal((await send('GET', flow.path, {...navigation, ...headers})).status, 401);
+  assert.equal((await send('GET', flow.path.replace('state=', 'state=wrong'), {Cookie: flow.binding})).status, 401);
+  assert.equal((await send('GET', '/', navigation)).status, 403);
+  assert.equal((await send('GET', flow.path + '&state=duplicate', {Cookie: flow.binding})).status, 401);
+  const finish = await send('GET', flow.path, {...navigation, Cookie: flow.binding});
+  assert.equal(finish.status, 200);
+  const cookie = sessionCookie(finish); assert.ok(cookie);
+  assert.equal((await send('GET', flow.path, {Cookie: flow.binding})).status, 401);
+  const inside = await send('GET', '/', {Cookie: cookie});
+  assert.deepEqual(JSON.parse(inside.text), {user, session: true, roles: ['editor']});
+  assert.equal((await send('GET', '/', {...bearer(await idp.issue()), Cookie: cookie})).status, 401);
+  const replacement = await begin(service, {Cookie: cookie});
+  assert.equal((await send('DELETE', session, {Origin: origin, Cookie: `${cookie}; ${replacement.binding}`})).status, 204);
+  assert.equal((await send('GET', replacement.path, {Cookie: replacement.binding})).status, 401);
+  assert.equal((await send('GET', '/', {Cookie: cookie})).status, 401);
+  for (const secret of [flow.binding, cookie, new URL(flow.path, origin).searchParams.get('code'), 'opaque-provider-access'])
+    assert.ok(!(finish.text + JSON.stringify(logs)).includes(secret));
+});
+
+test('a mapped moderator can remove an anonymous handoff through compiled Rattle routes', async t => {
+  const idp = await issuer(t);
+  idp.config.accounts[0].roles = ['moderator'];
+  const base = await serve(t, 'dispatch', undefined, {identity: file(t, idp.config)});
+  const path = base + '/api/notes/1';
+  const outsider = await idp.issue({sub: 'subject-b', roles: ['moderator']});
+  assert.equal((await fetch(path, {method: 'DELETE', headers: bearer(outsider)})).status, 403);
+  assert.equal((await fetch(path, {method: 'DELETE', headers: bearer(await idp.issue())})).status, 204);
+});
+
+test('OIDC survives a cross-site browser return with scripts disabled', {skip: !process.env.HUM_BROWSER}, async t => {
+  const {chromium} = await import('playwright');
+  const idp = await issuer(t);
+  const base = await serve(t, 'dispatch', undefined, {identity: file(t, idp.config)});
+  const browser = await chromium.launch({channel: process.env.HUM_BROWSER});
+  t.after(() => browser.close());
+  const page = await browser.newPage({javaScriptEnabled: false});
+  page.setDefaultTimeout(6000);
+  await page.goto(base);
+  await page.getByRole('button', {name: 'Sign in with identity provider'}).click();
+  await page.getByRole('link', {name: 'Continue to identity provider'}).click();
+  await page.getByRole('link', {name: 'Continue to the app'}).click();
+  await page.getByText('Signed in as alex').waitFor();
+  await page.getByRole('button', {name: 'Sign out'}).click();
+  await page.getByRole('button', {name: 'Sign in with identity provider'}).waitFor();
+});
+
+test('invalid OIDC claims and signatures cannot mint a Hum cookie', async t => {
+  const idp = await issuer(t), service = await app(t, idp);
+  for (const options of [{claims: {nonce: 'unrelated'}}, {claims: {iss: 'https://different.test'}},
+    {claims: {aud: audience}}, {claims: {azp: 'another-client'}}, {claims: {sub: 'not-mapped'}},
+    {claims: {exp: epoch() - 10}}, {wrongKey: true}]) {
+    idp.respondWith(options);
+    const {path, binding} = await begin(service);
+    const failed = await service.send('GET', path, {Cookie: binding});
+    assert.equal(failed.status, 401); assert.equal(sessionCookie(failed), undefined);
+  }
+});
+
+test('pending flows expire; account/global limits and upstream expiry bound local sessions', async t => {
+  const idp = await issuer(t), service = await app(t, idp, {maxSessions: 1, maxPerUser: 1});
+  const {send, origin} = service;
+  const start = performance.now(); let elapsed = 0;
+  t.mock.method(performance, 'now', () => start + elapsed);
+  const old = await begin(service);
+  elapsed = 301_000;
+  assert.equal((await send('GET', old.path, {Cookie: old.binding})).status, 401);
+  const token = await idp.issue({exp: epoch() + 30});
+  const login = async value => send('POST', session, {Origin: origin, ...bearer(value)});
+  const first = await login(token); assert.equal(first.status, 204);
+  assert.equal((await login(token)).status, 429);
+  const alternate = await idp.issue({sub: 'subject-b'});
+  assert.equal((await login(alternate)).status, 503);
+  const during = await begin(service);
+  assert.equal((await send('GET', during.path, {Cookie: during.binding})).status, 429);
+  elapsed += 30_001;
+  assert.equal((await send('GET', '/', {Cookie: sessionCookie(first)})).status, 401);
+  assert.equal((await login(alternate)).status, 204);
+});
+
+test('proxy and verified identity must name the same local account, including on a callback', async t => {
+  const idp = await issuer(t), proxy = {origin: 'https://board.test', secret: randomBytes(32).toString('hex')};
+  idp.config.oauth.redirectUri = proxy.origin + callback;
+  const service = await app(t, idp, {proxy}), {send} = service;
+  const transport = {'X-Hum-Proxy': proxy.secret, 'X-Hum-User': user}, bob = {...transport, 'X-Hum-User': 'bob'};
+  const jwt = bearer(await idp.issue());
+  assert.equal((await send('GET', '/', jwt)).status, 403);
+  assert.equal((await send('GET', '/', {...bob, ...jwt})).status, 401);
+  assert.equal((await send('GET', '/', {...transport, ...jwt})).status, 200);
+  const {path, binding} = await begin(service, transport);
+  assert.equal((await send('GET', path, {...navigation, Cookie: binding})).status, 403);
+  assert.equal((await send('GET', path, {...navigation, ...bob, Cookie: binding})).status, 401);
+  const success = await send('GET', path, {...navigation, ...transport, Cookie: binding});
+  assert.equal(success.status, 200);
+  assert.match(sessionCookie(success), /^__Host-hum=/);
+  assert.ok(success.cookies.every(c => c.includes('; Secure')));
+  assert.equal((await send('GET', '/', {...bob, Cookie: sessionCookie(success)})).status, 401);
+});
+
+test('confidential browser-only clients authenticate to the token endpoint without enabling direct bearer access', async t => {
+  const idp = await issuer(t), secret = `test: +/${randomBytes(24).toString('hex')}`;
+  const name = 'HUM_TEST_OIDC_' + randomBytes(8).toString('hex').toUpperCase();
+  process.env[name] = secret; t.after(() => { delete process.env[name]; });
+  delete idp.config.audience;
+  idp.config.oauth.clientSecretEnv = name;
+  idp.respondWith({secret});
+  const service = await app(t, idp), {send} = service;
+  assert.equal((await send('GET', '/', bearer(await idp.issue()))).status, 401);
+  const {path, binding} = await begin(service);
+  const loggedIn = await send('GET', path, {Cookie: binding});
+  assert.equal(loggedIn.status, 200);
+  assert.equal((await send('GET', '/', {Cookie: sessionCookie(loggedIn)})).status, 200);
+  assert.ok(!JSON.stringify(service.logs).includes(secret));
+});
+
+test('JWT-only hosts do not start browser authorization transactions', async t => {
+  const idp = await issuer(t); delete idp.config.oauth;
+  const {send, origin} = await app(t, idp);
+  assert.equal((await send('POST', session, {...form, Origin: origin}, 'login=1')).status, 401);
+  assert.equal((await send('GET', callback)).status, 401);
+  assert.equal((await send('GET', callback, bearer(await idp.issue()))).status, 200);
+  assert.equal((await send('GET', '/', bearer(await idp.issue()))).status, 200);
+});
+
+test('invalid identity configuration fails synchronously instead of accepting anonymous requests', t => {
+  const base = {issuer: 'https://issuer.test', jwksUri: 'https://issuer.test/keys', audience,
+    accounts: [{subject, user, roles: ['reader']}]};
+  const open = (config, options) => createServer({command: 'hum', identity: file(t, config), ...options});
+  for (const change of [{algorithm: 'HS256'}, {audience: undefined}, {jwksUri: 'http://issuer.test/keys'},
+    {jwksUri: 'http://127.0.0.1/keys'}, {accounts: [...base.accounts, ...base.accounts]}])
+    assert.throws(() => open({...base, ...change}));
+  for (const roles of [['x'.repeat(49)], Array.from({length: 17}, (_, i) => `r${i}`), ['admin viewer'], ['é'], ['read', 'read']])
+    assert.throws(() => open({...base, accounts: [{subject, user, roles}]}));
+  assert.throws(() => open(base, {keys: file(t, base)}));
+});

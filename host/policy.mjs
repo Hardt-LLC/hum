@@ -7,8 +7,9 @@ const invalid = () => new Error('Invalid proxy policy configuration.');
 
 // Missing fetch metadata is valid for native clients; if supplied, it must
 // agree with the origin decision made from Host and Origin, not Forwarded.
-export function permittedSite(site, foreign) {
-  return !site || site.length === 1 && (foreign ? /^(same-site|cross-site)$/ : /^(same-origin|same-site|none)$/).test(site[0]);
+export function permittedSite(site, foreign, callback = false) {
+  return !site || site.length === 1 && ((callback && site[0] === 'cross-site') ||
+    (foreign ? /^(same-site|cross-site)$/ : /^(same-origin|same-site|none)$/).test(site[0]));
 }
 
 export function createPolicy({ origin, secret, requestsPerMinute = 240 }) {
@@ -23,13 +24,13 @@ export function createPolicy({ origin, secret, requestsPerMinute = 240 }) {
   const key = Buffer.from(secret, 'hex');
   const sameOrigin = value => value === canonicalOrigin || value === explicitOrigin;
 
-  function authenticate(req, corsOrigin) {
+  function authenticate(req, corsOrigin, callback) {
     const h = req.headersDistinct;
     if (h.host?.length !== 1 || (h.host[0] !== host && h.host[0] !== explicitHost)) return null;
     const foreign = h.origin !== undefined && !sameOrigin(h.origin[0]);
     if (h.origin === undefined ? !['GET', 'HEAD', 'OPTIONS'].includes(req.method) :
         h.origin.length !== 1 || (foreign && h.origin[0] !== corsOrigin)) return null;
-    if (!permittedSite(h['sec-fetch-site'], foreign)) return null;
+    if (!permittedSite(h['sec-fetch-site'], foreign, callback)) return null;
     const user = h['x-hum-user'], token = h['x-hum-proxy'];
     if (user?.length !== 1 || !principal.test(user[0]) || token?.length !== 1 || !hexKey.test(token[0])) return null;
     return timingSafeEqual(key, Buffer.from(token[0], 'hex')) ? user[0] : null;

@@ -1,0 +1,16 @@
+# Use with -f deploy/compose.yaml -f deploy/identity.yaml for browser sign-in.
+# Only this opt-in overlay grants the app outbound access to the issuer.
+services:
+  app:
+    networks: [issuer]
+    environment:
+      HUM_IDENTITY: /run/secrets/hum_identity
+      HUM_OIDC_CLIENT_SECRET:
+    secrets: [hum_identity]
+
+networks:
+  issuer: {}
+
+secrets:
+  hum_identity:
+    file: ${HUM_SECRETS_DIR:?set HUM_SECRETS_DIR to a private directory}/identity.json

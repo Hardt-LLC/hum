@@ -4,7 +4,7 @@ Subscribe once to receive the next message without polling. A Rattle route choos
 
 ## Subscribe and publish {#subscribe}
 
-Start a private gateway from a Hum checkout. The key command prints a new access key once. Keep it private.
+Start a private gateway from a Hum checkout after `npm ci --ignore-scripts`. In a standalone app, install WebSocket support with `./hum add websocket`. The key command prints a new access key once. Keep it private.
 
 ```
 keys=$(mktemp -d)/accounts

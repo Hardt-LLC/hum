@@ -1,6 +1,5 @@
 import { error, readBody } from './worker.mjs';
 import { startEngine } from './engine.mjs';
-import { endpoint } from './auth.mjs';
 import { createFiles } from './files.mjs';
 
 const utf8 = new TextDecoder('utf-8', {fatal: true, ignoreBOM: true});
@@ -69,6 +68,27 @@ export async function httpApplication(worker, render, pageCsp, options) {
   const {access, streams, operations, admit} = options;
   const files = createFiles(options);
   const engine = await startEngine(worker, decodeReply, options);
+  // One outstanding tick at most. Sharing the writer lane preserves request
+  // ordering and gives shutdown a single commit barrier for HTTP and jobs.
+  let clock, ticking = false;
+  const stopScheduling = () => clearInterval(clock);
+  if (worker.jobs) {
+    clock = setInterval(async () => {
+      if (ticking || !engine.available()) return;
+      ticking = true;
+      try {
+        await engine.exchange('POST', `TICK\t${Math.floor(Date.now() / 1000)}\n`, null, null, always, reply => {
+          if (actions.has(reply.kind)) throw error(500, 'Jobs cannot perform HTTP actions.');
+        });
+      } catch {
+        // A transport failure retires the entire engine. A handler failure is
+        // a normal error response; its transaction has already rolled back.
+        stopScheduling();
+        worker.stop(error(503, 'Job scheduler unavailable.'));
+      } finally { ticking = false; }
+    }, 1000).unref();
+    worker.closed.then(stopScheduling);
+  }
   let admitted = 0;
   function enter() {
     if (!engine.available()) throw error(503, 'HTTP application unavailable.');
@@ -77,9 +97,10 @@ export async function httpApplication(worker, render, pageCsp, options) {
   }
   // The only trusted sources of the principal, session bit and correlation
   // ID are the host's authentication and tracing layers, never HTTP fields.
-  function exchange(method, url, user, session, type, body, trace, res, active, upload) {
+  function exchange(method, url, user, identity, type, body, trace, res, active, upload) {
     let line = [method, url, user, type, body].map(escapeField).join('\t');
-    if (session && worker.sessionField) line += '\tsession';
+    if (identity?.session && worker.sessionField) line += '\tsession';
+    if (identity?.roles?.length && worker.roles) line += `\troles=${identity.roles.join(',')}`;
     if (worker.traced) line += `\ttrace=${trace.requestId}`;
     return engine.exchange(method, line + '\n', res, res ? trace : undefined, active, reply => {
       // A socket message is a POST, but only an explicit publish accepts it.
@@ -95,13 +116,14 @@ export async function httpApplication(worker, render, pageCsp, options) {
   return {
     get available() { return engine.available(); },
     settled: engine.settled,
+    stopScheduling,
     async serve(req, res, user, type, path, trace) {
       // Charge account traffic to the verified principal and credential failures,
       // sign-in and redirects to the transport. A scrape never needs a worker.
-      const account = access && path === endpoint;
+      const account = access?.account(path);
       let identity;
       if (access && !account) {
-        try { identity = access(req, res, path, type, undefined, user); }
+        try { identity = await access(req, res, path, type, undefined, user); }
         catch (cause) { admit(res, user); throw cause; }
       }
       const principal = identity?.user ?? user;
@@ -114,7 +136,7 @@ export async function httpApplication(worker, render, pageCsp, options) {
         if (account) {
           const body = await readBody(req);
           if (body && !requestTypes.has(type)) throw unsupported();
-          access(req, res, path, type, body, user, (body, status) => {
+          await access(req, res, path, type, body, user, (body, status) => {
             res.writeHead(status, {'Content-Type': 'text/html; charset=utf-8', 'Content-Security-Policy': pageCsp,
               'Referrer-Policy': 'same-origin'}).end(render({title: 'Account · Hum', body}));
           });
@@ -126,7 +148,7 @@ export async function httpApplication(worker, render, pageCsp, options) {
           ? await files.read(req, type) : undefined;
         const body = upload ? upload.body : await readBody(req);
         if (!upload && body && !requestTypes.has(type)) throw unsupported();
-        const reply = await exchange(req.method, req.url, principal, identity?.session,
+        const reply = await exchange(req.method, req.url, principal, identity,
           upload ? 'hum/upload' : type, body, trace, res, active, upload);
         if (res.destroyed || !reply) return;
         operations.reply(res, trace, reply);
@@ -147,7 +169,7 @@ export async function httpApplication(worker, render, pageCsp, options) {
             admit(null, principal);
             enter();
             try {
-              const result = await exchange('POST', req.url, principal, identity?.session, 'text/plain', text, trace, null, active);
+              const result = await exchange('POST', req.url, principal, identity, 'text/plain', text, trace, null, active);
               return result.kind === 'publish';
             } finally { admitted--; }
           };

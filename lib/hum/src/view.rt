@@ -71,6 +71,11 @@ fn escape(out: &mut String, value: &str) {
     }
 }
 
+/// Render borrowed props into the parent view, including its event slots.
+pub trait Component<M: Copy> {
+    fn render(&self, ui: &mut View<M>);
+}
+
 pub struct View<M: Copy> {
     html: String,
     pub(crate) bindings: Vec<(u8, M)>,
@@ -96,6 +101,10 @@ impl<M: Copy> View<M> {
 
     pub fn text(&mut self, value: &str) {
         escape(&mut self.html, value);
+    }
+
+    pub fn component(&mut self, part: &impl Component<M>) {
+        part.render(self);
     }
 
     pub fn el(&mut self, tag: Tag) -> Element<'_, M> {

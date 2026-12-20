@@ -6,7 +6,7 @@ Start a website and JSON API, or try an interactive app in a browser tab.
 
 For a website or API, follow [Websites and APIs](http.html). The [server starter](../hum-server.tar.gz) has a native HTML form and a JSON API backed by one SQLite database. Run it locally, read the [generated API reference](openapi.html) at `/docs`, then [require an access key](state.html#keys).
 
-For a service with tables, start with the [SQL ledger](sql.html#ledger). The [gateway](files.html#send) shows how to upload files, [send live updates](streams.html) and [trace a request](operations.html). Both examples are in the full source download.
+[Try Dispatch](https://hardt-llc.github.io/hum/try/dispatch/) in this tab or [run it as a service](dispatch-app.html#start) on SQLite or PostgreSQL. The [SQL ledger](sql.html#ledger) demonstrates rollback, the [reports example](jobs.html) runs background jobs, and the [gateway](files.html#send) shows how to upload files, [send live updates](streams.html) and [trace a request](operations.html).
 
 [Run the counter](https://hardt-llc.github.io/hum/try/counter/) or [edit a checklist](https://hardt-llc.github.io/hum/try/desk/). Both examples run the Rattle executable in your tab. The [browser guide](browser.html) explains how it works and what the emulator can’t do.
 
@@ -14,7 +14,7 @@ To change the code, [download the starter](../hum-starter.tar.gz) and follow [Yo
 
 ## Build prerequisites {#prerequisites}
 
-- Bash, `tar`, and Node.js with `node:sqlite`. Use Node 24.16+ LTS or 26.1+ for SQL and the full test run. The starters also run on Node 22.13+.
+- Bash, `tar`, and Node.js with `node:sqlite`. Use Node 24.16+ LTS or 26.1+ for SQL and the full test run. The counter and snapshot server also run on Node 22.13+.
 - Docker with `linux/amd64` and AVX2 support
 - At least 8 GiB of memory available to Docker
 
@@ -60,7 +60,7 @@ Open `http://127.0.0.1:4321/` and choose **Update** in the counter example. The 
 
 `site/src/docs.rt` renders the chapters in `site/src/book/`. The Rattle compiler includes the Markdown and the actual counter source in the binary. Use `./hum watch site` instead of `./hum dev site` to rebuild and restart the guide when either changes.
 
-For static hosting, run `npm run docs:build` and publish the contents of `.hum/site/`. The same views render at build time. A small script switches the pre-rendered panels and filters the embedded index. Only the two example pages load the emulator.
+For static hosting, run `npm ci --ignore-scripts` and `npm run docs:build`, then publish the contents of `.hum/site/`. The same views render at build time. A small script switches the pre-rendered panels and filters the embedded index. Only the three example pages load the emulator.
 
 ## Next steps {#next}
 

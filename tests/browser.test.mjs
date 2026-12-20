@@ -48,6 +48,32 @@ test('native HTML forms edit the JSON API without JavaScript or a live document'
   assert.ok(JSON.parse(await page.locator('body').innerText()).paths['/api/tasks/{id}'].patch);
 });
 
+test('Dispatch works without client JavaScript and keeps a rejected handoff editable', async t => {
+  const base = await serve(t, 'dispatch');
+  const browser = await chromium.launch({channel: process.env.HUM_BROWSER});
+  t.after(() => browser.close());
+  const page = await browser.newPage({javaScriptEnabled: false, viewport: {width: 375, height: 812}});
+  page.setDefaultTimeout(6000);
+  await page.goto(base);
+  const input = page.getByLabel('Handoff note');
+  await input.fill('   ');
+  await page.getByRole('button', {name: 'Add note'}).click();
+  await page.getByRole('alert').waitFor();
+  assert.equal(await input.inputValue(), '   ');
+  const draft = 'Review <mark> & ' + '𐐷'.repeat(62);
+  await input.fill(draft);
+  await page.getByRole('button', {name: 'Add note'}).click();
+  const row = page.getByRole('listitem').filter({hasText: draft});
+  await row.getByRole('button', {name: 'Resolve'}).click();
+  await row.getByRole('button', {name: 'Reopen'}).waitFor();
+  assert.equal(await page.locator('mark').count(), 0);
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  await row.getByRole('button', {name: 'Remove'}).click();
+  await row.waitFor({state: 'detached'});
+  await page.getByRole('link', {name: 'View JSON'}).click();
+  assert.ok(!JSON.parse(await page.locator('body').innerText()).some(note => note.body === draft));
+});
+
 test('a browser multipart form preserves arbitrary bytes and a Unicode file name without scripts', async t => {
   const uploadDir = mkdtempSync(join(tmpdir(), 'hum-browser-upload-'));
   t.after(() => rmSync(uploadDir, {recursive: true, force: true}));

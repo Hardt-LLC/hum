@@ -1,0 +1,86 @@
+// The router protocol is independent of the driver's transport and timing.
+// Loading this module does not load either driver or require a PostgreSQL install.
+export async function openDatabase(database, steps, disconnect) {
+  if (typeof database === 'string' && /^postgres(?:ql)?:\/\//i.test(database)) {
+    const {openPostgres} = await import('./postgres.mjs');
+    return openPostgres(database, steps, disconnect);
+  }
+  // A mistyped DSN must not become a local filename containing credentials.
+  if (typeof database === 'string' && /^\s*(?:postgres(?:ql)?:|[a-z][a-z0-9+.-]*:\/\/)/i.test(database)) {
+    throw new Error('Could not open or migrate SQL database');
+  }
+  const {openSql} = await import('./sql.mjs');
+  return openSql(database, steps);
+}
+
+export const maxBytes = 65536, maxRows = 256, maxCalls = 128;
+export const invalid = () => new Error('Invalid SQL operation');
+const verbs = {query: /^SELECT\b/i, execute: /^(?:INSERT|DELETE|UPDATE)\b/i,
+  migrate: /^(?:CREATE\s+(?:TABLE|(?:UNIQUE\s+)?INDEX)|ALTER\s+TABLE|DROP\s+(?:TABLE|INDEX)|INSERT|UPDATE|DELETE)\b/i};
+
+// Mask literals before inspecting SQL. A remaining quote means an unterminated
+// literal. Preserve SQLite's alternate spelling for the temporary schema.
+export function staticStatement(mode, sql, count) {
+  if (typeof sql !== 'string' || sql.length > 8192 || Buffer.byteLength(sql) > 8192 ||
+      !sql.isWellFormed() || sql.includes('\0')) throw invalid();
+  const source = sql.trim();
+  const tokens = source.replace(/'(?:[^']|'')*'/g, literal => /^'temp'$/i.test(literal) ? 'temp' : '#');
+  if (!verbs[mode].test(tokens) || /['"`\[\]:@$]|--|\/\*|;(?=.)|\?\d|\b(?:ROLLBACK|WITH)\b|\btemp\s*\./is.test(tokens) ||
+      (tokens.match(/\?/g)?.length ?? 0) !== count || (mode !== 'query' && /\bRETURNING\b/i.test(tokens))) throw invalid();
+  return {source, tokens};
+}
+
+export function migrationsValid(steps) {
+  if (!Array.isArray(steps) || steps.length > 128) throw invalid();
+  const seen = new Set();
+  let size = 2;
+  for (const step of steps) {
+    if (!step || !Object.hasOwn(step, 'id') || !Object.hasOwn(step, 'sql') || typeof step.id !== 'string' ||
+        !/^[a-zA-Z0-9_-]{1,64}$/.test(step.id) || seen.has(step.id) || typeof step.sql !== 'string' ||
+        step.sql.length > 8192 || Object.keys(step).length !== 2) throw invalid();
+    size += Buffer.byteLength(JSON.stringify(step)) + (seen.size ? 1 : 0);
+    if (size > maxBytes) throw invalid();
+    seen.add(step.id);
+  }
+}
+
+export function parseCall(payload) {
+  if (typeof payload !== 'string' || payload.length > maxBytes || Buffer.byteLength(payload) > maxBytes || /[\r\n]/.test(payload)) throw invalid();
+  // Inspect the original token: a rounded JSON fraction must never become a key.
+  const call = JSON.parse(payload, (key, value, context) => {
+    if (typeof value === 'number' && (!Number.isSafeInteger(value) || !/^-?\d+$/.test(context.source))) throw invalid();
+    return value;
+  });
+  if (!Array.isArray(call) || call.length !== 3 || !['query','execute'].includes(call[0]) ||
+      !Array.isArray(call[2]) || call[2].length > 64) throw invalid();
+  for (const value of call[2]) {
+    if (value !== null && typeof value !== 'number' &&
+        !(typeof value === 'string' && value.isWellFormed() && !value.includes('\0'))) throw invalid();
+  }
+  return call;
+}
+
+export function rowEncoder() {
+  const rows = [];
+  let bytes = 2;
+  return {
+    add(row) {
+      if (rows.length === maxRows) throw invalid();
+      for (const value of Object.values(row)) {
+        if (typeof value === 'string') {
+          if (value.length > maxBytes - bytes) throw invalid();
+        } else if (value !== null && !(typeof value === 'number' && Number.isFinite(value))) throw invalid();
+      }
+      const encoded = JSON.stringify(row);
+      bytes += Buffer.byteLength(encoded) + (rows.length ? 1 : 0);
+      if (bytes > maxBytes) throw invalid();
+      rows.push(encoded);
+    },
+    result() { return `[${rows.join(',')}]`; },
+  };
+}
+
+export function changes(count) {
+  if (!Number.isInteger(count) || count < 0 || count > 0xffffffff) throw invalid();
+  return String(count);
+}

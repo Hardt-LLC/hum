@@ -16,7 +16,8 @@ pub fn view(ui: &mut Ui, site: &Site<'_>) {
                 ui.el(P).text(INTRO);
                 ui.el(Div).class("actions").with(|ui| {
                     ui.el(A).class("primary forward").href("./docs/http.html").text("Build a server");
-                    ui.el(A).class("start").href("./docs/").text("Get started");
+                    let demo = if site.offline { "./try/dispatch/" } else { "https://hardt-llc.github.io/hum/try/dispatch/" };
+                    ui.el(A).class("start").href(demo).text("Try Dispatch");
                 });
             });
             ui.image("./assets/hummingbird.webp", "An engraved hummingbird with a copper throat in front of a sound wave.")
@@ -28,7 +29,7 @@ pub fn view(ui: &mut Ui, site: &Site<'_>) {
                 ui.el(P).text("Add a task in the browser. Mark it complete with curl. Restart the server and the change is still there. The form works without JavaScript.");
                 ui.el(A).class("forward").href("./docs/http.html#start").text("Run the example");
                 ui.el(A).class("forward").href("./docs/openapi.html").text("Publish the API reference");
-                ui.el(A).class("forward").href("./docs/sql.html").text("Use SQL transactions");
+                ui.el(A).class("forward").href("./docs/dispatch-app.html").text("Build a SQL app");
                 ui.el(A).class("forward").href("./hum-server.tar.gz").attr(Attr::Download, "").text("Download the server starter");
             });
             let source = include_str!("server.txt");

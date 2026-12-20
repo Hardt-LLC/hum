@@ -2,7 +2,7 @@
 
 **Hum for Rattle** is an experimental web framework for [Rattle](https://github.com/anthropics/rattle). Serve HTML pages and JSON APIs from one `.rt` program. Or build a message-driven interface that runs on the server or in a browser tab.
 
-[Build a server](https://hardt-llc.github.io/hum/docs/http.html) · [Download the server starter](https://hardt-llc.github.io/hum/hum-server.tar.gz) · [Try the checklist](https://hardt-llc.github.io/hum/try/desk/) · [Read the guide](https://hardt-llc.github.io/hum/docs/)
+[Try Dispatch](https://hardt-llc.github.io/hum/try/dispatch/) · [Build a server](https://hardt-llc.github.io/hum/docs/http.html) · [Download the server starter](https://hardt-llc.github.io/hum/hum-server.tar.gz) · [Read the guide](https://hardt-llc.github.io/hum/docs/)
 
 ```rust
 let mut app = Router::new(Board::new());
@@ -26,7 +26,7 @@ In the [task server](examples/server/src/main.rt), the native form and the JSON 
 
 ## Serve a website and API
 
-You'll need Bash, `tar`, Node.js with `node:sqlite`, and Docker with `linux/amd64`, AVX2 and at least 8 GiB of memory. Use Node 24.16+ LTS or 26.1+ for the full checkout. The two starters still work with Node 22.13+. The first build downloads the pinned toolchain and Bazel dependencies. Neither starter needs an npm install.
+You'll need Bash, `tar`, Node.js with `node:sqlite`, and Docker with `linux/amd64`, AVX2 and at least 8 GiB of memory. Use Node 24.16+ LTS or 26.1+ for the full checkout. The counter and snapshot server starters also work with Node 22.13+. The first build downloads the pinned toolchain and Bazel dependencies. None of the starters needs an npm install to run with its default settings.
 
 ```sh
 git clone https://github.com/Hardt-LLC/hum.git
@@ -65,6 +65,23 @@ HUM_KEYS="$keys" ./hum serve
 
 Save the printed key. The file contains only account IDs and key digests. Visit the local address for a sign-in form, or use a Bearer key for API calls. [State and access](https://hardt-llc.github.io/hum/docs/state.html) covers the dedicated browser hostname, session lifetime, revocation and database backups. The [server starter](https://hardt-llc.github.io/hum/hum-server.tar.gz) requires a server, not a static host.
 
+### Build a SQL app
+
+[Dispatch](examples/dispatch/src/main.rt) is a shift handoff log. Add a note in a browser, resolve it through the API, then reload the page to see the change. [Try it in one tab](https://hardt-llc.github.io/hum/try/dispatch/) or [download the SQL starter](https://hardt-llc.github.io/hum/hum-sql.tar.gz). The demo runs the same Rattle executable with a private, disposable SQLite database. A shared server needs no client JavaScript.
+
+```sh
+./hum new --sql ../shift
+cd ../shift
+./hum doctor
+./hum build
+./hum migrate
+./hum serve
+```
+
+`./hum migrate` checks the compiled migration history and applies new steps without starting the server. Startup also runs migrations. The standalone project defaults to `.hum/data/app.sqlite`. To use [PostgreSQL](https://hardt-llc.github.io/hum/docs/postgres.html), run `./hum add postgres` and set `HUM_DATABASE` to the connection URL of a separate empty database before migrating and serving. No data is copied between engines.
+
+The [walkthrough](https://hardt-llc.github.io/hum/docs/dispatch-app.html) covers reusable `Component` and `Layout` implementations, validation and per-row permissions. `./hum add identity` installs the [OpenID Connect and JWT adapters](https://hardt-llc.github.io/hum/docs/identity.html). An issuer identifies the user; the operator assigns local roles. For WebSockets, use `./hum add websocket`. Commit the generated manifest and lock under `host/`, not `node_modules`. Use `npm ci --prefix host --ignore-scripts` to restore installed adapters.
+
 ### Choose a service example
 
 From the framework checkout, run one example at a time on port 4317:
@@ -83,7 +100,9 @@ HUM_UPLOAD_DIR=.hum/uploads HUM_STATIC_DIR=.hum/public HUM_LOG=1 HUM_METRICS=1 .
 
 The [gateway](examples/gateway/src/main.rt) serves a [file upload form](https://hardt-llc.github.io/hum/docs/files.html) at `/`, attachments at `/files/:id` and operator-selected files under `/static/`. Subscribe to `/events` with SSE or use `/socket` for [WebSocket messages](https://hardt-llc.github.io/hum/docs/streams.html). Only an accepted write can publish to a channel. Configure [origins and request budgets](https://hardt-llc.github.io/hum/docs/security.html) and match the `X-Request-ID` response header to [JSON logs](https://hardt-llc.github.io/hum/docs/operations.html). `/_hum/metrics` is off by default; when enabled it is visible to every caller admitted by the host.
 
-To try the [experimental native listener](https://hardt-llc.github.io/hum/docs/native.html) without Node, run `./hum build examples/native` and `./hum native`. This single-connection Rattle counter is for trusted local clients only. It has no authentication, TLS or durable storage.
+Run `./hum dev examples/jobs` to [queue reports and schedule recurring work](https://hardt-llc.github.io/hum/docs/jobs.html). Submitting work commits with the request. The handler's SQL and the completion marker commit together. Interrupted attempts count against the retry limit; external effects still need idempotency.
+
+To try the [experimental native listener](https://hardt-llc.github.io/hum/docs/native.html) without Node, run `./hum build examples/native` and `./hum native` with Docker Engine 28+. The listener multiplexes up to 64 sockets with HTTP/1.1 keep-alive and ordered pipelining. Handlers still run sequentially. This local counter has no authentication, TLS or durable storage. The [HTTP benchmark](https://hardt-llc.github.io/hum/docs/benchmark.html) compares the same counter route with Gin and Axum, separate from the hosted server.
 
 ## Build an interactive app
 
@@ -127,7 +146,7 @@ To run the live app at [127.0.0.1:4321](http://127.0.0.1:4321/), use `./hum dev 
 
 Try the **Update** tab or press `/` in the guide and search for `reset_on_submit`. The browser sends a Hum event, and Rattle updates the model and renders the next frame. The [guide component](site/src/docs.rt) reads [Markdown chapters](site/src/book/) embedded at compile time. [The counter listing](site/src/counter.txt) links to the actual example source. Rebuild after editing either one.
 
-From the framework checkout, `npm run docs:build` renders the overview and guide, packages the two interactive examples and builds the source and starter downloads. Publish only `.hum/site/` on a static host with directory indexes enabled. A small script switches pre-rendered panels and filters the search index. Only the two demos load the emulator. Review the file list in [the exporter](site/build.mjs) before publishing.
+From the framework checkout, run `npm ci --ignore-scripts` and `npm run docs:build` to render the overview and guide, package the three interactive examples and build the source and starter downloads. Publish only `.hum/site/` on a static host with directory indexes enabled. A small script switches pre-rendered panels and filters the search index. Only the demos load the emulator. Review the file list in [the exporter](site/build.mjs) before publishing.
 
 For a private instance with live events, `./hum release site hum-site:local` packages the site worker, routes, assets and source archive. Set `HUM_IMAGE=hum-site:local` and follow [Run on a private network](#run-on-a-private-network). For a public site, use the static export instead.
 
@@ -157,15 +176,17 @@ The development server listens on loopback without authentication by default. Do
 ### Tests
 
 ```sh
-npm ci --ignore-scripts           # Install ws and Playwright for the full checkout
+npm ci --ignore-scripts           # Runtime adapters, sql.js and Playwright
 ./hum test                        # Build examples and site, then run Rattle, CLI and host tests
-node site/build.mjs               # Render the site and both examples from those binaries
+node site/build.mjs               # Render the site and demos from those binaries
 HUM_BROWSER=chrome npm run test:browser
 HUM_BROWSER=chrome npm run test:site
 HUM_BROWSER=chrome npm run test:export
 ```
 
 If you don't have Chrome, run `npx playwright install chromium` and omit `HUM_BROWSER=chrome`.
+
+For the browser-based OIDC test, set `HUM_BROWSER=chrome` on `./hum test`. PostgreSQL checks require **two separate empty disposable databases**, named by `HUM_TEST_POSTGRES` and `HUM_TEST_DISPATCH` connection URLs. The tests create and drop tables. Omit the variables to skip those checks. CI supplies both databases and Chrome.
 
 After `./hum test`, run `./hum worker bench/routes` for a [routing microbenchmark](bench/routes/src/main.rt). It times `Router::handle` over five batches of 500 GETs after warmup, with one or 64 literal paths and one overlapping capture. The median includes target parsing and an empty response, not sockets, worker startup, authentication or SQLite. It does not measure HTTP throughput.
 
@@ -254,7 +275,7 @@ bazel build --override_module=rattle="$RATTLE_HOME" --config=recheck //examples/
 node host/server.mjs --css examples/desk/app.css -- bazel-bin/examples/desk/desk
 ```
 
-[Rattle's trust assumptions](https://github.com/anthropics/rattle/blob/main/rattle/docs/THREAT_MODEL.md) still apply. The dispatch proof doesn't establish application correctness, HTML safety, or the correctness of the [Node host](host/server.mjs), [browser runtime](web/hum.js) or [emulator](web/machine.js).
+[Rattle's trust assumptions](https://github.com/anthropics/rattle/blob/main/rattle/docs/THREAT_MODEL.md) still apply. The dispatch proof doesn't establish application correctness, HTML safety, or the correctness of the [Node host](host/server.mjs), [browser runtime](web/hum.js) or [emulator adapter](web/process.js).
 
 ## Run on a private network
 
@@ -271,7 +292,7 @@ npm ci
 HUM_BROWSER=chrome npm run test:release
 ```
 
-The release command runs the library tests and requires the app's `.verdict` before packaging it. The image contains the native app, Node host, browser script, and CSS. It needs neither the compiler nor a Docker socket at runtime. The host and app share a container and UID. They aren't sandboxed from each other.
+The release command runs the library tests and requires the app's `.verdict` before packaging it. The image contains the native app, Node host, browser script, CSS and installed runtime adapters. Install required adapters before building an image. Hum rebuilds them with npm from pinned versions without executing install scripts. It needs neither the compiler nor a Docker socket at runtime. The host and app share a container and UID. They aren't sandboxed from each other.
 
 The release tests use the checklist and server images, isolated Compose projects and temporary accounts. They check TLS, authentication and persistence across container replacement. In a starter, run `./hum release app hum-score:v1` and `export HUM_IMAGE=hum-score:v1`. Builds stay local. To deploy elsewhere, use a trusted registry and pin the image by digest.
 
@@ -365,4 +386,4 @@ Like [Gin](https://gin-gonic.com/en/docs/routing/param-in-path/), Hum routes by 
 
 ## License
 
-Hum is released under the [MIT License](LICENSE). Browser exports include [elf-in-browser](web/elf-license.txt) under the MIT License and the Rattle distribution notices in `rattle-licenses.tar.gz`. Keep these files with your app. The site bundles [Geist](site/assets/geist-license.txt) and [Newsreader](site/assets/newsreader-license.txt) under the SIL Open Font License 1.1 and [Phosphor icons](site/assets/phosphor-license.txt) under the MIT License.
+Hum is released under the [MIT License](LICENSE). Browser exports include [elf-in-browser](web/elf-license.txt) under the MIT License and the Rattle distribution notices in `rattle-licenses.tar.gz`. Keep these files with your app. The Dispatch demo includes sql.js, its license and contributor list. The site bundles [Geist](site/assets/geist-license.txt) and [Newsreader](site/assets/newsreader-license.txt) under the SIL Open Font License 1.1 and [Phosphor icons](site/assets/phosphor-license.txt) under the MIT License.

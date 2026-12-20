@@ -6,8 +6,14 @@ Build an app, check its behavior, and run a single instance on a private network
 
 Run these commands from the project root. The default package is `app` in a starter project and `examples/desk` in the framework checkout. The default port is `4317`.
 
-`./hum new [--server] <destination>`
-: In a framework checkout, create an [HTTP server](http.html#start) with `--server`, or a [counter](first-app.html#package) without it. The directory must not exist.
+`./hum new [--server|--sql] <destination>`
+: In a framework checkout, create a [snapshot server](http.html#start) with `--server`, a [SQL app](dispatch-app.html#start) with `--sql`, or a [counter](first-app.html#package) without a flag. The directory must not exist.
+`./hum doctor`
+: Check Node, SQLite, tar, Docker, the cached toolchain and optional packages. Missing prerequisites exit nonzero. Warnings include an uncached image or low memory. The check does not pull an image or connect to your application database.
+`./hum add postgres identity websocket`
+: Choose one or more adapters. A standalone starter installs pinned packages with npm under `host/`. Keep `host/package.json`, `host/package-lock.json` and `host/runtime-lock.json` in source control. Restore with `npm ci --prefix host --ignore-scripts`. The framework checkout uses its root manifest and installs the development tools as well.
+`./hum migrate [package]`
+: Check the last built SQL application’s migration history and apply pending steps, without binding a port or starting jobs. Run `./hum build [package]` first. Stop a SQLite server before this command. The database defaults to `.hum/data/<package>.sqlite`; set `HUM_DATABASE` to a persistent file or a [PostgreSQL URL](postgres.html#configure). The command rejects in-memory databases and non-SQL applications.
 `./hum export [package]`
 : Build an experimental [browser export](browser.html#export) for a static host. `./hum export site` builds the overview, guide, demos and downloads.
 
@@ -30,7 +36,7 @@ For example, `./hum watch examples/counter 4318` keeps existing tabs running whi
 
 ## Run the tests {#tests}
 
-In a starter, `./hum test` builds the app and runs the Rattle library tests. In a full checkout, use Node 24.16+ LTS or 26.1+ and install the pinned WebSocket adapter and Playwright first. The command builds the examples and [this site](index.html#site) and runs the Node tests. Render the site to exercise the browser examples:
+In a starter, `./hum test` builds the app and runs the Rattle library tests. In a full checkout, use Node 24.16+ LTS or 26.1+ and install the pinned adapters and browser dependencies first. The command builds the examples and [this site](index.html#site) and runs the Node tests. Render the site to exercise the browser examples:
 
 ```
 npm ci --ignore-scripts
@@ -55,7 +61,7 @@ On a trusted build host, package both examples and run the release tests with te
 HUM_BROWSER=chrome npm run test:release
 ```
 
-The release command runs the library tests and checks for the app’s verdict before packaging the native binary, host, browser script and CSS. The host and app share one container and user ID. If installed locally, the `ws` adapter is included for WebSockets. Other HTTP routes and SSE work without it.
+The release command runs the library tests and checks for the app’s verdict before packaging the native binary, host, browser script and CSS. The host and app share one container and user ID. Installed PostgreSQL, identity and WebSocket adapters are rebuilt from their lockfile pins with npm, without running install scripts or copying an application’s `node_modules` directory. Install the adapters you intend to use before building an image.
 
 For a private, interactive copy of this guide, run `./hum release site hum-site:local` and set `HUM_IMAGE=hum-site:local` for Compose. This image includes the same downloadable source archive as the static site. Review its contents before sharing it.
 
