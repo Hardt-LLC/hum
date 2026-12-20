@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { openSql } from '../host/sql.mjs';
+import { migrationStatus } from '../host/database.mjs';
 
 const schema = [{id: 'notes', sql: 'CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT UNIQUE) STRICT'}];
 const call = (db, op, sql, params = []) => JSON.parse(db.request(JSON.stringify([op, sql, params])));
@@ -83,6 +84,33 @@ test('migration history is append-only; a failed batch leaves neither data nor h
   try {
     db.begin(true); assert.deepEqual(rows(db), [{body:'once'}]); assert.equal(db.finish(true), true);
   } finally { db.close(); }
+});
+
+test('inspecting migrations never creates a database or applies a pending suffix', async t => {
+  const path = pathFor(t);
+  const steps = [...schema, {id:'seed', sql:"INSERT INTO notes(body) VALUES ('pending')"}];
+  assert.equal(await migrationStatus(path, steps), 0);
+  assert.equal(existsSync(dirname(path)), false);
+  openSql(path, schema).close();
+  assert.equal(await migrationStatus(path, steps), 1);
+  await assert.rejects(migrationStatus(path, []));
+  await assert.rejects(migrationStatus(path, [{...schema[0], sql: schema[0].sql + ' '}]));
+  const db = openSql(path, schema);
+  try { db.begin(true); assert.deepEqual(rows(db), []); db.finish(true); }
+  finally { db.close(); }
+  openSql(path, steps).close();
+  assert.equal(await migrationStatus(path, steps), 2);
+});
+
+test('inspection refuses a cleanly closed WAL database without creating sidecars', async t => {
+  const path = pathFor(t);
+  openSql(path, schema).close();
+  const db = new DatabaseSync(path);
+  assert.equal(db.prepare('PRAGMA journal_mode=WAL').get().journal_mode, 'wal');
+  db.close();
+  await assert.rejects(migrationStatus(path, schema));
+  assert.equal(existsSync(path + '-wal'), false);
+  assert.equal(existsSync(path + '-shm'), false);
 });
 
 test('a broken seed never publishes an incomplete new database', t => {

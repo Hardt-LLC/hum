@@ -23,7 +23,7 @@ pub fn view(ui: &mut Ui, site: &Site<'_>) {
             ui.image("./assets/hummingbird.webp", "An engraved hummingbird with a copper throat in front of a sound wave.")
                 .class("bird").attr(Attr::Width, "1357").attr(Attr::Height, "920").empty();
         });
-        ui.el(Section).attr(Attr::Id, "examples").class("example").attr(Attr::AriaLabelledBy, "server-title").with(|ui| {
+        ui.el(Section).class("example").attr(Attr::AriaLabelledBy, "server-title").with(|ui| {
             ui.el(Div).class("step").with(|ui| {
                 ui.el(H2).attr(Attr::Id, "server-title").text("One list, two clients");
                 ui.el(P).text("Add a task in the browser. Mark it complete with curl. Restart the server and the change is still there. The form works without JavaScript.");
@@ -38,6 +38,7 @@ pub fn view(ui: &mut Ui, site: &Site<'_>) {
             ui.el(Div).class("sample").with(|ui| listing::code(ui, "examples/server/src/main.rt", &source[start..end]));
         });
         example(ui, site);
+        gallery(ui, site);
         ui.el(Section).class("proof").attr(Attr::AriaLabelledBy, "proof-title").with(|ui| {
             ui.el(H2).attr(Attr::Id, "proof-title").text("What does Rattle check?");
             ui.el(Div).class("claims").with(|ui| {
@@ -59,6 +60,113 @@ pub fn view(ui: &mut Ui, site: &Site<'_>) {
                 });
             });
             ui.el(A).class("forward").href("./docs/dispatch.html").text("Read the dispatch contract");
+        });
+    });
+}
+
+struct Example {
+    app: &'static str,
+    name: &'static str,
+    topic: &'static str,
+    task: &'static str,
+    guide: &'static str,
+    command: &'static str,
+    archive: Option<&'static str>,
+    demo: bool,
+}
+
+const EXAMPLES: &[Example] = &[
+    Example { app: "dispatch", name: "Dispatch", topic: "SQL · Team board",
+        task: "Leave a note for the next shift, resolve it through the API, then reload the board to see what changed.",
+        guide: "dispatch-app.html", command: "hum new --sql shift", archive: Some("sql"), demo: true },
+    Example { app: "relay", name: "Relay", topic: "WebSockets · Live updates",
+        task: "Open two browser tabs on one local server. Send an update from one and watch it arrive in the other without refreshing.",
+        guide: "streams.html#relay", command: "hum new --relay relay", archive: Some("relay"), demo: false },
+    Example { app: "api", name: "Records API", topic: "JSON · Versioned writes",
+        task: "Edit a record with curl, then send a second edit against the old revision. Inspect the conflict without overwriting the first edit.",
+        guide: "sql.html#records", command: "hum new --api records", archive: Some("api"), demo: false },
+    Example { app: "fieldnotes", name: "Fieldnotes", topic: "Accounts · Publishing",
+        task: "Save a private draft, attach a picture and publish it. Sign in as another reader to leave a comment.",
+        guide: "fieldnotes.html#start", command: "hum new --fieldnotes journal", archive: Some("fieldnotes"), demo: false },
+    Example { app: "server", name: "Task server", topic: "HTTP · Shared state",
+        task: "Add a task with an HTML form and complete it over JSON. Restart the server and read the saved list from either client.",
+        guide: "http.html#start", command: "hum new --server board", archive: Some("server"), demo: false },
+    Example { app: "jobs", name: "Report queue", topic: "Jobs · Scheduling",
+        task: "Submit a report, follow its job status and fetch the result. Schedule the next run instead of keeping a request open.",
+        guide: "jobs.html#reports", command: "hum new --jobs reports", archive: Some("jobs"), demo: false },
+    Example { app: "counter", name: "Counter", topic: "UI · First app",
+        task: "Count clicks and reset to zero. Follow one button press from a message to a model change and back to HTML.",
+        guide: "first-app.html", command: "hum new score", archive: Some("starter"), demo: true },
+    Example { app: "desk", name: "Release checklist", topic: "UI · Navigation",
+        task: "Open a task by URL, rename it and filter the checklist. Use Back to return to the same task in your tab.",
+        guide: "routing.html#demo", command: "./hum dev examples/desk", archive: None, demo: true },
+    Example { app: "catalog", name: "Product catalog", topic: "SQL · Related rows",
+        task: "Import a shipment, look up products with their brands and page through products with the same rank.",
+        guide: "sql.html#relations", command: "./hum dev examples/catalog", archive: None, demo: false },
+    Example { app: "ledger", name: "Purchase ledger", topic: "SQL · Transactions",
+        task: "Record a purchase against a balance, then try to spend too much. Check that the rejected purchase leaves no entry.",
+        guide: "sql.html#ledger", command: "./hum dev examples/ledger", archive: None, demo: false },
+    Example { app: "gateway", name: "File gateway", topic: "HTTP · Uploads",
+        task: "Upload an attachment with a form and retrieve it by ID. Keep uploaded files separate from public assets.",
+        guide: "files.html#send", command: "mkdir -p .hum/uploads && HUM_UPLOAD_DIR=.hum/uploads ./hum dev examples/gateway", archive: None, demo: false },
+    Example { app: "native", name: "Native counter", topic: "HTTP · Native listener",
+        task: "Build a counter that serves HTTP directly from Rattle. Follow the guide to run the binary with multiple worker threads.",
+        guide: "native.html", command: "./hum build examples/native", archive: None, demo: false },
+];
+
+fn gallery(ui: &mut Ui, site: &Site<'_>) {
+    ui.el(Section).class("gallery").attr(Attr::Id, "examples").attr(Attr::AriaLabelledBy, "gallery-title").with(|ui| {
+        ui.el(Header).class("gallery-intro").with(|ui| {
+            ui.el(Div).with(|ui| {
+                ui.el(P).class("gallery-kicker").text("Official examples");
+                ui.el(H2).attr(Attr::Id, "gallery-title").text("Example gallery");
+            });
+            ui.el(P).with(|ui| {
+                ui.text("Try a demo in this tab or run an example locally. For a standalone project, download a starter or use the ");
+                ui.el(A).href("./docs/deployment.html#install").text("project generator");
+                ui.text(". Checkout commands run from the Hum repository.");
+            });
+        });
+        ui.el(Div).class("gallery-tools").attr(Attr::Hidden, "").with(|ui| {
+            ui.el(Div).class("gallery-modes").attr(Attr::Role, "group").label("Filter examples").with(|ui| {
+                for (value, label) in [("all", "All examples"), ("demo", "Browser demos"), ("starter", "Local starters")] {
+                    ui.el(Button).attr(Attr::Type, "button").attr(Attr::Value, value)
+                        .attr(Attr::AriaPressed, if value == "all" { "true" } else { "false" }).text(label);
+                }
+            });
+            ui.el(Label).class("gallery-search").with(|ui| {
+                ui.el(Span).text("Search examples");
+                ui.el(Input).attr(Attr::Type, "search").attr(Attr::Placeholder, "Try SQL or WebSockets").empty();
+            });
+            ui.el(Div).class("gallery-feedback").with(|ui| {
+                ui.el(P).attr(Attr::Role, "status").empty();
+                ui.el(Button).class("gallery-reset").attr(Attr::Type, "button").text("Reset filters");
+            });
+        });
+        ui.el(Div).class("gallery-list").with(|ui| {
+            for entry in EXAMPLES {
+                let title = format!("example-{}", entry.app);
+                ui.el(Article).attr(Attr::AriaLabelledBy, &title).with(|ui| {
+                    ui.el(P).class("gallery-kicker").text(entry.topic);
+                    ui.el(H3).attr(Attr::Id, &title).text(entry.name);
+                    ui.el(P).class("gallery-task").text(entry.task);
+                    ui.el(Div).class("gallery-command").with(|ui| {
+                        ui.el(Span).text(if entry.archive.is_some() { "Create a starter" } else { "From a checkout" });
+                        ui.el(Code).text(entry.command);
+                    });
+                    ui.el(Div).class("gallery-links").with(|ui| {
+                        if entry.demo {
+                            let base = if site.offline { "./try/" } else { "https://hardt-llc.github.io/hum/try/" };
+                            ui.el(A).class("gallery-demo forward").href(&format!("{}{}/", base, entry.app)).text("Browser demo");
+                        }
+                        if let Some(archive) = entry.archive {
+                            ui.el(A).href(&format!("./hum-{}.tar.gz", archive)).attr(Attr::Download, "").text("Download starter");
+                        }
+                        ui.el(A).href(&format!("./docs/{}", entry.guide)).text("Guide");
+                        ui.el(A).class("external").href(&format!("https://github.com/Hardt-LLC/hum/tree/main/examples/{}", entry.app)).text("Source");
+                    });
+                });
+            }
         });
     });
 }

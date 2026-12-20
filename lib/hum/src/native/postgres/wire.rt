@@ -138,7 +138,6 @@ fn string(out: &mut Vec<u8>, text: &str) {
 // Integers get explicit parameter OIDs; PostgreSQL infers text and NULL.
 fn packet(out: &mut Vec<u8>, sql: &str, params: &[Json]) -> Option<()> {
     if sql.contains('\0') || params.len() > 64 { return None; }
-    out.clear();
     let start = begin(out, b'P');
     out.push(0);
     string(out, sql);
@@ -171,8 +170,8 @@ fn packet(out: &mut Vec<u8>, sql: &str, params: &[Json]) -> Option<()> {
     }
     out.extend_from_slice(&[0; 2]);
     end(out, start);
-    // Describe the unnamed portal, execute all rows, then synchronize.
-    out.extend_from_slice(b"D\0\0\0\x06P\0E\0\0\0\x09\0\0\0\0\0S\0\0\0\x04");
+    // The whole batch shares a single Sync, appended by send().
+    out.extend_from_slice(b"D\0\0\0\x06P\0E\0\0\0\x09\0\0\0\0\0");
     Some(())
 }
 
@@ -217,16 +216,33 @@ impl Connection {
         None
     }
 
+    pub(super) fn statement(&mut self, read: bool, sql: &str, params: &[Json]) -> Option<ResultSet> {
+        if self.state == b'T' { return self.exchange(sql, params); }
+        if self.state != b'I' { return None; }
+        let isolation = if read { "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY" } else { "BEGIN ISOLATION LEVEL SERIALIZABLE" };
+        self.send(Some(isolation), sql, params)
+    }
+
     pub(super) fn exchange(&mut self, sql: &str, params: &[Json]) -> Option<ResultSet> {
+        self.send(None, sql, params)
+    }
+
+    // Never Sync between BEGIN and its dependent statement. On error the
+    // server skips the remaining messages instead of autocommitting a write.
+    fn send(&mut self, start: Option<&str>, sql: &str, params: &[Json]) -> Option<ResultSet> {
+        self.output.clear();
+        if let Some(begin) = start { packet(&mut self.output, begin, &[])?; }
         packet(&mut self.output, sql, params)?;
+        self.output.extend_from_slice(b"S\0\0\0\x04");
         self.state = 0;
         self.socket.get_mut().write_all(&self.output).ok()?;
         let mut fields = Vec::new();
         let mut result = ResultSet { command: String::new(), rows: Vec::new(), columns: false };
         let mut rejected = false;
         let mut size = 2;
-        // P, B, D, E, S must produce ParseComplete, BindComplete, one
-        // description, zero or more rows, one command tag and ReadyForQuery.
+        // Each statement produces ParseComplete, BindComplete, a description,
+        // rows and a tag. Only the final Sync produces ReadyForQuery.
+        let mut opening = start.is_some();
         let mut step = 0;
         for _ in 0..384 {
             let tag = self.receive()?;
@@ -236,7 +252,7 @@ impl Connection {
                 b'1' if step == 0 => step = 1,
                 b'2' if step == 1 => step = 2,
                 b'n' if step == 2 => step = 3,
-                b'T' if step == 2 => {
+                b'T' if step == 2 && !opening => {
                     fields = description(frame)?;
                     result.columns = true;
                     step = 3;
@@ -245,6 +261,11 @@ impl Connection {
                     if result.rows.len() >= 256 { return None; }
                     if !result.rows.is_empty() { size += 1; }
                     result.rows.push(row(frame, &fields, &mut size)?);
+                },
+                b'C' if step == 3 && opening => {
+                    if frame.bytes != b"BEGIN\0" { return None; }
+                    opening = false;
+                    step = 0;
                 },
                 b'C' if step == 3 => { result.command = frame.string()?.to_string(); step = 4; },
                 b'E' => { self.conflict |= conflict(frame)?; rejected = true; step = 4; },

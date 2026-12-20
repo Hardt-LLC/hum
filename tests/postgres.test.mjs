@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { openDatabase } from '../host/database.mjs';
+import { migrationStatus, openDatabase } from '../host/database.mjs';
 
 const target = process.env.HUM_TEST_POSTGRES;
 const notes = {id:'notes', sql:'CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT NOT NULL UNIQUE)'};
@@ -15,6 +15,7 @@ test('unsafe connection options fail without including credentials', async () =>
     'postgresql://:private-secret@localhost/app',
     'postgres://user:private-secret@localhost/app?options=-csearch_path=other']) {
     await assert.rejects(openDatabase(url, []), {message:'Could not open or migrate SQL database'});
+    await assert.rejects(migrationStatus(url, []), {message:'Could not inspect SQL migration history'});
   }
 });
 
@@ -27,13 +28,19 @@ test('PostgreSQL router on a dedicated disposable database', {skip:!target && 's
   const {rows} = await admin.query("SELECT relname FROM pg_class WHERE relnamespace = 'public'::regnamespace LIMIT 1");
   assert.equal(rows.length, 0, 'A disposable database with an empty public schema is required');
   try {
+    assert.equal(await migrationStatus(target, [notes, seed]), 0);
+    assert.equal((await admin.query("SELECT 1 FROM pg_class WHERE relnamespace='public'::regnamespace")).rowCount, 0);
     await admin.query('CREATE TABLE foreign_data (original integer)');
     await assert.rejects(openDatabase(target, [notes]));
+    await assert.rejects(migrationStatus(target, [notes]));
     await admin.query('DROP TABLE foreign_data');
 
     await assert.rejects(openDatabase(target, [notes, seed, {...seed, id:'duplicate'}]));
     const opens = await Promise.all([openDatabase(target, [notes, seed]), openDatabase(target, [notes, seed])]);
     const [db, observer] = opens;
+    const suffix = {id:'more', sql:"INSERT INTO notes VALUES (19, 'not yet')"};
+    assert.equal(await migrationStatus(target, [notes, seed, suffix]), 2);
+    await assert.rejects(migrationStatus(target, [notes, {...seed, sql:seed.sql + ' '}]));
     const memo = "Ben's ?; — 雪\n";
     try {
       await db.begin(false);
@@ -72,6 +79,25 @@ test('PostgreSQL router on a dedicated disposable database', {skip:!target && 's
         assert.equal(await call(db, mode, sql, args), null, sql);
         assert.equal(await list(db), null);
         assert.equal(await db.finish(true), false);
+      }
+      // A rejected first statement must leave neither an aborted transaction
+      // nor a phantom prepared plan on the session used by the next request.
+      for (let i = 0; i < 2; i++) {
+        await db.begin(false);
+        assert.equal(await call(db, 'query', 'SELECT absent FROM notes'), null);
+        assert.equal(await db.finish(true), false);
+        await db.begin(false);
+        assert.equal(await write(db, 3, 'first'), null);
+        assert.equal(await db.finish(true), false);
+        await db.begin(true);
+        assert.equal(await write(db, 3, 'blocked'), null);
+        assert.equal(await db.finish(true), false);
+        await db.begin(false);
+        assert.equal(await write(db, 3, 'declined'), 1);
+        assert.equal(await db.finish(false), false);
+        await db.begin(true);
+        assert.deepEqual(await list(db), [{id:1,body:'first'}, {id:2,body:memo}]);
+        assert.equal(await db.finish(true), true);
       }
       // Write skew is detected at COMMIT even though both UPDATEs succeeded.
       await db.begin(false);
@@ -136,6 +162,7 @@ test('PostgreSQL router on a dedicated disposable database', {skip:!target && 's
       assert.equal(await reopened.finish(true), false);
     } finally { await reopened.close(); }
     await admin.query('ALTER TABLE public.hum_migrations ADD COLUMN unexpected integer');
+    await assert.rejects(migrationStatus(target, steps));
     await assert.rejects(openDatabase(target, steps).then(db => db.close()));
   } finally {
     await admin.query('DROP TABLE IF EXISTS public.foreign_data, public.links, public.notes, public.hum_migrations');

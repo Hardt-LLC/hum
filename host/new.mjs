@@ -1,6 +1,7 @@
 import { chmodSync, copyFileSync, lstatSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { writeAdapterPins } from './adapters.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 // Source directory, regular files, and (only for the example) destination directory.
@@ -16,20 +17,22 @@ export const template = [
   ['lib/hum/proofs', ['Lib.antt']],
   ['lib/hum/specs', ['Lib.antt']],
   ['deploy', ['Caddyfile', 'compose.yaml', 'keys.yaml', 'identity.yaml', 'Dockerfile']],
+  ['deploy/pg-tunnel', ['Dockerfile', 'main.go', 'go.mod', 'go.sum']],
   ['host', ['worker.mjs', 'policy.mjs', 'server.mjs', 'http.mjs', 'auth.mjs', 'engine.mjs', 'store.mjs', 'sql.mjs', 'sql-worker.mjs',
     'identity.mjs', 'accounts.mjs', 'database.mjs', 'postgres.mjs', 'redis.mjs', 'adapters.mjs', 'doctor.mjs', 'migrate.mjs',
-    'format.sh', 'diagnostics.mjs', 'openapi.mjs',
+    'format.sh', 'diagnostics.mjs', 'openapi.mjs', 'package.mjs', 'pg-tunnel.sh',
     'security.mjs', 'files.mjs', 'streams.mjs', 'operations.mjs', 'inspect.mjs', 'export.mjs', 'watch.mjs', 'testing.mjs']],
   ['web', ['hum.js', 'wire.mjs', 'local.js', 'machine.js', 'process.js', 'elf-license.txt']],
 ];
 
-const flags = new Map([['--server', 'server'], ['--api', 'api'], ['--sql', 'dispatch'], ['--jobs', 'jobs'], ['--fieldnotes', 'fieldnotes']]);
+const flags = new Map([['--server', 'server'], ['--api', 'api'], ['--sql', 'dispatch'], ['--jobs', 'jobs'], ['--fieldnotes', 'fieldnotes'], ['--relay', 'relay']]);
 const examples = new Set(['counter', ...flags.values()]);
 function appFiles(example) {
   return [
     [`examples/${example}`, ['api', 'jobs'].includes(example) ? ['BUILD.bazel'] : ['BUILD.bazel', 'app.css'], 'app'],
     [`examples/${example}/src`, ['main.rt'], 'app/src'],
     ...(example === 'server' ? [['tests', ['board.test.mjs']]] : []),
+    ...(example === 'relay' ? [['examples/relay', ['app.js'], 'app'], ['tests', ['relay.test.mjs']]] : []),
     ...(example === 'api' ? [['lib/hum_records', ['BUILD.bazel']], ['lib/hum_records/src', ['lib.rt']], ['tests', ['records.test.mjs']]] : []),
   ];
 }
@@ -80,6 +83,7 @@ export function createProject(destination, example = 'counter', ci = false) {
     delete lock.packages[''].devDependencies;
     for (const [key, pkg] of Object.entries(lock.packages)) if (pkg.dev) delete lock.packages[key];
     writeFileSync(join(project, 'host/runtime-lock.json'), JSON.stringify(lock, null, 2) + '\n');
+    if (example === 'relay') writeAdapterPins(join(project, 'host'), ['websocket'], lock);
     chmodSync(project, 0o755 & allowed);
   } catch (error) {
     rmSync(project, { recursive: true, force: true });
@@ -96,12 +100,13 @@ if (process.argv[1] && import.meta.url === import.meta.resolve(pathToFileURL(pro
   if (ci >= 0) args.splice(ci, 1);
   const example = args.length === 0 ? 'counter' : flags.get(args[0]);
   if (!example || args.length > 1 || !destination || destination.startsWith('-')) {
-    console.error('Usage: hum new [--server|--api|--sql|--jobs|--fieldnotes] [--ci] <destination>');
+    console.error('Usage: hum new [--server|--api|--sql|--jobs|--fieldnotes|--relay] [--ci] <destination>');
     process.exitCode = 1;
   } else {
     try {
       console.log(`Created Hum project at ${createProject(destination, example, ci >= 0)}`);
-      const start = example === 'fieldnotes' ? 'HUM_ACCOUNTS=.hum/data/accounts.sqlite ./hum watch' : './hum watch';
+      const start = example === 'fieldnotes' ? 'HUM_ACCOUNTS=.hum/data/accounts.sqlite ./hum watch' :
+        example === 'relay' ? './hum add websocket && HUM_PAGE_SCRIPT="$PWD/app/app.js" ./hum watch' : './hum watch';
       console.log(`Inside that directory, run ./hum doctor, then ${start}. Edit app/src/main.rt to rebuild.`);
       if (['api', 'dispatch', 'jobs', 'fieldnotes'].includes(example)) console.log('For SQLite, use Node 24.16+ LTS or 26.1+.');
       if (example === 'jobs') console.log('Once running, GET http://127.0.0.1:4317/reports to see completed jobs.');

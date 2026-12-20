@@ -121,6 +121,37 @@ a:hover, button:hover, summary:hover { color: var(--copper); }
 .claims h3 { font-weight: 530; font-size: clamp(1.375rem, 2.1vw, 1.65rem); letter-spacing: -.035em; line-height: 1.25; }
 .claims p { margin-top: 1rem; max-width: 30em; }
 
+/* Official examples: a ruled index in the same paper, ink and copper as the guide. */
+.gallery { padding-block: clamp(3.5rem, 6.25vw, 5.25rem); border-bottom: 1px solid var(--line); }
+.gallery-intro { display: grid; grid-template-columns: 1fr 1fr; align-items: end; gap: 2rem; margin-bottom: 2rem; }
+.gallery-kicker { color: var(--copper); font: 500 .81rem/1.45 var(--mono); }
+.gallery-intro h2 { margin-top: .6rem; }
+.gallery-intro > p, .gallery-task { color: var(--muted); line-height: 1.55; text-wrap: pretty; }
+.gallery-intro a, .gallery-links a:not(.forward), .gallery-reset { text-decoration: underline; text-underline-offset: .22em; }
+.gallery-tools { display: grid; grid-template-columns: 1fr minmax(15rem, 32%); gap: .5rem 1rem; align-items: end; margin-bottom: .75rem; }
+.gallery-modes, .gallery-links, .gallery-feedback { display: flex; align-items: center; flex-wrap: wrap; }
+.gallery-modes { gap: .4rem; }
+.gallery-modes button { min-height: 2.75rem; padding: .45rem .85rem; border: 1px solid var(--line); border-radius: 6px; font-weight: 520; }
+.gallery-modes button:hover { border-color: var(--muted); }
+.gallery-modes [aria-pressed=true] { color: var(--paper); background: var(--ink); border-color: var(--ink); }
+.gallery-search span, .gallery-command span { display: block; margin-bottom: .3rem; color: var(--muted); font-size: .82rem; }
+.gallery-search input { width: 100%; min-height: 2.75rem; padding: .4rem .75rem; border: 1px solid #aaa99d; border-radius: 6px; background: var(--paper); }
+.gallery-feedback { grid-column: 1 / -1; min-height: 2.75rem; gap: 1rem; font-size: .9rem; color: var(--muted); }
+.gallery-reset { min-height: 2.75rem; color: var(--copper); }
+.gallery-list { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: clamp(1.75rem, 5vw, 4rem); }
+.gallery-list article { min-width: 0; display: flex; flex-direction: column; align-items: start; padding: 1.6rem 0 1rem; border-top: 1px solid var(--line); }
+.gallery-list h3 { margin: .5rem 0; font: 480 clamp(1.8rem, 2.8vw, 2.25rem)/1.1 Newsreader, Georgia, serif; letter-spacing: -.035em; }
+.gallery-task { margin-bottom: 1.15rem; max-width: 47ch; }
+.gallery-command { margin-top: auto; width: 100%; padding: .6rem .8rem; border-left: 2px solid var(--line); background: var(--panel); }
+.gallery-command code { display: block; overflow-wrap: anywhere; font-size: .9rem; }
+.gallery-links { gap: 0 1rem; margin-top: .4rem; font-size: .93rem; }
+.gallery-links a { display: inline-flex; align-items: center; min-height: 2.75rem; }
+@media (max-width: 48rem) {
+  .gallery-intro, .gallery-tools { grid-template-columns: 1fr; gap: 1rem; }
+  .gallery-list { grid-template-columns: minmax(0, 1fr); }
+  .gallery-modes button { padding-inline: .65rem; }
+}
+
 /* Listings and copy feedback */
 .snippet { position: relative; min-width: 0; background: var(--panel); border: 1px solid #e0dfd5; border-radius: 9px; }
 .snippet pre { padding: 1.25rem 3rem 1.25rem 1.25rem; font-size: .9rem; line-height: 1.8; white-space: pre-wrap; overflow-wrap: anywhere; }

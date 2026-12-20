@@ -18,7 +18,7 @@ To change the code without installing a CLI, [download the counter starter](../h
 
 ## Start a project {#new}
 
-[Install the user-local CLI](deployment.html#install) to create projects without a checkout. Choose `hum new my-app` for the counter, `--server` for a website and API, `--api` for versioned records, `--sql` for Dispatch, `--fieldnotes` for a journal, or `--jobs` for a report queue. The destination must be new; its parent must already exist.
+[Install the user-local CLI](deployment.html#install) to create projects without a checkout. Choose `hum new my-app` for the counter, `--server` for a website and API, `--api` for versioned records, `--sql` for Dispatch, `--fieldnotes` for a journal, `--relay` for a [live room](streams.html#relay), or `--jobs` for a report queue. The destination must be new; its parent must already exist. [Browse all examples](../index.html#examples) for demos, downloads and source.
 
 ```
 hum new --jobs my-reports

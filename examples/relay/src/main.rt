@@ -1,0 +1,134 @@
+//! A shared, unsigned team wire. The host commits accepted updates before broadcasting them.
+#![dialect(Rust)]
+
+use hum::{Attr, Json, Page, Request, Response, Router, Snapshot, Tag::*};
+use std::collections::VecDeque;
+
+const RETAIN: usize = 24;
+const MAX_BYTES: usize = 320;
+const KINDS: &[&str] = &["Note", "Decision", "Question"];
+const CHANNEL: &str = "relay.room";
+
+struct Entry { id: u32, kind: String, body: String }
+struct Room { entries: VecDeque<Entry> }
+
+fn valid_body(body: &str) -> bool {
+    body.len() <= MAX_BYTES && !body.trim().is_empty() && !body.chars().any(|c| c.is_control() && c != '\n')
+}
+fn content(json: &Json) -> Option<(&str, &str)> {
+    let kind = json.get("kind")?.as_str()?;
+    let body = json.get("body")?.as_str()?;
+    if !KINDS.contains(&kind) || !valid_body(body) { return None; }
+    Some((kind, body))
+}
+impl Entry {
+    fn json(&self) -> Json {
+        Json::object(vec![("id", Json::u32(self.id)), ("kind", Json::string(&self.kind)), ("body", Json::string(&self.body))])
+    }
+}
+impl Snapshot for Room {
+    fn snapshot(&self) -> Json { Json::Array(self.entries.iter().map(Entry::json).collect()) }
+    fn restore(value: &Json) -> Option<Self> {
+        let Json::Array(rows) = value else { return None; };
+        if rows.len() > RETAIN { return None; }
+        let mut entries = VecDeque::with_capacity(rows.len());
+        let mut previous: Option<u32> = None;
+        for row in rows {
+            let id = row.get("id")?.as_u32()?;
+            if id == 0 || previous.is_some_and(|n| n.checked_add(1) != Some(id)) { return None; }
+            let (kind, body) = content(row)?;
+            entries.push_back(Entry { id, kind: kind.to_string(), body: body.to_string() });
+            previous = Some(id);
+        }
+        Some(Room { entries })
+    }
+}
+
+fn main() -> std::io::Result<()> {
+    let mut app = Router::new(Room { entries: VecDeque::new() });
+    app.read("/", home);
+    app.read("/history", |room, _| Response::json(200, room.snapshot()));
+    app.read("/socket", |_, _| Response::websocket(CHANNEL));
+    app.try_post("/socket", submit);
+    app.run_stored()
+}
+
+fn submit(room: &mut Room, req: &Request) -> Result<Response, Response> {
+    let invalid = || Response::error(422, "Send kind, body (1 to 320 UTF-8 bytes) and a 32-digit lowercase hexadecimal tag.");
+    let message = req.text().and_then(Json::parse).ok_or_else(invalid)?;
+    let Json::Object(fields) = &message else { return Err(invalid()); };
+    if fields.len() != 3 { return Err(invalid()); }
+    let (kind, body) = content(&message).ok_or_else(invalid)?;
+    // A disposable correlation tag lets the sender recognize its own echo even if two people
+    // post the same text. It is neither an identity nor an idempotency key.
+    let tag = message.get("tag").and_then(Json::as_str).filter(|s| {
+        s.len() == 32 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    }).ok_or_else(invalid)?;
+    let id = room.entries.back().map_or(0, |row| row.id).checked_add(1)
+        .ok_or_else(|| Response::error(409, "This room has run out of update numbers."))?;
+    let entry = Entry { id, kind: kind.to_string(), body: body.to_string() };
+    let event = Json::object(vec![("tag", Json::string(tag)), ("entry", entry.json())]);
+    if room.entries.len() == RETAIN { room.entries.pop_front(); }
+    room.entries.push_back(entry);
+    Ok(Response::publish(CHANNEL, &event.encode()))
+}
+
+fn row(ui: &mut Page, entry: &Entry) {
+    ui.el(Li).attr(Attr::Value, &entry.id.to_string()).with(|ui| {
+        ui.el(Div).class("entry-line").with(|ui| {
+            ui.el(Span).class("kind").text(&entry.kind);
+            ui.el(Small).text(&format!("#{:03}", entry.id));
+        });
+        ui.el(P).text(&entry.body);
+    });
+}
+
+fn home(room: &Room, _: &Request) -> Response {
+    Response::html(200, "Relay · Team wire", |ui| {
+        ui.el(Header).class("mast").with(|ui| {
+            ui.el(Strong).class("wordmark").text("Relay");
+            ui.el(Span).attr(Attr::Id, "status").attr(Attr::Role, "status").text("Snapshot");
+        });
+        ui.el(Main).with(|ui| {
+            ui.el(Div).class("intro").with(|ui| {
+                ui.el(H1).text("Team wire");
+                ui.el(P).text("A shared room for quick notes, open questions and decisions.");
+            });
+            ui.el(Div).class("workspace").with(|ui| {
+                ui.el(Section).class("composer").with(|ui| {
+                    ui.el(H2).text("Post an update");
+                    ui.el(P).class("sub").text("Posts are unsigned and visible to everyone in this room.");
+                    ui.el(Form).attr(Attr::Id, "compose").with(|ui| {
+                        ui.el(Label).attr(Attr::For, "kind").text("Type of update");
+                        ui.el(Select).attr(Attr::Id, "kind").with(|ui| {
+                            for kind in KINDS { ui.el(Choice).attr(Attr::Value, kind).text(kind); }
+                        });
+                        ui.el(Label).attr(Attr::For, "message").text("Message");
+                        ui.el(Textarea).attr(Attr::Id, "message").attr(Attr::Rows, "4").attr(Attr::Required, "")
+                            .attr(Attr::AriaDescribedBy, "budget").attr(Attr::Placeholder, "What should the team know?").text("");
+                        ui.el(Small).attr(Attr::Id, "budget").text("Up to 320 UTF-8 bytes");
+                        ui.el(Button).attr(Attr::Id, "send").attr(Attr::Type, "submit").attr(Attr::Disabled, "").text("Post update");
+                        ui.el(P).attr(Attr::Id, "feedback").attr(Attr::Role, "status").text("");
+                    });
+                });
+                ui.el(Section).class("feed").with(|ui| {
+                    ui.el(Div).class("feed-head").with(|ui| {
+                        ui.el(H2).text("Room feed");
+                        ui.el(Button).attr(Attr::Id, "connection").attr(Attr::Type, "button").attr(Attr::Hidden, "").text("Reconnect");
+                    });
+                    ui.el(P).attr(Attr::Id, "connection-note").class("sub").text("Saved view. Reload for recent posts, or enable the live client to participate.");
+                    let empty = ui.el(P).attr(Attr::Id, "empty");
+                    let empty = if room.entries.is_empty() { empty } else { empty.attr(Attr::Hidden, "") };
+                    empty.text("The wire is quiet. Post the first update to start the conversation.");
+                    ui.el(Ol).attr(Attr::Id, "entries").label("Recent updates, newest first").with(|ui| {
+                        for entry in room.entries.iter().rev() { row(ui, entry); }
+                    });
+                });
+            });
+        });
+        ui.el(Footer).with(|ui| {
+            ui.el(Span).text("Relay / The latest 24 updates");
+            ui.el(A).href("/history").text("History as JSON");
+        });
+    })
+}

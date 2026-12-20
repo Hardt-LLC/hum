@@ -1,7 +1,7 @@
 import { isIP } from 'node:net';
 import { Transform } from 'node:stream';
 import { Client, Connection, Query } from 'pg';
-import { changes, invalid, maxBytes, maxCalls, maxRows, migrationsValid, parseCall, rowEncoder, staticStatement } from './database.mjs';
+import { appliedPrefix, changes, invalid, maxBytes, maxCalls, maxRows, migrationsValid, parseCall, rowEncoder, staticStatement } from './database.mjs';
 
 // pg buffers and decodes an entire message before emitting a row. Check the
 // 1-byte tag + 4-byte length on the plaintext stream, even after a TLS upgrade.
@@ -99,11 +99,7 @@ function statement(mode, sql, params) {
 }
 
 const marker = 'Hum SQL migration ledger v1';
-async function migrate(client, steps) {
-  // Take a fresh catalog snapshot after waiting for a concurrent startup.
-  await client.query('BEGIN ISOLATION LEVEL READ COMMITTED');
-  // Serialize first publication and suffix application across router instances.
-  await client.query('SELECT pg_advisory_xact_lock(1215655219, 1)');
+async function history(client, steps) {
   const {rows:[ledger]} = await client.query(`SELECT relkind, relpersistence, relhasrules, relhastriggers, relrowsecurity, relispartition, relhassubclass,
     obj_description(oid, 'pg_class') AS marker FROM pg_class
     WHERE relnamespace = 'public'::regnamespace AND relname = 'hum_migrations'`);
@@ -113,8 +109,7 @@ async function migrate(client, steps) {
       OR EXISTS (SELECT FROM pg_namespace WHERE nspname <> 'public' AND nspname <> 'information_schema'
         AND left(nspname,3) <> 'pg_') AS occupied`);
     if (occupied) throw invalid();
-    await client.query('CREATE TABLE public.hum_migrations (step integer PRIMARY KEY, id text UNIQUE NOT NULL, sql text NOT NULL)');
-    await client.query(`COMMENT ON TABLE public.hum_migrations IS '${marker}'`);
+    return null; // No ledger and no foreign objects. Only migrate may initialize it.
   } else {
     if (ledger.marker !== marker || ledger.relkind !== 'r' || ledger.relpersistence !== 'p' || ledger.relispartition ||
         ledger.relhassubclass || ledger.relhasrules || ledger.relhastriggers || ledger.relrowsecurity) throw invalid();
@@ -129,11 +124,34 @@ async function migrate(client, steps) {
   }
   const {rows} = await client.query(`SELECT step, CASE WHEN octet_length(id) <= 64 THEN id END AS id,
     CASE WHEN octet_length(sql) <= 8192 THEN sql END AS sql FROM ONLY public.hum_migrations ORDER BY step LIMIT 129`);
-  if (rows.length > steps.length) throw invalid();
-  for (const [i, row] of rows.entries()) {
-    if (row.step !== i + 1 || steps[i].id !== row.id || steps[i].sql !== row.sql) throw invalid();
+  return appliedPrefix(rows, steps);
+}
+
+function session(database) {
+  const options = connectionOptions(database);
+  return new Client({...options, connection: new BoundedConnection({ssl: options.ssl})});
+}
+
+export async function appliedMigrations(database, steps) {
+  const client = session(database);
+  client.on('error', () => client.end());
+  try {
+    await client.connect();
+    await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
+    return await history(client, steps) ?? 0;
+  } finally { await client.end(); }
+}
+
+async function migrate(client, steps) {
+  // Take a fresh catalog snapshot after waiting for a concurrent startup.
+  await client.query('BEGIN ISOLATION LEVEL READ COMMITTED');
+  await client.query('SELECT pg_advisory_xact_lock(1215655219, 1)');
+  const next = await history(client, steps);
+  if (next === null) {
+    await client.query('CREATE TABLE public.hum_migrations (step integer PRIMARY KEY, id text UNIQUE NOT NULL, sql text NOT NULL)');
+    await client.query(`COMMENT ON TABLE public.hum_migrations IS '${marker}'`);
   }
-  for (let i = rows.length; i < steps.length; i++) {
+  for (let i = next ?? 0; i < steps.length; i++) {
     const {id, sql} = steps[i];
     await client.query({text:statement('migrate', sql, []), queryMode:'extended'});
     await client.query('INSERT INTO public.hum_migrations(step,id,sql) VALUES ($1,$2,$3)', [i + 1,id,sql]);
@@ -161,33 +179,63 @@ function scalar(oid, value) {
   }
   return oid === 700 || oid === 701 ? Number(value) : value;
 }
-function queryRows(client, sql, values, name) {
+// Parse once per session, separately from application plans: pg associates
+// ParseComplete with the active query's name, even if a later Parse fails.
+class PrepareBegins extends Query {
+  prepare(connection) {
+    connection.parse({name:'hum_read', text:'BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY'});
+    connection.parse({name:'hum_write', text:'BEGIN ISOLATION LEVEL SERIALIZABLE'});
+    connection.sync();
+  }
+}
+
+// One Sync for BEGIN and its dependent statement. Two client.query calls,
+// even in pg pipeline mode, would let a failed BEGIN autocommit the write.
+class Statement extends Query {
+  constructor(config, opening) {
+    super(config);
+    this.opening = opening;
+  }
+  prepare(connection) {
+    if (this.opening) {
+      connection.bind({statement:this.opening});
+      connection.execute({});
+    }
+    super.prepare(connection);
+  }
+  run(client) {
+    return new Promise((resolve, reject) => {
+      this.once('error', reject);
+      this.once('end', result => {
+        if (client.getTransactionStatus() !== 'T' || (this.opening && (result.length !== 2 || result[0].command !== 'BEGIN')))
+          return reject(invalid());
+        resolve(this.opening ? result[1] : result);
+      });
+      client.query(this);
+    });
+  }
+}
+
+async function queryRows(client, sql, values, name, opening) {
   // The outer bound detects overflow, not silent truncation. Stream rows rather
   // than letting the client retain up to 257 individually large row objects.
-  const query = new Query({text:`SELECT * FROM (${sql}) AS hum_result LIMIT ${maxRows + 1}`,
-    name, values, rowMode:'array', queryMode:'extended', types:rawTypes});
+  const query = new Statement({text:`SELECT * FROM (${sql}) AS hum_result LIMIT ${maxRows + 1}`,
+    name, values, rowMode:'array', queryMode:'extended', types:rawTypes}, opening);
   const rows = rowEncoder();
   let fields, failed = false;
-  return new Promise((resolve, reject) => {
-    query.on('row', (values, result) => {
-      if (failed) return;
-      try {
-        fields ??= fieldsOf(result.fields);
-        const row = Object.create(null);
-        for (let i = 0; i < fields.length; i++) row[fields[i].name] = scalar(fields[i].dataTypeID, values[i]);
-        rows.add(row);
-      } catch { failed = true; }
-    });
-    query.once('error', reject);
-    query.once('end', result => {
-      try {
-        if (failed) throw invalid();
-        if (!fields) fieldsOf(result.fields);
-        resolve(rows.result());
-      } catch (error) { reject(error); }
-    });
-    client.query(query);
+  query.on('row', (values, result) => {
+    if (failed) return;
+    try {
+      fields ??= fieldsOf(result.fields);
+      const row = Object.create(null);
+      for (let i = 0; i < fields.length; i++) row[fields[i].name] = scalar(fields[i].dataTypeID, values[i]);
+      rows.add(row);
+    } catch { failed = true; }
   });
+  const result = await query.run(client);
+  if (failed) throw invalid();
+  if (!fields) fieldsOf(result.fields);
+  return rows.result();
 }
 
 // Only explicit server rejections establish that a transaction did not commit.
@@ -196,7 +244,7 @@ const conflict = cause => cause.code === '40001' || cause.code === '40P01' || ca
 
 export async function openPostgres(database, migrations, disconnect, registerClose) {
   let client, closing, connected = false, broken = false;
-  let phase = 'idle', readOnly = false, failed = false, conflicted = false, calls = 0;
+  let phase = 'idle', readOnly = false, failed = false, conflicted = false, calls = 0, started = false;
   // A plan belongs to one server session. The transformed SQL includes the
   // binding casts; never share a name between int4, int8 and inferred types.
   const plans = new Map(), results = new Map();
@@ -234,8 +282,7 @@ export async function openPostgres(database, migrations, disconnect, registerClo
   try {
     migrationsValid(migrations);
     const steps = migrations.map(({id, sql}) => ({id, sql}));
-    const options = connectionOptions(database);
-    client = new Client({...options, connection: new BoundedConnection({ssl: options.ssl})});
+    client = session(database);
     registerClose?.(close);
     client.on('error', () => {
       broken = true;
@@ -244,18 +291,19 @@ export async function openPostgres(database, migrations, disconnect, registerClo
     await client.connect();
     connected = true;
     await migrate(client, steps);
+    await new Promise((resolve, reject) => {
+      const query = new PrepareBegins({text:'', queryMode:'extended'});
+      query.once('error', reject).once('end', resolve);
+      client.query(query);
+    });
   } catch {
     await close(); // Disconnect rolls back the entire migration batch.
     throw new Error('Could not open or migrate SQL database');
   }
   return {
-    async begin(read) {
+    begin(read) {
       if (phase !== 'idle' || broken || typeof read !== 'boolean') throw invalid();
-      phase = 'starting';
-      try { await client.query(read ? 'BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY' : 'BEGIN ISOLATION LEVEL SERIALIZABLE'); }
-      catch { await close(); throw new Error('SQL transaction could not start'); }
-      if (phase !== 'starting') throw invalid();
-      phase = 'active'; readOnly = read; failed = false; conflicted = false; calls = 0;
+      phase = 'active'; readOnly = read; started = false; failed = false; conflicted = false; calls = 0;
     },
     async request(payload) {
       if (phase !== 'active') throw invalid();
@@ -270,12 +318,14 @@ export async function openPostgres(database, migrations, disconnect, registerClo
         const [mode, sql, values] = parseCall(payload);
         if (readOnly && mode !== 'query') throw invalid();
         const {source, name} = plan(mode, sql, values);
+        const opening = started ? undefined : readOnly ? 'hum_read' : 'hum_write';
+        started = true;
         if (mode === 'query') {
-          const rows = await queryRows(client, source, values, name);
+          const rows = await queryRows(client, source, values, name, opening);
           if (readOnly && results.size < 8) results.set(payload, rows);
           return rows;
         }
-        const result = await client.query({name, text:source, values, queryMode:'extended'});
+        const result = await new Statement({name, text:source, values, queryMode:'extended'}, opening).run(client);
         if (result.fields.length || !['INSERT','UPDATE','DELETE'].includes(result.command)) throw invalid();
         return changes(result.rowCount);
       } catch (cause) {
@@ -292,7 +342,7 @@ export async function openPostgres(database, migrations, disconnect, registerClo
       results.clear();
       try {
         const command = commit ? 'COMMIT' : 'ROLLBACK';
-        if (broken || (await client.query(command)).command !== command) throw invalid();
+        if (broken || (started && ((await client.query(command)).command !== command || client.getTransactionStatus() !== 'I'))) throw invalid();
       } catch (cause) {
         // PostgreSQL rolls back a transaction rejected at COMMIT. A failed
         // ROLLBACK, even after a statement conflict, is never recoverable here.

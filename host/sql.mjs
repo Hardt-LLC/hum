@@ -1,8 +1,8 @@
-import { closeSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, rmSync } from 'node:fs';
+import { closeSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, readSync, rmSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import * as sqlite from 'node:sqlite';
 
-import { changes, invalid, maxCalls, migrationsValid, parseCall, rowEncoder, staticStatement } from './database.mjs';
+import { appliedPrefix, changes, invalid, maxCalls, migrationsValid, parseCall, rowEncoder, staticStatement } from './database.mjs';
 
 const {DatabaseSync, constants} = sqlite;
 const appId = 0x48756d33; // Hum3, deliberately incompatible with snapshot databases.
@@ -31,6 +31,31 @@ function authorize(action, first, second) {
   return constants.SQLITE_OK;
 }
 
+function history(db, steps) {
+  if (db.prepare('PRAGMA application_id').get().application_id !== appId ||
+      db.prepare("SELECT sql FROM sqlite_schema WHERE name='hum_migrations'").get()?.sql !== ledger ||
+      db.prepare('PRAGMA journal_mode').get().journal_mode !== 'delete') throw invalid();
+  return appliedPrefix(db.prepare('SELECT step,id,sql FROM hum_migrations ORDER BY step').iterate(), steps);
+}
+
+export function appliedMigrations(path, steps) {
+  if (!path || path === ':memory:' || path.includes('\0')) throw invalid();
+  path = resolve(path);
+  if (!existingFile(path)) return 0;
+  // Even a read-only SQLite handle can create -wal and -shm on first read.
+  // Header offsets 18 and 19 are the write and read format versions.
+  const fd = openSync(path, 'r');
+  try {
+    const format = Buffer.allocUnsafe(2);
+    if (readSync(fd, format, 0, 2, 18) !== 2 || format[0] !== 1 || format[1] !== 1) throw invalid();
+  } finally { closeSync(fd); }
+  const db = new DatabaseSync(path, {readOnly:true});
+  try {
+    db.exec('PRAGMA trusted_schema=OFF; BEGIN');
+    return history(db, steps);
+  } finally { db.close(); }
+}
+
 function connect(path, fresh, steps) {
   const db = new DatabaseSync(path);
   try {
@@ -51,14 +76,7 @@ function connect(path, fresh, steps) {
     });
     db.exec('PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL; PRAGMA fullfsync=ON; PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE');
     if (fresh) db.exec(`PRAGMA application_id=${appId}; ${ledger}`);
-    else if (db.prepare('PRAGMA application_id').get().application_id !== appId ||
-             db.prepare("SELECT sql FROM sqlite_schema WHERE name='hum_migrations'").get()?.sql !== ledger ||
-             db.prepare('PRAGMA journal_mode').get().journal_mode !== 'delete') throw invalid();
-    let next = 0;
-    for (const row of db.prepare('SELECT step,id,sql FROM hum_migrations ORDER BY step').iterate()) {
-      if (row.step !== next + 1 || steps[next]?.id !== row.id || steps[next]?.sql !== row.sql) throw invalid();
-      next++;
-    }
+    let next = fresh ? 0 : history(db, steps);
     const record = db.prepare('INSERT INTO hum_migrations(step,id,sql) VALUES (?,?,?)');
     while (next < steps.length) {
       const {id, sql} = steps[next++];
@@ -78,19 +96,21 @@ function connect(path, fresh, steps) {
   }
 }
 
+function existingFile(path) {
+  const stat = file => lstatSync(file, {throwIfNoEntry:false});
+  if (stat(`${path}-wal`) || stat(`${path}-shm`)) throw invalid();
+  const existing = stat(path);
+  if (existing ? !existing.isFile() || existing.size < 100 : stat(`${path}-journal`)) throw invalid();
+  return !!existing;
+}
+
 function open(path, steps) {
   migrationsValid(steps);
   if (path === ':memory:') return connect(path, true, steps);
   if (typeof path !== 'string' || !path || path.includes('\0')) throw invalid();
   path = resolve(path);
   mkdirSync(dirname(path), {recursive:true, mode:0o700});
-  const stat = file => lstatSync(file, {throwIfNoEntry:false});
-  if (stat(`${path}-wal`) || stat(`${path}-shm`)) throw invalid();
-  const existing = stat(path);
-  if (existing) {
-    if (!existing.isFile() || existing.size < 100) throw invalid();
-  } else {
-    if (stat(`${path}-journal`)) throw invalid();
+  if (!existingFile(path)) {
     // Neither partial initialization nor an empty file is visible at path.
     const dir = mkdtempSync(`${path}.init-`);
     const temp = join(dir, 'db');

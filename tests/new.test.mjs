@@ -11,7 +11,7 @@ import { cliFiles, createProject } from '../host/new.mjs';
 const generator = fileURLToPath(new URL('../host/new.mjs', import.meta.url));
 const installer = fileURLToPath(new URL('../install-hum.py', import.meta.url));
 const root = fileURLToPath(new URL('../', import.meta.url));
-const version = 'v0.1.0-alpha.10';
+const version = 'v0.1.0-alpha.11';
 
 function archive(dir, base, files) {
   const file = join(dir, 'hum-cli.tar.gz');
@@ -149,6 +149,17 @@ test('the installed API starter includes its library and only opts into CI on re
   assert.throws(() => execFileSync(cli, ['new', '--api', '--sql', occupied], {stdio: 'pipe'}), {status: 1});
   assert.equal(existsSync(occupied), false);
 });
+test('a freshly generated Relay project can restore its required adapter in CI without a prior local install', t => {
+  const project = createProject(join(workspace(t), 'room'), 'relay', true);
+  const manifest = JSON.parse(readFileSync(join(project, 'host/package.json')));
+  const lock = JSON.parse(readFileSync(join(project, 'host/package-lock.json')));
+  const pinned = JSON.parse(readFileSync(join(root, 'package-lock.json'))).packages['node_modules/ws'];
+  assert.deepEqual(manifest.dependencies, {ws:pinned.version});
+  assert.deepEqual(lock.packages[''].dependencies, manifest.dependencies);
+  assert.equal(lock.packages['node_modules/ws'].integrity, pinned.integrity);
+  assert.equal(existsSync(join(project, 'host/node_modules')), false);
+});
+
 test('a SQL starter rejects unknown adapters without sending them to npm', t => {
   const cwd = workspace(t);
   const hum = fileURLToPath(new URL('../hum', import.meta.url));
@@ -195,6 +206,7 @@ test('an incomplete template leaves no partial project', async t => {
   mkdirSync(host);
   const script = join(host, 'new.mjs');
   copyFileSync(generator, script);
+  copyFileSync(join(root, 'host/adapters.mjs'), join(host, 'adapters.mjs'));
   writeFileSync(join(cwd, '.bazelrc'), '');
   const template = await import(pathToFileURL(script).href);
   const destination = join(cwd, 'project');

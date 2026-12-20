@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { serve } from './serve.mjs';
+import { readFile } from 'node:fs/promises';
+import { fileURLToPath } from 'node:url';
 
 test('server metadata matches the live grouped API including captures and non-200 success codes', async t => {
   const base = await serve(t, 'server', undefined, {readers: 1});
@@ -34,6 +36,26 @@ test('server metadata matches the live grouped API including captures and non-20
   assert.match(html, /href="\/openapi.json"/);
   assert.doesNotMatch(html, /<script/);
   assert.equal(await (await fetch(base + '/docs', {method: 'HEAD'})).text(), '');
+});
+
+test('an opted-in HTTP page allows only its nonce-bearing module, never a foreign load or a write', async t => {
+  const pageScript = fileURLToPath(new URL('../examples/relay/app.js', import.meta.url));
+  const foreign = 'https://reader.example';
+  const base = await serve(t, 'relay', undefined, {pageScript, corsOrigins:[foreign]});
+  const nonce = async () => {
+    const page = await fetch(base);
+    const policy = page.headers.get('content-security-policy');
+    const [, token] = /script-src 'nonce-([a-zA-Z0-9+/=]+)';/.exec(policy);
+    assert.ok((await page.text()).includes(`<script type="module" src="/app.js" nonce="${token}"></script>`));
+    return token;
+  };
+  assert.notEqual(await nonce(), await nonce());
+  const script = await fetch(base + '/app.js');
+  assert.match(script.headers.get('content-type'), /^text\/javascript/);
+  assert.equal(await script.text(), await readFile(pageScript, 'utf8'));
+  assert.equal((await fetch(base + '/app.js', {method:'HEAD'})).status, 200);
+  assert.equal((await fetch(base + '/app.js', {method:'POST'})).status, 405);
+  assert.equal((await fetch(base + '/app.js', {headers:{Origin:foreign}})).status, 403);
 });
 
 test('a client cannot forge a host upload from a private media type', async t => {

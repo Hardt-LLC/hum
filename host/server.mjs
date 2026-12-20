@@ -1,5 +1,6 @@
 import { randomBytes } from 'node:crypto';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync } from 'node:fs';
+import { isAbsolute } from 'node:path';
 import { readFile } from 'node:fs/promises';
 import { createServer as httpServer } from 'node:http';
 import { pathToFileURL } from 'node:url';
@@ -27,7 +28,7 @@ function send(res, status, type, body) {
 
 // Only the shell is host-owned. Both static output and live responses use the
 // fragment from the app's Session, without interpreting it as a template.
-export function renderDocument({title = 'Hum', lang = 'en', description, icon, stylesheet, script, browser, canonical, preview}, html, token) {
+export function renderDocument({title = 'Hum', lang = 'en', description, icon, stylesheet, script, nonce, browser, canonical, preview}, html, token) {
   let meta = description ? `<meta name="description" content="${htmlEscape(description)}">` : '';
   if (canonical) {
     meta += `<link rel="canonical" href="${htmlEscape(canonical)}">`;
@@ -38,13 +39,13 @@ export function renderDocument({title = 'Hum', lang = 'en', description, icon, s
   const style = stylesheet ? `<link rel="stylesheet" href="${htmlEscape(stylesheet)}">` : '';
   const session = token ? ` data-hum-session="${token}" data-hum-revision="0"` : '';
   const runtime = token || browser ? `<p id="hum-error" role="alert" hidden></p><script type="module" src="${browser ? './local.js' : '/hum.js'}"></script>` : '';
-  const client = script ? `<script type="module" src="${htmlEscape(script)}"></script>` : '';
+  const client = script ? `<script type="module" src="${htmlEscape(script)}"${nonce ? ` nonce="${nonce}"` : ''}></script>` : '';
   return `<!doctype html><html lang="${htmlEscape(lang)}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${htmlEscape(title)}</title>${meta}<link rel="icon" href="${htmlEscape(icon ?? 'data:,')}">${style}</head><body><div id="hum-root"${session}>${html}</div>${runtime}${client}</body></html>`;
 }
 
 export function createServer({ command, args = [], css, title = 'Hum', lang = 'en', proxy, log,
   manifest, database, readers = 0, writers = 1, keys, identity, accounts, mailDir, sessionSeconds, redis, redisNamespace, jobRole,
-  corsOrigins, requestsPerMinute, metrics = false, staticDir, uploadDir,
+  corsOrigins, requestsPerMinute, metrics = false, staticDir, uploadDir, pageScript,
   maxSessions = 32, maxPerUser = proxy ? 6 : maxSessions, idleTimeoutMs = 15 * 60_000,
   frameTimeoutMs = 30_000, shutdownTimeoutMs = 15_000, workerEnv = proxy ? {} : undefined }) {
   if (typeof command !== 'string' || !command || command.includes('\0') || !Array.isArray(args) ||
@@ -53,6 +54,13 @@ export function createServer({ command, args = [], css, title = 'Hum', lang = 'e
     if (!Number.isInteger(n) || n < 1 || n > 0x7fffffff) throw new RangeError('Invalid session limit or timeout.');
   if (!Number.isInteger(readers) || readers < 0 || readers > 8) throw new RangeError('Expected 0 to 8 read workers.');
   if (!Number.isInteger(writers) || writers < 1 || writers > 8) throw new RangeError('Expected 1 to 8 write workers.');
+  // Read once at startup. The URL never selects a path; changed bytes take
+  // effect only on a new server, including a successful watched rebuild.
+  let moduleBytes;
+  if (pageScript !== undefined) {
+    if (!isAbsolute(pageScript) || !lstatSync(pageScript).isFile()) throw new TypeError('Expected an absolute, regular page module.');
+    moduleBytes = readFileSync(pageScript);
+  }
   const policy = proxy === undefined ? null : createPolicy({requestsPerMinute, ...proxy});
   const shared = redis === undefined && redisNamespace === undefined ? null : createRedis(redis, redisNamespace);
   if (jobRole !== undefined && (!shared || !['producer', 'consumer', 'both'].includes(jobRole)))
@@ -60,7 +68,7 @@ export function createServer({ command, args = [], css, title = 'Hum', lang = 'e
   if (mailDir !== undefined && accounts === undefined) throw new TypeError('HUM_MAIL_DIR requires HUM_ACCOUNTS.');
   const access = keys === undefined && identity === undefined && accounts === undefined ? null :
     createAccess({keys, identity, accounts, mailDir, staticDir, uploadDir, origin: policy?.origin, secure: !!policy, sessionSeconds, maxSessions, maxPerUser, shared});
-  const security = createSecurity({policy, access, corsOrigins, requestsPerMinute});
+  const security = createSecurity({policy, access, corsOrigins, requestsPerMinute, pageScript});
   const streams = createStreams();
   // The build supplies exact routes and worker arguments. A request path is
   // only ever a lookup key, never a filename or a command-line argument.
@@ -138,18 +146,20 @@ export function createServer({ command, args = [], css, title = 'Hum', lang = 'e
     if (draining) throw error(503, 'Service is shutting down.');
     const user = security.authorize(req, res, path, !!app);
     if (user === null) return; // The CORS preflight has already been answered.
-    if (streams.isUpgrade(res) && (!app || req.method !== 'GET' || path.startsWith('/_hum/') || path === '/app.css'))
+    const script = moduleBytes && path === '/app.js';
+    if (streams.isUpgrade(res) && (!app || req.method !== 'GET' || path.startsWith('/_hum/') || path === '/app.css' || script))
       throw error(400, 'Upgrade denied.');
     if (!ready) throw error(503, 'Application unavailable.');
     if (app) {
       const type = requestType(req);
       if (path === '/healthz' || path === '/readyz') throw error(404, 'Not found.');
-      if (path === '/app.css') {
-        if (!css) throw error(404, 'Not found.');
+      if (path === '/app.css' || script) {
+        if (!script && !css) throw error(404, 'Not found.');
         if (req.method !== 'GET' && req.method !== 'HEAD') {
           res.setHeader('Allow', 'GET, HEAD');
           throw error(405, 'Method not allowed.');
         }
+        if (script) return send(res, 200, 'text/javascript', req.method === 'HEAD' ? undefined : moduleBytes);
         return send(res, 200, 'text/css', req.method === 'HEAD' ? undefined : cssBytes ?? await readFile(css));
       }
       return app.serve(req, res, user, type, path, trace);
@@ -251,12 +261,12 @@ export function createServer({ command, args = [], css, title = 'Hum', lang = 'e
           await shared.connect(() => worker.stop(error(503, 'Redis connection lost.')));
           if (worker.stopped) { shared.close(); throw error(503, 'Application unavailable.'); }
         }
-        app = await httpApplication(worker, reply => renderDocument({title: reply.title || title, lang,
-          stylesheet: css ? '/app.css' : undefined}, reply.body), pageCsp,
-          {database, readers, writers, startPeer: launch, startWorker, access, shared, jobRole, staticDir, uploadDir, mailDir, streams, operations, admit});
+        app = await httpApplication(worker, (reply, nonce) => renderDocument({title: reply.title || title, lang,
+          stylesheet: css ? '/app.css' : undefined, script: nonce ? '/app.js' : undefined, nonce}, reply.body), pageCsp,
+          {database, readers, writers, startPeer: launch, startWorker, access, shared, jobRole, staticDir, uploadDir, mailDir, streams, operations, admit, pageScript});
         worker.closed.then(() => streams.close());
         if (draining) app.stopScheduling();
-      } else if (shared || access || readers || writers > 1 || staticDir || uploadDir || metrics || corsOrigins?.length) {
+      } else if (shared || access || readers || writers > 1 || staticDir || uploadDir || metrics || corsOrigins?.length || pageScript) {
         throw error(503, 'Configured HTTP services require an HTTP router.');
       }
       ready = true;
@@ -312,6 +322,7 @@ async function main(argv) {
   options.identity = process.env.HUM_IDENTITY;
   options.staticDir = process.env.HUM_STATIC_DIR;
   options.uploadDir = process.env.HUM_UPLOAD_DIR;
+  if (!production) options.pageScript = process.env.HUM_PAGE_SCRIPT;
   options.corsOrigins = process.env.HUM_CORS_ORIGINS?.split(',').map(value => value.trim());
   if (process.env.HUM_REQUESTS_PER_MINUTE !== undefined) options.requestsPerMinute = Number(process.env.HUM_REQUESTS_PER_MINUTE);
   for (const name of ['HUM_LOG', 'HUM_METRICS']) {
@@ -322,6 +333,8 @@ async function main(argv) {
   if (process.env.HUM_SESSION_SECONDS !== undefined) options.sessionSeconds = Number(process.env.HUM_SESSION_SECONDS);
   if (production) {
     const manifest = new URL('../web/routes.json', import.meta.url);
+    const script = new URL('../web/app.js', import.meta.url);
+    if (existsSync(script)) options.pageScript = script.pathname;
     if (existsSync(manifest)) options.manifest = manifest;
     const env = process.env;
     const limit = name => env[name] === undefined ? undefined : Number(env[name]);

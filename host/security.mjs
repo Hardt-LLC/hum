@@ -29,7 +29,7 @@ function localOrigin(req, access) {
   return match && Number(match[1] ?? 80) === port ? new URL(`http://${host}`).origin : null;
 }
 
-export function createSecurity({policy, access, corsOrigins = [], requestsPerMinute} = {}) {
+export function createSecurity({policy, access, corsOrigins = [], requestsPerMinute, pageScript} = {}) {
   const allowed = origins(corsOrigins);
   const admit = policy?.admit ?? (requestsPerMinute === undefined ? unrestricted : createQuota(requestsPerMinute));
 
@@ -56,7 +56,7 @@ export function createSecurity({policy, access, corsOrigins = [], requestsPerMin
     if ((!preflight && (requestedMethod || requestedHeaders)) || h['access-control-request-private-network']) throw denied();
     if (foreign) {
       const mode = h['sec-fetch-mode'];
-      if (!http || !allowed.has(origin) || privatePaths.has(path) || path.startsWith('/_hum/') || upgrade ||
+      if (!http || !allowed.has(origin) || privatePaths.has(path) || (pageScript && path === '/app.js') || path.startsWith('/_hum/') || upgrade ||
           h.cookie || h['x-hum-session'] || (mode && (mode.length !== 1 || mode[0] !== 'cors')) ||
           /\btext\/event-stream\b/i.test(req.headers.accept ?? '')) throw denied();
       if (preflight) {

@@ -106,7 +106,7 @@ Hum compares paths for the requested method. A literal wins over a capture at th
 
 - `HEAD` runs the GET handler and the host suppresses the body. Keep GET handlers free of mutations.
 - `OPTIONS` returns `204` and an `Allow` header for a known path. A different unsupported method gets `405` and the same header. An unknown path gets `404`.
-- The host reserves `/app.css`, `/healthz` and `/readyz`. Access keys, [local accounts](fieldnotes.html#accounts) and [identity providers](identity.html) reserve `/_hum/session`. Browser authorization also reserves `/_hum/callback`. [Metrics](operations.html) reserve `/_hum/metrics`, and an optional [static directory](files.html#static) reserves `/static/`.
+- The host reserves `/app.css`, `/healthz` and `/readyz`. Opting into a [page module](streams.html#relay) reserves `/app.js`. Access keys, [local accounts](fieldnotes.html#accounts) and [identity providers](identity.html) reserve `/_hum/session`. Browser authorization also reserves `/_hum/callback`. [Metrics](operations.html) reserve `/_hum/metrics`, and an optional [static directory](files.html#static) reserves `/static/`.
 
 The [Rattle contracts](dispatch.html#routes) check how each segment extends the rank and how the router chooses a higher-ranked match for the requested method. They do not prove the pattern parser, authorization or any handler correct. To share the routes with a client, [publish an OpenAPI reference](openapi.html).
 
@@ -145,13 +145,12 @@ struct NewTask<'a> {
 }
 ```
 
-To accept either a JSON object or a URL-encoded form at **one** endpoint, use `bind_body`. Add these handlers and registrations to `NewTask` above for a small in-memory app:
+Use `typed!` at registration to choose where each handler argument comes from. Add these handlers and registrations to `NewTask` above for a small in-memory app:
 
 ```rt Create by body; find by query
-use hum::{Request, Response, Router};
+use hum::{HttpResult, Response, Router, typed};
 
-fn add_task(titles: &mut Vec<String>, req: &Request) -> Result<Response, Response> {
-    let task: NewTask<'_> = req.bind_body()?;
+fn add_task(titles: &mut Vec<String>, task: NewTask<'_>) -> HttpResult {
     if titles.iter().any(|title| title.as_str() == task.title) {
         return Err(Response::error(409, "Task already exists"));
     }
@@ -159,8 +158,7 @@ fn add_task(titles: &mut Vec<String>, req: &Request) -> Result<Response, Respons
     Ok(Response::text(201, task.title))
 }
 
-fn find_task(titles: &Vec<String>, req: &Request) -> Result<Response, Response> {
-    let search: NewTask<'_> = req.bind_query()?;
+fn find_task(titles: &Vec<String>, search: NewTask<'_>) -> HttpResult {
     let title = titles.iter().find(|title| title.as_str() == search.title)
         .ok_or_else(|| Response::error(404, "Task not found"))?;
     Ok(Response::text(200, title))
@@ -168,20 +166,24 @@ fn find_task(titles: &Vec<String>, req: &Request) -> Result<Response, Response> 
 
 fn main() -> std::io::Result<()> {
     let mut app = Router::new(Vec::<String>::new());
-    app.try_post("/tasks", add_task);
-    app.try_read("/tasks", find_task);
+    app.post("/tasks", typed!(add_task; body));
+    app.read("/tasks", typed!(find_task; query));
     app.run()
 }
 ```
 
-`POST /tasks` now accepts `--json '{"title":"Review"}'` or `--data-urlencode 'title=Review'` from curl. `GET /tasks?title=Review` looks up the saved title. The `?` returns the original error response; both `Ok` and `Err` pass through the entered response middleware. If a database operation has its own error type, map it to a client-safe `Response` before `?`. Returning `Err` alone does not undo changes to an in-memory model.
+`POST /tasks` accepts `--json '{"title":"Review"}'` or `--data-urlencode 'title=Review'` from curl. `GET /tasks?title=Review` looks up the saved title. After guards pass, Hum binds the listed arguments in order. The first binding error skips the handler. Successes and errors pass through the same response middleware. Returning an error does not undo changes made by a handler to an in-memory model.
 
-`bind_body` uses the declared body type, never guesses from the bytes, and never fills in missing fields from a query or path. Plain text, a body with no type, and upload metadata are not forms: they get `415`. Keep `bind_json` or `bind_form` when a route must accept only that format. Use `bind_query` or `bind_params` for URL inputs. A binding error returns `400` for parameters or a query and `422` for a parsed body. Field errors name the `field` and explain the `error` without copying the submitted value.
+Use `path` for captures, `query` for URL queries, `json` or `form` for exactly one format, or `body` for either format. Sources never merge. `typed!(replace; path, json)`, as used in the [records API](sql.html#records), calls `replace(state, key, edit)` only after both types validate. Add `request` as an argument when a handler also needs `&Request`, for example to check the authenticated principal. A handler returns `Response`, `HttpResult` (`Result<Response, Response>`), or `HttpResult<MyError>` with `From<MyError> for Response` to define the client-safe error once.
+
+Malformed JSON or URL encoding gets `400`. Binding errors get `400` for path or query and `422` for a parsed body. Field errors name the `field` and explain the `error` without copying the submitted value. Plain text and upload metadata are not JSON objects or forms: a body binder rejects them with `415`. The explicit `req.bind_params()`, `bind_query()`, `bind_json()`, `bind_form()` and `bind_body()` methods remain available in ordinary handlers.
 
 An `ApiInput` rejects unknown fields. All fields are required except `Option<T>`; an explicit JSON `null` still fails. Use `Vec<T>` for a JSON array or a repeated form/query name. For application-specific parsing or validation, implement `Bind<'a>` by hand. Its `bind(fields: Fields<'a>) -> Result<Self, Invalid>` method has these building blocks:
 
 `fields.only(&["title"])`
 : Reject unknown fields. This check does not require the listed fields to be present.
+`fields.string("key")`
+: Require exactly one string without trimming or coercion. Validate its bytes before using it as an identifier.
 `fields.text("title", 100)`
 : Require exactly one nonempty string after trimming, up to 100 Unicode scalar values.
 `fields.u32("page", 1, 50)`

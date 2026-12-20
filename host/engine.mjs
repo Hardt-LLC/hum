@@ -133,7 +133,7 @@ export async function startEngine(worker, decodeReply, {database, readers = 0, w
           try {
             let result;
             if (pg) {
-              if (!transaction) await pg.begin(read);
+              if (!transaction) pg.begin(read);
               result = await pg.request(payload);
             } else {
               const op = transaction ? 'SQL' : read ? 'read' : 'write';

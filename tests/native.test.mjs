@@ -69,7 +69,7 @@ async function exchange(port, method, fields = '', payload = '', path = '/api/co
   } finally { client.socket.destroy(); }
 }
 
-async function startNative(t, workers, example = 'native', store, postgres) {
+async function startNative(t, workers, example = 'native', store, postgres, pool) {
   const reservation = createServer();
   reservation.listen(0, host);
   await once(reservation, 'listening');
@@ -80,6 +80,7 @@ async function startNative(t, workers, example = 'native', store, postgres) {
   if (workers !== undefined) env.HUM_NATIVE_WORKERS = String(workers);
   if (store !== undefined) env.HUM_NATIVE_STORE = store;
   if (postgres !== undefined) env.HUM_NATIVE_PG_SOCKET = postgres;
+  if (pool !== undefined) env.HUM_NATIVE_PG_POOL = String(pool);
   const child = spawn('./hum', ['native', `examples/${example}`, String(port)], {env, stdio: ['ignore', 'ignore', 'pipe']});
   let log = '';
   child.stderr.setEncoding('utf8').on('data', chunk => { log = (log + chunk).slice(-4096); });
@@ -313,9 +314,15 @@ test('native PostgreSQL binds text, rolls back refused moves and checks history 
   await sql('-c', 'CREATE ROLE hum LOGIN', '-c', 'CREATE DATABASE hum OWNER hum');
   const db = command => sql('-d', 'hum', '-c', command);
   // Stop all native listeners before the parent removes the socket volume.
+  await t.test('pool sizes are bounded by the HTTP worker count and require PostgreSQL', async t => {
+    await assert.rejects(startNative(t, 2, 'api', undefined, socket, 3), /pool/i);
+    await assert.rejects(startNative(t, 2, 'native', undefined, undefined, 1), /pool/i);
+  });
   await t.test('concurrent updates, rollback and immutable history', async t => {
-    const start = () => startNative(t, 2, 'api', undefined, socket);
-    const port = await start();
+    const start = pool => startNative(t, 4, 'api', undefined, socket, pool);
+    const sessions = "SELECT count(*) FROM pg_stat_activity WHERE application_name='hum-native'";
+    const port = await start(2);
+    assert.equal(await db(sessions), '2');
     const send = (path, method, fields) => {
       const body = JSON.stringify(fields);
       return exchange(port, method, `Content-Type: application/json\r\nContent-Length: ${Buffer.byteLength(body)}\r\n`, body, path);
@@ -325,12 +332,14 @@ test('native PostgreSQL binds text, rolls back refused moves and checks history 
     assert.equal((await send('/records/b', 'POST', {body: 'occupied'})).status, 201);
     assert.equal((await send('/records/a/move/b', 'POST', {revision: 1})).status, 409);
     assert.equal(await db("SELECT body FROM hum_records WHERE record_key='a'"), text);
-    const writes = await Promise.all(['day', 'night'].map(body => send('/records/a', 'PUT', {revision: 1, body})));
-    assert.deepEqual(writes.map(r => r.status).sort(), [200, 409]);
-    const saved = {key: 'a', revision: 2, body: writes[0].status === 200 ? 'day' : 'night'};
+    const writes = await Promise.all(Array.from({length: 12}, (_, i) => send('/records/a', 'PUT', {revision: 1, body: `edit ${i}`})));
+    assert.deepEqual(writes.map(r => r.status).sort(), [200, ...Array(11).fill(409)]);
+    const saved = {key: 'a', revision: 2, body: `edit ${writes.findIndex(r => r.status === 200)}`};
+    assert.equal(await db(sessions + " AND state='idle'"), '2');
     assert.equal((await send('/records/a/move/c', 'POST', {revision: 1})).status, 409);
     await crashNative(port);
     const next = await start();
+    assert.equal(await db(sessions), '4', 'without an explicit pool every worker has its own session');
     assert.deepEqual(JSON.parse((await exchange(next, 'GET', '', '', '/records/a')).body), saved);
     await db("UPDATE hum_migrations SET sql = sql || ' ' WHERE step=1");
     await assert.rejects(start(), /migration/i);
@@ -338,7 +347,7 @@ test('native PostgreSQL binds text, rolls back refused moves and checks history 
   });
   await sql('-c', 'ALTER DATABASE hum RENAME TO records', '-c', 'CREATE DATABASE hum OWNER hum');
   await t.test('Dispatch serves CSS, HTML and a JSON API from the same transaction history', async t => {
-    const port = await startNative(t, 1, 'dispatch', undefined, socket);
+    const port = await startNative(t, 4, 'dispatch', undefined, socket, 1);
     assert.equal((await exchange(port, 'GET', '', '', '/app.css')).body, await readFile('examples/dispatch/app.css', 'utf8'));
     const note = 'body=Check+%3Cgate%3E';
     const fields = `Content-Type: application/x-www-form-urlencoded\r\nContent-Length: ${note.length}\r\n`;
@@ -348,6 +357,30 @@ test('native PostgreSQL binds text, rolls back refused moves and checks history 
     const session = "SELECT pid FROM pg_stat_activity WHERE application_name='hum-native'";
     const original = await db(session);
     assert.match(original, /^\d+$/);
+    // Hold the only lease inside COMMIT. A different worker can still serve a document,
+    // but another SQL request must time out without opening an extra backend.
+    await db(`CREATE FUNCTION hold_note_commit() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN PERFORM pg_sleep(30); RETURN NEW; END; $$;
+      CREATE CONSTRAINT TRIGGER hold_note_commit AFTER INSERT ON notes DEFERRABLE INITIALLY DEFERRED
+      FOR EACH ROW EXECUTE FUNCTION hold_note_commit()`);
+    const held = await connect(port, 10000);
+    try {
+      held.socket.write(request('POST', fields + close, '/notes') + note);
+      const committing = `${session} AND wait_event='PgSleep' AND query='COMMIT'`;
+      const until = Date.now() + 3000;
+      let pid;
+      while (!(pid = await db(committing)) && Date.now() < until) await delay(25);
+      assert.equal(pid, original, 'expected the deferred trigger in the leased session');
+      assert.equal((await exchange(port, 'GET', '', '', '/app.css')).status, 200);
+      assert.equal((await exchange(port, 'GET', '', '', '/api/notes')).status, 503);
+      // The configured statement deadline also cancels this test trigger if cleanup is delayed.
+      await db(`SELECT pg_cancel_backend(${original})`);
+      assert.equal((await held.response('POST')).status, 500);
+      assert.equal(await db(session), original);
+    } finally {
+      held.socket.destroy();
+      await db('DROP TRIGGER hold_note_commit ON notes; DROP FUNCTION hold_note_commit()');
+    }
     await db(`CREATE TABLE permitted(id integer PRIMARY KEY); INSERT INTO permitted SELECT id FROM notes;
       ALTER TABLE notes ADD FOREIGN KEY(id) REFERENCES permitted(id) DEFERRABLE INITIALLY DEFERRED`);
     // A rejection at COMMIT leaves an idle, reusable session and no new note.
@@ -358,7 +391,12 @@ test('native PostgreSQL binds text, rolls back refused moves and checks history 
     assert.equal((await exchange(port, 'POST', fields, note, '/notes')).status, 503);
     assert.equal((await exchange(port, 'GET', '', '', '/app.css')).status, 200);
     assert.equal(await db(session), '');
-    assert.equal((await exchange(port, 'GET', '', '', '/api/notes')).status, 200);
+    // A failed replacement must return its vacant slot, not permanently exhaust a one-slot pool.
+    await db('ALTER ROLE hum NOLOGIN');
+    assert.equal((await exchange(port, 'GET', '', '', '/api/notes')).status, 503);
+    await db('ALTER ROLE hum LOGIN');
+    const reads = await Promise.all(Array.from({length: 12}, () => exchange(port, 'GET', '', '', '/api/notes')));
+    assert.ok(reads.every(reply => reply.status === 200 && JSON.parse(reply.body).length === 4));
     assert.match(await db(session), /^\d+$/);
     assert.equal(await db('SELECT count(*) FROM notes'), '4');
   });

@@ -24,7 +24,7 @@ mod http_tests;
 pub use bind::{ApiError, Bind, Fields, Invalid};
 pub use dispatch::next_revision;
 pub use files::Upload;
-pub use http::{Layout, Page, Request, Response, Router};
+pub use http::{HttpResult, Layout, Page, Request, Response, Router};
 pub use jobs::{Job, JOB_MIGRATIONS};
 pub use json::Json;
 pub use native::Native;

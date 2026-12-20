@@ -2,30 +2,27 @@
 //! editor cannot overwrite a new object that happens to reuse the same key.
 #![dialect(Rust)]
 
-use hum::{Bind, Database, Fields, Invalid, Json, Request, Response, Router, next_revision};
+use hum::{ApiInput, Bind, Database, Fields, HttpResult, Invalid, Json, Response, Router, next_revision, typed};
 
 pub const MIGRATIONS: &[(&str, &str)] = &[("hum-records-v1",
     "CREATE TABLE hum_records(record_key TEXT PRIMARY KEY, body TEXT, revision INTEGER NOT NULL CHECK(revision BETWEEN 1 AND 2147483647))")];
 
 /// Mount inside a Router group. Register any access policy before this call.
 pub fn routes(app: &mut Router<Database>) {
-    app.try_read("/:key", read);
-    app.try_post("/:key", create);
-    app.try_put("/:key", replace);
-    app.try_delete("/:key", remove);
-    app.try_post("/:key/move/:target", move_record);
+    app.read("/:key", typed!(read; path));
+    app.post("/:key", typed!(create; path, json));
+    app.put("/:key", typed!(replace; path, json));
+    app.delete("/:key", typed!(remove; path, json));
+    app.post("/:key/move/:target", typed!(move_record; path, json));
 }
 
-struct Text<'a> { body: &'a str }
+#[derive(ApiInput)]
+struct Text<'a> {
+    #[max_chars(2000)]
+    body: &'a str,
+}
 struct Edit<'a> { body: &'a str, revision: u32 }
 struct Version { revision: u32 }
-
-impl<'a> Bind<'a> for Text<'a> {
-    fn bind(fields: Fields<'a>) -> Result<Self, Invalid> {
-        fields.only(&["body"])?;
-        Ok(Self { body: fields.text("body", 2000)? })
-    }
-}
 
 impl<'a> Bind<'a> for Edit<'a> {
     fn bind(fields: Fields<'a>) -> Result<Self, Invalid> {
@@ -41,10 +38,25 @@ impl<'a> Bind<'a> for Version {
     }
 }
 
-fn key<'a>(req: &'a Request, field: &str) -> Result<&'a str, Response> {
-    req.params().single(field).filter(|s| !s.is_empty() && s.len() <= 64 &&
-        s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'))
-        .ok_or_else(|| Response::error(400, "Use a key of 1 to 64 letters, digits, hyphens or underscores"))
+struct Key<'a>(&'a str);
+struct Move<'a> { key: &'a str, target: &'a str }
+
+fn key<'a>(fields: &Fields<'a>, field: &'static str) -> Result<&'a str, Invalid> {
+    let value = fields.string(field)?;
+    if value.is_empty() || value.len() > 64 || !value.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
+        return Err(Invalid::new(field, "Use a key of 1 to 64 letters, digits, hyphens or underscores"));
+    }
+    Ok(value)
+}
+
+// A mounting group may own other path captures. Validate the ones these routes use.
+impl<'a> Bind<'a> for Key<'a> {
+    fn bind(fields: Fields<'a>) -> Result<Self, Invalid> { Ok(Self(key(&fields, "key")?)) }
+}
+impl<'a> Bind<'a> for Move<'a> {
+    fn bind(fields: Fields<'a>) -> Result<Self, Invalid> {
+        Ok(Self { key: key(&fields, "key")?, target: key(&fields, "target")? })
+    }
 }
 
 fn find(db: &Database, name: &str) -> Result<Json, Response> {
@@ -52,19 +64,19 @@ fn find(db: &Database, name: &str) -> Result<Json, Response> {
         .pop().ok_or_else(|| Response::error(404, "Record not found"))
 }
 
-fn read(db: &Database, req: &Request) -> Result<Response, Response> {
-    Ok(Response::json(200, find(db, key(req, "key")?)?))
+fn read(db: &Database, key: Key<'_>) -> HttpResult {
+    Ok(Response::json(200, find(db, key.0)?))
 }
 
-fn insert(db: &mut Database, name: &str, body: &str) -> Result<Response, Response> {
+fn insert(db: &mut Database, name: &str, body: &str) -> HttpResult {
     let count = db.execute("INSERT INTO hum_records(record_key,body,revision) VALUES (?,?,1) ON CONFLICT(record_key) DO NOTHING",
         vec![Json::string(name), Json::string(body)])?;
     if count != 1 { return Err(Response::error(409, "Key already used")); }
     Ok(Response::json(201, find(db, name)?))
 }
 
-fn create(db: &mut Database, req: &Request) -> Result<Response, Response> {
-    insert(db, key(req, "key")?, req.bind_json::<Text>()?.body)
+fn create(db: &mut Database, key: Key<'_>, input: Text<'_>) -> HttpResult {
+    insert(db, key.0, input.body)
 }
 
 fn conflict() -> Response { Response::error(409, "Revision changed or exhausted") }
@@ -79,21 +91,18 @@ fn change(db: &mut Database, name: &str, expected: u32, body: Json) -> Result<Js
     Ok(old)
 }
 
-fn replace(db: &mut Database, req: &Request) -> Result<Response, Response> {
-    let edit = req.bind_json::<Edit>()?;
-    let name = key(req, "key")?;
-    change(db, name, edit.revision, Json::string(edit.body))?;
-    Ok(Response::json(200, find(db, name)?))
+fn replace(db: &mut Database, key: Key<'_>, edit: Edit<'_>) -> HttpResult {
+    change(db, key.0, edit.revision, Json::string(edit.body))?;
+    Ok(Response::json(200, find(db, key.0)?))
 }
 
-fn remove(db: &mut Database, req: &Request) -> Result<Response, Response> {
-    change(db, key(req, "key")?, req.bind_json::<Version>()?.revision, Json::Null)?;
+fn remove(db: &mut Database, key: Key<'_>, version: Version) -> HttpResult {
+    change(db, key.0, version.revision, Json::Null)?;
     Ok(Response::empty(204))
 }
 
-fn move_record(db: &mut Database, req: &Request) -> Result<Response, Response> {
-    let target = key(req, "target")?;
-    let old = change(db, key(req, "key")?, req.bind_json::<Version>()?.revision, Json::Null)?;
+fn move_record(db: &mut Database, path: Move<'_>, version: Version) -> HttpResult {
+    let old = change(db, path.key, version.revision, Json::Null)?;
     // A duplicate destination returns 409, rolling back the source tombstone.
-    insert(db, target, old.get("body").and_then(Json::as_str).ok_or_else(conflict)?)
+    insert(db, path.target, old.get("body").and_then(Json::as_str).ok_or_else(conflict)?)
 }

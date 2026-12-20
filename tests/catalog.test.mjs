@@ -74,6 +74,16 @@ for (const driver of ['SQLite', 'PostgreSQL']) {
       assert.deepEqual(await inserted.json(), { inserted: 3 });
       assert.deepEqual(await list('/items'), [A, B, C]);
       assert.deepEqual(await list('/items/branded'), [B, C]);
+      const first = {id:1, name:'Field Press', imprint:'Independent'};
+      const archive = {id:7, name:'Archive', imprint:'Independent'};
+      assert.deepEqual(await list('/brands/items?size=1'), [{brand:first, items:[c, b]}]);
+      const collections = await fetch(base + '/brands/items?size=3');
+      assert.equal(collections.status, 200);
+      assert.deepEqual(await collections.json(), [{brand:first, items:[c, b]}, {brand:archive, items:[]}, {brand, items:[]}]);
+      const collectionCall = events.find(e => e.event === 'request' && e.requestId === collections.headers.get('x-request-id'));
+      assert.equal(collectionCall?.statements, 1, 'loading three parent collections does not query each brand');
+      assert.deepEqual(await list('/brands/items?size=1&after_id=1'), [{brand:archive, items:[]}]);
+      assert.deepEqual(await list('/brands/items?after_id=8'), []);
       assert.deepEqual(await list('/items/related?size=2'), [
         {id:4, name:'Loose leaf', rank:1, brand:null},
         {id:17, name:"Mica's ?; 雪", rank:1, brand:{id:1, name:'Field Press', imprint:'Independent'}},
@@ -120,6 +130,8 @@ for (const driver of ['SQLite', 'PostgreSQL']) {
       const expected = wide.map(row => ({...row, brand_name: 'Field Press'}));
       assert.deepEqual(await list('/items?size=256&after_rank=4&after_id=65'), expected);
       assert.deepEqual(await list('/items/branded?size=96&order=desc'), expected.reverse());
+      assert.equal((await fetch(base + '/brands/items?size=1')).status, 500, 'oversized collections are not partial successes');
+      assert.deepEqual(await list('/brands/items?after_id=7'), [{brand, items:[]}]);
     });
     await t.test('safe stored integers stay exact; an unsafe sum fails only this request', async t => {
       // Model a preexisting DB with legal BIGINTs outside the shipment API's u32 range.
@@ -156,6 +168,7 @@ for (const driver of ['SQLite', 'PostgreSQL']) {
         try { db.exec(seed); } finally { db.close(); }
       }
       const base = await serve(t, 'catalog', undefined, {database});
+      assert.equal((await fetch(base + '/brands/items?after_id=0&size=1')).status, 500, 'more than 256 joined rows cannot be truncated');
       const response = await fetch(base + '/items/stats');
       assert.equal(response.status, 200);
       assert.deepEqual(await response.json(), [{brand_id:1, items:2050, ranked:2050, min:-9007199254740991, max:9007199254740991, total:0}]);

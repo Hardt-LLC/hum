@@ -35,6 +35,7 @@ if (command === 'build') {
   const css = existsSync(dir + '/app.css');
   const server = createServer((req, res) => res.end(JSON.stringify({
     pid: process.pid, css: css ? readFileSync(dir + '/app.css', 'utf8') : null, version: readFileSync(checked, 'utf8'),
+    script: process.env.HUM_PAGE_SCRIPT ? readFileSync(process.env.HUM_PAGE_SCRIPT, 'utf8') : undefined,
   })));
   if (existsSync('pause-drain')) process.once('SIGTERM', () => {
     process.once('SIGUSR1', () => process.exit(0));
@@ -60,8 +61,8 @@ exit $?
   const save = (file, content) => writeFileSync(join(root, file), content);
   const source = version => save(`${pkg}/src/main.rt`, version);
   source('first');
-  function start() {
-    const child = spawn(process.execPath, [watch, pkg, '0'], {cwd: root, stdio: 'pipe'});
+  function start(options) {
+    const child = spawn(process.execPath, [watch, pkg, '0'], {cwd: root, stdio: 'pipe', env: {...process.env, ...options}});
     const lines = createInterface({input: child.stdout})[Symbol.asyncIterator]();
     const closed = once(child, 'close');
     const diagnostics = createInterface({input: child.stderr})[Symbol.asyncIterator]();
@@ -137,6 +138,35 @@ test('saving a local library rebuilds the app and a terminal hangup reaps both c
   assert.deepEqual(await loop.closed, [129, null]);
   gone(server.pid);
   gone(build.pid);
+});
+
+test('removing an empty untracked package directory retries a failed build', {timeout: 6000}, async t => {
+  const {root, start} = project(t);
+  const stray = join(root, 'hum_packages', 'sample', 'src', 'node_modules');
+  mkdirSync(stray, {recursive:true});
+  const loop = start();
+  await loop.next('build');
+  loop.verdict('-');
+  await loop.message(/no app is serving/i);
+  rmSync(stray, {recursive:true});
+  await loop.next('build');
+  loop.verdict('+');
+  assert.equal((await refresh(await loop.next('serve'))).version, 'first');
+});
+
+test('removing the page module leaves its last checked bytes live and restoring it recovers', {timeout: 8000}, async t => {
+  const {root, save, source, start} = project(t);
+  const file = join(root, 'app/app.js');
+  source('http'); save('app/app.js', 'original');
+  const loop = start({HUM_PAGE_SCRIPT:file});
+  await loop.next('build'); loop.verdict('+');
+  const server = await loop.next('serve');
+  rmSync(file);
+  await loop.message(/page module/i);
+  assert.equal((await refresh(server)).script, 'original');
+  save('app/app.js', 'updated');
+  await loop.next('build'); loop.verdict('+');
+  assert.equal((await refresh(await loop.next('serve'))).script, 'updated');
 });
 
 test('stylesheet-only saves need no compiler; byte-identical source saves do not invalidate the app', {timeout: 12_000}, async t => {

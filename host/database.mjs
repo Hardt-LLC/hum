@@ -1,16 +1,41 @@
 // The router protocol is independent of the driver's transport and timing.
 // Loading this module does not load either driver or require a PostgreSQL install.
-export async function openDatabase(database, steps, disconnect) {
-  if (typeof database === 'string' && /^postgres(?:ql)?:\/\//i.test(database)) {
-    const {openPostgres} = await import('./postgres.mjs');
-    return openPostgres(database, steps, disconnect);
-  }
+function postgres(database) {
+  if (typeof database === 'string' && /^postgres(?:ql)?:\/\//i.test(database)) return true;
   // A mistyped DSN must not become a local filename containing credentials.
   if (typeof database === 'string' && /^\s*(?:postgres(?:ql)?:|[a-z][a-z0-9+.-]*:\/\/)/i.test(database)) {
     throw new Error('Could not open or migrate SQL database');
   }
+  return false;
+}
+
+export async function openDatabase(database, steps, disconnect) {
+  if (postgres(database)) {
+    const {openPostgres} = await import('./postgres.mjs');
+    return openPostgres(database, steps, disconnect);
+  }
   const {openSql} = await import('./sql.mjs');
   return openSql(database, steps);
+}
+
+export async function migrationStatus(database, steps) {
+  try {
+    migrationsValid(steps);
+    const driver = postgres(database) ? await import('./postgres.mjs') : await import('./sql.mjs');
+    return await driver.appliedMigrations(database, steps);
+  } catch {
+    throw new Error('Could not inspect SQL migration history');
+  }
+}
+
+// A prefix is the only compatible history. IDs alone cannot detect edited SQL.
+export function appliedPrefix(rows, steps) {
+  let next = 0;
+  for (const row of rows) {
+    if (row.step !== next + 1 || !steps[next] || steps[next].id !== row.id || steps[next].sql !== row.sql) throw invalid();
+    next++;
+  }
+  return next;
 }
 
 export const maxBytes = 65536, maxRows = 256, maxCalls = 128;

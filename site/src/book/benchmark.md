@@ -47,9 +47,20 @@ After each Hum pool pair, the script creates another empty database and starts t
 jq -r 'select(.type == "native-sql") | [.round,.scenario,.requests_per_second,.p95_us] | @tsv' .hum/service-bench.jsonl
 ```
 
+## Compare two Hum revisions {#paired}
+
+The release workflow builds the current service and the same app from [alpha.10](https://github.com/Hardt-LLC/hum/tree/63227cda8dea90f99c4bf3866ff692f5847fc8be). In addition to the ordinary trials, it runs both versions on the same machine and PostgreSQL cluster with fresh databases, switching which revision goes first by round. Each pair uses the same client, workload, dependency lock, CPU placement and durability checks. Compare hosted to hosted, and native to native. These rows are not additional Gin or Axum trials.
+
+To reproduce, build `bench/service/app` in both trusted checkouts and pass the absolute path of the older checkout in `HUM_BENCH_BASELINE` when running the current script. The `baseline` record identifies its commit and executable digest. The `paired` rows record the version, transport, position, CRUD throughput and latency.
+
+```
+HUM_BENCH_BASELINE="$HOME/hum-prior" bench/service/bench.sh run > .hum/paired.jsonl
+jq -r 'select(.type == "paired") | [.framework,.round,.revision,.requests_per_second,.p95_us] | @tsv' .hum/paired.jsonl
+```
+
 ## Read service evidence {#service-results}
 
-The [alpha.10 release](https://github.com/Hardt-LLC/hum/releases/tag/v0.1.0-alpha.10) pairs the service results with raw trials and runner details. Filter by `type`: `trial` for the three hosted service stacks, `pool` for writer scaling, `native-sql` for direct PostgreSQL. The counter baseline is a different workload. Different runner hardware can change the numbers even when the code is unchanged.
+The [alpha.11 release](https://github.com/Hardt-LLC/hum/releases/tag/v0.1.0-alpha.11) pairs the service results with raw trials and runner details. Filter by `type`: `trial` for the three hosted service stacks, `pool` for writer scaling, `native-sql` for direct PostgreSQL and `paired` for same-runner CRUD. The counter baseline is a different workload. Different runner hardware can change the numbers even when the code is unchanged.
 
 For a narrower measurement, build `./hum build bench/service/codec` and run `./hum worker bench/service/codec`. It checks a 16-row JSON round trip, then times decoding and encoding separately over five batches of 100 operations. The medians include allocation and dropping the decoded rows or encoded string, not the database, process communication or HTTP. The service artifact includes this output as `codec.txt`. See [request timings](operations.html#timing) to separate SQL calls and finalization on a running server.
 
