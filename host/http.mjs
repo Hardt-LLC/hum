@@ -182,9 +182,7 @@ export async function httpApplication(worker, render, pageCsp, options) {
         }
         const upgrade = streams.isUpgrade(res);
         if (!upgrade && await files.serve(req, res, path)) return;
-        if (type === 'multipart/form-data' && !files.accepts(type) && !['GET', 'HEAD', 'OPTIONS'].includes(req.method))
-          throw error(415, 'File uploads are disabled. The operator must configure HUM_UPLOAD_DIR before starting the host.');
-        const upload = !['GET', 'HEAD', 'OPTIONS'].includes(req.method) && files.accepts(type)
+        const upload = !['GET', 'HEAD', 'OPTIONS'].includes(req.method) && files.handles(type)
           ? await files.read(req, type) : undefined;
         const body = upload ? upload.body : await readBody(req);
         if (!upload && body && !requestTypes.has(type)) throw unsupported();

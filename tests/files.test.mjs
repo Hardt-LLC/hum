@@ -34,6 +34,8 @@ test('upload parser rejects excess bytes, additional parts and ambiguous metadat
   assert.equal(JSON.parse(upload.body).size, max.length);
   await assert.rejects(files.read(incoming(binary, max, bytes), binary), {status: 413});
   const type = `${multipart}; boundary=x`, open = '--x\r\n', end = '\r\n--x--';
+  const disabled = createFiles({});
+  await assert.rejects(disabled.read(incoming(type, max, Buffer.alloc(8192)), multipart), {status: 413});
   const header = 'Content-Disposition: form-data; name="file"; filename="a.bin"';
   for (const body of [open + header + '\r\n\r\ncut short', open + header + '\r\n\r\na\r\n' + open + header + '\r\n\r\nb' + end,
     open + header + '\r\n' + header + '\r\n\r\na' + end, open + header + '; filename="b"\r\n\r\na' + end,

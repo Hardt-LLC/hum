@@ -40,7 +40,7 @@ async function service(t, options = {}) {
       let text = '';
       res.setEncoding('utf8');
       for await (const chunk of res) text += chunk;
-      return {status: res.statusCode, text, retry: res.headers['retry-after']};
+      return {status: res.statusCode, text, retry: res.headers['retry-after'], connection: res.headers.connection};
     });
     return {req, result};
   }
@@ -259,6 +259,21 @@ test('a long SQL statement cannot block the worker deadline or commit earlier wr
     assert.equal(db.request('["query","SELECT count(*) AS n FROM items",[]]'), '[{"n":0}]');
     db.finish(true);
   } finally { db.close(); }
+});
+
+test('a disabled multipart upload can finish sending and receive the 415 on a reusable connection', async t => {
+  const {server, start} = await service(t, {args: ['worker', 'examples/gateway']});
+  await server.probe();
+  const arrived = once(server, 'request');
+  const {req, result} = start('/files', 'lee', 'write', {'Content-Type': 'multipart/form-data; boundary=split'});
+  req.write('--split\r\nContent-Disposition: form-data; name="file"; filename="a.png"\r\n\r\n');
+  // Split the envelope at the server, not just across two writes in one packet.
+  await arrived;
+  req.end('\x00\xff\r\n--split--\r\n', 'latin1');
+  const {status, text, connection} = await result;
+  assert.equal(status, 415);
+  assert.match(JSON.parse(text).error, /HUM_UPLOAD_DIR/);
+  assert.equal(connection, 'keep-alive');
 });
 
 test('a refused upload leaves neither a committed file ID nor a speculative writer snapshot', async t => {

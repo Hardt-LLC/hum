@@ -76,25 +76,30 @@ function staticFiles(directory, mail) {
   return assets;
 }
 
-async function collect(req, limit) {
+async function collect(req, limit, enabled) {
   const declared = req.headers['content-length'] === undefined ? undefined : Number(req.headers['content-length']);
   if (declared > limit) throw tooLarge();
   let data, size = 0;
   for await (const chunk of req.iterator({destroyOnReturn: false})) {
     if (!chunk.length) continue;
-    if (size + chunk.length > limit) throw tooLarge();
-    if (size + chunk.length > declared) throw error(400, 'Invalid upload length.');
+    const offset = size;
+    size += chunk.length;
+    if (size > limit) throw tooLarge();
+    if (size > declared) throw error(400, 'Invalid upload length.');
+    // A form can still be streaming when the host knows it will return 415.
+    // Discard within the normal byte budget so the client can finish writing.
+    if (!enabled) continue;
     if (!data) data = chunk;
     else {
-      if (size === data.length) {
+      if (offset === data.length) {
         const target = Buffer.allocUnsafe(declared ?? limit);
         data.copy(target); data = target;
       }
-      chunk.copy(data, size);
+      chunk.copy(data, offset);
     }
-    size += chunk.length;
   }
   if (declared !== undefined && declared !== size) throw error(400, 'Incomplete upload.');
+  if (!enabled) throw error(415, 'File uploads are disabled. The operator must configure HUM_UPLOAD_DIR before starting the host.');
   return data?.subarray(0, size) ?? Buffer.alloc(0);
 }
 
@@ -311,11 +316,11 @@ export function createFiles({staticDir, uploadDir, mailDir}) {
     }
   }
   return {
-    accepts: type => !!spool && (type === binary || type === multipart),
+    handles: type => type === multipart || (!!spool && type === binary),
     async read(req, type) {
-      if (!spool || (type !== binary && type !== multipart)) throw error(415, 'File uploads are not enabled for this body type.');
-      const boundary = type === multipart && boundaryOf(req.headers['content-type']);
-      const body = await collect(req, fileLimit + (boundary ? headerLimit + 2 * boundaryLimit + 16 : 0));
+      const form = type === multipart;
+      const boundary = form && spool && boundaryOf(req.headers['content-type']);
+      const body = await collect(req, fileLimit + (form ? headerLimit + 2 * boundaryLimit + 16 : 0), !!spool);
       const {name, content_type, data} = boundary ? part(body, boundary) : {name: '', content_type: binary, data: body};
       if (data.length > fileLimit) throw tooLarge();
       const id = randomBytes(16).toString('hex');
