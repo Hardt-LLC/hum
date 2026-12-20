@@ -41,6 +41,30 @@ test('native HTML forms edit the JSON API without JavaScript or a live document'
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
   const tasks = await (await page.request.get(`${base}/api/tasks?state=done`)).json();
   assert.deepEqual(tasks.at(-1), {id: 3, title, done: true});
+  await page.getByRole('link', {name: 'API reference'}).click();
+  await page.getByRole('heading', {name: '/api/tasks/{id}', exact: true}).waitFor();
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  await page.getByRole('link', {name: 'OpenAPI JSON'}).click();
+  assert.ok(JSON.parse(await page.locator('body').innerText()).paths['/api/tasks/{id}'].patch);
+});
+
+test('a browser multipart form preserves arbitrary bytes and a Unicode file name without scripts', async t => {
+  const uploadDir = mkdtempSync(join(tmpdir(), 'hum-browser-upload-'));
+  t.after(() => rmSync(uploadDir, {recursive: true, force: true}));
+  const base = await serve(t, 'gateway', undefined, {uploadDir});
+  const browser = await chromium.launch({channel: process.env.HUM_BROWSER});
+  t.after(() => browser.close());
+  const page = await browser.newPage({javaScriptEnabled: false, viewport: {width: 375, height: 812}});
+  page.setDefaultTimeout(6000);
+  await page.goto(base);
+  const file = {name: 'café.bin', buffer: Buffer.from([0, 255, 13, 10, 42]), mimeType: 'application/octet-stream'};
+  await page.getByLabel('File to upload').setInputFiles(file);
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  const receipt = page.waitForResponse(base + '/files');
+  await page.getByRole('button', {name: 'Upload file'}).click();
+  const result = await (await receipt).json();
+  assert.equal(result.name, file.name);
+  assert.deepEqual(await (await page.request.get(`${base}/files/${result.id}`)).body(), file.buffer);
 });
 
 test('browser sign-in, a protected native form and sign-out need no scripts', async t => {

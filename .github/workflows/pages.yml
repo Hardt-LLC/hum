@@ -28,15 +28,27 @@ jobs:
         with:
           node-version: 24
           package-manager-cache: false
+      - name: Install the pinned WebSocket adapter and browser driver
+        run: npm ci --ignore-scripts
       - name: Check Rattle verdicts, library, CLI and host
         run: ./hum test
+      - name: Serve the Rattle counter without the Node host
+        run: |
+          ./hum native examples/native 4322 &
+          pid=$!
+          trap 'kill "$pid"; wait "$pid" || true' EXIT
+          base=http://127.0.0.1:4322
+          curl -fsS --retry 10 --retry-delay 1 --retry-connrefused "$base/" | grep -q 'Native counter'
+          test "$(curl -fsS "$base/api/count")" = 0
+          test "$(curl -fsS -X POST "$base/api/count")" = 1
+          test "$(curl -sS -o /dev/null -w '%{http_code}' -X POST -H 'Origin: https://example.org' "$base/api/count")" = 403
+          test "$(curl -fsS "$base/api/count")" = 1
       - name: Render the guide and export the tested binaries
         run: node site/build.mjs
       - name: Exercise the HTTP host, guide and static apps in Chrome
         env:
           HUM_BROWSER: chrome
         run: |
-          npm ci --ignore-scripts
           npm run test:browser
           npm run test:site
           npm run test:export
@@ -68,6 +80,7 @@ jobs:
           start
           test "$(curl -sS -o /dev/null -w '%{http_code}' "$base/api/tasks")" = 401
           api "$base/api/tasks/1" | jq -e '.id == 1 and .done == false'
+          api "$base/openapi.json" | jq -e '.paths["/api/tasks/{id}"].patch.responses["200"]'
           api --json '{"title":"Check restart"}' "$base/api/tasks" | jq -e '.id == 3'
           kill "$pid"; wait "$pid"; trap - EXIT
           start

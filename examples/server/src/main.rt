@@ -2,6 +2,7 @@
 #![dialect(Rust)]
 
 use hum::{Attr, Bind, Fields, Invalid, Json, Request, Response, Router, Snapshot, Tag::*};
+use hum::{ApiMethod, ApiOperation, ApiSchema};
 
 fn main() -> std::io::Result<()> {
     let mut app = Router::new(Board::new());
@@ -15,7 +16,48 @@ fn main() -> std::io::Result<()> {
         tasks.patch("/:id", update);
         tasks.delete("/:id", remove);
     });
+    app.openapi("Release tasks", "1.0", operations());
     app.run_stored()
+}
+
+fn operations() -> Vec<ApiOperation> {
+    use ApiMethod::*;
+    let task = ApiSchema::object(vec![
+        ("id", ApiSchema::U32, true), ("title", ApiSchema::String, true), ("done", ApiSchema::Boolean, true),
+    ]);
+    let new = ApiSchema::object(vec![("title", ApiSchema::String, true)]);
+    let status = ApiSchema::object(vec![("done", ApiSchema::Boolean, true)]);
+    let error = ApiSchema::object(vec![("error", ApiSchema::String, true), ("field", ApiSchema::String, false)]);
+    let title = "A nonempty title of up to 100 characters after trimming.";
+    let done = "Set done to true to complete the task, or false to reopen it.";
+    let id = "Unsigned decimal task ID, without leading zeros.";
+    vec![
+        ApiOperation::new(Get, "/", "Open the task board").response(200, "HTML board and submission form"),
+        ApiOperation::new(Post, "/tasks", "Add a task from the board").form_body(new.clone(), title)
+            .response(303, "Return to the board").response(422, "Board with the rejected draft"),
+        ApiOperation::new(Post, "/tasks/:id", "Change a task from the board").path("id", ApiSchema::U32, id)
+            .form_body(status.clone(), done).response(303, "Return to the board").response(404, "Task not found")
+            .response(422, "Invalid task status"),
+        ApiOperation::new(Get, "/api/tasks", "List tasks")
+            .query("state", ApiSchema::String, false, "Use open or done. Omit to return all tasks.")
+            .json_response(200, ApiSchema::array(task.clone()), "Tasks in creation order")
+            .json_response(400, error.clone(), "Invalid filter"),
+        ApiOperation::new(Post, "/api/tasks", "Create a task").json_body(new, title)
+            .json_response(201, task.clone(), "New task").json_response(400, error.clone(), "Malformed JSON")
+            .json_response(415, error.clone(), "Expected application/json")
+            .json_response(422, error.clone(), "Invalid title or full board"),
+        ApiOperation::new(Get, "/api/tasks/:id", "Read a task").path("id", ApiSchema::U32, id)
+            .json_response(200, task.clone(), "Current task").json_response(400, error.clone(), "Invalid task ID")
+            .json_response(404, error.clone(), "Task not found"),
+        ApiOperation::new(Patch, "/api/tasks/:id", "Update task status").path("id", ApiSchema::U32, id)
+            .json_body(status, done).json_response(200, task, "Updated task")
+            .json_response(400, error.clone(), "Malformed task ID or JSON")
+            .json_response(404, error.clone(), "Task not found").json_response(415, error.clone(), "Expected application/json")
+            .json_response(422, error.clone(), "Invalid task status"),
+        ApiOperation::new(Delete, "/api/tasks/:id", "Delete a task").path("id", ApiSchema::U32, id)
+            .response(204, "Task deleted").json_response(400, error.clone(), "Invalid task ID")
+            .json_response(404, error, "Task not found"),
+    ]
 }
 
 struct NewTask<'a> { title: &'a str }
@@ -196,7 +238,10 @@ fn page(board: &Board, req: &Request, draft: &str, error: Option<&str>) -> Respo
                 } else {
                     ui.el(Small).text("Hum / Server example");
                 }
-                ui.el(A).href("/api/tasks").text("View JSON");
+                ui.el(Nav).label("Task API").with(|ui| {
+                    ui.el(A).href("/docs").text("API reference");
+                    ui.el(A).href("/api/tasks").text("View JSON");
+                });
             });
             ui.el(H1).text("Release tasks");
             let open = board.tasks.iter().filter(|task| !task.done).count();

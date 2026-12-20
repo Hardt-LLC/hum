@@ -1,0 +1,23 @@
+use crate::Response;
+
+impl Response {
+    fn channel_reply(status: u16, kind: &'static str, channel: &str, text: &str) -> Self {
+        if channel.is_empty() || channel.len() > 64 ||
+            !channel.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-')) {
+            return Self::error(500, "Invalid channel name");
+        }
+        if text.len() > 16384 { return Self::error(500, "Channel message is too large"); }
+        let mut response = Self::new(status, kind, text.to_string());
+        response.title = channel.to_string();
+        response
+    }
+
+    /// Subscribe a GET to a named channel using server-sent events.
+    pub fn events(channel: &str) -> Self { Self::channel_reply(200, "events", channel, "") }
+
+    /// Accept a WebSocket upgrade. Text input runs the POST route at the same target.
+    pub fn websocket(channel: &str) -> Self { Self::channel_reply(200, "websocket", channel, "") }
+
+    /// Deliver text to this server's current subscribers after a successful write.
+    pub fn publish(channel: &str, text: &str) -> Self { Self::channel_reply(204, "publish", channel, text) }
+}

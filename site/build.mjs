@@ -5,7 +5,7 @@ import { extname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createServer, renderDocument } from '../host/server.mjs';
 import { exportApp } from '../host/export.mjs';
-import { createProject } from '../host/new.mjs';
+import { createProject, template } from '../host/new.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const command = join(root, 'hum');
@@ -24,15 +24,14 @@ const assets = [
 // Distribute only named project files, never a checkout, build cache or secrets directory.
 function archive(chapters, output) {
   const source = [
-    '.bazelrc', '.bazelversion', '.gitignore', 'MODULE.bazel', 'LICENSE', 'README.md', 'hum', 'package.json', 'package-lock.json',
-    'lib/hum/BUILD.bazel', 'lib/hum/proofs/Lib.antt', 'lib/hum/specs/Lib.antt',
-    ...['lib', 'dispatch', 'route', 'wire', 'view', 'http', 'bind', 'json', 'store', 'http_tests', 'tests'].map(name => `lib/hum/src/${name}.rt`),
-    ...['policy', 'server', 'worker', 'http', 'auth', 'engine', 'store', 'inspect', 'export', 'new', 'watch'].map(name => `host/${name}.mjs`),
-    'web/hum.js', 'web/local.js', 'web/machine.js', 'web/wire.mjs', 'web/elf-license.txt',
-    'deploy/Caddyfile', 'deploy/compose.yaml', 'deploy/keys.yaml', 'deploy/Dockerfile',
-    ...['counter', 'desk', 'server'].flatMap(app => ['BUILD.bazel', 'app.css', 'src/main.rt'].map(file => `examples/${app}/${file}`)),
+    ...template.flatMap(([dir, files]) => files.map(file => join(dir, file))),
+    'README.md', 'package.json', 'package-lock.json', 'host/new.mjs',
+    ...['counter', 'desk', 'server', 'gateway', 'ledger', 'native'].flatMap(app =>
+      ['BUILD.bazel', 'src/main.rt'].map(file => `examples/${app}/${file}`)),
+    ...['counter', 'desk', 'server', 'gateway'].map(app => `examples/${app}/app.css`),
     'examples/desk/src/screen.rt', 'bench/routes/BUILD.bazel', 'bench/routes/src/main.rt', 'tests/serve.mjs',
-    ...['auth', 'browser', 'export', 'http', 'live', 'new', 'policy', 'release', 'service', 'site', 'state', 'store', 'watch'].map(name => `tests/${name}.test.mjs`),
+    ...['auth', 'browser', 'export', 'files', 'gateway', 'http', 'live', 'new', 'operations', 'policy', 'release', 'security',
+      'service', 'site', 'sql', 'state', 'store', 'streams', 'watch'].map(name => `tests/${name}.test.mjs`),
     'site/build.mjs', 'site/BUILD.bazel', ...assets.map(file => `site/assets/${file}`),
     ...['main', 'home', 'docs', 'book', 'prose', 'listing'].map(name => `site/src/${name}.rt`),
     ...chapters.map(slug => `site/src/book/${slug}.md`),
@@ -98,12 +97,14 @@ function build(bundleDir) {
 }
 
 export function siteServer() {
-  if (process.env.HUM_KEYS !== undefined || Number(process.env.HUM_READERS ?? 0) !== 0) {
-    throw new Error('Access keys and read workers require an HTTP router.');
+  if (['HUM_KEYS', 'HUM_CORS_ORIGINS', 'HUM_STATIC_DIR', 'HUM_UPLOAD_DIR'].some(k => process.env[k] !== undefined) ||
+      Number(process.env.HUM_READERS ?? 0) !== 0 || Number(process.env.HUM_METRICS ?? 0) !== 0) {
+    throw new Error('Configured HTTP services require an HTTP router.');
   }
   const dir = process.env.HUM_WATCH_DIR;
   const manifest = dir ? pathToFileURL(join(dir, 'routes.json')) : build(join(root, '.hum/site-live'));
-  return createServer({command, args, manifest});
+  return createServer({command, args, manifest, requestsPerMinute: process.env.HUM_REQUESTS_PER_MINUTE === undefined
+    ? undefined : Number(process.env.HUM_REQUESTS_PER_MINUTE)});
 }
 
 if (process.argv[1] && import.meta.url === import.meta.resolve(pathToFileURL(process.argv[1]).href)) {

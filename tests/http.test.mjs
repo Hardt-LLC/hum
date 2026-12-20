@@ -50,7 +50,8 @@ test('HTML, forms and JSON use one shared application, not document sessions', a
   assert.deepEqual(await update.json(), {...task, done: true});
   const filtered = await (await request('/api/tasks?state=open')).json();
   assert.ok(filtered.length && filtered.every(item => !item.done && item.id !== task.id));
-  const removed = await request(one, {method: 'DELETE'});
+  // With uploads disabled, a media type alone does not turn an empty DELETE into a file.
+  const removed = await request(one, {method: 'DELETE', headers: {'Content-Type': 'application/octet-stream'}});
   assert.equal(removed.status, 204);
   assert.equal(await removed.text(), '');
   assert.equal((await request(one)).status, 404);

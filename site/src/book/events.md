@@ -55,7 +55,7 @@ self.title_error = false;
 self.tasks.push(title.to_string());
 ```
 
-Hum accepts at most 64 fields and 64 KiB of JSON per event. File uploads are not supported. In a browser export, validation runs on the user’s device. Recheck values and permissions on any server that receives them.
+Hum accepts at most 64 fields and 64 KiB of JSON per event. File bytes do not travel in live events. Use a [native multipart form](files.html) with an HTTP router instead. In a browser export, validation runs on the user’s device. Recheck values and permissions on any server that receives them.
 
 ## Keep the next draft {#reset}
 

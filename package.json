@@ -5,7 +5,9 @@
   "homepage": "https://hardt-llc.github.io/hum/",
   "repository": "github:Hardt-LLC/hum",
   "type": "module",
-  "engines": { "node": ">=22.13" },
+  "engines": {
+    "node": ">=22.13"
+  },
   "scripts": {
     "dev": "./hum dev",
     "docs": "./hum dev site",
@@ -18,5 +20,8 @@
   },
   "devDependencies": {
     "playwright": "1.66.1"
+  },
+  "dependencies": {
+    "ws": "8.23.4"
   }
 }

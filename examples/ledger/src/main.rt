@@ -1,0 +1,51 @@
+//! A shared expense ledger with a 10,000-cent opening balance.
+#![dialect(Rust)]
+
+use hum::{Bind, Database, Fields, Invalid, Json, Request, Response, Router};
+
+const MIGRATIONS: &[(&str, &str)] = &[
+    ("entries", "CREATE TABLE entries(id INTEGER PRIMARY KEY, memo TEXT NOT NULL, cents INTEGER NOT NULL CHECK(cents > 0)) STRICT"),
+    ("budget", "CREATE TABLE budget(id INTEGER PRIMARY KEY CHECK(id = 1), remaining INTEGER NOT NULL CHECK(remaining >= 0)) STRICT"),
+    ("opening-balance", "INSERT INTO budget(id,remaining) VALUES (1,10000)"),
+];
+
+struct Expense<'a> { memo: &'a str, cents: u32 }
+
+impl<'a> Bind<'a> for Expense<'a> {
+    fn bind(fields: Fields<'a>) -> Result<Self, Invalid> {
+        fields.only(&["memo", "cents"])?;
+        Ok(Self { memo: fields.text("memo", 120)?, cents: fields.u32("cents", 1, 10000)? })
+    }
+}
+
+fn list(db: &Database, _: &Request) -> Response {
+    match db.query("SELECT id,memo,cents FROM entries ORDER BY id DESC LIMIT 64", vec![]) {
+        Ok(rows) => Response::json(200, Json::Array(rows)),
+        Err(response) => response,
+    }
+}
+
+fn debit(db: &mut Database, req: &Request) -> Result<Response, Response> {
+    let expense = req.bind_json::<Expense>()?;
+    db.execute("INSERT INTO entries(memo,cents) VALUES (?,?)", vec![Json::string(expense.memo), Json::u32(expense.cents)])?;
+    let changed = db.execute("UPDATE budget SET remaining = remaining - ? WHERE id = 1 AND remaining >= ?",
+                             vec![Json::u32(expense.cents), Json::u32(expense.cents)])?;
+    if changed != 1 { return Err(Response::error(409, "Expense exceeds the remaining balance")); }
+    let mut row = db.query("SELECT id,memo,cents FROM entries WHERE id = last_insert_rowid()", vec![])?;
+    match row.pop() {
+        Some(value) => Ok(Response::json(201, value)),
+        None => Err(Response::error(500, "Could not read the new expense")),
+    }
+}
+
+fn create(db: &mut Database, req: &Request) -> Response {
+    match debit(db, req) { Ok(response) | Err(response) => response }
+}
+
+fn main() -> std::io::Result<()> {
+    let mut app = Router::new(Database::new());
+    app.read("/", list);
+    app.read("/entries", list);
+    app.post("/entries", create);
+    app.run_sql(MIGRATIONS)
+}

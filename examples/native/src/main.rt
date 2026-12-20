@@ -1,0 +1,29 @@
+//! The same route table can run as a host worker or as a native TCP server.
+#![dialect(Rust)]
+
+use hum::{Json, Request, Response, Router, Tag};
+
+fn home(count: &u32, _: &Request) -> Response {
+    Response::html(200, "Native counter", |ui| {
+        ui.el(Tag::H1).text("Native counter");
+        ui.el(Tag::P).text(&format!("Count: {}", count));
+        ui.el(Tag::A).href("/api/count").text("Read count as JSON");
+        ui.post("/api/count").with(|ui| { ui.el(Tag::Button).text("Increment and show JSON"); });
+    })
+}
+
+fn count(value: &u32, _: &Request) -> Response { Response::json(200, Json::u32(*value)) }
+
+fn increment(value: &mut u32, req: &Request) -> Response {
+    if *value == u32::MAX { return Response::error(409, "Counter is full"); }
+    *value += 1;
+    count(value, req)
+}
+
+fn main() -> std::io::Result<()> {
+    let mut app = Router::new(0u32);
+    app.read("/", home);
+    app.read("/api/count", count);
+    app.post("/api/count", increment);
+    if std::env::args().nth(1).as_deref() == Some("--hum-native") { app.run_native() } else { app.run() }
+}

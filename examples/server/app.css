@@ -13,6 +13,25 @@ header, footer, .add { display: flex; align-items: center; justify-content: spac
 header { flex-wrap: wrap; padding: 1.5rem 0; border-bottom: 1px solid var(--line); }
 header small, .access p { overflow-wrap: anywhere; }
 header form { margin-left: auto; font-size: .9rem; }
+header nav { display: flex; gap: 1.2rem; flex-wrap: wrap; }
+header a { display: inline-flex; align-items: center; min-height: 2.75rem; }
+.api-docs { padding-bottom: 4rem; overflow-wrap: anywhere; }
+.api-docs h1 { width: 100%; margin-top: 1.5rem; }
+.api-path { margin-top: 3rem; }
+.api-path h2 { font: 550 1.3rem/1.4 Menlo, Consolas, monospace; letter-spacing: -.04em; }
+.api-operation { border-top: 1px solid var(--line); padding: 1.25rem 0 1rem; }
+.api-operation h3 { font-weight: 550; margin: 0; }
+.api-operation h3 code, .api-operation dt { color: var(--copper); }
+.api-operation h4 { margin: 1.25rem 0 .4rem; }
+.api-operation dl { margin: 0; }
+.api-operation dt { font: .95rem/1.6 Menlo, Consolas, monospace; }
+.api-operation dd { margin: .15rem 0 1rem; }
+.api-operation pre { white-space: pre-wrap; padding: .85rem 1rem; margin: .6rem 0 0; background: #eeede6; }
+.api-operation code { font: .9rem/1.65 Menlo, Consolas, monospace; }
+@media (min-width: 38rem) {
+  .api-operation h4:last-of-type + dl { display: grid; grid-template-columns: 4rem minmax(0, 1fr); }
+  .api-operation h4:last-of-type + dl dd { margin-top: 0; }
+}
 .access { max-width: 32rem; margin: 0 auto; }
 .access label { display: block; margin-top: 2rem; font-weight: 550; }
 .access label + .add { margin-top: .5rem; }

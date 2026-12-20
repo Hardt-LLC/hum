@@ -1,0 +1,400 @@
+//! Snapshot registered HTTP operations into an OpenAPI document and a static page.
+use crate::{Json, Page, Response, Router, Tag::*};
+use std::collections::{BTreeMap, HashSet};
+
+#[derive(Clone, Copy)]
+pub enum ApiMethod { Get, Post, Put, Patch, Delete }
+
+impl ApiMethod {
+    fn name(self) -> &'static str {
+        match self { Self::Get => "GET", Self::Post => "POST", Self::Put => "PUT", Self::Patch => "PATCH", Self::Delete => "DELETE" }
+    }
+}
+
+/// A documented wire type. Object fields are (name, schema, required).
+/// Object schemas are closed, like a binding that calls Fields::only.
+#[derive(Clone)]
+pub enum ApiSchema {
+    String,
+    Boolean,
+    U32,
+    Array(Box<ApiSchema>),
+    Object(Vec<(&'static str, ApiSchema, bool)>),
+}
+
+impl ApiSchema {
+    pub fn array(item: Self) -> Self { Self::Array(Box::new(item)) }
+    pub fn object(fields: Vec<(&'static str, Self, bool)>) -> Self { Self::Object(fields) }
+
+    fn schema(&self) -> Json {
+        let mut fields = Vec::new();
+        let kind = match self {
+            Self::String => "string",
+            Self::Boolean => "boolean",
+            Self::U32 => {
+                fields.push(("minimum", Json::u32(0)));
+                fields.push(("maximum", Json::u32(u32::MAX)));
+                "integer"
+            }
+            Self::Array(items) => { fields.push(("items", items.schema())); "array" }
+            Self::Object(properties) => {
+                let mut names = HashSet::new();
+                let mut props = Vec::with_capacity(properties.len());
+                let mut required = Vec::new();
+                for (name, schema, mandatory) in properties {
+                    assert!(names.insert(*name), "duplicate API schema property");
+                    props.push((name.to_string(), schema.schema()));
+                    if *mandatory { required.push(Json::string(name)); }
+                }
+                fields.push(("properties", Json::Object(props)));
+                fields.push(("additionalProperties", Json::Bool(false)));
+                if !required.is_empty() { fields.push(("required", Json::Array(required))); }
+                "object"
+            }
+        };
+        fields.insert(0, ("type", Json::string(kind)));
+        Json::object(fields)
+    }
+}
+
+struct Parameter {
+    name: &'static str,
+    location: &'static str,
+    schema: ApiSchema,
+    required: bool,
+    description: &'static str,
+}
+
+/// Describes an existing method and its full Hum pattern; never registers a route.
+pub struct ApiOperation {
+    method: ApiMethod,
+    pattern: &'static str,
+    summary: &'static str,
+    parameters: Vec<Parameter>,
+    body: Option<(&'static str, ApiSchema, &'static str)>,
+    responses: BTreeMap<u16, (&'static str, Option<ApiSchema>)>,
+}
+
+impl ApiOperation {
+    pub fn new(method: ApiMethod, pattern: &'static str, summary: &'static str) -> Self {
+        Self { method, pattern, summary, parameters: Vec::new(), body: None, responses: BTreeMap::new() }
+    }
+
+    fn parameter(mut self, p: Parameter) -> Self {
+        assert!(!p.name.is_empty() && !self.parameters.iter().any(|q| q.name == p.name && q.location == p.location),
+                "empty or duplicate API parameter");
+        self.parameters.push(p);
+        self
+    }
+
+    pub fn path(self, name: &'static str, schema: ApiSchema, description: &'static str) -> Self {
+        assert!(self.pattern.split('/').any(|p| p.strip_prefix(':') == Some(name)), "unknown API path parameter");
+        self.parameter(Parameter { name, location: "path", schema, required: true, description })
+    }
+
+    pub fn query(self, name: &'static str, schema: ApiSchema, required: bool, description: &'static str) -> Self {
+        self.parameter(Parameter { name, location: "query", schema, required, description })
+    }
+
+    fn with_body(mut self, media: &'static str, schema: ApiSchema, description: &'static str) -> Self {
+        assert!(!matches!(self.method, ApiMethod::Get), "GET has no request body");
+        assert!(self.body.is_none(), "duplicate API request body");
+        self.body = Some((media, schema, description));
+        self
+    }
+
+    pub fn json_body(self, schema: ApiSchema, description: &'static str) -> Self {
+        self.with_body("application/json", schema, description)
+    }
+
+    pub fn form_body(self, schema: ApiSchema, description: &'static str) -> Self {
+        self.with_body("application/x-www-form-urlencoded", schema, description)
+    }
+
+    fn with_response(mut self, status: u16, schema: Option<ApiSchema>, description: &'static str) -> Self {
+        assert!((200..=599).contains(&status), "expected a final HTTP status");
+        assert!(self.responses.insert(status, (description, schema)).is_none(), "duplicate API response status");
+        self
+    }
+
+    /// Describe the status without claiming a particular payload type.
+    pub fn response(self, status: u16, description: &'static str) -> Self { self.with_response(status, None, description) }
+
+    pub fn json_response(self, status: u16, schema: ApiSchema, description: &'static str) -> Self {
+        assert!(!matches!(status, 204 | 205 | 304), "this HTTP status has no response body");
+        self.with_response(status, Some(schema), description)
+    }
+}
+
+// Route literals are decoded UTF-8; only real captures turn into expressions.
+// Escape non-pchar bytes, especially braces that would create phantom captures.
+fn template(pattern: &str, anonymous: bool) -> String {
+    const HEX: &[u8] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(pattern.len());
+    for segment in pattern[1..].split('/') {
+        out.push('/');
+        if let Some(name) = segment.strip_prefix(':') {
+            out.push('{');
+            if !anonymous { out.push_str(name); }
+            out.push('}');
+        } else {
+            for b in segment.bytes() {
+                if b.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=:@".contains(&b) { out.push(b as char); }
+                else {
+                    out.push('%');
+                    out.push(HEX[(b >> 4) as usize] as char);
+                    out.push(HEX[(b & 15) as usize] as char);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn content(media: &str, schema: &ApiSchema) -> Json {
+    Json::object(vec![(media, Json::object(vec![("schema", schema.schema())]))])
+}
+
+fn parameter(name: &str, location: &str, annotation: Option<&Parameter>) -> Json {
+    let mut fields = vec![("name", Json::string(name)), ("in", Json::string(location))];
+    let (required, schema) = if let Some(p) = annotation {
+        fields.push(("description", Json::string(p.description)));
+        (p.required, p.schema.schema())
+    } else { (true, ApiSchema::String.schema()) };
+    fields.push(("required", Json::Bool(required)));
+    fields.push(("schema", schema));
+    Json::object(fields)
+}
+
+fn operation(pattern: &str, canonical: &str, metadata: Option<&ApiOperation>) -> Json {
+    let mut fields = Vec::new();
+    let mut parameters = Vec::new();
+    for (local, shared) in pattern.split('/').zip(canonical.split('/')) {
+        if let Some(name) = local.strip_prefix(':') {
+            let p = metadata.and_then(|m| m.parameters.iter().find(|p| p.location == "path" && p.name == name));
+            parameters.push(parameter(&shared[1..], "path", p));
+        }
+    }
+    let mut responses = Vec::new();
+    if let Some(op) = metadata {
+        fields.push(("summary", Json::string(op.summary)));
+        for p in &op.parameters {
+            if p.location == "query" { parameters.push(parameter(p.name, "query", Some(p))); }
+        }
+        if let Some((media, schema, description)) = &op.body {
+            fields.push(("requestBody", Json::object(vec![("description", Json::string(description)),
+                        ("required", Json::Bool(true)), ("content", content(media, schema))])));
+        }
+        for (status, (description, schema)) in &op.responses {
+            let mut response = vec![("description", Json::string(description))];
+            if let Some(schema) = schema { response.push(("content", content("application/json", schema))); }
+            responses.push((status.to_string(), Json::object(response)));
+        }
+    }
+    if !parameters.is_empty() { fields.push(("parameters", Json::Array(parameters))); }
+    if responses.is_empty() {
+        responses.push(("default".to_string(), Json::object(vec![("description", Json::string("Response supplied by the handler."))])));
+    }
+    fields.push(("responses", Json::Object(responses)));
+    Json::object(fields)
+}
+
+// Render the exact same values that are published as JSON, not a parallel route list.
+fn members(object: &Json) -> &[(String, Json)] {
+    match object { Json::Object(fields) => fields, _ => unreachable!() }
+}
+
+fn text<'a>(value: &'a Json, key: &str) -> &'a str { value.get(key).unwrap().as_str().unwrap() }
+
+fn show_content(ui: &mut Page, response: &Json) {
+    if let Some(content) = response.get("content") {
+        for (media, body) in members(content) {
+            ui.el(P).text(media);
+            ui.el(Pre).with(|ui| ui.el(Code).text(&body.get("schema").unwrap().encode()));
+        }
+    }
+}
+
+fn show_operation(ui: &mut Page, method: &str, op: &Json) {
+    ui.el(H3).with(|ui| {
+        ui.el(Code).text(&method.to_ascii_uppercase());
+        if let Some(summary) = op.get("summary").and_then(Json::as_str) { ui.text(" · "); ui.text(summary); }
+    });
+    if let Some(Json::Array(params)) = op.get("parameters") {
+        ui.el(H4).text("Parameters");
+        ui.el(Dl).with(|ui| {
+            for p in params {
+                ui.el(Dt).text(&format!("{} · {} ({})", text(p, "name"), text(p, "in"),
+                    if p.get("required").unwrap().as_bool() == Some(true) { "required" } else { "optional" }));
+                ui.el(Dd).with(|ui| {
+                    if let Some(description) = p.get("description").and_then(Json::as_str) { ui.el(P).text(description); }
+                    ui.el(Code).text(&p.get("schema").unwrap().encode());
+                });
+            }
+        });
+    }
+    if let Some(body) = op.get("requestBody") {
+        ui.el(H4).text("Request body (required)");
+        ui.el(P).text(text(body, "description"));
+        show_content(ui, body);
+    }
+    ui.el(H4).text("Responses");
+    ui.el(Dl).with(|ui| {
+        for (status, response) in members(op.get("responses").unwrap()) {
+            ui.el(Dt).text(status);
+            ui.el(Dd).with(|ui| { ui.el(P).text(text(response, "description")); show_content(ui, response); });
+        }
+    });
+}
+
+impl<S> Router<S> {
+    /// Call once at the root after registration. Catalog entries are authoritative;
+    /// a mismatched or repeated annotation is a startup error, not a phantom endpoint.
+    pub fn openapi(&mut self, title: &str, version: &str, operations: Vec<ApiOperation>) {
+        let mut metadata = BTreeMap::new();
+        for op in operations {
+            assert!(metadata.insert((op.method.name(), op.pattern), op).is_none(), "duplicate API operation metadata");
+        }
+        // OpenAPI forbids separate paths differing only by capture names. Combine
+        // these methods and map each handler's names to the shared names by position.
+        let mut groups = BTreeMap::<String, Vec<(&str, &str)>>::new();
+        for (method, pattern) in self.catalog() {
+            groups.entry(template(pattern, true)).or_default().push((pattern, method));
+        }
+        let mut paths = Vec::with_capacity(groups.len());
+        for (_, mut routes) in groups {
+            routes.sort_unstable();
+            let canonical = routes[0].0;
+            let mut methods = Vec::with_capacity(routes.len());
+            for (pattern, method) in routes {
+                let op = metadata.remove(&(method, pattern));
+                methods.push((method.to_ascii_lowercase(), operation(pattern, canonical, op.as_ref())));
+            }
+            paths.push((template(canonical, false), Json::Object(methods)));
+        }
+        assert!(metadata.is_empty(), "metadata has no registered operation");
+        let page = Response::html(200, title, |ui| ui.el(Main).class("api-docs").with(|ui| {
+            ui.el(Header).with(|ui| {
+                ui.el(H1).text(title);
+                ui.el(P).text(&format!("Version {}", version));
+                ui.el(A).href("/openapi.json").text("OpenAPI JSON");
+            });
+            for (path, item) in &paths {
+                ui.el(Section).class("api-path").with(|ui| {
+                    ui.el(H2).text(path);
+                    for (method, op) in members(item) {
+                        ui.el(Article).class("api-operation").with(|ui| show_operation(ui, method, op));
+                    }
+                });
+            }
+        }));
+        let spec = Json::object(vec![("openapi", Json::string("3.1.0")),
+            ("info", Json::object(vec![("title", Json::string(title)), ("version", Json::string(version))])),
+            ("paths", Json::Object(paths))]);
+        self.document("/openapi.json", Response::json(200, spec));
+        self.document("/docs", page);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Request;
+
+    fn get(_: &(), _: &Request) -> Response { Response::empty(204) }
+    fn change(_: &mut (), _: &Request) -> Response { Response::empty(204) }
+
+    #[test]
+    fn nested_operations_share_a_template_and_keep_their_own_contracts() {
+        let mut app = Router::new(());
+        app.group("/api", |api| api.group("/tasks", |tasks| {
+            tasks.read("/:id", get);
+            tasks.patch("/:id", change);
+            tasks.read("/recent", get);
+        }));
+        app.openapi("Task board", "1", vec![
+            ApiOperation::new(ApiMethod::Patch, "/api/tasks/:id", "Update <status>")
+                .path("id", ApiSchema::U32, "Task identifier")
+                .query("preview", ApiSchema::Boolean, false, "Preview only")
+                .json_body(ApiSchema::object(vec![("done", ApiSchema::Boolean, true)]), "New state")
+                .response(204, "Changed").response(404, "Task missing"),
+        ]);
+        let response = app.handle("GET", "/openapi.json", "", "");
+        assert_eq!(response.status(), 200);
+        let spec = Json::parse(response.body()).unwrap();
+        assert_eq!(spec.get("openapi").unwrap().as_str(), Some("3.1.0"));
+        let paths = spec.get("paths").unwrap();
+        assert!(paths.get("/api/tasks/recent").unwrap().get("get").is_some());
+        assert!(paths.get("/api/tasks/:id").is_none());
+        let path = paths.get("/api/tasks/{id}").unwrap();
+        let read = path.get("get").unwrap();
+        assert!(read.get("requestBody").is_none());
+        assert!(read.get("responses").unwrap().get("default").is_some());
+        let patch = path.get("patch").unwrap();
+        let Json::Array(params) = patch.get("parameters").unwrap() else { panic!("missing parameters") };
+        assert_eq!(params[0].get("in").unwrap().as_str(), Some("path"));
+        assert_eq!(params[0].get("name").unwrap().as_str(), Some("id"));
+        assert_eq!(params[0].get("required").unwrap().as_bool(), Some(true));
+        assert_eq!(params[0].get("schema").unwrap().get("maximum").unwrap().as_u32(), Some(u32::MAX));
+        assert_eq!(params[1].get("in").unwrap().as_str(), Some("query"));
+        assert_eq!(params[1].get("required").unwrap().as_bool(), Some(false));
+        let body = patch.get("requestBody").unwrap();
+        let schema = body.get("content").unwrap().get("application/json").unwrap().get("schema").unwrap();
+        assert_eq!(body.get("required").unwrap().as_bool(), Some(true));
+        assert_eq!(schema.get("required").unwrap(), &Json::Array(vec![Json::string("done")]));
+        assert_eq!(schema.get("properties").unwrap().get("done").unwrap().get("type").unwrap().as_str(), Some("boolean"));
+        let responses = patch.get("responses").unwrap();
+        assert_eq!(responses.get("404").unwrap().get("description").unwrap().as_str(), Some("Task missing"));
+        assert!(responses.get("204").unwrap().get("content").is_none());
+        let page = app.handle("GET", "/docs", "", "");
+        for visible in ["/openapi.json", "/api/tasks/{id}", "Update &lt;status&gt;", "Task identifier", "Preview only", "New state", "done", "404", "Task missing"] {
+            assert!(page.body().contains(visible), "missing {}", visible);
+        }
+        assert!(!page.body().contains("<status>"));
+        assert!(!page.body().contains("<script"));
+    }
+
+    #[test]
+    fn aliases_across_methods_do_not_produce_duplicate_path_shapes() {
+        let mut app = Router::new(());
+        app.read("/things/:id", get);
+        app.post("/things/:key", change);
+        app.read("/things/{id}", get);
+        app.openapi("Things", "1", vec![ApiOperation::new(ApiMethod::Post, "/things/:key", "Select")
+            .path("key", ApiSchema::String, "Selection key").json_response(200, ApiSchema::array(ApiSchema::String), "Matches")]);
+        let reply = app.handle("GET", "/openapi.json", "", "");
+        let spec = Json::parse(reply.body()).unwrap();
+        let paths = spec.get("paths").unwrap();
+        assert!(paths.get("/things/%7Bid%7D").is_some());
+        assert!(paths.get("/things/{key}").is_none());
+        let post = paths.get("/things/{id}").unwrap().get("post").unwrap();
+        let Json::Array(params) = post.get("parameters").unwrap() else { panic!("missing parameters") };
+        assert_eq!(params[0].get("name").unwrap().as_str(), Some("id"));
+        assert_eq!(params[0].get("description").unwrap().as_str(), Some("Selection key"));
+        let content = post.get("responses").unwrap().get("200").unwrap().get("content").unwrap();
+        let schema = content.get("application/json").unwrap().get("schema").unwrap();
+        assert_eq!(schema.get("items").unwrap().get("type").unwrap().as_str(), Some("string"));
+    }
+
+    #[test]
+    fn publishing_adds_read_only_endpoints_behind_the_root_guard() {
+        let mut app = Router::new(());
+        assert_eq!(app.handle("GET", "/docs", "", "").status(), 404);
+        app.guard(|_, req| {
+            if req.user().is_none() { Some(Response::error(401, "Sign in")) } else { None }
+        });
+        app.openapi("Private API", "1", vec![]);
+        for path in ["/docs", "/openapi.json"] {
+            assert_eq!(app.handle("GET", path, "", "").status(), 401);
+            assert_eq!(app.handle("HEAD", path, "", "").status(), 401);
+        }
+        assert!(app.reads_only());
+    }
+
+    #[test]
+    #[should_panic(expected = "metadata has no registered operation")]
+    fn a_removed_route_cannot_survive_in_the_description() {
+        let mut app = Router::new(());
+        app.openapi("Tasks", "1", vec![ApiOperation::new(ApiMethod::Get, "/gone", "A stale annotation")]);
+    }
+}

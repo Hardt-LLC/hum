@@ -1,0 +1,114 @@
+//! Synchronous, request-scoped SQL over the host's existing worker pipe.
+use crate::{Json, Response, Router};
+use std::cell::Cell;
+use std::io::{self, Write};
+use std::rc::Rc;
+
+const MAX_BYTES: usize = 65536;
+
+fn sql_error() -> Response { Response::error(500, "Database operation failed") }
+
+/// A handle to this request's host transaction, not a database connection.
+/// `query` takes a shared borrow; mutations require `&mut Database`.
+pub struct Database {
+    // An inactive, failed or completed dispatch may no longer use the pipe.
+    blocked: Rc<Cell<bool>>,
+}
+
+impl Database {
+    pub fn new() -> Self { Self { blocked: Rc::new(Cell::new(true)) } }
+
+    fn call(&self, op: &str, sql: &'static str, params: Vec<Json>) -> Option<Json> {
+        if self.blocked.get() { return None; }
+        // Fail closed even if the handler ignores an oversized call, malformed
+        // reply, unsupported binding, I/O failure, or unexpected result type.
+        self.blocked.set(true);
+        if sql.len() > 8192 || params.len() > 64 { return None; }
+        let payload = Json::Array(vec![Json::string(op), Json::string(sql), Json::Array(params)]).encode();
+        if payload.len() > MAX_BYTES { return None; }
+        {
+            let mut out = io::stdout().lock();
+            writeln!(out, "SQL\t{}", payload).ok()?;
+            out.flush().ok()?;
+        }
+        let mut reply = String::new();
+        io::stdin().read_line(&mut reply).ok()?;
+        Json::parse(reply.strip_suffix('\n')?)
+    }
+
+    /// Read named rows from one static SELECT, binding `?` slots left to right.
+    pub fn query(&self, sql: &'static str, params: Vec<Json>) -> Result<Vec<Json>, Response> {
+        if let Some(Json::Array(rows)) = self.call("query", sql, params) {
+            self.blocked.set(false);
+            Ok(rows)
+        } else { Err(sql_error()) }
+    }
+
+    /// Run one static INSERT, UPDATE or DELETE, returning directly changed rows.
+    pub fn execute(&mut self, sql: &'static str, params: Vec<Json>) -> Result<u32, Response> {
+        if let Some(count) = self.call("execute", sql, params).and_then(|value| value.as_u32()) {
+            self.blocked.set(false);
+            Ok(count)
+        } else { Err(sql_error()) }
+    }
+}
+
+impl Router<Database> {
+    fn sql_request(&mut self, request: &str) -> Response {
+        // The dispatch retains the revocation handle even if a handler moves
+        // the Database out of &mut state. Never reactivate a previous handle.
+        let guard = Rc::new(Cell::new(false));
+        self.state.blocked = guard.clone();
+        let response = if request.split_once('\t').map_or(false, |(method, _)| {
+            !method.is_empty() && method.bytes().all(|b| b.is_ascii_uppercase() || b == b'-')
+        }) { self.receive(request) } else { None };
+        let failed = guard.get() || self.state.blocked.get();
+        guard.set(true);
+        let response = response.unwrap_or_else(|| Response::error(400, "Invalid request frame"));
+        if failed && response.status() < 400 { sql_error() } else { response }
+    }
+
+    /// Start SQL serving. Each named migration is exactly one static statement;
+    /// order, IDs and text are immutable after the first successful startup.
+    pub fn run_sql(mut self, migrations: &[(&'static str, &'static str)]) -> io::Result<()> {
+        assert!(self.reads_only(), "SQL routers must register GET handlers with read");
+        let steps = Json::Array(migrations.iter().map(|(id, sql)| {
+            Json::object(vec![("id", Json::string(id)), ("sql", Json::string(sql))])
+        }).collect()).encode();
+        if steps.len() > MAX_BYTES {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "SQL migrations too large"));
+        }
+        {
+            let mut out = io::stdout().lock();
+            writeln!(out, "http\t3\t{}", steps)?;
+            out.flush()?;
+        }
+        let mut line = String::new();
+        let mut frame = String::new();
+        loop {
+            // No StdinLock, line iterator, or StdoutLock may span dispatch:
+            // handlers synchronously exchange their own messages on these pipes.
+            line.clear();
+            if io::stdin().read_line(&mut line)? == 0 { return Ok(()); }
+            let request = line.strip_suffix('\n').ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Incomplete HTTP frame"))?;
+            self.sql_request(request).frame(&mut frame);
+            let mut out = io::stdout().lock();
+            out.write_all(frame.as_bytes())?;
+            out.flush()?;
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn replacing_a_handle_cannot_turn_an_ignored_failure_into_a_commit() {
+    let mut router = Router::new(Database::new());
+    router.post("/replace", |db, _| {
+        let mut old = std::mem::replace(db, Database::new());
+        let _ = old.execute("INSERT INTO notes VALUES (?)", vec![Json::Null; 65]);
+        Response::empty(204)
+    });
+    router.post("/next", |_, _| Response::empty(204));
+    assert_eq!(router.sql_request("POST\t/replace\t\t\t").status(), 500);
+    assert_eq!(router.sql_request("POST\t/next\t\t\t").status(), 204);
+}

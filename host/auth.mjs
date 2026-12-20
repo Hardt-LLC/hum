@@ -129,14 +129,16 @@ export function createAccess({keys, secure, sessionSeconds = 3600, maxSessions, 
     if (auth && id !== undefined) return deny();
     const user = auth ? lookup(bearer?.[1], proxyUser) : owner;
     if (!user) {
-      if (wantsPage && req.method === 'GET' && !auth) return login();
+      if (wantsPage && req.method === 'GET' && !auth) return {redirect: login};
       return deny();
     }
     if (path === endpoint) {
       res.writeHead(200, {'Content-Type': 'application/json; charset=utf-8'}).end(JSON.stringify({user}));
       return;
     }
-    return {user, session: !auth};
+    // Long-lived subscriptions must not outlast logout, rotation or expiry.
+    const active = auth ? undefined : () => sessions.get(id) === current && performance.now() < current.until;
+    return {user, session: !auth, active};
   };
 }
 

@@ -1,0 +1,250 @@
+//! One HTTP/1.1 exchange per TCP connection, for a loopback-published container.
+use crate::{Page, Response, Router};
+use std::io::{self, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::time::{Duration, Instant};
+
+const MAX_HEAD: usize = 8192;
+const MAX_BODY: usize = 65536;
+const MAX_REPLY: usize = 2 * 1024 * 1024;
+
+struct Head<'a> {
+    method: &'a str,
+    target: &'a str,
+    media: &'a str,
+    length: usize,
+}
+
+fn loopback(host: &str) -> bool {
+    let rest = if let Some(rest) = host.strip_prefix("127.0.0.1") { rest }
+        else if let Some(rest) = host.strip_prefix("localhost") { rest }
+        else if let Some(rest) = host.strip_prefix("[::1]") { rest }
+        else { return false };
+    if rest.is_empty() { return true; }
+    let Some(port) = rest.strip_prefix(':') else { return false };
+    !port.starts_with('0') && port.len() <= 5 && port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok()
+}
+
+fn parse_head(input: &str) -> Result<Head<'_>, u16> {
+    if input.len() > MAX_HEAD { return Err(431); }
+    let mut lines = input.strip_suffix("\r\n\r\n").ok_or(400u16)?.split("\r\n");
+    let mut words = lines.next().ok_or(400u16)?.split(' ');
+    let method = words.next().ok_or(400u16)?;
+    let target = words.next().ok_or(400u16)?;
+    if words.next() != Some("HTTP/1.1") || words.next().is_some() { return Err(400); }
+    if !matches!(method, "GET" | "HEAD" | "OPTIONS" | "POST" | "PUT" | "PATCH" | "DELETE") { return Err(501); }
+    if target.len() > 4096 { return Err(414); }
+    // Route::parse in handle validates percent escapes, decoded segments and query fields.
+    if !target.starts_with('/') || target.starts_with("//") || !target.bytes().all(|b| b.is_ascii_graphic() && !matches!(b, b'#' | b'\\')) {
+        return Err(400);
+    }
+    let (mut host, mut origin, mut media, mut length) = (None, None, None, None);
+    for (i, line) in lines.enumerate() {
+        if i >= 32 { return Err(431); }
+        let (name, value) = line.split_once(':').ok_or(400u16)?;
+        if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') ||
+           !value.bytes().all(|b| b == b'\t' || (32..=126).contains(&b)) { return Err(400); }
+        let value = value.trim();
+        if name.eq_ignore_ascii_case("Host") {
+            if host.is_some() || !loopback(value) { return Err(403); }
+            host = Some(value);
+        } else if name.eq_ignore_ascii_case("Origin") {
+            if origin.is_some() { return Err(403); }
+            origin = Some(value);
+        } else if name.eq_ignore_ascii_case("Sec-Fetch-Site") {
+            if !matches!(value, "same-origin" | "none") { return Err(403); }
+        } else if name.eq_ignore_ascii_case("Content-Length") {
+            if length.is_some() || value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) { return Err(400); }
+            let n = value.parse::<usize>().map_err(|_| 413u16)?;
+            if n > MAX_BODY { return Err(413); }
+            length = Some(n);
+        } else if name.eq_ignore_ascii_case("Content-Type") {
+            if media.is_some() { return Err(400); }
+            let (bare, params) = value.split_once(';').unwrap_or((value, ""));
+            if !params.is_empty() && !params.trim().eq_ignore_ascii_case("charset=utf-8") { return Err(415); }
+            let bare = bare.trim();
+            if !matches!(bare, "application/json" | "text/plain" | "application/x-www-form-urlencoded") { return Err(415); }
+            media = Some(bare);
+        } else if name.eq_ignore_ascii_case("Transfer-Encoding") || name.eq_ignore_ascii_case("Upgrade") ||
+                  name.eq_ignore_ascii_case("Trailer") || name.eq_ignore_ascii_case("Expect") { return Err(400); }
+        else if name.eq_ignore_ascii_case("Content-Encoding") { return Err(415); }
+    }
+    let host = host.ok_or(400u16)?;
+    if let Some(origin) = origin {
+        if origin.strip_prefix("http://") != Some(host) { return Err(403); }
+    }
+    let length = length.unwrap_or(0);
+    if length != 0 && matches!(method, "GET" | "HEAD" | "OPTIONS") { return Err(400); }
+    if length != 0 && media.is_none() { return Err(415); }
+    Ok(Head { method, target, length, media: media.unwrap_or("") })
+}
+
+fn reason(status: u16) -> &'static str {
+    match status {
+        200 => "OK", 201 => "Created", 204 => "No Content", 303 => "See Other", 304 => "Not Modified",
+        400 => "Bad Request", 403 => "Forbidden", 404 => "Not Found", 405 => "Method Not Allowed",
+        408 => "Request Timeout", 413 => "Content Too Large", 414 => "URI Too Long", 415 => "Unsupported Media Type",
+        431 => "Request Header Fields Too Large", 500 => "Internal Server Error", 501 => "Not Implemented", _ => "",
+    }
+}
+
+#[unconfined]
+fn reply(stream: &mut TcpStream, head_only: bool, response: Response) -> io::Result<()> {
+    let supported = matches!(response.kind(), "html" | "json" | "text" | "empty" | "redirect");
+    let response = if !supported { Response::error(501, "Response kind requires the Hum host") }
+        else if response.body().len() > MAX_REPLY || response.title().len() > 4096 { Response::error(500, "Response too large") }
+        else { response };
+    let status = response.status();
+    let mut headers = format!("HTTP/1.1 {} {}\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: same-origin\r\nContent-Security-Policy: default-src 'none'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'\r\n", status, reason(status));
+    for (name, value) in [("Allow", response.allow()), ("Location", response.location())] {
+        if !value.is_empty() { headers.push_str(name); headers.push_str(": "); headers.push_str(value); headers.push_str("\r\n"); }
+    }
+    if matches!(status, 204 | 205 | 304) {
+        headers.push_str("\r\n");
+        return stream.write_all(headers.as_bytes());
+    }
+    let mut prefix = String::new();
+    let mut suffix = "";
+    let mime = match response.kind() {
+        "html" => {
+            let mut title = Page::new();
+            title.text(response.title());
+            prefix = format!("<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{}</title><body>", title.html());
+            suffix = "</body></html>";
+            "text/html; charset=utf-8"
+        },
+        "json" => "application/json", _ => "text/plain; charset=utf-8",
+    };
+    let body = response.body();
+    headers.push_str(&format!("Content-Type: {}\r\nContent-Length: {}\r\n\r\n", mime, prefix.len() + body.len() + suffix.len()));
+    stream.write_all(headers.as_bytes())?;
+    if !head_only {
+        stream.write_all(prefix.as_bytes())?;
+        stream.write_all(body.as_bytes())?;
+        stream.write_all(suffix.as_bytes())?;
+    }
+    Ok(())
+}
+
+// Recompute the remaining budget before every read: a trickle of single bytes
+// cannot keep this single-threaded server occupied indefinitely.
+#[unconfined]
+fn read_until(stream: &mut TcpStream, output: &mut [u8], start: Instant) -> Result<usize, u16> {
+    let elapsed = start.elapsed();
+    let budget = Duration::from_secs(5);
+    if elapsed >= budget { return Err(408); }
+    stream.set_read_timeout(Some(budget - elapsed)).map_err(|_| 500u16)?;
+    match stream.read(output) {
+        Ok(0) => Err(400), Ok(n) => Ok(n),
+        Err(error) if matches!(error.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) => Err(408),
+        Err(_) => Err(400),
+    }
+}
+
+// Only the last three bytes of the previous read can begin a new terminator.
+fn head_end(bytes: &[u8], previous: usize) -> Option<usize> {
+    let scan = previous.saturating_sub(3);
+    bytes[scan..].windows(4).position(|w| w == b"\r\n\r\n").map(|offset| scan + offset + 4)
+}
+
+#[unconfined]
+fn request<S>(app: &mut Router<S>, stream: &mut TcpStream) -> Result<(bool, Response), u16> {
+    let start = Instant::now();
+    let mut buffer = [0u8; MAX_HEAD];
+    let mut used = 0usize;
+    let end = loop {
+        if used == MAX_HEAD { return Err(431); }
+        let previous = used;
+        used += read_until(stream, &mut buffer[previous..], start)?;
+        if let Some(end) = head_end(&buffer[..used], previous) { break end; }
+    };
+    let head = parse_head(std::str::from_utf8(&buffer[..end]).map_err(|_| 400u16)?)?;
+    let initial = &buffer[end..used];
+    if initial.len() > head.length { return Err(400); }
+    let mut payload;
+    let bytes = if initial.len() == head.length { initial } else {
+        payload = vec![0u8; head.length];
+        payload[..initial.len()].copy_from_slice(initial);
+        let mut read = initial.len();
+        while read < head.length { read += read_until(stream, &mut payload[read..], start)?; }
+        &payload[..]
+    };
+    let body = std::str::from_utf8(bytes).map_err(|_| 400u16)?;
+    Ok((head.method == "HEAD", app.handle(head.method, head.target, head.media, body)))
+}
+
+impl<S> Router<S> {
+    /// Serve the router directly inside the CLI's loopback-published Docker container.
+    /// Network I/O is opt-in. Never run this listener on a public interface outside that container.
+    #[unconfined]
+    pub fn run_native(mut self) -> io::Result<()> {
+        let listener = TcpListener::bind("0.0.0.0:4317")?;
+        loop {
+            let (mut stream, _) = match listener.accept() {
+                Ok(connection) => connection,
+                Err(error) if matches!(error.kind(), io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted) => continue,
+                Err(error) => return Err(error),
+            };
+            // A client disconnect or socket timeout affects only this connection.
+            if stream.set_write_timeout(Some(Duration::from_secs(2))).is_err() { continue; }
+            let (head_only, response) = match request(&mut self, &mut stream) {
+                Ok(result) => result, Err(status) => (false, Response::error(status, reason(status))),
+            };
+            let _ = reply(&mut stream, head_only, response);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn terminator_split_across_reads_does_not_consume_body() {
+        let bytes = b"Host: localhost\r\n\r\nbody";
+        for split in 15..19 {
+            assert_eq!(head_end(&bytes[..split], 0), None);
+            assert_eq!(head_end(bytes, split), Some(19));
+        }
+    }
+
+    #[test]
+    fn same_origin_uses_published_host_and_port() {
+        let head = parse_head("POST /api/count HTTP/1.1\r\nhOsT: 127.0.0.1:8123\r\nOrigin: http://127.0.0.1:8123\r\nContent-Length: 0\r\n\r\n").unwrap();
+        assert_eq!(head.method, "POST");
+        assert_eq!(head.target, "/api/count");
+        assert_eq!(head.length, 0);
+        for fields in ["", "Host: elsewhere.test\r\n", "Host: 127.0.0.1:65536\r\n",
+                       "Host: localhost\r\nHost: localhost\r\n", "Host: localhost\r\nOrigin: null\r\n",
+                       "Host: localhost:8123\r\nOrigin: http://localhost:4317\r\n",
+                       "Host: localhost\r\nOrigin: http://localhost\r\nOrigin: http://localhost\r\n",
+                       "Host: localhost\r\nSec-Fetch-Site: cross-site\r\n"] {
+            assert!(parse_head(&format!("POST /api/count HTTP/1.1\r\n{}\r\n", fields)).is_err());
+        }
+    }
+
+    #[test]
+    fn dispatch_never_receives_ambiguous_framing_or_private_media_types() {
+        for fields in ["Content-Length: 1\r\nContent-Length: 1", "Transfer-Encoding: chunked",
+                       "Content-Length: +1", "Content-Length: 65537", "Content-Length : 2",
+                       "Content-Type: hum/upload", "X-Header: ok\nInjected: value", " folded: header",
+                       "Content-Encoding: gzip", "Expect: 100-continue", "Upgrade: websocket"] {
+            assert!(parse_head(&format!("POST / HTTP/1.1\r\nHost: [::1]\r\n{}\r\n\r\n", fields)).is_err());
+        }
+        assert!(parse_head("GET / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 8\r\n\r\n").is_err());
+        let head = parse_head("POST / HTTP/1.1\r\nHost: [::1]:8000\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: 65536\r\n\r\n").unwrap();
+        assert_eq!(head.media, "application/json");
+        assert_eq!(head.length, 65536);
+    }
+
+    #[test]
+    fn only_local_http_request_lines_are_accepted() {
+        for line in ["GET //other/ HTTP/1.1", "GET http://localhost/ HTTP/1.1", "GET /#frag HTTP/1.1",
+                     "GET /a\\b HTTP/1.1", "GET  / HTTP/1.1", "GET / HTTP/1.0", "GET / HTTP/1.1 extra"] {
+            assert!(parse_head(&format!("{}\r\nHost: localhost\r\n\r\n", line)).is_err());
+        }
+        assert!(parse_head("GET / HTTP/1.1\r\nHost: localhost\r\n").is_err());
+        let too_many = "X-Tiny: x\r\n".repeat(32);
+        assert!(parse_head(&format!("GET / HTTP/1.1\r\nHost: localhost\r\n{}\r\n", too_many)).is_err());
+    }
+}
