@@ -1,0 +1,41 @@
+:root {
+  background: #f9f8f3;
+  color: #20211c;
+  font: 100%/1.55 system-ui, sans-serif;
+  letter-spacing: -.015em;
+  --muted: #595a52;
+  --copper: #a73b1c;
+  --line: #d5d5cc;
+}
+* { box-sizing: border-box; }
+body { margin: auto; width: min(43rem, 100% - 2.5rem); }
+header, footer, .add { display: flex; align-items: center; justify-content: space-between; gap: .75rem; }
+header { padding: 1.5rem 0; border-bottom: 1px solid var(--line); }
+small, li a { font: .875rem/1.4 Menlo, Consolas, monospace; }
+h1 { font: 400 clamp(2.7rem, 9vw, 4.25rem)/1.1 Georgia, serif; letter-spacing: -.05em; margin: clamp(2.5rem, 7vw, 4rem) 0 .5rem; }
+p, footer, small, .done span { color: var(--muted); margin: 0; }
+a { color: var(--copper); text-underline-offset: .25em; }
+a:hover { color: #68250d; }
+.add { margin-top: 2.4rem; }
+button, input { min-height: 2.875rem; font: inherit; letter-spacing: inherit; color: inherit; border-radius: 5px; }
+input { flex: 1; min-width: 0; border: 1px solid #acab9d; padding: 0 .9rem; background: #fff; }
+button { background: transparent; border: 0; padding: 0 .25rem; cursor: pointer; font-weight: 550; }
+button:hover, li button:focus-visible, #error { color: var(--copper); }
+.add button { background: #22231d; color: #fff; padding: 0 1.15rem; }
+.add button:hover { background: #3a3b34; }
+:focus-visible { outline: 2px solid var(--copper); outline-offset: 3px; }
+#error { margin-top: .65rem; }
+ul { list-style: none; padding: 0; margin: 2rem 0; }
+li { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 1rem; align-items: center; padding: .65rem 0; border-top: 1px solid var(--line); }
+li:last-child { border-bottom: 1px solid var(--line); }
+li a { display: grid; place-items: center; min-height: 2.75rem; min-width: 2rem; }
+li span { overflow-wrap: anywhere; white-space: pre-wrap; font-size: 1.0625rem; }
+.done span { text-decoration: line-through; }
+li button, footer { font-size: .9rem; }
+footer { flex-wrap: wrap; padding-bottom: 3rem; }
+footer a { white-space: nowrap; }
+@media (max-width: 30rem) {
+  li { gap: .5rem; }
+  header, footer { font-size: .875rem; }
+  .add button { padding-inline: .8rem; }
+}

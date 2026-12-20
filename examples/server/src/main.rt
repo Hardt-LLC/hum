@@ -1,0 +1,173 @@
+//! A native HTML form and a JSON API working on one in-memory release list.
+#![dialect(Rust)]
+
+use hum::{Attr, Json, Request, Response, Router, Tag::*};
+
+fn main() -> std::io::Result<()> {
+    let mut app = Router::new(Board::new());
+    app.get("/", home);
+    app.post("/tasks", submit);
+    app.post("/tasks/:id", set_status);
+    app.get("/api/tasks", list);
+    app.post("/api/tasks", create);
+    app.get("/api/tasks/:id", read);
+    app.patch("/api/tasks/:id", update);
+    app.delete("/api/tasks/:id", remove);
+    app.run()
+}
+
+struct Task {
+    id: u32,
+    title: String,
+    done: bool,
+}
+
+impl Task {
+    fn json(&self) -> Json {
+        Json::object(vec![
+            ("id", Json::u32(self.id)),
+            ("title", Json::string(&self.title)),
+            ("done", Json::Bool(self.done)),
+        ])
+    }
+}
+
+struct Board {
+    tasks: Vec<Task>,
+    next_id: u32,
+}
+
+impl Board {
+    fn new() -> Self {
+        Board { next_id: 3, tasks: vec![
+            Task { id: 1, title: "Check the release notes".to_string(), done: false },
+            Task { id: 2, title: "Run the library tests".to_string(), done: true },
+        ] }
+    }
+
+    fn find(&self, req: &Request) -> Result<usize, Response> {
+        let Some(id) = req.params().u32("id") else { return Err(Response::error(400, "Invalid task ID")); };
+        self.tasks.iter().position(|task| task.id == id).ok_or_else(|| Response::error(404, "Task not found"))
+    }
+
+    fn add(&mut self, title: &str) -> Result<&Task, &'static str> {
+        let title = title.trim();
+        if title.is_empty() || title.contains('\0') || title.chars().nth(100).is_some() {
+            return Err("Enter a title of 1 to 100 characters.");
+        }
+        if self.tasks.len() >= 100 || self.next_id == u32::MAX {
+            return Err("This list is full. Delete a task before adding another.");
+        }
+        self.tasks.push(Task { id: self.next_id, title: title.to_string(), done: false });
+        self.next_id += 1;
+        Ok(self.tasks.last().unwrap())
+    }
+}
+
+fn list(board: &mut Board, req: &Request) -> Response {
+    let filter = match req.query().single("state") {
+        None if req.query().get("state").is_none() => None,
+        Some("open") => Some(false),
+        Some("done") => Some(true),
+        _ => return Response::error(400, "Use state=open or state=done"),
+    };
+    let mut tasks = Vec::new();
+    for task in &board.tasks {
+        if filter.is_none() || filter == Some(task.done) { tasks.push(task.json()); }
+    }
+    Response::json(200, Json::Array(tasks))
+}
+
+fn read(board: &mut Board, req: &Request) -> Response {
+    match board.find(req) {
+        Ok(index) => Response::json(200, board.tasks[index].json()),
+        Err(response) => response,
+    }
+}
+
+fn create(board: &mut Board, req: &Request) -> Response {
+    let Some(body) = req.json() else { return Response::error(415, "Expected JSON"); };
+    let Some(title) = body.get("title").and_then(Json::as_str) else { return Response::error(422, "Expected a title string"); };
+    match board.add(title) {
+        Ok(task) => Response::json(201, task.json()),
+        Err(message) => Response::error(422, message),
+    }
+}
+
+fn update(board: &mut Board, req: &Request) -> Response {
+    let index = match board.find(req) { Ok(i) => i, Err(response) => return response };
+    let Some(body) = req.json() else { return Response::error(415, "Expected JSON"); };
+    let Some(done) = body.get("done").and_then(Json::as_bool) else { return Response::error(422, "Expected a done boolean"); };
+    board.tasks[index].done = done;
+    Response::json(200, board.tasks[index].json())
+}
+
+fn remove(board: &mut Board, req: &Request) -> Response {
+    let index = match board.find(req) { Ok(i) => i, Err(response) => return response };
+    board.tasks.remove(index);
+    Response::empty(204)
+}
+
+fn home(board: &mut Board, _req: &Request) -> Response {
+    page(board, "", None)
+}
+
+fn submit(board: &mut Board, req: &Request) -> Response {
+    let Some(form) = req.form() else { return Response::error(415, "Expected a form"); };
+    let title = form.single("title").unwrap_or("");
+    match board.add(title) {
+        Ok(_) => Response::redirect("/"),
+        Err(message) => page(board, title, Some(message)),
+    }
+}
+
+fn set_status(board: &mut Board, req: &Request) -> Response {
+    let index = match board.find(req) { Ok(i) => i, Err(response) => return response };
+    let Some(form) = req.form() else { return Response::error(415, "Expected a form"); };
+    board.tasks[index].done = match form.single("done") {
+        Some("true") => true,
+        Some("false") => false,
+        _ => return Response::error(422, "Expected true or false"),
+    };
+    Response::redirect("/")
+}
+
+fn page(board: &Board, draft: &str, error: Option<&str>) -> Response {
+    Response::html(if error.is_some() { 422 } else { 200 }, "Release tasks · Hum", |ui| {
+        ui.el(Main).with(|ui| {
+            ui.el(Header).with(|ui| {
+                ui.el(Small).text("Hum / Server example");
+                ui.el(A).href("/api/tasks").text("View JSON");
+            });
+            ui.el(H1).text("Release tasks");
+            let open = board.tasks.iter().filter(|task| !task.done).count();
+            ui.el(P).text(&format!("{} open · {} complete", open, board.tasks.len() - open));
+            ui.post("/tasks").class("add").with(|ui| {
+                let input = ui.el(Input).attr(Attr::Name, "title").label("New task")
+                    .attr(Attr::Placeholder, "New task").attr(Attr::Value, draft)
+                    .attr(Attr::Required, "");
+                if error.is_some() { input.attr(Attr::AriaInvalid, "true").attr(Attr::AriaDescribedBy, "error").empty(); }
+                else { input.empty(); }
+                ui.el(Button).text("Add task");
+            });
+            if let Some(message) = error { ui.el(P).attr(Attr::Id, "error").attr(Attr::Role, "alert").text(message); }
+            ui.el(Ul).with(|ui| {
+                for task in &board.tasks {
+                    ui.el(Li).class(if task.done { "done" } else { "open" }).with(|ui| {
+                        ui.el(A).href(&format!("/api/tasks/{}", task.id)).text(&format!("#{}", task.id));
+                        ui.el(Span).text(&task.title);
+                        ui.post(&format!("/tasks/{}", task.id)).with(|ui| {
+                            let label = if task.done { "Reopen" } else { "Complete" };
+                            ui.el(Button).attr(Attr::Name, "done").attr(Attr::Value, if task.done { "false" } else { "true" })
+                                .label(&format!("{} {}", label, task.title)).text(label);
+                        });
+                    });
+                }
+            });
+            ui.el(Footer).with(|ui| {
+                ui.text("Shared by everyone on this server. Restarting clears your changes.");
+                ui.el(A).href("https://hardt-llc.github.io/hum/docs/http.html").text("Read the HTTP guide");
+            });
+        });
+    })
+}

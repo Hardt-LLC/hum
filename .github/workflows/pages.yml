@@ -47,6 +47,16 @@ jobs:
           cd "$RUNNER_TEMP/starter"
           ./hum export
           cmp .hum/bin/app/app .hum/export/app/app.elf
+      - name: Check the standalone HTTP starter
+        run: |
+          mkdir "$RUNNER_TEMP/server"
+          tar -xzf .hum/site/hum-server.tar.gz -C "$RUNNER_TEMP/server"
+          cd "$RUNNER_TEMP/server"
+          ./hum test
+          ./hum serve app 4319 &
+          pid=$!
+          trap 'kill "$pid"; wait "$pid"' EXIT
+          curl -fsS --retry 10 --retry-delay 1 --retry-connrefused http://127.0.0.1:4319/api/tasks/1 | jq -e '.id == 1 and .done == false'
       - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
         if: github.ref == 'refs/heads/main'
         with:

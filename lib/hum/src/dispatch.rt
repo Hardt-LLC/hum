@@ -26,3 +26,18 @@ pub(crate) fn resolve<M: Copy>(
     }
     Some((revision + 1, message))
 }
+
+/// A host can send a method, never a handler. Of the paths that matched,
+/// only a more specific handler for the requested method can take precedence.
+#[total]
+pub(crate) fn prefer<H: Copy>(requested: u8, method: u8, best: u32, rank: u32, action: H) -> Option<H>
+    ensures accepted {
+        (h : H) → result ≡ Some h → (requested ≡ method) × (best < rank) × (h ≡ action)
+    }
+    ensures complete {
+        requested ≡ method → best < rank → result ≡ Some action
+    }
+{
+    if requested != method || rank <= best { return None; }
+    Some(action)
+}

@@ -4,12 +4,14 @@ import { readFile } from 'node:fs/promises';
 import { createServer as httpServer } from 'node:http';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
+import { httpApplication, requestType } from './http.mjs';
 import { createPolicy } from './policy.mjs';
 import { Worker, error, eventLine } from './worker.mjs';
 
 const client = new URL('../web/hum.js', import.meta.url);
 const htmlEscape = s => s.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;').replaceAll("'", '&#39;');
 const csp = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; font-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+const pageCsp = csp.replace("script-src 'self'", "script-src 'none'").replace("form-action 'none'", "form-action 'self'");
 const routes = new Map([
   ['/hum.js', 'GET'], ['/app.css', 'GET'], ['/_hum', 'POST'], ['/_hum/close', 'POST'],
 ]);
@@ -46,7 +48,7 @@ export function renderDocument({title = 'Hum', lang = 'en', description, icon, s
 export function createServer({ command, args = [], css, title = 'Hum', lang = 'en', proxy, log,
   manifest,
   maxSessions = 32, maxPerUser = proxy ? 6 : maxSessions, idleTimeoutMs = 15 * 60_000,
-  frameTimeoutMs = 30_000, shutdownTimeoutMs = 15_000, workerEnv = proxy ? {} : process.env }) {
+  frameTimeoutMs = 30_000, shutdownTimeoutMs = 15_000, workerEnv = proxy ? {} : undefined }) {
   if (typeof command !== 'string' || !command || command.includes('\0') || !Array.isArray(args) ||
       !args.every(arg => typeof arg === 'string' && !arg.includes('\0'))) throw new TypeError('Expected executable and argv.');
   for (const n of [maxSessions, maxPerUser, idleTimeoutMs, frameTimeoutMs, shutdownTimeoutMs])
@@ -66,13 +68,24 @@ export function createServer({ command, args = [], css, title = 'Hum', lang = 'e
   const cssBytes = policy && css && readFileSync(css);
   const sessions = new Map();
   const counts = new Map();
-  let draining;
+  const workers = new Set();
+  let draining, probe, app, ready = true;
 
   function stopAll() {
-    for (const {worker} of sessions.values()) worker.stop();
+    for (const worker of workers) worker.stop();
   }
   function killAll() {
-    for (const {worker} of sessions.values()) worker.child.kill('SIGKILL');
+    for (const worker of workers) worker.signal('SIGKILL');
+  }
+  function startWorker(options) {
+    const worker = new Worker(options);
+    if (!workers.size) process.once('exit', killAll);
+    workers.add(worker);
+    worker.closed.then(() => {
+      workers.delete(worker);
+      if (!workers.size) process.off('exit', killAll);
+    });
+    return worker;
   }
   function watchDisconnect(res, worker) {
     res.once('close', () => { if (!res.writableFinished) worker.stop(); });
@@ -83,8 +96,7 @@ export function createServer({ command, args = [], css, title = 'Hum', lang = 'e
     if (policy && count >= maxPerUser) throw error(429, 'Too many open pages. Close another tab and reload.');
     if (sessions.size >= maxSessions) throw error(503, 'Session limit reached. Try again later.');
     const token = randomBytes(24).toString('base64url');
-    const worker = new Worker(page.args ? {...workerOptions, args: [...args, ...page.args]} : workerOptions);
-    if (!sessions.size) process.once('exit', killAll);
+    const worker = startWorker(page.args ? {...workerOptions, args: [...args, ...page.args]} : workerOptions);
     sessions.set(token, {user, worker, busy: false, retiring: false});
     counts.set(user, count + 1);
     // Charge both quotas until the process has really exited, including on
@@ -93,7 +105,6 @@ export function createServer({ command, args = [], css, title = 'Hum', lang = 'e
       sessions.delete(token);
       const remaining = counts.get(user) - 1;
       if (remaining) counts.set(user, remaining); else counts.delete(user);
-      if (!sessions.size) process.off('exit', killAll);
       log?.({event: 'session_closed', sessions: sessions.size});
     });
     watchDisconnect(res, worker);
@@ -101,10 +112,38 @@ export function createServer({ command, args = [], css, title = 'Hum', lang = 'e
     send(res, 200, 'text/html', renderDocument(page, html, token));
   }
 
-  async function route(req, res, path) {
+  function admit(res, user) {
+    const retry = policy?.admit(user);
+    if (retry) {
+      res.setHeader('Retry-After', retry);
+      throw error(429, 'Too many requests. Try again later.');
+    }
+  }
+
+  async function route(req, res, path, check) {
+    if (check) {
+      if (app) requestType(req);
+      const ok = path === '/healthz' || (ready && !draining && (!app || app.available));
+      return send(res, ok ? 200 : 503, 'text/plain', ok ? 'ok' : 'unavailable');
+    }
     if (draining) throw error(503, 'Service is shutting down.');
     const user = policy ? policy.authenticate(req) : localRequest(req) ? 'local' : null;
     if (!user) throw error(403, 'Request not permitted.');
+    if (!ready) throw error(503, 'Application unavailable.');
+    if (app) {
+      const type = requestType(req);
+      if (path === '/healthz' || path === '/readyz') throw error(404, 'Not found.');
+      if (path === '/app.css') {
+        if (!css) throw error(404, 'Not found.');
+        if (req.method !== 'GET' && req.method !== 'HEAD') {
+          res.setHeader('Allow', 'GET, HEAD');
+          throw error(405, 'Method not allowed.');
+        }
+        return send(res, 200, 'text/css', req.method === 'HEAD' ? undefined : cssBytes ?? await readFile(css));
+      }
+      admit(res, user);
+      return app.serve(req, res, policy ? user : '', type);
+    }
     const page = pages.get(path);
     const asset = assets.get(path);
     if (!page && !asset && pages.has(path + '/') && (req.method === 'GET' || req.method === 'HEAD')) {
@@ -125,13 +164,7 @@ export function createServer({ command, args = [], css, title = 'Hum', lang = 'e
     }
     if (path === '/hum.js') return send(res, 200, 'text/javascript', jsBytes ?? await readFile(client));
     if (path === '/app.css') return send(res, 200, 'text/css', cssBytes ?? await readFile(css));
-    if (policy && path !== '/_hum/close') {
-      const retry = policy.admit(user);
-      if (retry) {
-        res.setHeader('Retry-After', retry);
-        throw error(429, 'Too many requests. Try again later.');
-      }
-    }
+    if (path !== '/_hum/close') admit(res, user);
     if (page) return open(user, res, page);
 
     const session = sessions.get(req.headers['x-hum-session']);
@@ -168,22 +201,19 @@ export function createServer({ command, args = [], css, title = 'Hum', lang = 'e
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Content-Security-Policy', csp);
     res.setHeader('Referrer-Policy', 'no-referrer');
-    if (req.method === 'GET' && (path === '/healthz' || path === '/readyz') &&
-        (req.socket.remoteAddress === '127.0.0.1' || req.socket.remoteAddress === '::1')) {
-      const ready = path === '/healthz' || !draining;
-      return send(res, ready ? 200 : 503, 'text/plain', ready ? 'ok' : 'draining');
-    }
-    if (log) {
+    const check = req.method === 'GET' && (path === '/healthz' || path === '/readyz') &&
+      (req.socket.remoteAddress === '127.0.0.1' || req.socket.remoteAddress === '::1');
+    if (log && !check) {
       const start = performance.now();
-      res.once('close', () => log({event: 'request', method: req.method, route: routes.has(path) ? path : 'other',
+      res.once('close', () => log({event: 'request', method: req.method, route: app ? 'http' : routes.has(path) ? path : 'other',
         status: res.writableFinished ? res.statusCode : 499, ms: Math.round(performance.now() - start), sessions: sessions.size}));
     }
-    route(req, res, path).catch(e => {
+    route(req, res, path, check).catch(e => {
       if (res.destroyed) return;
       if (!req.complete) res.shouldKeepAlive = false;
       const status = e.status ?? 500;
       const message = e.status ? e.message : 'Internal server error.';
-      if (pages.has(path) && req.headers.accept?.includes('text/html')) {
+      if (!app && pages.has(path) && req.headers.accept?.includes('text/html')) {
         const body = `<main><h1>${status}</h1><p>${htmlEscape(message)}</p><a href="${htmlEscape(path)}">Try again</a></main>`;
         return send(res, status, 'text/html', renderDocument({title, lang}, body));
       }
@@ -194,20 +224,25 @@ export function createServer({ command, args = [], css, title = 'Hum', lang = 'e
   server.maxConnections = 128;
   server.once('close', stopAll);
 
-  // Validate both directions of the real executable before publishing a port.
-  // An empty line is invalid, so it must never cause an application update.
-  server.probe = async () => {
-    const worker = new Worker(workerOptions);
+  async function detect() {
+    if (draining) throw error(503, 'Service is shutting down.');
+    ready = false;
+    const worker = startWorker({...workerOptions, quiet: !!policy || !!log || !process.stderr.isTTY});
     try {
-      const html = await worker.firstFrame();
-      const frame = await worker.exchange('\n');
-      if (frame.status !== 'stale' || frame.revision !== '0' || frame.html !== html)
-        throw error(502, 'Worker failed the startup probe.');
+      const mode = await worker.probe();
+      if (mode === 'http') {
+        app = httpApplication(worker, reply => renderDocument({title: reply.title || title, lang,
+          stylesheet: css ? '/app.css' : undefined}, reply.body), pageCsp);
+      }
+      ready = true;
+      return mode;
     } finally {
-      worker.stop();
-      await worker.closed;
+      if (!app) { worker.stop(); await worker.closed; }
     }
-  };
+  }
+  // A new process would reset application state. Even concurrent probe calls
+  // share the original startup outcome; readiness observes the worker itself.
+  server.probe = () => probe ??= detect();
   server.drain = () => {
     if (draining) return draining;
     log?.({event: 'draining', sessions: sessions.size});
@@ -218,7 +253,8 @@ export function createServer({ command, args = [], css, title = 'Hum', lang = 'e
       }, shutdownTimeoutMs).unref();
       server.close(() => {
         clearTimeout(deadline);
-        Promise.all(Array.from(sessions.values(), s => s.worker.closed)).then(resolve);
+        stopAll(); // Also closes a startup worker when we never acquired a listener.
+        Promise.all(Array.from(workers, worker => worker.closed)).then(resolve);
       });
     });
     return draining;
@@ -228,12 +264,12 @@ export function createServer({ command, args = [], css, title = 'Hum', lang = 'e
 
 async function main(argv) {
   const sep = argv.indexOf('--');
-  if (sep < 0 || !argv[sep + 1]) throw new Error('Usage: node host/server.mjs [--production] [--port N] [--title TEXT] [--css FILE] [--lang LANG] -- COMMAND [ARGS...]');
+  if (sep < 0 || !argv[sep + 1]) throw error(400, 'Usage: node host/server.mjs [--production] [--port N] [--title TEXT] [--css FILE] [--lang LANG] -- COMMAND [ARGS...]');
   const {values} = parseArgs({args: argv.slice(0, sep), options: {
     port: {type: 'string', default: '4317'}, css: {type: 'string'}, title: {type: 'string'}, lang: {type: 'string'},
     production: {type: 'boolean', default: false},
   }});
-  if (!/^\d+$/.test(values.port) || Number(values.port) > 65535) throw new Error('Invalid port.');
+  if (!/^\d+$/.test(values.port) || Number(values.port) > 65535) throw error(400, 'Invalid port.');
   const {production, port, ...options} = values;
   if (production) {
     const manifest = new URL('../web/routes.json', import.meta.url);
@@ -249,16 +285,23 @@ async function main(argv) {
     options.log = entry => console.log(JSON.stringify({time: new Date().toISOString(), ...entry}));
   }
   const server = createServer({...options, command: argv[sep + 1], args: argv.slice(sep + 2)});
-  if (production) await server.probe();
-  server.on('error', err => { console.error(err.message); process.exitCode = 1; });
-  process.once('SIGINT', server.drain);
-  process.once('SIGTERM', server.drain);
-  server.listen(Number(port), production ? '0.0.0.0' : '127.0.0.1', () => {
-    if (production) options.log({event: 'ready', port: server.address().port});
-    else console.log(`http://127.0.0.1:${server.address().port}`);
-  });
+  let stopping = false;
+  function stop() { stopping = true; return server.drain(); }
+  process.on('SIGINT', stop);
+  process.on('SIGTERM', stop);
+  server.on('error', () => { console.error('HTTP listener unavailable.'); process.exitCode = 1; stop(); });
+  try {
+    await server.probe();
+    if (stopping) return;
+    server.listen(Number(port), production ? '0.0.0.0' : '127.0.0.1', () => {
+      if (production) options.log({event: 'ready', port: server.address().port});
+      else console.log(`http://127.0.0.1:${server.address().port}`);
+    });
+  } catch (e) {
+    if (!stopping) { await stop(); throw e; }
+  }
 }
 
 if (process.argv[1] && import.meta.url === import.meta.resolve(pathToFileURL(process.argv[1]).href)) {
-  main(process.argv.slice(2)).catch(err => { console.error(err.message); process.exitCode = 1; });
+  main(process.argv.slice(2)).catch(err => { console.error(err.status ? err.message : 'Could not start Hum server.'); process.exitCode = 1; });
 }

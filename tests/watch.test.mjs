@@ -23,6 +23,7 @@ if (command === 'build') {
     if (verdict.toString() === '+') {
       mkdirSync('.hum', {recursive: true});
       writeFileSync('.hum/checked', version);
+      writeFileSync(process.env.HUM_WATCH_DIR + '/mode', version.startsWith('http') ? 'http' : 'live');
     }
     process.exit(verdict.toString() === '+' ? 0 : 1);
   });
@@ -184,6 +185,29 @@ test('site watches its linked source and keeps the old manifest until a successf
   loop.verdict('+');
   await loop.next('serve');
   gone(replacement.pid);
+});
+
+test('switching to a shared router, editing it and switching back replace the process only on success', {timeout: 12_000}, async t => {
+  const {source, start} = project(t);
+  const loop = start();
+  await loop.next('build');
+  loop.verdict('+');
+  let previous = await loop.next('serve');
+  for (const version of ['http', 'http2', 'live']) {
+    source(version);
+    await loop.next('build');
+    if (version === 'http2') {
+      loop.verdict('-');
+      source('http2 fixed');
+      await loop.next('build');
+      assert.equal((await refresh(previous)).version, 'http');
+    }
+    loop.verdict('+');
+    const next = await loop.next('serve');
+    gone(previous.pid);
+    assert.equal((await refresh(next)).version, version === 'http2' ? 'http2 fixed' : version);
+    previous = next;
+  }
 });
 
 test('a server that cannot start terminates watch with its exit status', {timeout: 5000}, async t => {

@@ -6,15 +6,15 @@ Build an app, check its behavior, and run a single instance on a private network
 
 Run these commands from the project root. The default package is `app` in a starter project and `examples/desk` in the framework checkout. The default port is `4317`.
 
-`./hum new <destination>`
-: In a framework checkout, create an independent [starter project](first-app.html#package) in a new directory.
+`./hum new [--server] <destination>`
+: In a framework checkout, create an [HTTP server](http.html#start) with `--server`, or a [counter](first-app.html#package) without it. The directory must not exist.
 `./hum export [package]`
 : Build an experimental [browser export](browser.html#export) for a static host. `./hum export site` builds the overview, guide, demos and downloads.
 
 `./hum dev [package] [port]`
-: Build and serve the package on loopback, without authentication.
+: Build and serve the package on loopback, without authentication. `Router::run` starts a shared HTTP application; `run(model)` starts a separate model per document.
 `./hum watch [package] [port]`
-: Build, serve and recheck after saves in the package, `lib/`, the launcher or root Bazel settings. A failed build leaves the last checked app available. Refresh after a successful check to start a new model. Stop with Ctrl+C.
+: Build, serve and recheck after saves in the package, `lib/`, the launcher or root Bazel settings. A failed build leaves the last checked app available. A successful check restarts an HTTP router and clears its state. For a live document, refresh to start a new model. Stop with Ctrl+C.
 `./hum build [package]`
 : Compile into `.hum/bin/`. Set `HUM_BAZEL_CACHE` to choose a Docker volume for Bazel.
 `./hum serve [package] [port]`
@@ -26,7 +26,7 @@ For example, `./hum watch examples/counter 4318` keeps existing tabs running whi
 
 ## Run the tests {#tests}
 
-In a starter, `./hum test` builds the app and runs the Rattle library tests. In a full checkout, it also builds both examples and [this site](index.html#site) and runs the Node tests. Render the site and install Playwright to exercise both transports in Chrome:
+In a starter, `./hum test` builds the app and runs the Rattle library tests. In a full checkout, it also builds all three examples and [this site](index.html#site) and runs the Node tests. Render the site and install Playwright to exercise the examples in Chrome:
 
 ```
 ./hum test
@@ -58,8 +58,10 @@ For deployment, use x86-64-v3 Linux with Docker Engine 25 or later and Compose v
 
 ## Limits and shutdown {#limits}
 
-By default a release host allows 32 documents, 6 per user and 240 page opens or events per user per minute. The per-user limits return `429`; a full instance rejects new documents with `503`.
+By default a release host allows 240 app requests per user per minute. An [HTTP router](http.html#process) has one shared worker and room for 32 concurrent requests. Behind the proxy, methods other than GET, HEAD and OPTIONS require the configured HTTPS origin in the `Origin` header.
 
-Idle workers expire after 15 minutes. A subsequent event returns `410`. A frame taking longer than 30 seconds returns `504`. Do not automatically retry actions with unknown outcomes.
+A live app allows 32 documents, 6 per user by default. The per-user limits return `429`; a full instance rejects new documents with `503`.
+
+Idle document workers expire after 15 minutes. A subsequent event returns `410`. A router has no idle timeout. In either mode a frame taking longer than 30 seconds returns `504`. Do not automatically retry actions with unknown outcomes.
 
 On shutdown the host allows 15 seconds for in-flight requests. Replacing the instance discards every in-memory model. Notify users before deploying.

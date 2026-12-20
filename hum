@@ -18,7 +18,7 @@ default=app
 if [[ -f host/new.mjs ]]; then default=examples/desk; fi
 usage() {
     echo 'Usage: ./hum {dev|watch|serve} [package] [port] | ./hum {build|export} [package] | ./hum worker [package] [args...] | ./hum test | ./hum release [package] [image:tag]' >&2
-    if [[ -f host/new.mjs ]]; then echo 'Create a standalone app: ./hum new <destination>' >&2; fi
+    if [[ -f host/new.mjs ]]; then echo 'Create a standalone app: ./hum new [--server] <destination>' >&2; fi
     echo "Default package: $default. A package and its rattle_binary have the same name." >&2
     exit 2
 }
@@ -55,10 +55,13 @@ build() (
     # executable before publishing either half of a watched build.
     if [[ -n ${HUM_WATCH_DIR:-} ]]; then
         if [[ $package = site && -f host/new.mjs ]]; then
-            HUM_SITE_CANDIDATE="$stage/site/site" node site/build.mjs --bundle "$HUM_WATCH_DIR"
-        elif [[ -f $package/app.css ]]; then
-            cp "$package/app.css" "$stage/app.css"
-            mv -f "$stage/app.css" "$HUM_WATCH_DIR/"
+            HUM_CANDIDATE="$stage/site/site" node site/build.mjs --bundle "$HUM_WATCH_DIR"
+        else
+            node host/inspect.mjs "$package" "$stage/$package/${package##*/}" > "$HUM_WATCH_DIR/mode"
+            if [[ -f $package/app.css ]]; then
+                cp "$package/app.css" "$stage/app.css"
+                mv -f "$stage/app.css" "$HUM_WATCH_DIR/"
+            fi
         fi
     fi
     mv -f "$stage/rattle-licenses.tar.gz" "$out/"
@@ -76,7 +79,7 @@ release() (
     stage=$(mktemp -d)
     trap 'rm -rf -- "$stage"' EXIT
     mkdir "$stage/host" "$stage/web"
-    cp host/{server,worker,policy}.mjs "$stage/host/"
+    cp host/{server,worker,policy,http}.mjs "$stage/host/"
     cp web/{hum.js,wire.mjs} "$out/rattle-licenses.tar.gz" LICENSE "$stage/web/"
     if [[ $package = site && -f site/build.mjs ]]; then node site/build.mjs --bundle "$stage/web"; fi
     cp "$binary" "$stage/app"
@@ -88,12 +91,12 @@ command=${1:-dev}
 package=${2:-$default}
 [[ $package =~ ^[a-zA-Z_][a-zA-Z0-9_]*(/[a-zA-Z_][a-zA-Z0-9_]*)*$ ]] || usage
 binary="$out/$package/${package##*/}"
-if [[ $command = worker && $package = site && -n ${HUM_SITE_CANDIDATE:-} ]]; then binary=$HUM_SITE_CANDIDATE; fi
+if [[ $command = worker && -n ${HUM_CANDIDATE:-} ]]; then binary=$HUM_CANDIDATE; fi
 case "$command" in
     test)
         if [[ $default = app ]]; then build test app; exit; fi
-        build test examples/desk examples/counter site
-        exec node --test tests/{live,new,policy,service,watch}.test.mjs ;;
+        build test examples/desk examples/counter examples/server site
+        exec node --test tests/{http,live,new,policy,service,watch}.test.mjs ;;
     watch)
         [[ $# -le 3 ]] || usage
         exec node host/watch.mjs "$package" "${@:3}" ;;
@@ -115,7 +118,7 @@ case "$command" in
     *) usage ;;
 esac
 if [[ ! -x $binary ]]; then echo "Build the app first: ./hum build $package" >&2; exit 1; fi
-worker=("${container[@]}" -i --network none --read-only --pids-limit 32 --user 65534:65534
+worker=("${container[@]}" --init -i --network none --read-only --pids-limit 32 --user 65534:65534
     -v "$binary:/app:ro" "$image" /app)
 if [[ $command = worker ]]; then exec "${worker[@]}" "${@:3}"; fi
 if [[ $package = site && -f site/build.mjs ]]; then exec node site/build.mjs --serve "${3:-4321}"; fi

@@ -1,27 +1,38 @@
 use crate::{Msg, Site, Ui, listing};
 use hum::{Attr, Tag::*};
 
-pub const INTRO: &str = "Hum checks each event against the view that produced it. Run the same app on a server or in a browser tab.";
+pub const INTRO: &str = "Serve HTML and JSON from the same Rattle program. Write a handler for each route and share state between requests.";
 
 pub fn view(ui: &mut Ui, site: &Site<'_>) {
     ui.el(Main).attr(Attr::Id, "main").with(|ui| {
         ui.el(Section).class("hero").attr(Attr::AriaLabelledBy, "headline").with(|ui| {
             ui.el(Div).with(|ui| {
                 ui.el(H1).attr(Attr::Id, "headline").with(|ui| {
-                    ui.text("Web interfaces,");
+                    ui.text("Sites and APIs,");
                     ui.el(Br).empty();
                     ui.text("written in ");
                     ui.el(Em).text("Rattle.");
                 });
                 ui.el(P).text(INTRO);
                 ui.el(Div).class("actions").with(|ui| {
-                    let demo = if site.offline { "./try/desk/" } else { "https://hardt-llc.github.io/hum/try/desk/" };
-                    ui.el(A).class("primary forward").href(demo).text("Try in browser");
+                    ui.el(A).class("primary forward").href("./docs/http.html").text("Build a server");
                     ui.el(A).class("start").href("./docs/").text("Get started");
                 });
             });
             ui.image("./assets/hummingbird.webp", "An engraved hummingbird with a copper throat in front of a sound wave.")
                 .class("bird").attr(Attr::Width, "1357").attr(Attr::Height, "920").empty();
+        });
+        ui.el(Section).attr(Attr::Id, "examples").class("example").attr(Attr::AriaLabelledBy, "server-title").with(|ui| {
+            ui.el(Div).class("step").with(|ui| {
+                ui.el(H2).attr(Attr::Id, "server-title").text("One list, two clients");
+                ui.el(P).text("Add a task in the browser. Mark it complete with curl. Both requests reach the same board, and the form works without JavaScript.");
+                ui.el(A).class("forward").href("./docs/http.html#start").text("Run the example");
+                ui.el(A).class("forward").href("./hum-server.tar.gz").attr(Attr::Download, "").text("Download the server starter");
+            });
+            let source = include_str!("server.txt");
+            let start = source.find("fn main()").unwrap();
+            let end = start + source[start..].find("\n}").unwrap() + 2;
+            ui.el(Div).class("sample").with(|ui| listing::code(ui, "examples/server/src/main.rt", &source[start..end]));
         });
         example(ui, site);
         ui.el(Section).class("proof").attr(Attr::AriaLabelledBy, "proof-title").with(|ui| {
@@ -59,7 +70,7 @@ fn example(ui: &mut Ui, site: &Site<'_>) {
         ("Update", "Add increments the count without wrapping. Reset sets it to zero. Only update gets a mutable reference to the model.", change),
         ("View", "The view prints the count and binds each button to a message. The browser gets HTML and slot numbers, not the messages themselves.", view.split_once("\n}").unwrap().0),
     ];
-    ui.el(Section).attr(Attr::Id, "examples").class("example").attr(Attr::AriaLabelledBy, "counter-title").with(|ui| {
+    ui.el(Section).class("example").attr(Attr::AriaLabelledBy, "counter-title").with(|ui| {
         ui.el(Div).class("step").with(|ui| {
             ui.el(H2).attr(Attr::Id, "counter-title").text("A counter in Hum");
             ui.el(Div).attr(Attr::Role, "tablist").label("Counter walkthrough").with(|ui| {
@@ -77,7 +88,8 @@ fn example(ui: &mut Ui, site: &Site<'_>) {
             }
             let demo = if site.offline { "./try/counter/" } else { "https://hardt-llc.github.io/hum/try/counter/" };
             ui.el(A).class("forward").href(demo).text("Run the counter");
-            ui.el(A).class("forward").href("./docs/first-app.html").text("Build your own");
+            let desk = if site.offline { "./try/desk/" } else { "https://hardt-llc.github.io/hum/try/desk/" };
+            ui.el(A).class("forward").href(desk).text("Try the interactive checklist");
         });
         for (i, &(_, _, sample)) in steps.iter().enumerate() {
             let panel = ui.el(Div).class("sample").attr(Attr::Role, "tabpanel").attr(Attr::Id, &format!("panel-{}", i))

@@ -1,13 +1,19 @@
-//! Message-driven components. Only the model can interpret its messages.
+//! HTTP handlers and message-driven interfaces with a shared HTML renderer.
 #![dialect(Rust)]
 
 mod dispatch;
+mod http;
+mod json;
 mod route;
 mod view;
 mod wire;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod http_tests;
 
+pub use http::{Page, Request, Response, Router};
+pub use json::Json;
 pub use route::Route;
 pub use view::{Attr, Element, Tag, View};
 pub use wire::{Data, run};

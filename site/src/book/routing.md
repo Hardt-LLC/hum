@@ -4,6 +4,8 @@ Give a screen its own URL without opening a new session. The same links work on 
 
 ## Open a task {#demo}
 
+These are screen locations after a `#`. For a URL that curl or another service can request, register an [HTTP route](http.html#routes) instead.
+
 [Open task 2](https://hardt-llc.github.io/hum/try/desk/#/tasks/2). Edit its title and save. Select **All**, then use the browser’s Back button. The title is still there. In the state inspector, look for `Msg::Navigate` after `Msg::Save(2)`.
 
 The URL identifies a screen, not a copy of your data. A new tab or a reload starts with the original checklist. A task you created in another session might not exist.

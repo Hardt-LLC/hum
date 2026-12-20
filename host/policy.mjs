@@ -21,7 +21,7 @@ export function createPolicy({ origin, secret, requestsPerMinute = 240 }) {
   function authenticate(req) {
     const h = req.headersDistinct;
     if (h.host?.length !== 1 || (h.host[0] !== host && h.host[0] !== explicitHost)) return null;
-    if (h.origin === undefined ? req.method === 'POST' :
+    if (h.origin === undefined ? !['GET', 'HEAD', 'OPTIONS'].includes(req.method) :
         h.origin.length !== 1 || (h.origin[0] !== canonicalOrigin && h.origin[0] !== explicitOrigin)) return null;
     const site = h['sec-fetch-site'];
     if (site && (site.length !== 1 || !/^(same-origin|same-site|none)$/.test(site[0]))) return null;

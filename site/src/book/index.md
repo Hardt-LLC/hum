@@ -1,8 +1,10 @@
 # Quickstart
 
-Try an app without installing anything, then run the same counter on a local server.
+Start a website and JSON API, or try an interactive app in a browser tab.
 
 ## Try it now {#try}
+
+For a website or API, follow [Websites and APIs](http.html). The [server starter](../hum-server.tar.gz) has a native HTML form, a JSON API and one shared list. It needs a local server.
 
 [Run the counter](https://hardt-llc.github.io/hum/try/counter/) or [edit a checklist](https://hardt-llc.github.io/hum/try/desk/). Both examples run the Rattle executable in your tab. The [browser guide](browser.html) explains how it works and what the emulator can’t do.
 

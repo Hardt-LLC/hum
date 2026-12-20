@@ -58,7 +58,11 @@ fn hex(byte: u8) -> Option<u8> {
     }
 }
 
-fn decode_component(raw: &str, query: bool) -> Option<String> {
+#[derive(Clone, Copy)]
+enum Component { Path, Query, Form }
+
+fn decode_component(raw: &str, part: Component) -> Option<String> {
+    let path = matches!(part, Component::Path);
     let mut out = Vec::with_capacity(raw.len());
     let mut bytes = raw.bytes();
     while let Some(byte) = bytes.next() {
@@ -67,34 +71,50 @@ fn decode_component(raw: &str, query: bool) -> Option<String> {
                 let high = hex(bytes.next()?)?;
                 let low = hex(bytes.next()?)?;
                 let value = high * 16 + low;
-                if !query && value == b'/' {
+                if path && value == b'/' {
                     return None;
                 }
                 value
             }
-            b'+' if query => b' ',
+            b'+' if !path => b' ',
             _ => byte,
         };
-        if !query && decoded == b'\\' {
+        if path && decoded == b'\\' {
             return None;
         }
         out.push(decoded);
     }
     let value = String::from_utf8(out).ok()?;
-    if value.chars().any(char::is_control) {
+    let form = matches!(part, Component::Form);
+    if value.chars().any(|c| c.is_control() && !(form && matches!(c, '\t' | '\r' | '\n'))) {
         return None;
     }
     Some(value)
 }
 
+fn fields(raw: &str, part: Component) -> Option<Data> {
+    let mut data = Data::new();
+    for pair in raw.split('&') {
+        if pair.is_empty() { continue; }
+        if data.fields().len() == 64 { return None; }
+        let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+        data.push(decode_component(name, part)?, decode_component(value, part)?);
+    }
+    Some(data)
+}
+
+pub(crate) fn form_fields(body: &str) -> Option<Data> {
+    fields(body, Component::Form)
+}
+
 impl Route {
-    /// Parses the part after `#`: at most 4096 bytes and 64 query fields.
+    /// Parses a local request target: at most 4096 bytes and 64 query fields.
     pub fn parse(url: &str) -> Option<Route> {
         if url.len() > 4096 || !url.starts_with('/') || url.contains('#') {
             return None;
         }
         let (raw_path, raw_query) = url.split_once('?').unwrap_or((url, ""));
-        let path = decode_component(raw_path, false)?;
+        let path = decode_component(raw_path, Component::Path)?;
         if path != "/" {
             for segment in path[1..].split('/') {
                 if segment.is_empty() || segment == "." || segment == ".." {
@@ -102,18 +122,7 @@ impl Route {
                 }
             }
         }
-        let mut query = Data::new();
-        for pair in raw_query.split('&') {
-            if pair.is_empty() {
-                continue;
-            }
-            if query.fields().len() == 64 {
-                return None;
-            }
-            let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
-            query.push(decode_component(name, true)?, decode_component(value, true)?);
-        }
-        Some(Route { path, query })
+        Some(Route { path, query: fields(raw_query, Component::Query)? })
     }
 
     pub fn path(&self) -> &str {
@@ -126,6 +135,11 @@ impl Route {
 
     /// Matches decoded literals and captures each `:name` as one segment.
     pub fn at(&self, pattern: &str) -> Option<Data> {
+        self.match_path(pattern, true)
+    }
+
+    // The router validates parameter names once and copies only the winning captures.
+    pub(crate) fn match_path(&self, pattern: &str, capture: bool) -> Option<Data> {
         let parts = pattern.strip_prefix('/')?;
         let mut segments = self.path[1..].split('/');
         let mut captures = Data::new();
@@ -135,7 +149,7 @@ impl Route {
                 if name.is_empty() || segment.is_empty() || captures.get(name).is_some() {
                     return None;
                 }
-                captures.push(name.to_string(), segment.to_string());
+                if capture { captures.push(name.to_string(), segment.to_string()); }
             } else if part != segment {
                 return None;
             }
