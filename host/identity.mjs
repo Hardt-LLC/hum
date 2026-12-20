@@ -12,11 +12,9 @@ function fields(value, allowed) {
   if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).some(k => !allowed.includes(k))) throw invalid();
 }
 
-// Metadata is pinned by the operator. Nothing in a token or callback selects
-// an issuer, a key source, an algorithm, a client, or a redirect destination.
-export function createIdentity(source, secure, origin, shared) {
-  let config;
-  try { config = JSON.parse(source); } catch { throw invalid(); }
+// The operator pins every endpoint, key source, client and algorithm. Users are
+// unique across the entire configuration, even when two issuers share a sub.
+function createIssuer(config, secure, origin, users) {
   fields(config, ['issuer', 'jwksUri', 'algorithm', 'audience', 'oauth', 'accounts', 'allowLoopbackHttp']);
   const {issuer, jwksUri, algorithm = 'RS256', audience, oauth, allowLoopbackHttp = false} = config;
   if (typeof allowLoopbackHttp !== 'boolean' || !['RS256', 'PS256', 'ES256'].includes(algorithm) ||
@@ -31,7 +29,7 @@ export function createIdentity(source, secure, origin, shared) {
     return target;
   }
   url(issuer);
-  const keys = url(jwksUri, true), accounts = new Map(), users = new Set();
+  const keys = url(jwksUri, true), accounts = new Map();
   if (!Array.isArray(config.accounts) || !config.accounts.length) throw invalid();
   for (const record of config.accounts) {
     fields(record, ['subject', 'user', 'roles']);
@@ -91,16 +89,12 @@ export function createIdentity(source, secure, origin, shared) {
     return verifiedAccount(checked.payload, proxyUser);
   }
 
-  // Binding and state are independent: callback URL possession alone does not
-  // identify the initiating browser. Only the opaque binding goes in a cookie.
-  const pending = shared ?? new Map();
-  const cancel = binding => shared ? pending.remove(binding) : pending.delete(binding);
   const redirectFor = host => {
     const incoming = new URL(`${secure ? 'https' : 'http'}://${host}${callbackEndpoint}`).href;
     if (secure && incoming !== oauth.redirectUri) throw denied();
     return incoming;
   };
-  async function start(host, previous, proxyUser, sessionId) {
+  async function start(host) {
     const redirectUri = redirectFor(host), api = await loadOAuth();
     const verifier = api.generateRandomCodeVerifier(), challenge = await api.calculatePKCECodeChallenge(verifier);
     const state = api.generateRandomState(), nonce = api.generateRandomNonce(), binding = api.generateRandomState();
@@ -108,30 +102,14 @@ export function createIdentity(source, secure, origin, shared) {
     const params = {client_id: client.client_id, redirect_uri: redirectUri, response_type: 'code',
       scope: 'openid', code_challenge_method: 'S256', code_challenge: challenge, state, nonce};
     for (const [key, value] of Object.entries(params)) location.searchParams.set(key, value);
-    const tx = {state, nonce, verifier, redirectUri, proxyUser, sessionId};
-    if (shared) await pending.put(binding, tx, transactionSeconds * 1000, previous, false);
-    else {
-      const now = performance.now();
-      for (const [id, entry] of pending) { if (entry.until > now) break; pending.delete(id); }
-      pending.delete(previous);
-      if (pending.size >= maxTransactions) throw error(503, 'Too many sign-in attempts in progress.');
-      pending.set(binding, {...tx, until: now + transactionSeconds * 1000});
-    }
-    return {binding, seconds: transactionSeconds, location: location.href};
+    return {binding, location:location.href, tx:{state, nonce, verifier, redirectUri}};
   }
-  async function finish(host, query, binding, proxyUser) {
-    if (!oauth) throw denied();
-    const tx = await pending.get(binding), redirectUri = redirectFor(host);
-    if (!tx || (!shared && tx.until <= performance.now()) || tx.proxyUser !== proxyUser || tx.redirectUri !== redirectUri ||
-        query.getAll('state').length !== 1 || query.get('state') !== tx.state) throw denied();
-    // Only one callback may consume the binding, even across replicas. A
-    // mismatched state or proxy user cannot burn a legitimate sign-in.
-    if (!await cancel(binding)) throw denied();
+  async function finish(tx, query, proxyUser) {
     const api = await loadOAuth(), signatures = await loadJose();
     jwks ??= signatures.createRemoteJWKSet(keys);
     try {
       const params = api.validateAuthResponse(metadata, client, query, tx.state);
-      const response = await api.authorizationCodeGrantRequest(metadata, client, authenticate, params, redirectUri, tx.verifier,
+      const response = await api.authorizationCodeGrantRequest(metadata, client, authenticate, params, tx.redirectUri, tx.verifier,
         {[api.allowInsecureRequests]: allowLoopbackHttp, signal: AbortSignal.timeout(5000)});
       const tokens = await api.processAuthorizationCodeResponse(metadata, client, response, {expectedNonce: tx.nonce, requireIdToken: true});
       // The code-flow library validates OIDC claims under token-endpoint TLS.
@@ -143,5 +121,64 @@ export function createIdentity(source, secure, origin, shared) {
       return {account: verifiedAccount(claims, proxyUser), sessionId: tx.sessionId};
     } catch { throw denied(); }
   }
-  return {verify, start, finish, cancel, oauth: !!oauth};
+  return {issuer, verify, start, finish, redirectFor, oauth:!!oauth};
+}
+
+export function createIdentity(source, secure, origin, shared) {
+  let config;
+  try { config = JSON.parse(source); } catch { throw invalid(); }
+  const named = config && Object.hasOwn(config, 'providers');
+  if (named) {
+    fields(config, ['providers']);
+    const map = config.providers;
+    if (!map || typeof map !== 'object' || Array.isArray(map) || !Object.keys(map).length || Object.keys(map).length > 16 ||
+        !Object.keys(map).every(id => /^[a-z][a-z0-9-]{0,31}$/.test(id))) throw invalid();
+  }
+  const choices = [], providers = new Map(), issuers = new Map(), users = new Set();
+  for (const [id, record] of named ? Object.entries(config.providers) : [['',config]]) {
+    const adapter = createIssuer(record, secure, origin, users);
+    if (issuers.has(adapter.issuer)) throw invalid();
+    issuers.set(adapter.issuer, adapter); providers.set(id, adapter);
+    if (adapter.oauth) choices.push(id);
+  }
+  async function verify(token, proxyUser) {
+    let adapter = providers.get('');
+    if (named) {
+      // This unverified hint only indexes a fixed map; it never supplies a URL,
+      // authenticates claims, or changes the verifier's expected issuer/audience.
+      const {decodeJwt} = await import('jose');
+      try { adapter = issuers.get(decodeJwt(token).iss); } catch { throw denied(); }
+      if (!adapter) throw denied();
+    }
+    return adapter.verify(token, proxyUser);
+  }
+  // One aggregate bound, one cookie and one atomic consume for all issuers.
+  const pending = shared ?? new Map();
+  const cancel = binding => shared ? pending.remove(binding) : pending.delete(binding);
+  async function start(id, host, previous, proxyUser, sessionId) {
+    const adapter = providers.get(id);
+    if (!adapter?.oauth) throw denied();
+    const {binding, location, tx} = await adapter.start(host);
+    Object.assign(tx, {provider:id, proxyUser, sessionId});
+    if (shared) await pending.put(binding, tx, transactionSeconds * 1000, previous, false);
+    else {
+      const now = performance.now();
+      for (const [key, entry] of pending) { if (entry.until > now) break; pending.delete(key); }
+      pending.delete(previous);
+      if (pending.size >= maxTransactions) throw error(503, 'Too many sign-in attempts in progress.');
+      pending.set(binding, {...tx, until:now + transactionSeconds * 1000});
+    }
+    return {binding, seconds:transactionSeconds, location};
+  }
+  async function finish(host, query, binding, proxyUser) {
+    const tx = await pending.get(binding), adapter = providers.get(tx?.provider ?? (named ? undefined : ''));
+    if (!tx || !adapter?.oauth || !shared && tx.until <= performance.now() || tx.proxyUser !== proxyUser ||
+        tx.redirectUri !== adapter.redirectFor(host) || query.getAll('state').length !== 1 || query.get('state') !== tx.state ||
+        named && (query.getAll('iss').length !== 1 || query.get('iss') !== adapter.issuer)) throw denied();
+    // RFC 9207: check the authorization server identity BEFORE exchanging a code. Neither
+    // the query nor a token may redirect the verifier or client secret to another endpoint.
+    if (!await cancel(binding)) throw denied();
+    return adapter.finish(tx, query, proxyUser);
+  }
+  return {verify, start, finish, cancel, oauth:choices.length > 0, choices:named ? choices : undefined};
 }

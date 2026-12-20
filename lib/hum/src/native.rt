@@ -1,5 +1,6 @@
 //! A bounded HTTP/1.1 socket loop for a loopback-published container.
 mod persistence;
+pub(crate) mod postgres;
 
 use crate::{Page, Response, Router, Snapshot};
 use crate::http::Routes;
@@ -28,6 +29,7 @@ const DRAIN_MILLIS: u64 = 250;
 pub struct Native {
     workers: usize,
     store: bool,
+    postgres: bool,
     stylesheet: Option<&'static str>,
 }
 
@@ -36,10 +38,10 @@ impl Native {
         if !(1..=MAX_WORKERS).contains(&workers) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "Expected 1 to 8 native workers"));
         }
-        Ok(Self { workers, store: false, stylesheet: None })
+        Ok(Self { workers, store: false, postgres: false, stylesheet: None })
     }
 
-    /// No arguments selects the hosted worker. --store requires an explicit worker count.
+    /// No arguments selects the hosted worker. Storage flags follow an explicit worker count.
     pub fn from_args() -> io::Result<Option<Self>> {
         let mut args = std::env::args();
         let _program = args.next_bytes();
@@ -48,7 +50,7 @@ impl Native {
 
     fn parse<'a>(mut next: impl FnMut() -> Option<&'a [u8]>) -> io::Result<Option<Self>> {
         let Some(flag) = next() else { return Ok(None); };
-        let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "Expected --hum-native [1..8 [--store]]");
+        let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "Expected --hum-native [1..8 [--store|--postgres]]");
         if flag != b"--hum-native" { return Err(invalid()); }
         let workers = match next() {
             None => 1,
@@ -59,8 +61,10 @@ impl Native {
         };
         let mut native = Self::new(workers)?;
         if let Some(flag) = next() {
-            if flag != b"--store" || next().is_some() { return Err(invalid()); }
-            native.store = true;
+            if next().is_some() { return Err(invalid()); }
+            if flag == b"--store" { native.store = true; }
+            else if flag == b"--postgres" { native.postgres = true; }
+            else { return Err(invalid()); }
         }
         Ok(Some(native))
     }
@@ -160,7 +164,7 @@ fn reason(status: u16) -> &'static str {
         200 => "OK", 201 => "Created", 204 => "No Content", 205 => "Reset Content", 303 => "See Other", 304 => "Not Modified",
         400 => "Bad Request", 403 => "Forbidden", 404 => "Not Found", 405 => "Method Not Allowed",
         408 => "Request Timeout", 409 => "Conflict", 413 => "Content Too Large", 414 => "URI Too Long", 415 => "Unsupported Media Type", 422 => "Unprocessable Content",
-        431 => "Request Header Fields Too Large", 500 => "Internal Server Error", 501 => "Not Implemented", _ => "",
+        431 => "Request Header Fields Too Large", 500 => "Internal Server Error", 501 => "Not Implemented", 503 => "Service Unavailable", _ => "",
     }
 }
 
@@ -204,8 +208,8 @@ impl Reply {
                     let mut title = Page::new();
                     title.text(response.title());
                     let link = if styled { "<link rel=\"stylesheet\" href=\"/app.css\">" } else { "" };
-                    prefix = format!("<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{}</title>{}<body>", title.html(), link);
-                    suffix = "</body></html>";
+                    prefix = format!("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{}</title><link rel=\"icon\" href=\"data:,\">{}</head><body><div id=\"hum-root\">", title.html(), link);
+                    suffix = "</div></body></html>";
                     "text/html; charset=utf-8"
                 },
                 "native-css" => "text/css; charset=utf-8",
@@ -513,11 +517,11 @@ impl Native {
     /// Serve one router and its optional embedded stylesheet. All workers share the same state.
     #[unconfined]
     pub fn serve<S: Send + Sync>(self, mut app: Router<S>) -> io::Result<()> {
-        if self.store { return Err(io::Error::new(io::ErrorKind::InvalidInput, "This application does not support a native store")); }
+        if self.store || self.postgres { return Err(io::Error::new(io::ErrorKind::InvalidInput, "This application does not support a native store")); }
         self.mount(&mut app)?;
         if self.workers == 1 { return app.serve_local(self.stylesheet.is_some()); }
         let (state, routes) = app.into_parts();
-        self.workers((&routes, &RwLock::new(state)))
+        self.workers(vec![(&routes, &RwLock::new(state)); self.workers])
     }
 
     /// Serve in memory by default. With --store, validate and lock the snapshot before listening.
@@ -529,19 +533,19 @@ impl Native {
         }
         self.mount(&mut app)?;
         let store = persistence::Stored::open(app)?;
-        self.workers(&store)
+        self.workers(vec![&store; self.workers])
     }
 
     #[unconfined]
-    fn workers<A: Handler + Copy + Send>(&self, app: A) -> io::Result<()> {
-        let workers = self.workers;
+    fn workers<A: Handler + Send>(&self, mut apps: Vec<A>) -> io::Result<()> {
+        let workers = apps.len();
         let styled = self.stylesheet.is_some();
         let listener = bind()?;
         let stopping = AtomicBool::new(false);
-        if workers == 1 { return serve(&listener, Site { app, styled }, MAX_CLIENTS, &stopping); }
+        if workers == 1 { return serve(&listener, Site { app: apps.pop().unwrap(), styled }, MAX_CLIENTS, &stopping); }
         thread::scope(|scope| {
             let mut handles = Vec::with_capacity(workers);
-            for index in 0..workers {
+            for (index, app) in apps.into_iter().enumerate() {
                 let capacity = MAX_CLIENTS / workers + if index < MAX_CLIENTS % workers { 1 } else { 0 };
                 let (listener, stopping) = (&listener, &stopping);
                 let started = thread::Builder::new().spawn_scoped(scope, move || {
@@ -575,6 +579,8 @@ mod tests {
         assert_eq!(parse(&["--hum-native"]).unwrap().unwrap().workers, 1);
         assert_eq!(parse(&["--hum-native", "8"]).unwrap().unwrap().workers, 8);
         assert!(parse(&["--hum-native", "1", "--store"]).unwrap().unwrap().is_stored());
+        assert!(parse(&["--hum-native", "2", "--postgres"]).unwrap().unwrap().postgres);
+        assert!(parse(&["--hum-native", "1", "--postgres", "--store"]).is_err());
         let mut invalid_utf8 = [b"--hum-native".as_slice(), &[0xff]].into_iter();
         assert!(matches!(Native::parse(|| invalid_utf8.next()), Err(error) if error.kind() == io::ErrorKind::InvalidInput));
         for args in [&["unknown"][..], &["--hum-nativ"], &["--hum-native", "0"], &["--hum-native", "9"],

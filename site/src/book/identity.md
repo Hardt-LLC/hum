@@ -1,6 +1,43 @@
 # Identity and roles
 
-Let an OpenID Connect provider sign people in to a Hum HTTP app, or accept signed JWT access tokens from API clients. You decide which provider accounts may enter and which local roles they receive.
+A Hum HTTP app can use local password accounts, administrator-issued access keys, or OpenID Connect and signed JWTs. Pick **one** credential source: `HUM_ACCOUNTS`, `HUM_KEYS` or `HUM_IDENTITY`. With a provider, you decide which subjects may enter and which local roles they receive. With local accounts, you can enable mailbox verification and password recovery without giving the app SMTP credentials.
+
+## Local accounts with mail {#local-mail}
+
+With only `HUM_ACCOUNTS` set, registration still takes a username and password and signs the user in immediately. There is no email requirement or password recovery. To enable both, set `HUM_MAIL_DIR` to the **absolute path of an existing private outgoing mail directory**. For example, on a development machine in the Hum repository:
+
+```sh
+install -d -m 700 "$HOME/.local/state/hum/outgoing"
+HUM_ACCOUNTS=.hum/data/accounts.sqlite \
+  HUM_MAIL_DIR="$HOME/.local/state/hum/outgoing" ./hum dev examples/fieldnotes
+```
+
+In a standalone Fieldnotes starter, omit `examples/fieldnotes`. Use a separate persistent SQLite file for `HUM_ACCOUNTS`, never the application database or `:memory:`. Stop the host and back up both databases **before upgrading**. The new host migrates the account file in place without changing usernames, passwords, ownership IDs or drafts. Do not expect an older binary to read the migrated file; restore the matching backup when rolling back. Local accounts do not support shared Redis sessions or MFA. Behind the release proxy, the authenticated proxy identity must match the local username, including on signup, verification and reset.
+
+**Deliver the messages.** Hum writes complete CRLF-delimited plain-text mail (`To`, `From`, `Date`, `Message-ID`, `Subject` and body) to private `*.eml` files. It does **not** contact an SMTP server. In production run a trusted relay under the same OS identity, or a separate privileged mail service with narrowly scoped spool access. Set the envelope sender and configure an authorized sender domain, SMTP authentication, TLS and signing at the relay. The default `From` is `no-reply` at the app hostname when that is a valid mail domain; rewrite it at the relay if necessary. Never send development mail from a `.localhost` identity to the public Internet.
+
+As a minimal handoff to an already configured local MTA, run the following as **one relay consumer**, under the spool owner. Set `HUM_MAIL_DIR` in the relay environment too. Replace the envelope sender with one your MTA accepts:
+
+```sh
+for message in "$HUM_MAIL_DIR"/*.eml; do
+  [ -f "$message" ] || continue
+  if /usr/sbin/sendmail -i -t -f accounts@board.example < "$message"; then
+    rm -- "$message"
+  fi
+done
+```
+
+Schedule the relay frequently. Remove a message only after the MTA accepts it; a relay crash after acceptance can deliver a duplicate, not a second usable code. Monitor queue depth, age and relay failures. Files are published by atomic rename with mode `0600`; ignore hidden temporary files. Use a dedicated `0700` directory owned by the host UID, with trusted parent directories. Do not use a symlink, source checkout, web root, shared upload directory or publicly accessible volume. The spool must not overlap `HUM_STATIC_DIR` or `HUM_UPLOAD_DIR` in either direction, or contain the account database. A container needs a writable, persistent mount at the configured path (in the bundled setup the app runs as UID 1000). Do not mount it into the proxy or make it world-readable for delivery. Spool contents, mailboxes and backups are sensitive; never log bodies, passwords or codes.
+
+**Use the account page.** Open `/_hum/session` on the dedicated session host (default development URL: `http://hum-4317.localhost:4317/_hum/session`). These are plain HTML forms; JavaScript is not required.
+
+1. **New account:** choose **Create an account**, enter a username and email, then **Send email code**. No account, reservation, password or session exists from this step alone. Paste the code, enter the same username and choose your own new password on **Verify email and create account**. Only successful verification creates the account and signs you in. If the username becomes unavailable, start again with another. Usernames start with a lowercase letter and contain 3–32 lowercase letters, digits, hyphens or underscores. Passwords have 12–128 characters. Email addresses must be single, unquoted ASCII addresses at a dotted domain (254 characters maximum); Hum lowercases the domain, preserves the local part, and does not fold provider aliases. An already registered address cannot be attached to another account.
+2. **Existing account without an email:** sign in normally, return to the account page and choose **Add a recovery email**. Request a code at your own address. While signed in as that account, paste the code and enter your **current password** to finish. Verification does not replace the password. Re-registering a username is not an enrollment path. Accounts without a verified email cannot reset by email. The interface does not replace an already verified mailbox; do not enroll an address you do not control long term.
+3. **Forgot password:** from the signed-out page choose **Forgot password**, enter the username and send the request. The response is the same whether the account exists, has a verified mailbox or can receive mail. If eligible, only its previously verified address receives a code. Enter the username, code and **new password**, then sign in again. Reset ends **all** Hum sessions for that account; signing out one browser is not sufficient to test this. Changing the local password does not change a proxy password.
+
+The code is for one purpose and account, valid for **15 minutes** and usable **once**. Only its hash is kept in the account database. No sensitive value goes in a URL: open the site yourself and paste the code; use **I already have a code** if you closed the original tab. Ignore messages you did not request. Wait at least a minute before requesting another code for the same purpose, username and address. A newly issued code replaces the previous one. Mail requests are capped at four per username and four per recipient per minute, with a host-wide cap of 60 per minute. When throttled or when the spool is full (1,024 entries), the acknowledgement still does not disclose account status. Check the relay and host diagnostics, wait, then request a fresh code. Use `HUM_REQUESTS_PER_MINUTE` for an additional HTTP quota. `HUM_SESSION_SECONDS` bounds the cookie lifetime (default one hour).
+
+Set the same `HUM_ACCOUNTS` and `HUM_MAIL_DIR` on each start to keep these flows enabled. Omitting `HUM_MAIL_DIR` disables mail and restores password-only signup; existing users can still sign in with their passwords. Do not enable public registration merely to test delivery.
 
 ## Connect one issuer {#configure}
 
@@ -54,6 +91,45 @@ docker compose -f deploy/compose.yaml -f deploy/identity.yaml up -d --wait
 ```
 
 The overlay mounts the configuration and gives the app a second network for outbound requests. This permits general egress, not just access to the issuer. Restrict it at your network boundary. Do not combine the overlay with `keys.yaml` or publish the app port. The base proxy still checks its own password and consumes the Authorization header.
+
+## Offer multiple providers {#providers}
+
+Keep the single-issuer file above for one provider; it needs no changes. To offer a choice, use a `providers` object **instead of** the single-issuer fields. Each key names a separate complete issuer configuration. For example, these two browser-only public PKCE clients may both sign in, but as different accounts:
+
+```json
+{
+  "providers": {
+    "staff": {
+      "issuer": "https://staff.example",
+      "jwksUri": "https://staff.example/keys",
+      "oauth": {
+        "authorizationEndpoint": "https://staff.example/authorize",
+        "tokenEndpoint": "https://staff.example/token",
+        "clientId": "board-staff",
+        "redirectUri": "https://board.example/_hum/callback"
+      },
+      "accounts": [{"subject": "91245", "user": "alex-staff", "roles": ["editor"]}]
+    },
+    "community": {
+      "issuer": "https://members.example",
+      "jwksUri": "https://members.example/jwks",
+      "oauth": {
+        "authorizationEndpoint": "https://members.example/authorize",
+        "tokenEndpoint": "https://members.example/token",
+        "clientId": "board-members",
+        "redirectUri": "https://board.example/_hum/callback"
+      },
+      "accounts": [{"subject": "91245", "user": "alex-community", "roles": []}]
+    }
+  }
+}
+```
+
+Register the exact callback URI separately at every provider. In development omit each `redirectUri` and register the dedicated loopback callback. Named browser providers **must** return the issuer identifier as `iss` in the authorization response ([RFC 9207](https://www.rfc-editor.org/rfc/rfc9207)); look for `authorization_response_iss_parameter_supported: true` in their metadata. A provider lacking this feature can still use the original single-issuer format. Use OpenID Connect: a generic OAuth provider that issues only an access token is not supported for browser login.
+
+Choose **Sign in with staff** or **Sign in with community**, then **Continue to identity provider**. There is no implicit first choice. The transaction remembers the choice; the callback must match that issuer as well as the browser, state and proxy identity before the host sends a code to the configured token endpoint. Normal signature, nonce, audience and account checks still apply. Starting another flow in the same browser replaces its pending flow. The 128-pending-flow limit is shared across providers.
+
+Use 1–16 provider names of 1–32 lowercase ASCII letters, digits or hyphens, starting with a letter. Issuers must be distinct and each mapped Hum `user` must be unique **across every provider**. Equal subjects, email addresses or display names do not merge accounts or transfer roles. A confidential provider can name its own `clientSecretEnv`; pass **each** named variable to the host, adding them to your Compose environment if needed. Never share client secrets between registrations. A provider with `audience` can verify bearer tokens for its own issuer, and a provider without `oauth` has no browser button. The unverified `iss` on an API token can only select a preconfigured verifier; it never supplies a key URL or grants access.
 
 ## Call a protected API {#bearer}
 

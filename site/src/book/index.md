@@ -8,7 +8,9 @@ For a website or API, follow [Websites and APIs](http.html). The [server starter
 
 [Try Dispatch](https://hardt-llc.github.io/hum/try/dispatch/) in this tab or [run it as a service](dispatch-app.html#start) on SQLite or PostgreSQL. The [catalog](sql.html#relations) joins tables and pages through tied results, the [SQL ledger](sql.html#ledger) demonstrates rollback, and the [reports example](jobs.html) runs background jobs. The [gateway](files.html#send) shows how to upload files, [send live updates](streams.html) and [trace a request](operations.html).
 
-For password signup, private drafts, publishing and search, [start a Fieldnotes journal](fieldnotes.html#start). Compare its [permissions and revision checks](dispatch.html#access) with the SQL updates that enforce them.
+Build a [versioned records API](sql.html#records) from a reusable Rattle package. Run it with SQLite or [connect directly to local PostgreSQL](native.html#postgres) without the Node host.
+
+For private drafts, illustrations, publishing, comments and moderation, [start a Fieldnotes journal](fieldnotes.html#start). Enable [email recovery](identity.html#local-mail) for local accounts or map roles from [multiple sign-in providers](identity.html#providers).
 
 [Run the counter](https://hardt-llc.github.io/hum/try/counter/) or [edit a checklist](https://hardt-llc.github.io/hum/try/desk/). Both examples run the Rattle executable in your tab. The [browser guide](browser.html) explains how it works and what the emulator can’t do.
 
@@ -16,7 +18,7 @@ To change the code without installing a CLI, [download the counter starter](../h
 
 ## Start a project {#new}
 
-[Install the user-local CLI](deployment.html#install) to create projects without a checkout. Choose `hum new my-app` for the counter, `--server` for a website and API, `--sql` for Dispatch, `--fieldnotes` for a journal, or `--jobs` for a report queue. The destination must be new; its parent must already exist.
+[Install the user-local CLI](deployment.html#install) to create projects without a checkout. Choose `hum new my-app` for the counter, `--server` for a website and API, `--api` for versioned records, `--sql` for Dispatch, `--fieldnotes` for a journal, or `--jobs` for a report queue. The destination must be new; its parent must already exist.
 
 ```
 hum new --jobs my-reports

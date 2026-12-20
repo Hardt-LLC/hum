@@ -151,6 +151,24 @@ test('a malformed HTTP reply retires the shared worker without exposing or reset
     assert.ok(!(failure.text + JSON.stringify(logs)).includes(value));
 });
 
+test('a stalled PostgreSQL handshake cannot leave startup or drain pending', {timeout: 4500}, async t => {
+  const listener = tcpServer(socket => socket.resume());
+  listener.listen(0, '127.0.0.1');
+  await once(listener, 'listening');
+  t.after(() => listener.close());
+  const database = `postgres://app@127.0.0.1:${listener.address().port}/test`;
+  const {server, send} = await service(t, {database, frameTimeoutMs: 700, command: process.execPath,
+    args: ['-e', `console.log('http\\t3\\t[]'); process.stdin.resume()`]});
+  const connection = once(listener, 'connection');
+  const refused = assert.rejects(server.probe(), {status: 504});
+  const [socket] = await connection;
+  const closed = once(socket, 'close');
+  await refused;
+  assert.equal((await send('/readyz')).status, 503);
+  await server.drain();
+  await closed;
+});
+
 test('only a PostgreSQL router can open a second writer', async t => {
   for (const writers of [0, 1.5, 9]) assert.throws(() => createServer({command: 'hum', writers}), RangeError);
   for (const greeting of ['http\t1', 'http\t2', 'http\t3\t[]']) {

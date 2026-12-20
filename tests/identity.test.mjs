@@ -111,8 +111,8 @@ async function app(t, {config}, options = {}) {
   return {send, origin, logs};
 }
 
-async function begin({send, origin}, headers = {}) {
-  const start = await send('POST', session, {...form, Origin: origin, ...headers}, 'login=1');
+async function begin({send, origin}, headers = {}, selection = 'login=1') {
+  const start = await send('POST', session, {...form, Origin: origin, ...headers}, selection);
   assert.equal(start.status, 200);
   const binding = start.cookies.find(c => c.includes('SameSite=Lax'));
   assert.match(binding, /HttpOnly/);
@@ -191,6 +191,34 @@ test('OIDC survives a cross-site browser return with scripts disabled', {skip: !
   await page.getByText('Signed in as alex').waitFor();
   await page.getByRole('button', {name: 'Sign out'}).click();
   await page.getByRole('button', {name: 'Sign in with identity provider'}).waitFor();
+});
+
+test('named issuers require an explicit choice and bind the browser return to that issuer', async t => {
+  const work = await issuer(t), school = await issuer(t);
+  school.config.accounts = [{subject, user:'student', roles:['learner']}];
+  const config = {providers:{work:work.config, school:school.config}};
+  const service = await app(t, {config}), {send, origin} = service;
+  const choose = await send('GET', session, {Accept:'text/html'});
+  for (const name of ['work','school']) assert.ok(choose.text.includes(`value="${name}"`));
+  for (const selection of ['login=1','provider=unknown','provider=work&provider=school'])
+    assert.equal((await send('POST', session, {...form, Origin:origin}, selection)).status, 401);
+  const a = await begin(service, {}, 'provider=work'), b = await begin(service, {}, 'provider=school');
+  const callbackAs = (path, binding) => send('GET', path, {...navigation, Cookie:binding});
+  const wrongIssuer = new URL(a.path, origin); wrongIssuer.searchParams.set('iss', school.config.issuer);
+  assert.equal((await callbackAs(wrongIssuer.pathname + wrongIssuer.search, a.binding)).status, 401);
+  wrongIssuer.searchParams.delete('iss');
+  assert.equal((await callbackAs(wrongIssuer.pathname + wrongIssuer.search, a.binding)).status, 401);
+  assert.equal((await callbackAs(b.path, a.binding)).status, 401);
+  for (const [flow, expected, roles] of [[a,user,['editor']], [b,'student',['learner']]]) {
+    const success = await callbackAs(flow.path, flow.binding); assert.equal(success.status, 200);
+    assert.deepEqual(JSON.parse((await send('GET', '/', {Cookie:sessionCookie(success)})).text), {user:expected, roles, session:true});
+  }
+  const legit = await school.issue();
+  assert.equal(JSON.parse((await send('GET', '/', bearer(legit))).text).user, 'student');
+  assert.equal((await send('GET', '/', bearer(await school.issue({iss:work.config.issuer})))).status, 401);
+  const open = providers => createServer({command:'hum', identity:file(t,{providers})});
+  assert.throws(() => open({work:work.config, other:{...school.config, accounts:work.config.accounts}}));
+  assert.throws(() => open({work:work.config, other:{...school.config, issuer:work.config.issuer}}));
 });
 
 test('invalid OIDC claims and signatures cannot mint a Hum cookie', async t => {

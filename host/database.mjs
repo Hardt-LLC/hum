@@ -44,17 +44,21 @@ export function migrationsValid(steps) {
   }
 }
 
+function exactNumber(key, value, context) {
+  if (typeof value === 'number' && !/^-?\d+$/.test(context.source)) throw invalid();
+  return value;
+}
+
 export function parseCall(payload) {
   if (typeof payload !== 'string' || payload.length > maxBytes || Buffer.byteLength(payload) > maxBytes || /[\r\n]/.test(payload)) throw invalid();
-  // Inspect the original token: a rounded JSON fraction must never become a key.
-  const call = JSON.parse(payload, (key, value, context) => {
-    if (typeof value === 'number' && (!Number.isSafeInteger(value) || !/^-?\d+$/.test(context.source))) throw invalid();
-    return value;
-  });
+  // Only a digit followed by a decimal point or exponent can turn a
+  // non-integer spelling into an integer. Avoid constructing reviver contexts
+  // on the common path; a match inside a string just takes the exact path.
+  const call = /\d[.eE]/.test(payload) ? JSON.parse(payload, exactNumber) : JSON.parse(payload);
   if (!Array.isArray(call) || call.length !== 3 || !['query','execute'].includes(call[0]) ||
       !Array.isArray(call[2]) || call[2].length > 64) throw invalid();
   for (const value of call[2]) {
-    if (value !== null && typeof value !== 'number' &&
+    if (value !== null && !Number.isSafeInteger(value) &&
         !(typeof value === 'string' && value.isWellFormed() && !value.includes('\0'))) throw invalid();
   }
   return call;

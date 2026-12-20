@@ -6,7 +6,10 @@ const utf8 = new TextDecoder('utf-8', {fatal: true, ignoreBOM: true});
 const requestTypes = new Set(['application/json', 'application/x-www-form-urlencoded', 'text/plain']);
 const responseTypes = new Map([['json', 'application/json'], ['text', 'text/plain'], ['html', 'text/html']]);
 const verbs = new Set(['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS']);
-const actions = new Map([['events', 200], ['websocket', 200], ['publish', 204], ['upload', 201], ['download', 200]]);
+const actions = new Map([['events', 200], ['websocket', 200], ['publish', 204], ['upload', 201], ['download', 200],
+  ['png-upload', 201], ['png-redirect', 303], ['png', 200]]);
+const saving = kind => kind === 'upload' || kind === 'png-upload' || kind === 'png-redirect';
+const localLocation = s => s.startsWith('/') && !s.startsWith('//') && s.length <= 4096 && !/[^\x21-\x7e]|\\/.test(s);
 const always = () => true;
 const mediaType = /^[\w!#$%&'*+.^`|~-]+\/[\w!#$%&'*+.^`|~-]+$/;
 const parameter = /;\s*([\w!#$%&'*+.^`|~-]+)\s*=\s*(?:"((?:[^"\\]|\\.)*)"|([\w!#$%&'*+.^`|~-]+))\s*/y;
@@ -59,8 +62,8 @@ function decodeReply(bytes) {
   const {allow, location} = reply;
   if (allow && (allow.length > 64 || /[^A-Z ,]/.test(allow) || !allow.split(',').every(v => verbs.has(v.trim()))))
     throw new Error('Invalid Allow header.');
-  if (reply.kind === 'redirect' ? reply.status !== 303 || !location.startsWith('/') || location.startsWith('//') ||
-      location.length > 4096 || /[^\x21-\x7e]|\\/.test(location) : location !== '')
+  if ((reply.kind === 'redirect' ? reply.status !== 303 || !localLocation(location) : location !== '') ||
+      (reply.kind === 'png-redirect' && !localLocation(reply.body)))
     throw new Error('Invalid redirect.');
   return reply;
 }
@@ -139,9 +142,9 @@ export async function httpApplication(worker, render, pageCsp, options) {
       // A socket message is a POST, but only an explicit publish accepts it.
       if (reply.kind === 'publish') return streams.publication(reply, active);
       if (!res) throw error(400, 'Expected a channel publication.');
-      if (reply.kind === 'upload') {
-        if (!upload || method === 'DELETE' || reply.body !== '') throw error(400, 'Expected a file write.');
-        return files.save(upload);
+      if (saving(reply.kind)) {
+        if (!upload || method === 'DELETE' || (reply.kind !== 'png-redirect' && reply.body !== '')) throw error(400, 'Expected a file write.');
+        return files.save(upload, reply.kind !== 'upload');
       }
       if (actions.has(reply.kind)) throw error(405, 'This response requires a read route.');
     });
@@ -179,6 +182,8 @@ export async function httpApplication(worker, render, pageCsp, options) {
         }
         const upgrade = streams.isUpgrade(res);
         if (!upgrade && await files.serve(req, res, path)) return;
+        if (type === 'multipart/form-data' && !files.accepts(type) && !['GET', 'HEAD', 'OPTIONS'].includes(req.method))
+          throw error(415, 'File uploads are disabled. The operator must configure HUM_UPLOAD_DIR before starting the host.');
         const upload = !['GET', 'HEAD', 'OPTIONS'].includes(req.method) && files.accepts(type)
           ? await files.read(req, type) : undefined;
         const body = upload ? upload.body : await readBody(req);
@@ -188,13 +193,14 @@ export async function httpApplication(worker, render, pageCsp, options) {
         if (res.destroyed || !reply) return;
         operations.reply(res, trace, reply);
         if (upgrade && reply.kind !== 'websocket') throw error(reply.status >= 400 ? reply.status : 400, 'Upgrade denied.');
-        if (reply.kind === 'download') {
+        if (reply.kind === 'download' || reply.kind === 'png') {
           if (!['GET', 'HEAD'].includes(req.method)) throw error(400, 'Expected a file read.');
-          return await files.download(req, res, reply.body);
+          return await files.download(req, res, reply.body, reply.kind === 'png');
         }
-        if (reply.kind === 'upload') {
-          if (!upload) throw error(400, 'Expected a file write.');
-          res.writeHead(201, {'Content-Type': 'application/json; charset=utf-8'}).end(upload.body);
+        if (saving(reply.kind)) {
+          if (!upload || !['POST', 'PUT', 'PATCH'].includes(req.method)) throw error(400, 'Expected a file write.');
+          if (reply.kind === 'png-redirect') res.writeHead(303, {Location:reply.body}).end();
+          else res.writeHead(201, {'Content-Type': 'application/json; charset=utf-8'}).end(upload.body);
           return;
         }
         if (reply.kind === 'publish' && !['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method))
@@ -222,6 +228,15 @@ export async function httpApplication(worker, render, pageCsp, options) {
         res.writeHead(reply.status);
         if (!mime || req.method === 'HEAD' || [204, 205, 304].includes(reply.status)) res.end();
         else res.end(reply.kind === 'html' ? render(reply) : reply.body);
+      } catch (cause) {
+        // Browser-native file forms can fail in the parser or the pre-commit
+        // save, before a Rattle page can be returned. Keep API errors as JSON.
+        if (type !== 'multipart/form-data' || req.headers['sec-fetch-mode'] !== 'navigate' || !req.headers.accept?.includes('text/html') ||
+            ![400, 413, 415, 422, 507].includes(cause.status) || res.destroyed || res.headersSent) throw cause;
+        if (!req.complete) res.shouldKeepAlive = false;
+        const message = cause.message.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
+        res.writeHead(cause.status, {'Content-Type':'text/html; charset=utf-8', 'Content-Security-Policy':pageCsp}).end(render({
+          title:'Upload not saved', body:`<main class="access"><h1>Upload not saved</h1><p role="alert">${message}</p><p>Go back to choose another file.</p></main>`}));
       } finally { admitted--; }
     },
   };

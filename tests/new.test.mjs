@@ -11,7 +11,7 @@ import { cliFiles, createProject } from '../host/new.mjs';
 const generator = fileURLToPath(new URL('../host/new.mjs', import.meta.url));
 const installer = fileURLToPath(new URL('../install-hum.py', import.meta.url));
 const root = fileURLToPath(new URL('../', import.meta.url));
-const version = 'v0.1.0-alpha.9';
+const version = 'v0.1.0-alpha.10';
 
 function archive(dir, base, files) {
   const file = join(dir, 'hum-cli.tar.gz');
@@ -136,6 +136,19 @@ test('the installed server starter embeds edits to the hosted stylesheet', t => 
   assert.equal(readFileSync(join(project, 'app/src/app.css'), 'utf8'), 'body { color: navy; }');
 });
 
+test('the installed API starter includes its library and only opts into CI on request', t => {
+  const home = workspace(t);
+  install(home, archive(home, root, cliFiles));
+  const cli = join(home, '.local/bin/hum');
+  const project = join(home, 'api');
+  execFileSync(cli, ['new', '--api', '--ci', project]);
+  for (const file of ['lib/hum_records/BUILD.bazel', 'lib/hum_records/src/lib.rt', 'tests/records.test.mjs', '.github/workflows/hum.yml']) {
+    assert.ok(lstatSync(join(project, file)).isFile());
+  }
+  const occupied = join(home, 'bad-options');
+  assert.throws(() => execFileSync(cli, ['new', '--api', '--sql', occupied], {stdio: 'pipe'}), {status: 1});
+  assert.equal(existsSync(occupied), false);
+});
 test('a SQL starter rejects unknown adapters without sending them to npm', t => {
   const cwd = workspace(t);
   const hum = fileURLToPath(new URL('../hum', import.meta.url));

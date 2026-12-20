@@ -34,7 +34,7 @@ The host generates the ID; a client cannot choose it with a header. The handler 
 `statements` and `sessions`
 : SQL calls made in the exchange and live document sessions at close. Sessions are not a count of signed-in accounts.
 `sqlMs` and `finishMs`
-: Time waiting for SQL calls, including transaction start on the first call, then time waiting for commit or rollback. Both include communication with the SQL process and are **inside** `workerMs`. Logs include time spent waiting on a failed exchange, but only for phases that started. The host does not send these breakdowns as HTTP headers. A request that never calls the database has `statements: 0` and no SQL timings.
+: Time waiting for SQL calls, including transaction start on the first call, then time waiting for commit or rollback. Both include communication with the SQLite child process or the host’s asynchronous PostgreSQL connection and are **inside** `workerMs`. Logs include time spent waiting on a failed exchange, but only for phases that started. The host does not send these breakdowns as HTTP headers. A request that never calls the database has `statements: 0` and no SQL timings.
 
 To see the difference, start `HUM_LOG=1 HUM_DATABASE=:memory: ./hum dev examples/ledger`. Submit a valid entry and then one that would overspend. Both perform SQL; only the first commits. An invalid type is rejected before the first call.
 

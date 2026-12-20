@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
+import { randomBytes, scryptSync } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, watch, writeFileSync } from 'node:fs';
 import { request } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -260,6 +260,180 @@ test('local signup cannot claim another proxy principal or mix credential source
   const own = await send('POST', session, {...headers, 'X-Hum-User': 'alice'}, signup);
   assert.equal(own.status, 303);
   assert.match(own.cookie, /; Secure/);
+});
+
+function mailFixture(t) {
+  const dir = mkdtempSync(join(tmpdir(), 'hum-outgoing-'));
+  t.after(() => rmSync(dir, {recursive:true, force:true}));
+  const mailDir = join(dir, 'mail'), accounts = join(dir, 'accounts.sqlite');
+  mkdirSync(mailDir, {mode:0o700});
+  const start = async (t, options = {}) => {
+    const service = await privateApp(t, {accounts, mailDir, keys:undefined, command:process.execPath,
+      args:['-e', `process.stdout.write('http\\t1\\n');require('node:readline').createInterface({input:process.stdin}).on('line', () => console.log(JSON.stringify({status:200, kind:'text', title:'', body:'Welcome', location:'', allow:''})))`], ...options});
+    const post = (fields, headers = {}) => service.send('POST', session, {Accept:'text/html', Origin:service.origin,
+      'Content-Type':'application/x-www-form-urlencoded', ...headers}, new URLSearchParams(fields).toString());
+    return {...service, post};
+  };
+  const letters = () => readdirSync(mailDir).filter(file => file.endsWith('.eml'));
+  async function receive(to) {
+    const watcher = watch(mailDir), signal = AbortSignal.timeout(2500);
+    let names;
+    try { while (!(names = letters()).length) await once(watcher, 'change', {signal}); }
+    finally { watcher.close(); }
+    assert.equal(names.length, 1);
+    const path = join(mailDir, names[0]);
+    assert.equal(statSync(path).mode & 0o777, 0o600);
+    const mail = readFileSync(path, 'utf8'); rmSync(path);
+    assert.ok(mail.includes(`To: ${to}\r\n`));
+    const code = /\r\nCode: ([\w-]{43})\r\n/.exec(mail)?.[1]; assert.ok(code);
+    assert.ok(!readFileSync(accounts).includes(code));
+    return code;
+  }
+  return {accounts, mailDir, start, letters, receive};
+}
+
+const username = 'writer', email = 'Reader+notes@example.test', oldPassword = 'the first manuscript', newPassword = 'a different manuscript';
+
+test('mail signup cannot activate a password chosen before mailbox proof; verification is single-use', async t => {
+  const {start, receive} = mailFixture(t), {post, send, logs} = await start(t);
+  const page = await send('GET', session + '?signup', {Accept:'text/html'});
+  assert.match(page.text, /type="email"/); assert.doesNotMatch(page.text, /type="password"/);
+  assert.equal((await post({action:'signup', username, email, password:oldPassword})).status, 422);
+  assert.equal((await post({action:'signup', username, email:'a@example.test\r\nBcc:b@example.test'})).status, 422);
+  const sent = await post({action:'signup', username, email});
+  assert.equal(sent.status, 202); assert.ok(!sent.cookie);
+  const code = await receive(email);
+  assert.ok(!sent.text.includes(code));
+  const confirm = {action:'verify', username, code, password:newPassword};
+  assert.equal((await post({...confirm, action:'reset'})).status, 401);
+  assert.equal((await post({...confirm, username:'someone'})).status, 401);
+  assert.equal((await post(confirm, {Origin:'https://other.example'})).status, 403);
+  const parallel = await Promise.all([post(confirm), post(confirm)]);
+  assert.deepEqual(parallel.map(r => r.status).sort(), [303, 401]);
+  assert.equal((await post({action:'login', username, password:oldPassword})).status, 401);
+  assert.equal((await post({action:'login', username, password:newPassword})).status, 303);
+  assert.ok(!JSON.stringify(logs).includes(code));
+});
+
+test('reset requests do not disclose membership; reset revokes existing and racing password sessions', async t => {
+  const {start, receive, letters} = mailFixture(t), {post, send} = await start(t);
+  assert.equal((await post({action:'signup', username, email})).status, 202);
+  const first = await post({action:'verify', username, password:oldPassword, code:await receive(email)});
+  assert.equal(first.status, 303);
+  const login = password => post({action:'login', username, password});
+  const second = await login(oldPassword); assert.equal(second.status, 303);
+  const unknown = await post({action:'recover', username:'nobody'});
+  assert.equal(unknown.status, 202); assert.deepEqual(letters(), []);
+  const known = await post({action:'recover', username});
+  assert.equal(known.status, unknown.status); assert.equal(known.text, unknown.text); assert.ok(!known.cookie);
+  const code = await receive(email);
+  const fields = {action:'reset', username, password:newPassword, code};
+  const [reset, racing] = await Promise.all([post(fields), login(oldPassword)]);
+  assert.equal(reset.status, 200); assert.ok(!reset.cookie);
+  assert.ok([401,303].includes(racing.status));
+  for (const id of [first.id, second.id, racing.id].filter(Boolean))
+    assert.equal((await send('GET', session, {Cookie:id})).status, 401);
+  assert.equal((await post(fields)).status, 401);
+  assert.equal((await login(oldPassword)).status, 401);
+  assert.equal((await login(newPassword)).status, 303);
+});
+
+test('legacy accounts keep their password and must prove a mailbox while signed in before recovery', async t => {
+  const {start, receive, letters, accounts} = mailFixture(t);
+  // A real alpha.9 ledger and credential, not a fresh account in the new schema.
+  const {openSql} = await import('../host/sql.mjs');
+  const legacy = [{id:'scrypt-65536-8-2', sql:'CREATE TABLE accounts(username TEXT PRIMARY KEY, subject TEXT UNIQUE NOT NULL, salt TEXT NOT NULL, digest TEXT NOT NULL) STRICT'}];
+  const db = openSql(accounts, legacy);
+  try {
+    const salt = randomBytes(16), hash = scryptSync(oldPassword, salt, 32, {N:65536,r:8,p:2,maxmem:96*1024*1024});
+    db.begin(false);
+    db.request(JSON.stringify(['execute','INSERT INTO accounts VALUES (?,?,?,?)',[username, randomBytes(16).toString('hex'), salt.toString('hex'), hash.toString('hex')]]));
+    assert.equal(db.finish(true), true);
+  } finally { db.close(); }
+  const {openAccounts} = await import('../host/accounts.mjs');
+  await assert.rejects(openAccounts(accounts, {mailDir: accounts + '.missing'}), /HUM_MAIL_DIR/);
+  // Failed preflight must leave this database usable by the previous host.
+  openSql(accounts, legacy).close();
+  const {post} = await start(t);
+  assert.equal((await post({action:'recover', username})).status, 202); assert.deepEqual(letters(), []);
+  assert.equal((await post({action:'enroll', email})).status, 401);
+  const login = await post({action:'login', username, password:oldPassword}); assert.equal(login.status, 303);
+  const headers = {Cookie:login.id};
+  assert.equal((await post({action:'enroll', email}, headers)).status, 202);
+  const code = await receive(email), confirm = {action:'confirm', code, password:oldPassword};
+  assert.equal((await post(confirm)).status, 401);
+  assert.equal((await post({...confirm, password:newPassword}, headers)).status, 401);
+  const verified = await post(confirm, headers);
+  assert.equal(verified.status, 200); assert.match(verified.text, /Sign out/);
+  assert.equal((await post(confirm, headers)).status, 401);
+  assert.equal((await post({action:'recover', username})).status, 202); await receive(email);
+});
+
+test('expired and superseded mail codes cannot complete a registration or password change', async t => {
+  const {start, receive} = mailFixture(t), {post} = await start(t);
+  let now = Date.now(); t.mock.method(Date, 'now', () => now);
+  const signup = () => post({action:'signup', username, email});
+  await signup(); const old = await receive(email);
+  now += 61000; await signup(); const fresh = await receive(email);
+  const verify = code => post({action:'verify', username, code, password:oldPassword});
+  assert.equal((await verify(old)).status, 401);
+  assert.equal((await verify(fresh)).status, 303);
+  await post({action:'recover', username}); const reset = await receive(email);
+  now += 15 * 60_000;
+  assert.equal((await post({action:'reset', username, code:reset, password:newPassword})).status, 401);
+  assert.equal((await post({action:'login', username, password:oldPassword})).status, 303);
+  await post({action:'recover', username}); const code = await receive(email);
+  const first = 'winning candidate one', second = 'winning candidate two';
+  const submit = password => post({action:'reset', username, code, password});
+  const results = await Promise.all([submit(first), submit(second)]);
+  assert.deepEqual(results.map(r => r.status).sort(), [200,401]);
+  const password = results[0].status === 200 ? first : second;
+  assert.equal((await post({action:'login', username, password})).status, 303);
+});
+
+test('local verification and recovery forms work in a browser without scripts', {skip:!process.env.HUM_BROWSER}, async t => {
+  const {start, receive} = mailFixture(t), {origin} = await start(t);
+  const {chromium} = await import('playwright');
+  const browser = await chromium.launch({channel:process.env.HUM_BROWSER});
+  t.after(() => browser.close());
+  const page = await browser.newPage({javaScriptEnabled:false});
+  page.setDefaultTimeout(5000);
+  await page.goto(origin + session);
+  await page.getByRole('link', {name:'Create an account'}).click();
+  await page.getByLabel('Username', {exact:true}).fill(username);
+  await page.getByLabel('Email address').fill(email);
+  await page.getByRole('button', {name:'Send email code'}).click();
+  await page.getByLabel('Username', {exact:true}).fill(username);
+  await page.getByLabel('Code from your email').fill(await receive(email));
+  await page.getByLabel('New password', {exact:true}).fill(oldPassword);
+  await page.getByRole('button', {name:'Verify email and create account'}).click();
+  await page.goto(origin + session);
+  await page.getByText('Recovery email verified.').waitFor();
+  await page.getByRole('button', {name:'Sign out'}).click();
+  await page.getByRole('link', {name:'Forgot password'}).click();
+  await page.getByLabel('Username', {exact:true}).fill(username);
+  await page.getByRole('button', {name:'Send email code'}).click();
+  await page.getByLabel('Username', {exact:true}).fill(username);
+  await page.getByLabel('Code from your email').fill(await receive(email));
+  await page.getByLabel('New password', {exact:true}).fill(newPassword);
+  await page.getByRole('button', {name:'Reset password'}).click();
+  await page.getByText('Password changed. Sign in with your new password.').waitFor();
+});
+
+test('a mail spool must be private, dedicated and paired with local accounts', async t => {
+  const {accounts, mailDir} = mailFixture(t);
+  assert.throws(() => createServer({command:'hum', mailDir}), /mail|MAIL/);
+  const refuse = async options => {
+    const server = createServer({command:process.execPath, args:['-e', "process.stdout.write('http\\t1\\n');process.stdin.resume()"], accounts, mailDir, ...options});
+    t.after(() => server.drain()); await assert.rejects(server.probe(), /mail|MAIL/);
+  };
+  chmodSync(mailDir, 0o755); await refuse({}); chmodSync(mailDir, 0o700);
+  const link = mailDir + '-link'; symlinkSync(mailDir, link); await refuse({mailDir:link});
+  await refuse({staticDir:join(accounts, '..')});
+  await refuse({uploadDir:mailDir});
+  await refuse({accounts: join(mailDir, 'nested', 'accounts.sqlite')});
+  assert.deepEqual(readdirSync(mailDir), []);
+  assert.throws(() => statSync(accounts), {code:'ENOENT'});
 });
 
 test('malformed or missing access key configuration never starts an anonymous server', t => {

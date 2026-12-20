@@ -10,7 +10,8 @@ export const template = [
   ['lib/hum/src', ['lib.rt', 'dispatch.rt', 'route.rt', 'wire.rt', 'view.rt', 'http.rt', 'bind.rt', 'json.rt', 'store.rt',
     'sql.rt', 'query.rt', 'jobs.rt', 'openapi.rt', 'files.rt', 'streams.rt', 'native.rt', 'http_tests.rt', 'tests.rt']],
   ['lib/hum/src/openapi', ['typed.rt']],
-  ['lib/hum/src/native', ['persistence.rt']],
+  ['lib/hum/src/native', ['persistence.rt', 'postgres.rt']],
+  ['lib/hum/src/native/postgres', ['wire.rt']],
   ['lib/hum/src/query', ['model.rt']],
   ['lib/hum/proofs', ['Lib.antt']],
   ['lib/hum/specs', ['Lib.antt']],
@@ -22,20 +23,21 @@ export const template = [
   ['web', ['hum.js', 'wire.mjs', 'local.js', 'machine.js', 'process.js', 'elf-license.txt']],
 ];
 
-const flags = new Map([['--server', 'server'], ['--sql', 'dispatch'], ['--jobs', 'jobs'], ['--fieldnotes', 'fieldnotes']]);
+const flags = new Map([['--server', 'server'], ['--api', 'api'], ['--sql', 'dispatch'], ['--jobs', 'jobs'], ['--fieldnotes', 'fieldnotes']]);
 const examples = new Set(['counter', ...flags.values()]);
 function appFiles(example) {
   return [
-    [`examples/${example}`, example === 'jobs' ? ['BUILD.bazel'] : ['BUILD.bazel', 'app.css'], 'app'],
+    [`examples/${example}`, ['api', 'jobs'].includes(example) ? ['BUILD.bazel'] : ['BUILD.bazel', 'app.css'], 'app'],
     [`examples/${example}/src`, ['main.rt'], 'app/src'],
     ...(example === 'server' ? [['tests', ['board.test.mjs']]] : []),
+    ...(example === 'api' ? [['lib/hum_records', ['BUILD.bazel']], ['lib/hum_records/src', ['lib.rt']], ['tests', ['records.test.mjs']]] : []),
   ];
 }
 // The installed generator reads the same regular files as a checkout. Never package a whole directory.
 export const cliFiles = [...template, ...Array.from(examples).flatMap(appFiles)]
-  .flatMap(([dir, files]) => files.map(file => join(dir, file))).concat('host/new.mjs', 'package-lock.json');
+  .flatMap(([dir, files]) => files.map(file => join(dir, file))).concat('host/new.mjs', 'host/ci.yml', 'package-lock.json');
 
-export function createProject(destination, example = 'counter') {
+export function createProject(destination, example = 'counter', ci = false) {
   if (!examples.has(example)) throw new Error('Unknown starter.');
   const project = resolve(destination);
   const filesets = [...template, ...appFiles(example)];
@@ -67,7 +69,13 @@ export function createProject(destination, example = 'counter') {
       }
     }
     // include_str! resolves inside src/. Keep one editable stylesheet for both transports.
-    if (example === 'server') symlinkSync('../app.css', join(project, 'app/src/app.css'));
+    if (example === 'server' || example === 'dispatch') symlinkSync('../app.css', join(project, 'app/src/app.css'));
+    if (ci) {
+      const workflow = join(project, '.github/workflows/hum.yml');
+      mkdirSync(join(project, '.github/workflows'), {recursive: true});
+      copyFileSync(join(root, 'host/ci.yml'), workflow);
+      chmodSync(workflow, 0o644 & allowed);
+    }
     const lock = JSON.parse(readFileSync(join(root, 'package-lock.json'), 'utf8'));
     delete lock.packages[''].devDependencies;
     for (const [key, pkg] of Object.entries(lock.packages)) if (pkg.dev) delete lock.packages[key];
@@ -83,17 +91,19 @@ export function createProject(destination, example = 'counter') {
 // Node resolves symlinks for import.meta.url, but not for argv[1].
 if (process.argv[1] && import.meta.url === import.meta.resolve(pathToFileURL(process.argv[1]).href)) {
   const args = process.argv.slice(2);
-  const example = args.length === 1 ? 'counter' : flags.get(args[0]);
-  const destination = args.at(-1);
-  if (!example || args.length > 2 || !destination || destination.startsWith('-')) {
-    console.error('Usage: hum new [--server|--sql|--jobs|--fieldnotes] <destination>');
+  const destination = args.pop();
+  const ci = args.indexOf('--ci');
+  if (ci >= 0) args.splice(ci, 1);
+  const example = args.length === 0 ? 'counter' : flags.get(args[0]);
+  if (!example || args.length > 1 || !destination || destination.startsWith('-')) {
+    console.error('Usage: hum new [--server|--api|--sql|--jobs|--fieldnotes] [--ci] <destination>');
     process.exitCode = 1;
   } else {
     try {
-      console.log(`Created Hum project at ${createProject(destination, example)}`);
+      console.log(`Created Hum project at ${createProject(destination, example, ci >= 0)}`);
       const start = example === 'fieldnotes' ? 'HUM_ACCOUNTS=.hum/data/accounts.sqlite ./hum watch' : './hum watch';
       console.log(`Inside that directory, run ./hum doctor, then ${start}. Edit app/src/main.rt to rebuild.`);
-      if (['dispatch', 'jobs', 'fieldnotes'].includes(example)) console.log('For SQLite, use Node 24.16+ LTS or 26.1+.');
+      if (['api', 'dispatch', 'jobs', 'fieldnotes'].includes(example)) console.log('For SQLite, use Node 24.16+ LTS or 26.1+.');
       if (example === 'jobs') console.log('Once running, GET http://127.0.0.1:4317/reports to see completed jobs.');
     } catch (error) {
       console.error(error.code === 'EEXIST' ? `Destination already exists: ${destination}` : `Could not create project: ${error.message}`);

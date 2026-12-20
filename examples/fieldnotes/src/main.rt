@@ -12,6 +12,11 @@ const MIGRATIONS: &[(&str, &str)] = &[
     ("sequence", "CREATE TABLE fieldnotes_sequence(next_id INTEGER NOT NULL)"),
     ("first-id", "INSERT INTO fieldnotes_sequence VALUES (4)"),
     ("first-edition", "INSERT INTO fieldnotes_posts(id,author,title,body,status,revision) VALUES (1,'June','The pocket atlas','My grandfather drew a map of the lane on the back of a gas bill. The post office is a square, the alder a star. There is no scale. You can tell how long the walk takes by where he put the bench.','published',1),(2,'Robin','Listening at low tide','The harbor goes quiet in layers. First the ferry backs away, then the chain settles against the wall. Under the lowest step I could hear the small, steady work of water moving pebbles.','published',1),(3,'Mara','Where the river keeps its old name','On the new map the blue line runs straight through the east meadow. On foot it is another story: a bend around the millstone, a pause beneath the willow, a second channel that fills only after rain.\n\nAt the footbridge I asked a man mending a basket what the stream was called. He pointed upstream. That part had one name, he said. Here it had another. I crossed out the line in my notebook and started again.','published',1)"),
+    ("illustrations", "ALTER TABLE fieldnotes_posts ADD COLUMN image_id TEXT"),
+    ("comments", "CREATE TABLE fieldnotes_comments(id INTEGER PRIMARY KEY, post_id INTEGER NOT NULL REFERENCES fieldnotes_posts(id), author TEXT NOT NULL, body TEXT NOT NULL)"),
+    ("thread-index", "CREATE INDEX fieldnotes_thread ON fieldnotes_comments(post_id,id)"),
+    ("comment-sequence", "CREATE TABLE fieldnotes_comment_sequence(next_id INTEGER NOT NULL)"),
+    ("first-comment-id", "INSERT INTO fieldnotes_comment_sequence VALUES (1)"),
 ];
 
 fn main() -> std::io::Result<()> {
@@ -30,6 +35,17 @@ fn main() -> std::io::Result<()> {
     app.post("/api/posts", create);
     app.patch("/api/posts/:id", edit);
     app.post("/api/posts/:id/publish", publish);
+    app.post("/posts/:id/comments", comment);
+    app.post("/api/posts/:id/comments", comment);
+    app.read("/api/posts/:id/comments", comments);
+    app.post("/posts/:id/image", attach);
+    app.post("/api/posts/:id/image", attach);
+    app.read("/posts/:id/image", illustration);
+    app.read("/api/posts/:id/image", illustration);
+    app.read("/admin", admin);
+    app.read("/api/admin", admin);
+    app.post("/admin/comments/:id/remove", remove_comment);
+    app.delete("/api/admin/comments/:id", remove_comment);
     app.run_sql(MIGRATIONS)
 }
 
@@ -88,12 +104,12 @@ fn problem(req: &Request, status: u16, message: &str) -> Response {
 }
 fn account<'a>(req: &'a Request) -> Result<&'a str, Response> {
     req.user().ok_or_else(|| {
-        if api(req) { Response::error(401, "Sign in to write. If accounts are not configured, start Hum with HUM_ACCOUNTS pointing to an accounts database.") }
-        else { problem(req, 401, "Sign in to use the writing desk.") }
+        if api(req) { Response::error(401, "Sign in to participate. If accounts are not configured, start Hum with HUM_ACCOUNTS pointing to an accounts database.") }
+        else { problem(req, 401, "Sign in to participate in the journal.") }
     })
 }
 fn find(db: &Database, id: u32) -> Result<Option<Json>, Response> {
-    Ok(db.query("SELECT id,author,title,body,status,revision FROM fieldnotes_posts WHERE id = ?", vec![Json::u32(id)])?.pop())
+    Ok(db.query("SELECT id,author,title,body,status,revision,image_id FROM fieldnotes_posts WHERE id = ?", vec![Json::u32(id)])?.pop())
 }
 fn visible(db: &Database, req: &Request, manage: bool) -> Result<Json, Response> {
     if manage { account(req)?; }
@@ -107,10 +123,22 @@ fn visible(db: &Database, req: &Request, manage: bool) -> Result<Json, Response>
     }
     Ok(row)
 }
+fn image_id(row: &Json) -> Option<&str> { row.get("image_id").and_then(Json::as_str) }
+// Keep the original post shape when there is no illustration. Return an authorized
+// URL rather than exposing the storage identifier, including on write receipts.
+fn post_json(mut row: Json) -> Json {
+    let image = image_id(&row).is_some();
+    let id = number(&row, "id");
+    if let Json::Object(fields) = &mut row {
+        fields.retain(|(key, _)| key != "image_id");
+        if image { fields.push(("image".to_string(), Json::string(&format!("/posts/{}/image", id)))); }
+    }
+    row
+}
 fn saved(db: &Database, req: &Request, id: u32, status: u16) -> Result<Response, Response> {
     if !api(req) { return Ok(Response::redirect(&post_path(id))); }
     let row = find(db, id)?.ok_or_else(|| Response::error(500, "Could not read the saved post"))?;
-    Ok(Response::json(status, row))
+    Ok(Response::json(status, post_json(row)))
 }
 fn create(db: &mut Database, req: &Request) -> Response {
     let author = match account(req) { Ok(user) => user, Err(error) => return error };
@@ -194,6 +222,127 @@ fn publish(db: &mut Database, req: &Request) -> Response {
     recover(req, transition(db, req, true))
 }
 
+fn illustration(db: &Database, req: &Request) -> Response {
+    let post = match visible(db, req, false) { Ok(row) => row, Err(error) => return error };
+    match image_id(&post) {
+        Some(id) => Response::inline_png(id), None => problem(req, 404, "This post has no illustration."),
+    }
+}
+fn attach(db: &mut Database, req: &Request) -> Response {
+    let result = (|| {
+        let row = visible(db, req, true)?;
+        let id = number(&row, "id");
+        let Some(expected) = req.query().u32("revision").filter(|n| *n > 0 && *n <= MAX_REV) else {
+            return Err(problem(req, 400, "An illustration needs the saved draft’s revision in the query."));
+        };
+        if req.query().fields().len() != 1 { return Err(problem(req, 400, "Use only revision in the upload URL.")); }
+        if is_published(&row) || image_id(&row).is_some() || number(&row, "revision") != expected || expected >= MAX_REV - 1 {
+            return Err(problem(req, 409, "Reopen the draft. Only an unillustrated, editable revision can accept an image."));
+        }
+        let Some(file) = req.upload() else { return Err(problem(req, 415, "Send one PNG in a multipart file field named file.")); };
+        if file.name().is_empty() || file.content_type() != "image/png" || file.size() == 0 {
+            return Err(problem(req, 422, "Choose a nonempty PNG and send it as image/png."));
+        }
+        let changed = db.execute("UPDATE fieldnotes_posts SET image_id = ?, revision = revision + 1 WHERE id = ? AND author = ? AND status = 'draft' AND image_id IS NULL AND revision = ? AND revision < 2147483646",
+            vec![Json::string(file.id()), Json::u32(id), Json::string(text(&row, "author")), Json::u32(expected)])?;
+        if changed != 1 { return Err(conflict(req)); }
+        // The host checks the file bytes and saves them before this write can commit.
+        if api(req) { Ok(Response::save_png()) } else { Ok(Response::save_png_redirect(&post_path(id))) }
+    })();
+    recover(req, result)
+}
+
+struct Comment<'a> { body: &'a str }
+impl<'a> Bind<'a> for Comment<'a> {
+    fn bind(f: Fields<'a>) -> Result<Self, Invalid> {
+        f.only(&["body"])?;
+        Ok(Self { body: f.text("body", 500)? })
+    }
+}
+fn published_post(db: &Database, req: &Request) -> Result<u32, Response> {
+    let row = visible(db, req, false)?;
+    if !is_published(&row) { return Err(problem(req, 404, "Post not found.")); }
+    Ok(number(&row, "id"))
+}
+fn comment(db: &mut Database, req: &Request) -> Response {
+    let result = (|| {
+        let author = account(req)?;
+        let post = published_post(db, req)?;
+        let note = input::<Comment>(req).map_err(|error| {
+            if api(req) { error } else { Response::page(error.status(), "Comment not saved", &Shell { req }, |ui| {
+                comment_issue(ui, req, post, "Submit one comment of 1 to 500 characters.");
+            }) }
+        })?;
+        let changed = db.execute("UPDATE fieldnotes_comment_sequence SET next_id = next_id + 1 WHERE next_id < 2147483647", vec![])?;
+        if changed != 1 { return Err(problem(req, 409, "The journal has run out of comment numbers.")); }
+        let seq = db.query("SELECT next_id - 1 AS id FROM fieldnotes_comment_sequence", vec![])?;
+        let id = number(&seq[0], "id");
+        let inserted = db.execute("INSERT INTO fieldnotes_comments(id,post_id,author,body) SELECT ?,id,?,? FROM fieldnotes_posts WHERE id = ? AND status = 'published'",
+            vec![Json::u32(id), Json::string(author), Json::string(note.body), Json::u32(post)])?;
+        if inserted != 1 { return Err(problem(req, 404, "Post not found.")); }
+        if api(req) {
+            Ok(Response::json(201, Json::object(vec![("id", Json::u32(id)), ("post_id", Json::u32(post)), ("author", Json::string(author)), ("body", Json::string(note.body))])))
+        } else {
+            Ok(Response::redirect(&format!("/posts/{}#comments", post)))
+        }
+    })();
+    let response = result.unwrap_or_else(|error| error);
+    if api(req) || !matches!(response.status(), 303 | 500) { return response; }
+    response.on_conflict(|ui| Shell { req }.render(ui, "Comment not saved", |ui| {
+        if let Some(post) = req.params().u32("id") {
+            comment_issue(ui, req, post, "Another write took priority. Review your comment before trying again.");
+        }
+    }))
+}
+fn before(req: &Request) -> Result<u32, Response> {
+    let q = req.query();
+    if q.get("before").is_none() { return Ok(MAX_REV); }
+    q.u32("before").filter(|n| *n > 0 && *n <= MAX_REV).ok_or_else(|| problem(req, 400, "Invalid page cursor."))
+}
+fn cursor(req: &Request) -> Result<u32, Response> {
+    if req.query().fields().iter().any(|(key, _)| key.as_str() != "before") {
+        return Err(problem(req, 400, "Use only before to read older comments."));
+    }
+    before(req)
+}
+fn comment_page(db: &Database, post: Option<u32>, before: u32) -> Result<(Vec<Json>, Option<u32>), Response> {
+    // At most 13 short comments even when a thread has years of history. The
+    // moderator queue shares the cursor, but includes the title of each post.
+    let mut rows = match post {
+        Some(id) => db.query("SELECT id,post_id,author,body FROM fieldnotes_comments WHERE post_id = ? AND id < ? ORDER BY id DESC LIMIT 13", vec![Json::u32(id), Json::u32(before)])?,
+        None => db.query("SELECT c.id,c.post_id,c.author,c.body,p.title FROM fieldnotes_comments c JOIN fieldnotes_posts p ON c.post_id = p.id WHERE c.id < ? AND p.status = 'published' ORDER BY c.id DESC LIMIT 13", vec![Json::u32(before)])?,
+    };
+    let next = if rows.len() > PAGE_SIZE { rows.pop(); Some(number(rows.last().unwrap(), "id")) } else { None };
+    Ok((rows, next))
+}
+fn comments(db: &Database, req: &Request) -> Response {
+    let result = (|| {
+        let post = published_post(db, req)?;
+        let (rows, next) = comment_page(db, Some(post), cursor(req)?)?;
+        Ok(Response::json(200, Json::object(vec![("comments", Json::Array(rows)), ("next_before", next.map(Json::u32).unwrap_or(Json::Null))])))
+    })();
+    result.unwrap_or_else(|error| error)
+}
+fn moderator(req: &Request) -> Result<(), Response> {
+    account(req)?;
+    if !req.has_role("moderator") { return Err(problem(req, 403, "The moderation desk is for journal moderators.")); }
+    Ok(())
+}
+fn remove_comment(db: &mut Database, req: &Request) -> Response {
+    let result = (|| {
+        moderator(req)?;
+        let id = req.params().u32("id").filter(|n| *n > 0 && *n < MAX_REV).ok_or_else(|| problem(req, 400, "Invalid comment number."))?;
+        if db.execute("DELETE FROM fieldnotes_comments WHERE id = ?", vec![Json::u32(id)])? != 1 { return Err(problem(req, 404, "Comment not found.")); }
+        Ok(if api(req) { Response::empty(204) } else { Response::redirect("/admin") })
+    })();
+    let response = result.unwrap_or_else(|error| error);
+    if api(req) || !matches!(response.status(), 303 | 500) { return response; }
+    response.on_conflict(|ui| Shell { req }.render(ui, "Moderation conflict", |ui| {
+        ui.el(H1).text("The moderation queue changed.");
+        ui.el(A).class("button").href("/admin").text("Review the latest comments");
+    }))
+}
+
 struct Search<'a> { term: &'a str, before: u32 }
 fn search(req: &Request) -> Result<Search<'_>, Response> {
     let fields = req.query();
@@ -204,10 +353,7 @@ fn search(req: &Request) -> Result<Search<'_>, Response> {
         fields.single("q").filter(|s| s.chars().nth(120).is_none())
             .ok_or_else(|| problem(req, 400, "Enter one search term of up to 120 characters."))?
     } else { "" };
-    let before = if fields.get("before").is_some() {
-        fields.u32("before").filter(|n| *n > 0 && *n <= MAX_REV).ok_or_else(|| problem(req, 400, "Invalid page cursor."))?
-    } else { MAX_REV };
-    Ok(Search { term, before })
+    Ok(Search { term, before: before(req)? })
 }
 fn pattern(term: &str) -> String {
     let mut s = String::with_capacity(term.len() + 2);
@@ -247,6 +393,7 @@ impl Layout for Shell<'_> {
             ui.el(Nav).label("Main navigation").with(|ui| {
                 ui.el(A).href("/").text("Reading room");
                 ui.el(A).href("/desk").text("Writing desk");
+                if self.req.has_role("moderator") { ui.el(A).href("/admin").text("Moderation"); }
                 if self.req.has_session() {
                     ui.post("/_hum/session").with(|ui| {
                         ui.el(Button).class("quiet").attr(Attr::Name, "logout").attr(Attr::Value, "1").text("Sign out");
@@ -263,7 +410,7 @@ impl Layout for Shell<'_> {
     }
 }
 fn access_note(ui: &mut Page) {
-    ui.el(P).text("The reading room is open. To keep a private draft or publish a post, you need an account on this journal.");
+    ui.el(P).text("The reading room is open. To comment, keep a private draft or publish a post, you need an account on this journal.");
     ui.el(Details).class("setup").with(|ui| {
         ui.el(Summary).text("Running this journal yourself?");
         ui.el(P).with(|ui| {
@@ -335,12 +482,17 @@ fn index_page(req: &Request, desk: bool, query: &Search, rows: &[Json], next: Op
 }
 fn detail(db: &Database, req: &Request) -> Response {
     let row = match visible(db, req, false) { Ok(row) => row, Err(error) => return error };
-    if api(req) { return Response::json(200, row); }
+    if api(req) { return Response::json(200, post_json(row)); }
     let id = number(&row, "id");
     let rev = number(&row, "revision");
     let author = text(&row, "author");
     let published = is_published(&row);
     let path = post_path(id);
+    let thread = if published {
+        match before(req).and_then(|before| comment_page(db, Some(id), before)) {
+            Ok(page) => Some(page), Err(error) => return error,
+        }
+    } else { None };
     Response::page(200, text(&row, "title"), &Shell { req }, |ui| {
         ui.el(Article).class("manuscript").with(|ui| {
             ui.el(A).class("back").href(if published { "/" } else { "/desk" }).text(if published { "Back to the reading room" } else { "Back to the writing desk" });
@@ -348,10 +500,30 @@ fn detail(db: &Database, req: &Request) -> Response {
             ui.el(H1).text(text(&row, "title"));
             ui.el(P).class("byline").text(&format!("By {} · Revision {}", byline(author), rev));
             ui.el(P).class("prose").text(text(&row, "body"));
+            if image_id(&row).is_some() { ui.image(&format!("{}/image", path), "").class("plate").empty(); }
         });
+        if let Some((rows, next)) = &thread {
+            ui.el(Section).class("marginalia").attr(Attr::Id, "comments").with(|ui| {
+                ui.el(P).class("kicker").text("In the margins / Readers’ notes");
+                ui.el(H2).text("Comments");
+                comment_list(ui, rows, false);
+                older_comments(ui, &path, *next);
+                if req.user().is_some() { comment_form(ui, id, ""); }
+                else { ui.el(P).class("notice").text("Sign in to leave a comment. Without an authentication source this journal is read-only."); }
+            });
+        }
         if !published && req.can_manage(author, "moderator") {
             ui.el(Section).class("proof").with(|ui| {
                 ui.el(P).class("kicker").text("Before publication");
+                if image_id(&row).is_none() && rev < MAX_REV - 1 {
+                    ui.multipart(&format!("{}/image?revision={}", path, rev)).class("illustrate").with(|ui| {
+                        ui.el(Label).attr(Attr::For, "file").text("Illustrate this draft");
+                        ui.el(Small).attr(Attr::Id, "image-help").text("Optional: one non-interlaced 8-bit grayscale or RGB PNG, up to 1 MiB, 2,048 pixels per side, 1,048,576 pixels and 1,024 chunks. Describe it in your passage. Once attached, it stays with this revision and cannot be replaced. The host needs HUM_UPLOAD_DIR enabled.");
+                        ui.el(Input).attr(Attr::Type, "file").attr(Attr::Name, "file").attr(Attr::Id, "file").attr(Attr::Required, "")
+                            .attr(Attr::Accept, "image/png").attr(Attr::AriaDescribedBy, "image-help").empty();
+                        ui.el(Button).class("secondary").text("Attach image");
+                    });
+                }
                 ui.el(H2).text("Ready for readers?");
                 ui.el(P).text("Only the author and the journal’s moderators can see this draft. Publishing makes this revision visible to readers and closes it to further edits.");
                 ui.el(Div).class("actions").with(|ui| {
@@ -365,6 +537,99 @@ fn detail(db: &Database, req: &Request) -> Response {
             });
         }
     })
+}
+fn comment_issue(ui: &mut Page, req: &Request, post: u32, message: &str) {
+    ui.el(Section).class("workbench").with(|ui| {
+        ui.el(H1).text("Comment not saved");
+        ui.el(P).class("notice").attr(Attr::Role, "alert").text(message);
+        comment_form(ui, post, req.form().and_then(|f| f.single("body")).unwrap_or(""));
+        ui.el(A).class("back").href(&post_path(post)).text("Back to the post");
+    });
+}
+fn comment_form(ui: &mut Page, post: u32, body: &str) {
+    ui.post(&format!("/posts/{}/comments", post)).class("comment-form").with(|ui| {
+        ui.el(Label).attr(Attr::For, "comment-body").text("Leave a comment");
+        ui.el(Small).attr(Attr::Id, "comment-help").text("A note for fellow readers, up to 500 characters. Your byline will be public.");
+        ui.el(Textarea).attr(Attr::Id, "comment-body").attr(Attr::Name, "body").attr(Attr::Rows, "3")
+            .attr(Attr::Required, "").attr(Attr::AriaDescribedBy, "comment-help").text(body);
+        ui.el(Button).text("Post comment");
+    });
+}
+fn comment_list(ui: &mut Page, rows: &[Json], review: bool) {
+    if rows.is_empty() {
+        ui.el(P).class("empty-state").text(if review { "There are no comments on this page to review." } else { "No comments on this page. The margin is open." });
+        return;
+    }
+    ui.el(Ol).class("notes").with(|ui| {
+        for row in rows {
+            ui.el(Li).with(|ui| {
+                if review { ui.el(H3).with(|ui| { ui.el(A).href(&format!("/posts/{}#comments", number(row, "post_id"))).text(text(row, "title")); }); }
+                ui.el(P).class("note-copy").text(text(row, "body"));
+                ui.el(Small).class("byline").text(&format!("By {} · Note {}", byline(text(row, "author")), number(row, "id")));
+                if review {
+                    ui.el(Details).class("removal").with(|ui| {
+                        ui.el(Summary).text("Remove comment");
+                        ui.el(P).text("Remove this note from the published post? This cannot be undone.");
+                        ui.post(&format!("/admin/comments/{}/remove", number(row, "id"))).with(|ui| {
+                            ui.el(Button).class("secondary").text("Confirm removal");
+                        });
+                    });
+                }
+            });
+        }
+    });
+}
+fn older_comments(ui: &mut Page, path: &str, before: Option<u32>) {
+    if let Some(n) = before {
+        ui.el(A).class("back").href(&format!("{}?before={}#comments", path, n)).text("Older comments");
+    }
+}
+fn admin(db: &Database, req: &Request) -> Response {
+    let result = (|| {
+        moderator(req)?;
+        let (rows, next) = comment_page(db, None, cursor(req)?)?;
+        let drafts = db.query("SELECT id,author,title,revision FROM fieldnotes_posts WHERE status = 'draft' ORDER BY id DESC LIMIT 5", vec![])?;
+        if api(req) {
+            return Ok(Response::json(200, Json::object(vec![("drafts", Json::Array(drafts)), ("comments", Json::Array(rows)), ("next_before", next.map(Json::u32).unwrap_or(Json::Null))])));
+        }
+        Ok(Response::page(200, "Moderation desk", &Shell { req }, |ui| {
+            ui.el(Section).class("intro compact").with(|ui| {
+                ui.el(P).class("kicker").text("03 / Editorial review");
+                ui.el(H1).text("Moderation desk");
+                ui.el(P).class("deck").text("Review manuscripts before they go to press. Keep the conversation in the margins welcoming.");
+            });
+            ui.el(Section).class("review-shelf").with(|ui| {
+                ui.el(H2).text("Manuscripts awaiting publication");
+                if drafts.is_empty() { ui.el(P).class("empty-state").text("No private drafts await review."); }
+                else {
+                    ui.el(Ol).class("notes").with(|ui| {
+                        for draft in &drafts {
+                            let path = post_path(number(draft, "id"));
+                            let rev = number(draft, "revision");
+                            ui.el(Li).with(|ui| {
+                                ui.el(H3).with(|ui| { ui.el(A).href(&path).text(text(draft, "title")); });
+                                ui.el(Small).class("byline").text(&format!("By {} · Revision {}", byline(text(draft, "author")), rev));
+                                if req.can_publish(text(draft, "author"), "moderator", false, rev, rev) {
+                                    ui.post(&format!("{}/publish", path)).with(|ui| {
+                                        hidden(ui, "revision", &rev.to_string()); ui.el(Button).class("secondary").text("Publish post");
+                                    });
+                                }
+                            });
+                        }
+                    });
+                }
+                ui.el(A).class("back").href("/desk").text("All drafts at the writing desk");
+            });
+            ui.el(Section).class("marginalia").attr(Attr::Id, "comments").with(|ui| {
+                ui.el(P).class("kicker").text("Letters to the journal");
+                ui.el(H2).text("Reader comments");
+                ui.el(P).class("deck").text("Newest first, across all posts. Removing a comment takes it out of the journal permanently.");
+                comment_list(ui, &rows, true);
+                older_comments(ui, "/admin", next);
+            });
+        }))
+    })();
+    result.unwrap_or_else(|error| error)
 }
 fn form_error(req: &Request, error: Response, row: Option<&Json>) -> Response {
     if api(req) || error.status() != 422 { return error; }

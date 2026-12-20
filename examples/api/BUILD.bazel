@@ -1,0 +1,7 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "api",
+    const_eval = True,
+    deps = ["//lib/hum", "//lib/hum_records", "@rattle//library/std"],
+)

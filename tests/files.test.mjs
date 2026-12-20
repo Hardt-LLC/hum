@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
 import { test } from 'node:test';
+import { crc32, deflateSync } from 'node:zlib';
 import { createFiles } from '../host/files.mjs';
 
 function roots(t) {
@@ -45,6 +46,65 @@ test('upload parser rejects excess bytes, additional parts and ambiguous metadat
     await assert.rejects(files.read(incoming(badType, bytes), multipart), {status: 400});
   }
   assert.deepEqual(readdirSync(uploadDir), []);
+});
+
+function chunk(type, data) {
+  const out = Buffer.alloc(data.length + 12);
+  out.writeUInt32BE(data.length); out.write(type, 4); data.copy(out, 8);
+  out.writeUInt32BE(crc32(out.subarray(4, -4)), out.length - 4);
+  return out;
+}
+function png({width = 1, height = 1, pixels = [0, 20, 40, 60], compressed, extra = []} = {}) {
+  const header = Buffer.alloc(13);
+  header.writeUInt32BE(width); header.writeUInt32BE(height, 4); header[8] = 8; header[9] = 2;
+  return Buffer.concat([Buffer.from('89504e470d0a1a0a', 'hex'), chunk('IHDR', header), ...extra,
+    chunk('IDAT', compressed ?? deflateSync(Buffer.from(pixels))), chunk('IEND', Buffer.alloc(0))]);
+}
+
+test('inline PNG validation checks bounds, scanlines, checksums and the complete compressed image before saving', async t => {
+  const {uploadDir} = roots(t), files = createFiles({uploadDir});
+  const good = png(), badCRC = Buffer.from(good); badCRC[29] ^= 1;
+  const blocks = Array(1022).fill(chunk('IDAT', Buffer.alloc(0)));
+  for (const data of [Buffer.from('<svg/>'), badCRC, good.subarray(0, -12), Buffer.concat([good, bytes]),
+    png({extra: blocks}),
+    png({width: 0}), png({width: 2049}), png({width: 2048, height: 2048}), png({pixels: [0]}),
+    png({pixels: [5, 20, 40, 60]}), png({pixels: Buffer.alloc(8192)}), png({compressed: bytes}),
+    png({compressed: Buffer.concat([deflateSync(Buffer.from([0, 1, 2, 3])), bytes])}),
+    png({extra: [chunk('ABCD', bytes)]}), png({extra: [chunk('acTL', bytes)]})]) {
+    const upload = await files.read(incoming(binary, data), binary);
+    await assert.rejects(files.save(upload, true), {status: 422});
+  }
+  assert.deepEqual(readdirSync(uploadDir), []);
+  const withinLimit = png({extra: blocks.slice(1)});
+  await files.save(await files.read(incoming(binary, withinLimit), binary), true);
+  assert.equal(readdirSync(uploadDir).length, 1);
+});
+
+test('only validated objects can be served inline, including after restart; metadata is stripped', async t => {
+  const {uploadDir} = roots(t);
+  let files = createFiles({uploadDir});
+  const clean = png(), tagged = png({extra: [chunk('tEXt', Buffer.from('Description\0location'))]});
+  const image = await files.read(incoming(binary, tagged), binary), other = await files.read(incoming(binary, tagged), binary);
+  await files.save(image, true); await files.save(other);
+  files = createFiles({uploadDir});
+  const server = createServer(async (req, res) => {
+    const [, mode, id] = req.url.split('/');
+    try { await files.download(req, res, id, mode === 'inline'); } catch (e) { res.writeHead(e.status ?? 500).end(); }
+  });
+  server.listen(0, '127.0.0.1'); await once(server, 'listening');
+  t.after(() => new Promise(resolve => { server.close(resolve); server.closeAllConnections(); }));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  for (const method of ['GET', 'HEAD']) {
+    const r = await fetch(`${base}/inline/${image.id}`, {method});
+    assert.equal(r.status, 200); assert.equal(r.headers.get('content-type'), 'image/png');
+    assert.equal(r.headers.get('x-content-type-options'), 'nosniff'); assert.equal(r.headers.get('content-length'), String(clean.length));
+    assert.deepEqual(Buffer.from(await r.arrayBuffer()), method === 'HEAD' ? Buffer.alloc(0) : clean);
+    assert.equal((await fetch(`${base}/inline/${other.id}`, {method})).status, 404);
+  }
+  const r = await fetch(`${base}/download/${other.id}`);
+  assert.equal(r.headers.get('content-disposition'), 'attachment'); assert.deepEqual(Buffer.from(await r.arrayBuffer()), tagged);
+  writeFileSync(join(uploadDir, `hum-${image.id}.png`), Buffer.alloc(clean.length));
+  assert.equal((await fetch(`${base}/inline/${image.id}`)).status, 404);
 });
 
 test('file roots cannot overlap or use a symlink as the configured directory', t => {

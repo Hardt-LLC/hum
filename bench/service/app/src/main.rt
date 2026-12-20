@@ -1,7 +1,7 @@
 //! PostgreSQL service benchmark. The driver supplies the same fixture to all servers.
 #![dialect(Rust)]
 
-use hum::{Bind, Database, Fields, Invalid, Json, Request, Response, Router, Tag::*};
+use hum::{Bind, Database, Fields, Invalid, Json, Native, Request, Response, Router, Tag::*};
 
 const MIGRATIONS: &[(&str, &str)] = &[("notes", "CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT NOT NULL)")];
 const LIST: &str = "SELECT id,body FROM notes ORDER BY id LIMIT 16";
@@ -38,15 +38,11 @@ fn mutate(db: &mut Database, req: &Request) -> Result<Response, Response> {
     else { Err(Response::error(404, "Missing note")) }
 }
 
-fn write(db: &mut Database, req: &Request) -> Response {
-    match mutate(db, req) { Ok(reply) => reply, Err(error) => error }
-}
-
 fn main() -> std::io::Result<()> {
     let mut app = Router::new(Database::new());
-    app.post("/notes/:id", write);
-    app.patch("/notes/:id", write);
-    app.delete("/notes/:id", write);
+    app.try_post("/notes/:id", mutate);
+    app.try_patch("/notes/:id", mutate);
+    app.try_delete("/notes/:id", mutate);
     app.read("/notes/:id", |db, req| {
         match key(req).and_then(|id| db.query("SELECT id,body FROM notes WHERE id = ?", vec![id])) {
             Ok(rows) => Response::json(200, Json::Array(rows)), Err(error) => error,
@@ -66,5 +62,8 @@ fn main() -> std::io::Result<()> {
             });
         }), Err(error) => error,
     });
-    app.run_sql(MIGRATIONS)
+    match Native::from_args()? {
+        Some(native) => native.serve_postgres(app, "bench", "native", MIGRATIONS),
+        None => app.run_sql(MIGRATIONS),
+    }
 }

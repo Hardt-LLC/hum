@@ -35,6 +35,24 @@ impl Response {
     /// Save the current request's bytes and return its metadata as a 201 JSON receipt.
     pub fn save_upload() -> Self { Self::new(201, "upload", String::new()) }
 
+    /// Validate raster bytes, strip PNG metadata and return the submitted upload's
+    /// receipt. Only non-interlaced, 8-bit grayscale/RGB (with optional alpha)
+    /// up to 2,048 pixels per side and 1,048,576 pixels total are accepted.
+    /// A parser or save failure rolls back the enclosing host SQL transaction.
+    pub fn save_png() -> Self { Self::new(201, "png-upload", String::new()) }
+
+    /// Save a validated PNG, then send the browser to a local page after commit.
+    pub fn save_png_redirect(location: &str) -> Self {
+        if location.len() > 4096 || !crate::view::local(location) || !location.bytes().all(|b| b.is_ascii_graphic()) {
+            return Self::error(400, "Expected a local redirect");
+        }
+        Self::new(303, "png-redirect", location.to_string())
+    }
+
+    /// Only objects saved as validated PNGs can be displayed inline.
+    /// Check access to the associated application record before issuing this response.
+    pub fn inline_png(id: &str) -> Self { Self::new(200, "png", id.to_string()) }
+
     /// Ask the host for a stored file. An unknown ID yields 404, never a path lookup.
     pub fn download(id: &str) -> Self { Self::new(200, "download", id.to_string()) }
 }

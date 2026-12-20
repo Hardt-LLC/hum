@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-image=hum-service-bench:alpha9
+image=hum-service-bench:alpha10
 postgres=postgres:17.12-alpine@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325
 usage() { echo 'Usage: bench/service/bench.sh {build|run|smoke|clean}' >&2; exit 2; }
 [[ $# == 1 ]] || usage
@@ -46,7 +46,7 @@ console.log(JSON.stringify({type:'environment', utc:new Date().toISOString(), im
   platform:`${process.platform}/${process.arch}`, node:process.version, pg:JSON.parse(readFileSync('node_modules/pg/package.json')).version,
   rounds:+rounds, clients:+clients, warmup_units:+warm, measured_units:+units, server_cpu:0, database_cpu:1, client_cpu:1,
   server_memory_mib:1024, database_memory_mib:1024, client_memory_mib:1024, writer_connections:1, reader_connections:2,
-  hum_pool_writers:[1,4],
+  hum_pool_writers:[1,4], hum_native_connections:1, hum_native_transport:'unix',
   sha256:Object.fromEntries(['app','gin','axum'].map(f => [f,execFileSync('sha256sum',[f],{encoding:'utf8'}).split(' ')[0]])),
   client_sha256:createHash('sha256').update(readFileSync('client.mjs')).digest('hex')}));
 NODE
@@ -57,7 +57,7 @@ for ((r=0; r<rounds; r++)); do
     echo "Round $((r+1)), position $((p+1)): $name" >&2
     # Fresh anonymous PGDATA on normal Docker storage (fsync and synchronous commits enabled).
     pg=$(docker run -d --platform linux/amd64 --network none --cpuset-cpus 1 --memory 1g --memory-swap 1g \
-      -e POSTGRES_PASSWORD=benchmark "$postgres")
+      -v /var/run/postgresql -e POSTGRES_PASSWORD=benchmark "$postgres")
     ready=false
     for ((n=0; n<60; n++)); do
       if docker exec "$pg" pg_isready -qh 127.0.0.1; then ready=true; break; fi
@@ -76,10 +76,17 @@ for ((r=0; r<rounds; r++)); do
     fi
     measure() {
       local url=$1 writers=$2 position=$3
-      local shared=("${common[@]}" --network "container:$pg" -e HUM_DATABASE="$url")
-      server=$(docker run -d "${shared[@]}" --cpuset-cpus 0 -v "$app:/bench/app:ro" -e HUM_READERS=2 -e HUM_WRITERS="${writers:-1}" "$id" "${args[@]}")
-      if ! docker run --rm "${shared[@]}" --cpuset-cpus 1 "$id" node client.mjs \
-        "$name" "$((r+1))" "$position" "$clients" "$warm" "$units" "$writers"; then
+      local shared=("${common[@]}" --network "container:$pg")
+      local runtime=(-e HUM_DATABASE="$url" -e HUM_READERS=2 -e HUM_WRITERS="${writers:-1}") label=$name
+      if [[ $position == native ]]; then
+        local socket
+        socket=$(docker inspect --format '{{range .Mounts}}{{if eq .Destination "/var/run/postgresql"}}{{.Name}}{{end}}{{end}}' "$pg")
+        runtime=(--mount "type=volume,src=$socket,dst=/pg,readonly,volume-nocopy")
+        label=hum-native
+      fi
+      server=$(docker run -d "${shared[@]}" --cpuset-cpus 0 -v "$app:/bench/app:ro" "${runtime[@]}" "$id" "${args[@]}")
+      if ! docker run --rm "${shared[@]}" --cpuset-cpus 1 -e HUM_DATABASE="$url" "$id" node client.mjs \
+        "$label" "$((r+1))" "$position" "$clients" "$warm" "$units" "$writers"; then
         docker logs "$server" >&2; docker logs "$pg" >&2; exit 1
       fi
       if [[ $(docker inspect --format '{{.State.Running}}' "$server") != true ]]; then
@@ -97,6 +104,11 @@ for ((r=0; r<rounds; r++)); do
         "${sql[@]}" -c "CREATE DATABASE pool$writers OWNER bench" >&2
         measure "${dsn/service/pool$writers}" "$writers" "$((i+1))"
       done
+      # A local Unix socket and one shared connection are a different deployment.
+      # Report it separately, never as a fourth equal-budget comparison server.
+      "${sql[@]}" -c 'CREATE DATABASE native OWNER bench' >&2
+      args=(/bench/app --hum-native 1 --postgres)
+      measure "${dsn/service/native}" '' native
     fi
     docker rm -fv "$pg" >/dev/null; pg=''
   done

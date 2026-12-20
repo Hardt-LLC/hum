@@ -22,7 +22,7 @@ default=app
 if [[ -f host/new.mjs ]]; then default=examples/desk; fi
 usage() {
     echo 'Usage: ./hum {dev|watch|serve|native} [package] [port] | ./hum {build|export} [package] | ./hum worker [package] [args...] | ./hum test | ./hum release [package] [image:tag]' >&2
-    if [[ -f host/new.mjs ]]; then echo 'Create a standalone app: ./hum new [--server|--sql|--jobs|--fieldnotes] <destination>' >&2; fi
+    if [[ -f host/new.mjs ]]; then echo 'Create a standalone app: ./hum new [--server|--api|--sql|--jobs|--fieldnotes] [--ci] <destination>' >&2; fi
     echo 'Check an app: ./hum fmt [package] [--check] | ./hum check [package] | ./hum openapi [package]' >&2
     echo 'Manage an app: ./hum doctor | ./hum add {postgres|identity|websocket|redis} ... | ./hum migrate [package]' >&2
     echo 'Issue an HTTP access key: ./hum key USER KEY_FILE' >&2
@@ -133,8 +133,8 @@ case "$command" in
             if (( ${#tests[@]} )); then exec node --test "${tests[@]}"; fi
             exit 0
         fi
-        build test examples/desk examples/counter examples/server examples/ledger examples/gateway examples/native examples/dispatch examples/jobs examples/catalog examples/fieldnotes site bench/routes bench/service/app bench/service/codec
-        exec node --test tests/{auth,board,catalog,dispatch,fieldnotes,files,gateway,http,identity,jobs,live,native,new,operations,policy,postgres,redis,security,service,sql,state,store,streams,tools,watch}.test.mjs ;;
+        build test examples/desk examples/counter examples/server examples/api examples/ledger examples/gateway examples/native examples/dispatch examples/jobs examples/catalog examples/fieldnotes site bench/routes bench/service/app bench/service/codec
+        exec node --test tests/{auth,board,catalog,dispatch,fieldnotes,files,gateway,http,identity,jobs,live,native,new,operations,policy,postgres,records,redis,security,service,sql,state,store,streams,tools,watch}.test.mjs ;;
     watch)
         [[ $# -le 3 ]] || usage
         exec node host/watch.mjs "$package" "${@:3}" ;;
@@ -155,7 +155,7 @@ case "$command" in
     native)
         port=${3:-4317}
         [[ $# -le 3 && $port =~ ^[1-9][0-9]{0,4}$ && $port -le 65535 ]] || usage
-        if [[ -n ${HUM_KEYS+x}${HUM_IDENTITY+x}${HUM_ACCOUNTS+x}${HUM_ORIGIN+x}${HUM_CORS_ORIGINS+x}${HUM_REQUESTS_PER_MINUTE+x}${HUM_SESSION_SECONDS+x} ||
+        if [[ -n ${HUM_KEYS+x}${HUM_IDENTITY+x}${HUM_ACCOUNTS+x}${HUM_MAIL_DIR+x}${HUM_ORIGIN+x}${HUM_CORS_ORIGINS+x}${HUM_REQUESTS_PER_MINUTE+x}${HUM_SESSION_SECONDS+x} ||
               -n ${HUM_DATABASE+x}${HUM_READERS+x}${HUM_WRITERS+x}${HUM_UPLOAD_DIR+x}${HUM_STATIC_DIR+x}${HUM_LOG+x}${HUM_METRICS+x} ||
               -n ${HUM_REDIS+x}${HUM_REDIS_NAMESPACE+x}${HUM_JOB_ROLE+x} ]]; then
             echo 'The experimental native listener does not provide host services or authentication.' >&2
@@ -174,7 +174,15 @@ if [[ $command = native ]]; then
     [[ $workers =~ ^[1-8]$ ]] || { echo 'Expected HUM_NATIVE_WORKERS from 1 to 8.' >&2; exit 2; }
     native=(--hum-native "$workers")
     user=65534:65534
-    if [[ -n ${HUM_NATIVE_STORE+x} ]]; then
+    if [[ -n ${HUM_NATIVE_PG_SOCKET+x} ]]; then
+        if [[ -n ${HUM_NATIVE_STORE+x} || ! $HUM_NATIVE_PG_SOCKET =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]+$ ]] ||
+           ! docker volume inspect "$HUM_NATIVE_PG_SOCKET" >/dev/null; then
+            echo 'HUM_NATIVE_PG_SOCKET must name an existing private Docker socket volume, without HUM_NATIVE_STORE.' >&2
+            exit 2
+        fi
+        runtime+=(--mount "type=volume,src=$HUM_NATIVE_PG_SOCKET,dst=/pg,readonly,volume-nocopy")
+        native+=(--postgres)
+    elif [[ -n ${HUM_NATIVE_STORE+x} ]]; then
         # Docker normalizes '..' lexically. Resolve it against the physical
         # parent first; never validate one directory and mount a different one.
         dir=${HUM_NATIVE_STORE%/}

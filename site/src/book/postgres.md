@@ -4,6 +4,8 @@ A SQL router can use a dedicated PostgreSQL database instead of a SQLite file. I
 
 ## Connect an application {#configure}
 
+This chapter covers the Node host. For a private local socket without Node, use [native PostgreSQL](native.html#postgres).
+
 In a standalone project, run `./hum add postgres`. In a framework checkout, run `npm ci --ignore-scripts`. SQLite-only applications do not need the `pg` driver. Use a supported PostgreSQL server and a dedicated database owned by an application role, not a superuser or an account shared with other apps. For example, as an administrator in `psql`:
 
 ```sql
@@ -29,7 +31,7 @@ HUM_READERS=2 ./hum serve
 
 This opens three long-lived database sessions. The writer handles mutations and background work. Each extra worker owns a connection to the same database, not a lagging replica. Hum sends GET, HEAD and OPTIONS to the least busy reader. Every statement in a request uses that worker's connection until commit or rollback. An overlapping read can see an older committed snapshot. A new request after a successful write sees that change or a later commit.
 
-For independent writes, set `HUM_WRITERS` to the **total** number of writers (1–8, default 1). Set `HUM_READERS` to the number of extra read-only workers (0–8, default 0). For example, `HUM_WRITERS=4 HUM_READERS=2 ./hum serve` opens six connections. Each connection needs a SQL process and a Rattle worker. Budget these **per host**, including during rolling upgrades. Connect directly or use a session-mode proxy.
+For independent writes, set `HUM_WRITERS` to the **total** number of writers (1–8, default 1). Set `HUM_READERS` to the number of extra read-only workers (0–8, default 0). For example, `HUM_WRITERS=4 HUM_READERS=2 ./hum serve` opens six connections. Each Rattle worker has a dedicated asynchronous connection in the host. There is no extra SQL process for PostgreSQL. Budget these **per host**, including during rolling upgrades. Connect directly or use a session-mode proxy.
 
 Mutations go to a writer with the fewest outstanding requests. Without dedicated readers, reads use that same pool but still run in read-only transactions. The first writer alone schedules jobs. Shutdown waits for every lane, even when a client disconnects. A lost worker or connection withdraws readiness; restart the affected host. SQLite, snapshot and non-SQL routers reject multiple writers.
 
@@ -66,7 +68,7 @@ Start with an empty database and no other application schemas. Hum records migra
 
 The first SQL call starts a repeatable-read, read-only transaction for reads or a serializable transaction for writes. Hum waits for the database to confirm the start before executing that statement. A request that does not issue SQL skips the transaction. A rejected statement poisons the whole request, even if the handler ignores it. An error response rolls back earlier writes. A constraint error or serialization conflict at commit is never reported as success. Hum does not automatically run the handler again: it might also have performed external work. Treat a dropped connection during commit as an unknown outcome; check an application idempotency key before retrying.
 
-The same public limits apply to both drivers: 128 migration steps, 128 SQL calls per request, 8,192 UTF-8 bytes per statement, 64 bindings, 256 rows per query and 65,536 bytes per migration declaration, call or reply. Excess rows are rejected, not truncated. Use indexed predicates, bounded fields and `LIMIT` for pagination. These are wire limits, not a cap on database memory or execution cost. The PostgreSQL connection uses a five-second connection/lock timeout and a 30-second statement timeout; the host request deadline can expire first.
+The same public limits apply to both drivers: 128 migration steps, 128 SQL calls per request, 8,192 UTF-8 bytes per statement, 64 bindings, 256 rows per query and 65,536 bytes per migration declaration, call or reply. Excess rows are rejected, not truncated. Use indexed predicates, bounded fields and `LIMIT` for pagination. A single PostgreSQL protocol message larger than 256 KiB, including a row before conversion to JSON, causes the host to retire the connection and withdraw readiness rather than buffer an unbounded result. These are wire limits, not a cap on database memory or execution cost. The PostgreSQL connection uses a five-second connection/lock timeout and a 30-second statement timeout; the host request deadline can expire first.
 
 ## Test against a real server {#testing}
 

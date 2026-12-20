@@ -1,0 +1,274 @@
+//! PostgreSQL 3.0, extended query protocol, text format. One unnamed portal
+//! per exchange. Reuse a socket only after the server reports ReadyForQuery.
+use crate::Json;
+use std::io::{BufReader, Read, Write};
+use std::os::unix::net::UnixStream;
+use std::time::Duration;
+
+const LIMIT: usize = 65536;
+const SAFE: i64 = 9007199254740991;
+
+pub(super) struct ResultSet {
+    pub command: String,
+    pub rows: Vec<Json>,
+    pub columns: bool,
+}
+
+pub(crate) struct Connection {
+    socket: BufReader<UnixStream>,
+    input: Vec<u8>,
+    output: Vec<u8>,
+    // I: idle, T: in transaction, E: aborted transaction, 0: unsynchronized.
+    pub(super) state: u8,
+    pub(super) conflict: bool,
+}
+
+struct Frame<'a> { bytes: &'a [u8] }
+
+impl<'a> Frame<'a> {
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        if n > self.bytes.len() { return None; }
+        let (data, rest) = self.bytes.split_at(n);
+        self.bytes = rest;
+        Some(data)
+    }
+
+    fn word(&mut self) -> Option<u16> {
+        let b = self.take(2)?;
+        Some(u16::from_be_bytes([b[0], b[1]]))
+    }
+
+    fn int(&mut self) -> Option<u32> {
+        let b = self.take(4)?;
+        Some(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    fn string(&mut self) -> Option<&'a str> {
+        let n = self.bytes.iter().position(|b| *b == 0)?;
+        let bytes = self.take(n + 1)?;
+        std::str::from_utf8(&bytes[..n]).ok()
+    }
+}
+
+fn description(mut f: Frame<'_>) -> Option<Vec<(String, u32)>> {
+    let count = f.word()? as usize;
+    if count > 256 { return None; }
+    let mut fields: Vec<(String, u32)> = Vec::with_capacity(count);
+    for _ in 0..count {
+        let name = f.string()?;
+        if fields.iter().any(|(key, _)| key == name) { return None; }
+        f.take(6)?; // table OID and attribute number
+        let oid = f.int()?;
+        f.take(6)?; // type length and modifier
+        if f.word()? != 0 || !matches!(oid, 20 | 21 | 23 | 25 | 1042 | 1043) { return None; }
+        fields.push((name.to_string(), oid));
+    }
+    if !f.bytes.is_empty() { return None; }
+    Some(fields)
+}
+
+// Bound the same escaped representation as the hosted driver, without
+// allocating a JSON document just to parse it back into the original rows.
+pub(super) fn quoted_size(text: &str) -> usize {
+    let mut size = 2;
+    for byte in text.bytes() {
+        size += match byte { 8 | 9 | 10 | 12 | 13 | 34 | 92 => 2, 0..=31 => 6, _ => 1 };
+    }
+    size
+}
+
+fn row(mut f: Frame<'_>, fields: &[(String, u32)], size: &mut usize) -> Option<Json> {
+    if f.word()? as usize != fields.len() { return None; }
+    *size += 2;
+    let mut values = Vec::with_capacity(fields.len());
+    for (name, oid) in fields {
+        if !values.is_empty() { *size += 1; }
+        *size += quoted_size(name) + 1;
+        let len = f.int()?;
+        let value = if len == u32::MAX {
+            *size += 4;
+            Json::Null
+        } else {
+            let text = std::str::from_utf8(f.take(len as usize)?).ok()?;
+            if matches!(*oid, 20 | 21 | 23) {
+                let n = text.parse::<i64>().ok()?;
+                if n < -SAFE || n > SAFE { return None; }
+                *size += text.len();
+                Json::i64(n)
+            } else {
+                *size += quoted_size(text);
+                Json::string(text)
+            }
+        };
+        if *size > LIMIT { return None; }
+        values.push((name.clone(), value));
+    }
+    if !f.bytes.is_empty() { return None; }
+    Some(Json::Object(values))
+}
+
+fn conflict(mut f: Frame<'_>) -> Option<bool> {
+    let mut rejected = false;
+    loop {
+        let tag = f.take(1)?[0];
+        if tag == 0 { return Some(rejected); }
+        let value = f.string()?;
+        if tag == b'C' { rejected = matches!(value, "40001" | "40P01" | "55P03"); }
+    }
+}
+
+fn begin(out: &mut Vec<u8>, tag: u8) -> usize {
+    if tag != 0 { out.push(tag); }
+    let start = out.len();
+    out.extend_from_slice(&[0; 4]);
+    start
+}
+
+fn end(out: &mut Vec<u8>, start: usize) {
+    let length = (out.len() - start) as u32;
+    out[start..start + 4].copy_from_slice(&length.to_be_bytes());
+}
+
+fn string(out: &mut Vec<u8>, text: &str) {
+    out.extend_from_slice(text.as_bytes());
+    out.push(0);
+}
+
+// The statement text contains only application SQL and positional slots.
+// Integers get explicit parameter OIDs; PostgreSQL infers text and NULL.
+fn packet(out: &mut Vec<u8>, sql: &str, params: &[Json]) -> Option<()> {
+    if sql.contains('\0') || params.len() > 64 { return None; }
+    out.clear();
+    let start = begin(out, b'P');
+    out.push(0);
+    string(out, sql);
+    out.extend_from_slice(&(params.len() as u16).to_be_bytes());
+    for value in params {
+        let oid: u32 = match value {
+            Json::String(text) if text.len() <= LIMIT && !text.contains('\0') => 0,
+            Json::Null => 0,
+            Json::Number(_) => {
+                let n = value.as_i64()?;
+                if n < -SAFE || n > SAFE { return None; }
+                if n >= -2147483648 && n <= 2147483647 { 23 } else { 20 }
+            },
+            _ => return None,
+        };
+        out.extend_from_slice(&oid.to_be_bytes());
+    }
+    end(out, start);
+    let start = begin(out, b'B');
+    out.extend_from_slice(&[0; 4]); // unnamed portal, unnamed statement, text formats
+    out.extend_from_slice(&(params.len() as u16).to_be_bytes());
+    for value in params {
+        if matches!(value, Json::Null) { out.extend_from_slice(&[255; 4]); }
+        else {
+            let number;
+            let text = if let Some(text) = value.as_str() { text } else { number = value.encode(); &number };
+            out.extend_from_slice(&(text.len() as u32).to_be_bytes());
+            out.extend_from_slice(text.as_bytes());
+        }
+    }
+    out.extend_from_slice(&[0; 2]);
+    end(out, start);
+    // Describe the unnamed portal, execute all rows, then synchronize.
+    out.extend_from_slice(b"D\0\0\0\x06P\0E\0\0\0\x09\0\0\0\0\0S\0\0\0\x04");
+    Some(())
+}
+
+impl Connection {
+    fn receive(&mut self) -> Option<u8> {
+        let mut head = [0u8; 5];
+        self.socket.read_exact(&mut head).ok()?;
+        let size = u32::from_be_bytes([head[1], head[2], head[3], head[4]]) as usize;
+        if size < 4 || size > LIMIT + 4096 { return None; }
+        self.input.resize(size - 4, 0);
+        self.socket.read_exact(&mut self.input).ok()?;
+        Some(head[0])
+    }
+
+    pub(super) fn open(user: &str, database: &str) -> Option<Self> {
+        for name in [user, database] {
+            if name.is_empty() || name.len() > 63 || name.contains('\0') { return None; }
+        }
+        let socket = UnixStream::connect("/pg/.s.PGSQL.5432").ok()?;
+        socket.set_read_timeout(Some(Duration::from_secs(7))).ok()?;
+        socket.set_write_timeout(Some(Duration::from_secs(2))).ok()?;
+        let mut conn = Self { socket: BufReader::new(socket), input: Vec::new(), output: Vec::new(), state: 0, conflict: false };
+        let out = &mut conn.output;
+        let start = begin(out, 0);
+        out.extend_from_slice(&196608u32.to_be_bytes());
+        for s in ["user", user, "database", database, "client_encoding", "UTF8", "application_name", "hum-native", "options",
+                  "-c search_path=public -c standard_conforming_strings=on -c statement_timeout=5000 -c lock_timeout=2000"] {
+            string(out, s);
+        }
+        out.push(0);
+        end(out, start);
+        conn.socket.get_mut().write_all(out).ok()?;
+        let mut authenticated = false;
+        for _ in 0..128 {
+            match conn.receive()? {
+                b'R' if !authenticated && conn.input.as_slice() == &[0u8; 4] => authenticated = true,
+                b'S' | b'K' | b'N' => {},
+                b'Z' if authenticated && conn.input.as_slice() == b"I" => { conn.state = b'I'; return Some(conn); },
+                _ => return None, // Never answer password challenges or fall back to TCP.
+            }
+        }
+        None
+    }
+
+    pub(super) fn exchange(&mut self, sql: &str, params: &[Json]) -> Option<ResultSet> {
+        packet(&mut self.output, sql, params)?;
+        self.state = 0;
+        self.socket.get_mut().write_all(&self.output).ok()?;
+        let mut fields = Vec::new();
+        let mut result = ResultSet { command: String::new(), rows: Vec::new(), columns: false };
+        let mut rejected = false;
+        let mut size = 2;
+        // P, B, D, E, S must produce ParseComplete, BindComplete, one
+        // description, zero or more rows, one command tag and ReadyForQuery.
+        let mut step = 0;
+        for _ in 0..384 {
+            let tag = self.receive()?;
+            let mut frame = Frame { bytes: &self.input };
+            match tag {
+                b'N' | b'S' => {},
+                b'1' if step == 0 => step = 1,
+                b'2' if step == 1 => step = 2,
+                b'n' if step == 2 => step = 3,
+                b'T' if step == 2 => {
+                    fields = description(frame)?;
+                    result.columns = true;
+                    step = 3;
+                },
+                b'D' if step == 3 && result.columns => {
+                    if result.rows.len() >= 256 { return None; }
+                    if !result.rows.is_empty() { size += 1; }
+                    result.rows.push(row(frame, &fields, &mut size)?);
+                },
+                b'C' if step == 3 => { result.command = frame.string()?.to_string(); step = 4; },
+                b'E' => { self.conflict |= conflict(frame)?; rejected = true; step = 4; },
+                b'Z' if step == 4 && matches!(frame.bytes, b"I" | b"T" | b"E") => {
+                    self.state = frame.bytes[0];
+                    return if rejected { None } else { Some(result) };
+                },
+                _ => return None,
+            }
+        }
+        None
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn invalid_types_and_incomplete_frames_never_yield_rows() {
+    let fields = [("id".to_string(), 20)];
+    let mut size = 2;
+    for bytes in [b"\0\x01\0\0\0\x101234".as_slice(), b"\0\x01\0\0\0\x109007199254740992", b"\0\x01\0\0\0\x011x"] {
+        assert!(row(Frame { bytes }, &fields, &mut size).is_none());
+    }
+    assert!(packet(&mut Vec::new(), "SELECT $1", &[Json::Bool(true)]).is_none());
+    assert!(packet(&mut Vec::new(), "SELECT $1", &[Json::i64(9007199254740992)]).is_none());
+    assert!(conflict(Frame { bytes: b"SERROR\0C40001\0\0" }).unwrap());
+    assert!(!conflict(Frame { bytes: b"M40001\0C23505\0\0" }).unwrap());
+}

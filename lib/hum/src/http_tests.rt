@@ -57,6 +57,36 @@ fn binding_keeps_sources_distinct_and_rejects_ambiguous_or_coerced_input() {
     assert!(!response.body().contains("private"));
 }
 
+fn submit_report(total: &mut u32, req: &Request) -> Result<Response, Response> {
+    let report: Report<'_> = req.bind_body()?;
+    *total += report.page;
+    Ok(Response::text(201, report.name))
+}
+
+#[test]
+fn body_binding_uses_one_declared_source_and_never_retries_invalid_input() {
+    let mut app = Router::new(0u32);
+    app.try_post("/reports", submit_report);
+    let path = "/reports?name=q&page=20";
+    let json = "application/json";
+    let form = "application/x-www-form-urlencoded";
+    for (media, body, status) in [("", "", 415), ("text/plain", "name=a&page=1", 415),
+        (json, "[]", 422), (json, "{", 400), (json, r#"{"name":"a"}"#, 422),
+        (form, "name=a&page=1&page=2", 422), (form, "", 422)] {
+        assert_eq!(app.handle("POST", path, media, body).status(), status);
+    }
+    // Even a trusted upload frame with the expected fields is not a JSON request body.
+    let upload = "POST\t/reports\t\thum/upload\t{\"name\":\"a\",\"page\":3}\ttrace=a0123456789abcdef0123456789abcde";
+    assert_eq!(app.receive(upload).unwrap().status(), 415);
+    let a = app.handle("POST", path, json, r#"{"name":" 雪 ","page":1}"#);
+    assert_eq!(a.status(), 201);
+    assert_eq!(a.body(), "雪");
+    let b = app.handle("POST", path, form, "name=+b+&page=2");
+    assert_eq!(b.status(), 201);
+    assert_eq!(b.body(), "b");
+    assert_eq!(app.state, 3);
+}
+
 fn item(_state: &mut (), req: &Request) -> Response {
     Response::text(200, req.params().single("name").unwrap())
 }
@@ -264,6 +294,37 @@ fn nested_groups_inherit_layers_and_unwind_only_entered_middleware() {
     assert!(app.reads_only());
     app.get("/legacy", |_, _| Response::empty(204));
     assert!(!app.reads_only());
+}
+
+#[test]
+fn scoped_denials_and_fallible_handlers_unwind_only_entered_layers() {
+    let mut app = Router::new(0u32);
+    app.middleware(ok, outer);
+    app.group("/api", |api| {
+        api.guarded_group("/reports", guard, |reports| {
+            reports.middleware(ok, inner);
+            reports.try_post("/", submit_report);
+            reports.try_read("/:name", |_, req| {
+                let name = req.params().single("name").unwrap();
+                if name == "missing" { return Err(Response::text(404, "absent")); }
+                Ok(Response::text(200, name))
+            });
+        });
+        api.read("/total", count);
+    });
+    let denied = app.handle("POST", "/api/reports", "application/json", "{}");
+    assert_eq!(denied.status(), 403);
+    assert!(denied.body().starts_with("outer({"));
+    let invalid = app.handle("POST", "/api/reports?mode=write", "text/plain", "data");
+    assert_eq!(invalid.status(), 415);
+    assert!(invalid.body().starts_with("outer(inner({"));
+    let missing = app.handle("HEAD", "/api/reports/missing?mode=write", "", "");
+    assert_eq!(missing.status(), 404);
+    assert_eq!(missing.body(), "outer(inner(absent))");
+    assert_eq!(app.handle("GET", "/api/reports/new?mode=write", "", "").body(), "outer(inner(new))");
+    assert_eq!(app.handle("OPTIONS", "/api/reports/missing", "", "").allow(), "GET, HEAD, OPTIONS");
+    assert_eq!(app.handle("GET", "/api/total", "", "").body(), "outer(0)");
+    assert!(app.reads_only());
 }
 
 #[test]
