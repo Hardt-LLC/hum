@@ -41,3 +41,39 @@ pub(crate) fn prefer<H: Copy>(requested: u8, method: u8, best: u32, rank: u32, a
     if requested != method || rank <= best { return None; }
     Some(action)
 }
+
+/// Append exactly one path segment. A leading sentinel cannot be shifted
+/// out of the high bit, and captures contribute zero rather than one.
+#[total]
+pub(crate) fn extend(rank: u32, bit: u32) -> Option<u32>
+    ensures accepted {
+        (n : ℕ) → result ≡ Some n → (rank < 2147483648) × (bit < 2) × (n ≡ rank + rank + bit)
+    }
+    ensures complete {
+        rank < 2147483648 → bit < 2 → result ≡ Some (rank + rank + bit)
+    }
+{
+    if rank >= 2147483648 || bit > 1 { return None; }
+    Some(rank + rank + bit)
+}
+
+/// A proposed replacement must fit beside the full reply, including the
+/// separator. Bound each operand before adding, even on 32-bit targets.
+#[total]
+pub(crate) fn commit_size(status: u16, state: usize, reply: usize) -> Option<usize>
+    ensures accepted {
+        (total : ℕ) → result ≡ Some total →
+        (199 < status) × (status < 400) × (0 < state) × (state < 65537) ×
+        (state + reply < 2097152) × (total ≡ state + reply + 1)
+    }
+    ensures complete {
+        199 < status → status < 400 → 0 < state → state < 65537 →
+        state + reply < 2097152 → result ≡ Some (state + reply + 1)
+    }
+{
+    if status < 200 || status >= 400 || state == 0 || state > 65536 || reply >= 2097152 {
+        return None;
+    }
+    if state + reply >= 2097152 { return None; }
+    Some(state + reply + 1)
+}

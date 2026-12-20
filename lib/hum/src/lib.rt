@@ -3,10 +3,15 @@
 
 mod bind;
 mod dispatch;
+mod files;
 mod http;
 mod json;
+mod native;
+mod openapi;
 mod route;
+mod sql;
 mod store;
+mod streams;
 mod view;
 mod wire;
 #[cfg(test)]
@@ -15,9 +20,12 @@ mod tests;
 mod http_tests;
 
 pub use bind::{Bind, Fields, Invalid};
+pub use files::Upload;
 pub use http::{Page, Request, Response, Router};
 pub use json::Json;
+pub use openapi::{ApiMethod, ApiOperation, ApiSchema};
 pub use route::Route;
+pub use sql::Database;
 pub use store::Snapshot;
 pub use view::{Attr, Element, Tag, View};
 pub use wire::{Data, run};

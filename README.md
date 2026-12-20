@@ -16,6 +16,7 @@ app.group("/api/tasks", |tasks| {
     tasks.patch("/:id", update);
     tasks.delete("/:id", remove);
 });
+app.openapi("Release tasks", "1.0", operations());
 app.run_stored()
 ```
 
@@ -25,7 +26,7 @@ In the [task server](examples/server/src/main.rt), the native form and the JSON 
 
 ## Serve a website and API
 
-You'll need Bash, `tar`, Node.js 22.13 or later with `node:sqlite`, and Docker with `linux/amd64`, AVX2 and at least 8 GiB of memory. The first build downloads the pinned toolchain and Bazel dependencies. No npm install is needed to run an app.
+You'll need Bash, `tar`, Node.js with `node:sqlite`, and Docker with `linux/amd64`, AVX2 and at least 8 GiB of memory. Use Node 24.16+ LTS or 26.1+ for the full checkout. The two starters still work with Node 22.13+. The first build downloads the pinned toolchain and Bazel dependencies. Neither starter needs an npm install.
 
 ```sh
 git clone https://github.com/Hardt-LLC/hum.git
@@ -45,6 +46,8 @@ curl -i "$base/api/tasks?state=done"
 
 Refresh the page, stop the server and run `./hum serve`. The edit survives. The starter saves a snapshot in `.hum/data/app.sqlite`. `./hum watch` reopens it on a successful rebuild. Use `HUM_DATABASE=:memory: ./hum dev` for a disposable board.
 
+Open [the API reference](http://127.0.0.1:4317/docs) on the running server, or fetch [the OpenAPI 3.1 document](http://127.0.0.1:4317/openapi.json). Hum takes paths and methods from the registered routes. The [operation descriptions](https://hardt-llc.github.io/hum/docs/openapi.html) supply parameters, request bodies and responses; they do not replace input validation.
+
 ### State, inputs and access
 
 - **Storage.** `run()` keeps state in memory. With [`run_stored()`](https://hardt-llc.github.io/hum/docs/state.html#snapshot), implement `Snapshot` for one small model. The host commits changes before replying. A failed write rolls back the model, not external side effects. The compact JSON snapshot must fit in 64 KiB. This is not a general-purpose SQL API.
@@ -61,6 +64,26 @@ HUM_KEYS="$keys" ./hum serve
 ```
 
 Save the printed key. The file contains only account IDs and key digests. Visit the local address for a sign-in form, or use a Bearer key for API calls. [State and access](https://hardt-llc.github.io/hum/docs/state.html) covers the dedicated browser hostname, session lifetime, revocation and database backups. The [server starter](https://hardt-llc.github.io/hum/hum-server.tar.gz) requires a server, not a static host.
+
+### Choose a service example
+
+From the framework checkout, run one example at a time on port 4317:
+
+```sh
+./hum dev examples/ledger
+```
+
+The [ledger](examples/ledger/src/main.rt) starts with 10,000 cents. `curl --json '{"memo":"Paper","cents":750}' http://127.0.0.1:4317/entries` records a purchase. A second purchase over the balance returns `409` and rolls back the new entry. Use [SQL routers](https://hardt-llc.github.io/hum/docs/sql.html) for tables, migrations and bound statements, and keep their database separate from the snapshot file.
+
+```sh
+npm ci --ignore-scripts           # WebSockets need ws; plain HTTP and SSE do not
+mkdir -p .hum/uploads .hum/public
+HUM_UPLOAD_DIR=.hum/uploads HUM_STATIC_DIR=.hum/public HUM_LOG=1 HUM_METRICS=1 ./hum dev examples/gateway
+```
+
+The [gateway](examples/gateway/src/main.rt) serves a [file upload form](https://hardt-llc.github.io/hum/docs/files.html) at `/`, attachments at `/files/:id` and operator-selected files under `/static/`. Subscribe to `/events` with SSE or use `/socket` for [WebSocket messages](https://hardt-llc.github.io/hum/docs/streams.html). Only an accepted write can publish to a channel. Configure [origins and request budgets](https://hardt-llc.github.io/hum/docs/security.html) and match the `X-Request-ID` response header to [JSON logs](https://hardt-llc.github.io/hum/docs/operations.html). `/_hum/metrics` is off by default; when enabled it is visible to every caller admitted by the host.
+
+To try the [experimental native listener](https://hardt-llc.github.io/hum/docs/native.html) without Node, run `./hum build examples/native` and `./hum native`. This single-connection Rattle counter is for trusted local clients only. It has no authentication, TLS or durable storage.
 
 ## Build an interactive app
 
@@ -134,9 +157,9 @@ The development server listens on loopback without authentication by default. Do
 ### Tests
 
 ```sh
+npm ci --ignore-scripts           # Install ws and Playwright for the full checkout
 ./hum test                        # Build examples and site, then run Rattle, CLI and host tests
 node site/build.mjs               # Render the site and both examples from those binaries
-npm ci                            # Only the browser and release tests need Playwright
 HUM_BROWSER=chrome npm run test:browser
 HUM_BROWSER=chrome npm run test:site
 HUM_BROWSER=chrome npm run test:export
@@ -206,7 +229,7 @@ fn task_id(data: &Data) -> Option<u32> {
 | `ui.form(msg)` | The message and named string fields. `data.get(name)` returns the first value. `data.fields()` preserves order and repeated names. |
 | `.on(Event::Navigate, msg)` | The message and one `url` field. Use `data.route()` to parse it. |
 
-Use `data.single("title")` to reject missing or repeated names, `data.text("title", 100)` for trimmed, nonempty text of at most 100 Unicode scalar values, and `data.u32("id")` for an unsigned decimal with no sign or padding. File uploads aren't supported.
+Use `data.single("title")` to reject missing or repeated names, `data.text("title", 100)` for trimmed, nonempty text of at most 100 Unicode scalar values, and `data.u32("id")` for an unsigned decimal with no sign or padding. File bytes need a [multipart HTTP route](https://hardt-llc.github.io/hum/docs/files.html#handlers), not a live event.
 
 With `.reset_on_submit()`, Hum resets only fields that haven't changed since submission. **An accepted event can still fail your app's validation.** Keep the form mounted and return `Attr::AriaInvalid` set to `"true"` on the form or a field to [preserve the draft for correction](https://hardt-llc.github.io/hum/docs/events.html#reset).
 
@@ -220,7 +243,7 @@ Rattle targets x86-64 Linux. Its [toolchain](https://github.com/anthropics/rattl
 
 The [event resolver](lib/hum/src/dispatch.rt) is a `#[total]` function. Its two postconditions and the [AnTT specification](lib/hum/specs/Lib.antt) describe both directions of the lookup: it returns the bound message and the next revision **if and only if** the revision matches, there's room to increment it, the slot exists, and the event kind matches. The last `u32` revision never wraps back to zero. On a rejected lookup, the HTTP host returns `409` with the current view. The browser displays it without retrying the event.
 
-For HTTP routes, the `#[total]` function `prefer` returns the candidate handler if and only if its method matches and its rank is strictly higher than the current best. This contract covers the selection step, not URL decoding, rank generation, JSON parsing or authorization.
+For HTTP routes, `extend` checks each bit appended to a path rank without overflow, and `prefer` accepts a candidate if and only if the method matches and the rank is strictly higher. For a stored write, `commit_size` accepts exactly a 200–399 response and a nonempty snapshot of at most 64 KiB that fits beside its reply in a 2 MiB frame. These [total functions](https://hardt-llc.github.io/hum/docs/dispatch.html) do not prove URL decoding, handler behavior, SQL transactions, disk durability or authorization.
 
 The `hum` script pins an [unofficial toolchain image](https://github.com/martinshane/rattle-toolchain) by digest, based on [upstream revision 3237c1496](https://github.com/anthropics/rattle/tree/3237c1496bb7566637d2bacf51c67d8c984d4e56). The default `checked=take` trusts prechecked upstream logic and standard library results. The build checks this project's contracts and proofs locally.
 
@@ -336,7 +359,7 @@ Events are limited to 64 KiB and 64 fields. Worker frames are limited to 2 MiB. 
 
 [Elm](https://guide.elm-lang.org/architecture/) and [Yew](https://yew.rs/docs/advanced-topics/struct-components/lifecycle) informed the update loop and typed messages. Rather than keep callbacks alive across renders, Hum rebuilds the binding table alongside the HTML, reusing both buffers.
 
-The distinction between a key and a slot matters. A key follows a row across renders, as in [Leptos](https://book.leptos.dev/view/04_iteration.html). A slot is valid for one revision. The browser protects local edits while a response is in flight, much as [Phoenix LiveView](https://hexdocs.pm/phoenix_live_view/syncing-changes.html) does, but Hum uses sequential HTTP requests rather than a WebSocket or server push.
+The distinction between a key and a slot matters. A key follows a row across renders, as in [Leptos](https://book.leptos.dev/view/04_iteration.html). A slot is valid for one revision. The browser protects local edits while a response is in flight, much as [Phoenix LiveView](https://hexdocs.pm/phoenix_live_view/syncing-changes.html) does. Live documents use sequential HTTP requests; WebSocket and SSE routes are separate opt-in services.
 
 Like [Gin](https://gin-gonic.com/en/docs/routing/param-in-path/), Hum routes by method and path with named parameters. A Rattle handler borrows state and returns a response rather than writing to a socket. The same `:id` syntax works in a live view, where the checklist uses a fragment to keep browser history without a full reload or a server rewrite rule.
 

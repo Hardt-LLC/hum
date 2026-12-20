@@ -4,14 +4,16 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 // Source directory, regular files, and (only for the example) destination directory.
-const template = [
+export const template = [
   ['.', ['.bazelrc', '.bazelversion', '.gitignore', 'MODULE.bazel', 'LICENSE', 'hum']],
   ['lib/hum', ['BUILD.bazel']],
-  ['lib/hum/src', ['lib.rt', 'dispatch.rt', 'route.rt', 'wire.rt', 'view.rt', 'http.rt', 'bind.rt', 'json.rt', 'store.rt', 'http_tests.rt', 'tests.rt']],
+  ['lib/hum/src', ['lib.rt', 'dispatch.rt', 'route.rt', 'wire.rt', 'view.rt', 'http.rt', 'bind.rt', 'json.rt', 'store.rt',
+    'sql.rt', 'openapi.rt', 'files.rt', 'streams.rt', 'native.rt', 'http_tests.rt', 'tests.rt']],
   ['lib/hum/proofs', ['Lib.antt']],
   ['lib/hum/specs', ['Lib.antt']],
   ['deploy', ['Caddyfile', 'compose.yaml', 'keys.yaml', 'Dockerfile']],
-  ['host', ['worker.mjs', 'policy.mjs', 'server.mjs', 'http.mjs', 'auth.mjs', 'engine.mjs', 'store.mjs', 'inspect.mjs', 'export.mjs', 'watch.mjs']],
+  ['host', ['worker.mjs', 'policy.mjs', 'server.mjs', 'http.mjs', 'auth.mjs', 'engine.mjs', 'store.mjs', 'sql.mjs', 'sql-worker.mjs',
+    'security.mjs', 'files.mjs', 'streams.mjs', 'operations.mjs', 'inspect.mjs', 'export.mjs', 'watch.mjs']],
   ['web', ['hum.js', 'wire.mjs', 'local.js', 'machine.js', 'elf-license.txt']],
 ];
 

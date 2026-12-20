@@ -78,9 +78,9 @@ Hum compares paths for the requested method. A literal wins over a capture at th
 
 - `HEAD` runs the GET handler and the host suppresses the body. Keep GET handlers free of mutations.
 - `OPTIONS` returns `204` and an `Allow` header for a known path. A different unsupported method gets `405` and the same header. An unknown path gets `404`.
-- The host reserves `/app.css`, `/healthz` and `/readyz`, plus `/_hum/session` when access keys are enabled. It does not turn arbitrary paths into filenames.
+- The host reserves `/app.css`, `/healthz` and `/readyz`. Access keys reserve `/_hum/session`, [metrics](operations.html) reserve `/_hum/metrics`, and an optional [static directory](files.html#static) reserves `/static/`.
 
-The [Rattle contract](https://github.com/Hardt-LLC/hum/blob/main/lib/hum/src/dispatch.rt) on `prefer` checks one step of selection. A matching path’s candidate replaces the current choice if and only if its method matches and its rank is higher. This does not prove the pattern parser, the rank calculation, authorization or any handler correct.
+The [Rattle contracts](dispatch.html#routes) check how each segment extends the rank and how the router chooses a higher-ranked match for the requested method. They do not prove the pattern parser, authorization or any handler correct. To share the routes with a client, [publish an OpenAPI reference](openapi.html).
 
 ## Read a request {#request}
 
@@ -97,7 +97,7 @@ The [Rattle contract](https://github.com/Hardt-LLC/hum/blob/main/lib/hum/src/dis
 `req.user()`
 : The ID authenticated by the [private proxy](deployment.html#release), a [key or a session](state.html#keys), or `None` on an anonymous local server. A client-supplied identity header does not sign a user in.
 
-A body must be UTF-8, at most 65,536 bytes and uncompressed. GET, HEAD and OPTIONS take no body. For writes use `application/json`, `application/x-www-form-urlencoded` or `text/plain`. A malformed body gets `400`, an oversized one `413`, and an unsupported encoding or nonempty media type outside that list `415`. Check the expected type and validate fields before mutating state. The task API uses `422` for a well-formed document with an invalid title or status.
+Except for [binary or multipart uploads](files.html), a body must be UTF-8, at most 65,536 bytes and uncompressed. GET, HEAD and OPTIONS take no body. For writes use `application/json`, `application/x-www-form-urlencoded` or `text/plain`. A malformed body gets `400`, an oversized one `413`, and an unsupported encoding or nonempty media type outside that list `415`. Check the expected type and validate fields before mutating state. The task API uses `422` for a well-formed document with an invalid title or status.
 
 ## Bind a request to a type {#binding}
 
@@ -187,6 +187,8 @@ Root middleware applies to all routes. Inside a group, register middleware befor
 Automatic OPTIONS, routing failures and malformed bodies bypass this chain. Authentication does not grant access to any particular record. Check permissions before reading or changing it.
 
 ## Run the process {#process}
+
+An HTTP router can also [read and write SQL](sql.html), [send live updates](streams.html) and [trace requests](operations.html). Configure [browser origins and request limits](security.html) on the host. For an experimental HTTP/1.1 counter without the host, see the [native listener](native.html).
 
 The Node host handles HTTP, authentication, SQLite and timeouts. Rattle handles routing, validation and application state. By default one worker handles complete requests in sequence. A stored router can add [parallel readers](state.html#readers). Up to 32 requests can be in flight, including bodies still arriving. More get `503`. The host does not replay a request or silently replace a failed worker. Check readiness and restart explicitly.
 

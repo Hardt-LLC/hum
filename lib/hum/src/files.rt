@@ -1,0 +1,40 @@
+//! The worker sees metadata, not file bytes or filesystem paths.
+use crate::{Request, Response};
+
+pub struct Upload<'a> {
+    id: &'a str,
+    name: &'a str,
+    content_type: &'a str,
+    size: u32,
+}
+
+impl<'a> Upload<'a> {
+    /// An opaque host-generated ID. It identifies a file only after a successful save.
+    pub fn id(&self) -> &str { self.id }
+    /// The submitted display name, or an empty string for a raw binary upload.
+    pub fn name(&self) -> &str { self.name }
+    /// Client-declared media type, not a verified description of the bytes.
+    pub fn content_type(&self) -> &str { self.content_type }
+    pub fn size(&self) -> u32 { self.size }
+}
+
+impl Request {
+    /// Only a host-parsed upload supplies metadata. Ordinary client JSON does not.
+    pub fn upload(&self) -> Option<Upload<'_>> {
+        let value = self.upload_metadata()?;
+        Some(Upload {
+            id: value.get("id")?.as_str()?,
+            name: value.get("name")?.as_str()?,
+            content_type: value.get("content_type")?.as_str()?,
+            size: value.get("size")?.as_u32()?,
+        })
+    }
+}
+
+impl Response {
+    /// Save the current request's bytes and return its metadata as a 201 JSON receipt.
+    pub fn save_upload() -> Self { Self::new(201, "upload", String::new()) }
+
+    /// Ask the host for a stored file. An unknown ID yields 404, never a path lookup.
+    pub fn download(id: &str) -> Self { Self::new(200, "download", id.to_string()) }
+}

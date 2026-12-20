@@ -12,7 +12,7 @@ Run these commands from the project root. The default package is `app` in a star
 : Build an experimental [browser export](browser.html#export) for a static host. `./hum export site` builds the overview, guide, demos and downloads.
 
 `./hum dev [package] [port]`
-: Build and serve on loopback, without authentication by default. `Router::run` keeps the shared model in memory. `Router::run_stored` uses [SQLite](state.html). `run(model)` starts a separate model per document.
+: Build and serve on loopback, without authentication by default. `Router::run` keeps the shared model in memory. `Router::run_stored` saves a [snapshot](state.html). `Router::run_sql` serves [SQL transactions](sql.html). `run(model)` starts a separate model per document.
 `./hum key USER KEY_FILE`
 : Add a generated [access key](state.html#keys) for an HTTP router. The file path is relative to the caller. Keep it outside the build workspace.
 `./hum watch [package] [port]`
@@ -21,6 +21,8 @@ Run these commands from the project root. The default package is `app` in a star
 : Compile into `.hum/bin/`. Set `HUM_BAZEL_CACHE` to choose a Docker volume for Bazel.
 `./hum serve [package] [port]`
 : Serve the existing binary with the package’s `app.css`, if present.
+`./hum native [package] [port]`
+: Launch a previously built app with `--hum-native`. The [experimental listener](native.html) serves HTTP directly in Rattle. It does not enforce host authentication. The default package in a full checkout is `examples/native`.
 `./hum worker [package] [args...]`
 : Run the binary over stdin and stdout without an HTTP server. Arguments after the package go to the binary.
 
@@ -28,12 +30,12 @@ For example, `./hum watch examples/counter 4318` keeps existing tabs running whi
 
 ## Run the tests {#tests}
 
-In a starter, `./hum test` builds the app and runs the Rattle library tests. In a full checkout, it also builds all three examples and [this site](index.html#site) and runs the Node tests. Render the site and install Playwright to exercise the examples in Chrome:
+In a starter, `./hum test` builds the app and runs the Rattle library tests. In a full checkout, use Node 24.16+ LTS or 26.1+ and install the pinned WebSocket adapter and Playwright first. The command builds the examples and [this site](index.html#site) and runs the Node tests. Render the site to exercise the browser examples:
 
 ```
+npm ci --ignore-scripts
 ./hum test
 node site/build.mjs
-npm ci
 HUM_BROWSER=chrome npm run test:browser
 HUM_BROWSER=chrome npm run test:site
 HUM_BROWSER=chrome npm run test:export
@@ -53,7 +55,7 @@ On a trusted build host, package both examples and run the release tests with te
 HUM_BROWSER=chrome npm run test:release
 ```
 
-The release command runs the library tests and checks for the app’s verdict before packaging the native binary, host, browser script and CSS. The host and app share one container and user ID.
+The release command runs the library tests and checks for the app’s verdict before packaging the native binary, host, browser script and CSS. The host and app share one container and user ID. If installed locally, the `ws` adapter is included for WebSockets. Other HTTP routes and SSE work without it.
 
 For a private, interactive copy of this guide, run `./hum release site hum-site:local` and set `HUM_IMAGE=hum-site:local` for Compose. This image includes the same downloadable source archive as the static site. Review its contents before sharing it.
 

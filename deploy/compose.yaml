@@ -16,6 +16,8 @@ services:
       HUM_FRAME_TIMEOUT_MS: ${HUM_FRAME_TIMEOUT_MS:-30000}
       HUM_READERS: ${HUM_READERS:-0}
       HUM_SESSION_SECONDS: ${HUM_SESSION_SECONDS:-3600}
+      HUM_METRICS: ${HUM_METRICS:-0}
+      HUM_CORS_ORIGINS:
     volumes:
       - app_data:/var/lib/hum
     secrets: [hum_proxy]

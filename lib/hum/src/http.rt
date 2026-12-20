@@ -10,6 +10,7 @@ enum Body {
     None,
     Form(Data),
     Json(Json),
+    Upload(Json),
     Text(String),
 }
 
@@ -19,6 +20,7 @@ pub struct Request {
     params: Data,
     user: String,
     session: bool,
+    request_id: String,
     body: Body,
 }
 
@@ -35,6 +37,15 @@ impl Request {
 
     /// True for a host-managed browser session, not a bearer key or proxy alone.
     pub fn has_session(&self) -> bool { self.session }
+
+    /// A host-generated correlation ID, absent for direct calls to `handle`.
+    pub fn request_id(&self) -> Option<&str> {
+        if self.request_id.is_empty() { None } else { Some(&self.request_id) }
+    }
+
+    pub(crate) fn upload_metadata(&self) -> Option<&Json> {
+        match &self.body { Body::Upload(value) => Some(value), _ => None }
+    }
 
     pub fn form(&self) -> Option<&Data> {
         match &self.body { Body::Form(data) => Some(data), _ => None }
@@ -54,22 +65,26 @@ impl Request {
 pub enum NoMessage {}
 pub type Page = View<NoMessage>;
 
+#[derive(Clone)]
 pub struct Response {
     status: u16,
     kind: &'static str,
     body: String,
-    title: String,
+    pub(crate) title: String,
     allow: String,
     location: String,
+    pattern: String,
 }
 
 impl Response {
-    fn new(status: u16, kind: &'static str, body: String) -> Self {
+    pub(crate) fn new(status: u16, kind: &'static str, body: String) -> Self {
         assert!((200..=599).contains(&status), "expected a final HTTP status");
-        Response { status, kind, body, title: String::new(), allow: String::new(), location: String::new() }
+        Response { status, kind, body, title: String::new(), allow: String::new(), location: String::new(), pattern: String::new() }
     }
 
     pub fn status(&self) -> u16 { self.status }
+    pub fn kind(&self) -> &str { self.kind }
+    pub fn title(&self) -> &str { &self.title }
     pub fn body(&self) -> &str { &self.body }
     pub fn allow(&self) -> &str { &self.allow }
     pub fn location(&self) -> &str { &self.location }
@@ -129,6 +144,10 @@ impl Response {
             frame.push_str("\":");
             json::write_string(frame, value);
         }
+        if !self.pattern.is_empty() {
+            frame.push_str(",\"route\":");
+            json::write_string(frame, &self.pattern);
+        }
         frame.push_str("}\n");
     }
 }
@@ -140,6 +159,7 @@ type After<S> = fn(&S, &Request, Response) -> Response;
 enum Action<S> {
     Read(fn(&S, &Request) -> Response),
     Write(Handler<S>),
+    Document(Box<Response>),
 }
 
 struct Layer<S> {
@@ -179,18 +199,19 @@ pub(crate) fn pattern_rank(pattern: &str) -> Option<u32> {
     let mut names = Vec::new();
     let mut rank = 1u32;
     for part in pattern.strip_prefix('/')?.split('/') {
-        rank = rank.checked_mul(2)?;
-        if let Some(name) = part.strip_prefix(':') {
+        let bit = if let Some(name) = part.strip_prefix(':') {
             if name.is_empty() || names.contains(&name) || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
                 return None;
             }
             names.push(name);
+            0
         } else {
             if matches!(part, "" | "." | "..") || part.chars().any(|c| c.is_control() || matches!(c, '#' | '?' | '%' | '\\' | '*')) {
                 return None;
             }
-            rank += 1;
-        }
+            1
+        };
+        rank = dispatch::extend(rank, bit)?;
     }
     Some(rank)
 }
@@ -265,16 +286,32 @@ impl<S> Router<S> {
     pub fn patch(&mut self, path: &str, handler: Handler<S>) { self.add(3, path, Action::Write(handler)); }
     pub fn delete(&mut self, path: &str, handler: Handler<S>) { self.add(4, path, Action::Write(handler)); }
 
+    pub(crate) fn catalog(&self) -> Vec<(&'static str, &str)> {
+        let mut entries = Vec::new();
+        for (path, routes) in &self.routes.fixed {
+            for route in routes { entries.push((METHODS[route.method as usize], path.as_str())); }
+        }
+        for (path, route) in &self.routes.patterns {
+            entries.push((METHODS[route.method as usize], path.as_str()));
+        }
+        entries
+    }
+
+    pub(crate) fn document(&mut self, path: &str, response: Response) {
+        assert!(self.prefix.is_empty(), "register API documentation at the root");
+        self.add(0, path, Action::Document(Box::new(response)));
+    }
+
     pub(crate) fn reads_only(&self) -> bool {
         self.routes.fixed.values().flatten().chain(self.routes.patterns.iter().map(|(_, e)| e))
-            .all(|e| e.method != 0 || matches!(e.action, Action::Read(_)))
+            .all(|e| e.method != 0 || !matches!(e.action, Action::Write(_)))
     }
 }
 
 impl<S> Routes<S> {
     // A literal match has the maximum possible rank. Only a miss for this method
     // needs a search through captures, including the union of methods for Allow.
-    fn select(&self, method: &str, route: &Route) -> Result<(&Endpoint<S>, Data), Response> {
+    fn select(&self, method: &str, route: &Route) -> Result<(&Endpoint<S>, Data, Option<&str>), Response> {
         let requested = if method == "HEAD" { 0 } else {
             METHODS.iter().position(|m| *m == method).unwrap_or(METHODS.len()) as u8
         };
@@ -283,7 +320,7 @@ impl<S> Routes<S> {
             for entry in fixed {
                 methods |= 1 << entry.method;
                 if let Some(winner) = dispatch::prefer(requested, entry.method, 0, entry.rank, entry) {
-                    return Ok((winner, Data::new()));
+                    return Ok((winner, Data::new(), None));
                 }
             }
         }
@@ -297,7 +334,7 @@ impl<S> Routes<S> {
                 best = entry.rank;
             }
         }
-        if let Some((endpoint, pattern)) = selected { return Ok((endpoint, route.at(pattern).unwrap())); }
+        if let Some((endpoint, pattern)) = selected { return Ok((endpoint, route.at(pattern).unwrap(), Some(pattern))); }
         if methods == 0 { return Err(Response::error(404, "Not found")); }
         let mut response = if method == "OPTIONS" { Response::empty(204) } else { Response::error(405, "Method not allowed") };
         response.allow = allow(methods);
@@ -308,16 +345,16 @@ impl<S> Routes<S> {
 impl<S> Router<S> {
     /// Dispatch without a socket. Supply the bare media type, not its charset parameters.
     pub fn handle(&mut self, method: &str, target: &str, content_type: &str, body: &str) -> Response {
-        self.dispatch(method, target, "", false, content_type, body)
+        self.dispatch(method, target, "", false, "", content_type, body)
     }
 
-    fn dispatch(&mut self, method: &str, target: &str, user: &str, session: bool, content_type: &str, body: &str) -> Response {
+    fn dispatch(&mut self, method: &str, target: &str, user: &str, session: bool, id: &str, content_type: &str, body: &str) -> Response {
         if target.len() > 4096 { return Response::error(414, "Target too long"); }
         let bodyless = matches!(method, "GET" | "HEAD" | "OPTIONS");
         if body.contains('\0') || (bodyless && !body.is_empty()) { return Response::error(400, "Unexpected body"); }
         if body.len() > 65536 { return Response::error(413, "Body too large"); }
         let Some(route) = Route::parse(target) else { return Response::error(400, "Invalid request target"); };
-        let (endpoint, params) = match self.routes.select(method, &route) {
+        let (endpoint, params, pattern) = match self.routes.select(method, &route) {
             Ok(found) => found,
             Err(response) => return response,
         };
@@ -331,11 +368,15 @@ impl<S> Router<S> {
                 Some(data) => Body::Form(data),
                 None => return Response::error(400, "Invalid form"),
             },
+            "hum/upload" if !id.is_empty() => match Json::parse(body) {
+                Some(value) => Body::Upload(value),
+                None => return Response::error(400, "Invalid upload metadata"),
+            },
             "text/plain" => Body::Text(body.to_string()),
             _ if body.is_empty() => Body::None,
             _ => return Response::error(415, "Unsupported media type"),
         };
-        let request = Request { method: method.to_string(), route, params, user: user.to_string(), session, body };
+        let request = Request { method: method.to_string(), route, params, user: user.to_string(), session, request_id: id.to_string(), body };
         let layers = self.global.iter().chain(endpoint.layers.iter());
         let mut remaining = self.global.len() + endpoint.layers.len();
         let mut denied = None;
@@ -349,11 +390,15 @@ impl<S> Router<S> {
             None => match endpoint.action {
                 Action::Read(handler) => handler(&self.state, &request),
                 Action::Write(handler) => handler(&mut self.state, &request),
+                Action::Document(ref page) => (**page).clone(),
             },
         };
         for layer in layers.rev().skip(remaining) {
             if let Some(after) = layer.after { response = after(&self.state, &request, response); }
         }
+        // Only a registered literal or a route pattern can reach the log.
+        // Never substitute the requested path for a captured parameter.
+        if !id.is_empty() { response.pattern = pattern.unwrap_or(request.path()).to_string(); }
         response
     }
 
@@ -364,19 +409,28 @@ impl<S> Router<S> {
         let user = wire::unescape(parts.next()?)?;
         let content_type = wire::unescape(parts.next()?)?;
         let body = wire::unescape(parts.next()?)?;
-        let session = match parts.next() {
-            None => false,
-            Some("session") if !user.is_empty() && parts.next().is_none() => true,
-            _ => return None,
+        let mut last = parts.next();
+        let session = last == Some("session");
+        if session {
+            if user.is_empty() { return None; }
+            last = parts.next();
+        }
+        let id = match last {
+            Some(field) => {
+                let value = field.strip_prefix("trace=")?;
+                if value.len() != 32 || !value.bytes().all(|b| b.is_ascii_hexdigit()) || parts.next().is_some() { return None; }
+                value
+            },
+            None => "",
         };
-        Some(self.dispatch(&method, &target, &user, session, &content_type, &body))
+        Some(self.dispatch(&method, &target, &user, session, id, &content_type, &body))
     }
 
     /// Reserve stdout for the host protocol. Each input line gets exactly one reply.
     pub fn run(mut self) -> io::Result<()> {
         let mut frame = String::new();
         let mut out = io::stdout().lock();
-        writeln!(out, "http\t1\tsession")?;
+        writeln!(out, "http\t1\tsession\ttrace")?;
         out.flush()?;
         for line in io::stdin().lines() {
             let response = self.receive(&line?).unwrap_or_else(|| Response::error(400, "Invalid request frame"));

@@ -1,0 +1,70 @@
+//! One route table for a native upload form, downloads, channels and request IDs.
+#![dialect(Rust)]
+
+use hum::{Attr, Request, Response, Router, Tag::*};
+
+fn main() -> std::io::Result<()> {
+    let mut app = Router::new(());
+    app.read("/", home);
+    app.post("/files", upload);
+    app.read("/files/:id", download);
+    app.read("/events", events);
+    app.read("/socket", socket);
+    app.post("/socket", publish);
+    app.read("/trace/:value", trace);
+    app.run()
+}
+
+fn home(_: &(), _: &Request) -> Response {
+    Response::html(200, "File exchange · Hum", |ui| {
+        ui.el(Main).with(|ui| {
+            ui.el(Header).with(|ui| {
+                ui.el(Small).text("Hum / Gateway example");
+                ui.el(A).href("/trace/example").text("Request ID");
+            });
+            ui.el(H1).text("File exchange");
+            ui.el(P).text("Choose one file up to 1 MiB. Anyone with access to this server and the file ID can download it.");
+            ui.multipart("/files").with(|ui| {
+                ui.el(Label).attr(Attr::For, "file").text("File to upload");
+                ui.el(Input).attr(Attr::Id, "file").attr(Attr::Type, "file").attr(Attr::Name, "file")
+                    .attr(Attr::Required, "").empty();
+                ui.el(Button).text("Upload file");
+            });
+            ui.el(P).with(|ui| {
+                ui.text("Copy the id from the JSON receipt and open ");
+                ui.el(Code).text("/files/<id>");
+                ui.text(" to download the original bytes.");
+            });
+            ui.el(Footer).with(|ui| {
+                ui.el(A).href("https://hardt-llc.github.io/hum/docs/files.html#send").text("Set up file storage");
+                ui.el(A).href("https://hardt-llc.github.io/hum/docs/streams.html#subscribe").text("Send live updates");
+            });
+        });
+    })
+}
+
+fn upload(_: &mut (), req: &Request) -> Response {
+    if req.upload().is_none() { return Response::error(415, "Expected a file"); }
+    Response::save_upload()
+}
+
+fn download(_: &(), req: &Request) -> Response {
+    Response::download(req.params().single("id").unwrap())
+}
+
+fn events(_: &(), _: &Request) -> Response { Response::events("updates") }
+fn socket(_: &(), _: &Request) -> Response { Response::websocket("updates") }
+
+fn publish(_: &mut (), req: &Request) -> Response {
+    match req.text() {
+        Some(text) if !text.is_empty() && text.len() <= 1024 => Response::publish("updates", text),
+        _ => Response::error(422, "Expected 1 to 1024 bytes of text"),
+    }
+}
+
+fn trace(_: &(), req: &Request) -> Response {
+    match req.request_id() {
+        Some(id) => Response::text(200, id),
+        None => Response::error(503, "Request IDs require the Hum host"),
+    }
+}

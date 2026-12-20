@@ -27,7 +27,8 @@ pub fn view(ui: &mut Ui, site: &Site<'_>) {
                 ui.el(H2).attr(Attr::Id, "server-title").text("One list, two clients");
                 ui.el(P).text("Add a task in the browser. Mark it complete with curl. Restart the server and the change is still there. The form works without JavaScript.");
                 ui.el(A).class("forward").href("./docs/http.html#start").text("Run the example");
-                ui.el(A).class("forward").href("./docs/state.html").text("Explore SQLite and access keys");
+                ui.el(A).class("forward").href("./docs/openapi.html").text("Publish the API reference");
+                ui.el(A).class("forward").href("./docs/sql.html").text("Use SQL transactions");
                 ui.el(A).class("forward").href("./hum-server.tar.gz").attr(Attr::Download, "").text("Download the server starter");
             });
             let source = include_str!("server.txt");
@@ -52,8 +53,8 @@ pub fn view(ui: &mut Ui, site: &Site<'_>) {
                     });
                 });
                 ui.el(Div).with(|ui| {
-                    ui.el(H3).text("A click belongs to one view.");
-                    ui.el(P).text("Hum checks the revision, slot, and event kind. If a click is stale, the app returns the current HTML without running the action.");
+                    ui.el(H3).text("A snapshot must fit with its reply.");
+                    ui.el(P).text("Before proposing a state change, Hum checks the response status, snapshot size and combined frame size. An error response cannot pass this check.");
                 });
             });
             ui.el(A).class("forward").href("./docs/dispatch.html").text("Read the dispatch contract");

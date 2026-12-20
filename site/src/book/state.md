@@ -12,7 +12,7 @@ The starter stores the board in `.hum/data/app.sqlite`. In the full checkout, `.
 
 ## Define a snapshot {#snapshot}
 
-Use `run()` for a stateless or in-memory service. Use `run_stored()` when one small, shared model must survive a restart. Here is a complete counter for `app/src/main.rt`. Use a new database, not the task board’s file.
+Use `run()` for a stateless or in-memory service. For tables, bound queries and migrations, use [run_sql()](sql.html) with its own database file. Use `run_stored()` when one small, shared model must survive a restart. Here is a complete counter for `app/src/main.rt`. Use a new database, not the task board’s file.
 
 ```rt app/src/main.rt
 #![dialect(Rust)]

@@ -1,11 +1,14 @@
 import { error, readBody } from './worker.mjs';
 import { startEngine } from './engine.mjs';
 import { endpoint } from './auth.mjs';
+import { createFiles } from './files.mjs';
 
 const utf8 = new TextDecoder('utf-8', {fatal: true, ignoreBOM: true});
 const requestTypes = new Set(['application/json', 'application/x-www-form-urlencoded', 'text/plain']);
 const responseTypes = new Map([['json', 'application/json'], ['text', 'text/plain'], ['html', 'text/html']]);
 const verbs = new Set(['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS']);
+const actions = new Map([['events', 200], ['websocket', 200], ['publish', 204], ['upload', 201], ['download', 200]]);
+const always = () => true;
 const mediaType = /^[\w!#$%&'*+.^`|~-]+\/[\w!#$%&'*+.^`|~-]+$/;
 const parameter = /;\s*([\w!#$%&'*+.^`|~-]+)\s*=\s*(?:"((?:[^"\\]|\\.)*)"|([\w!#$%&'*+.^`|~-]+))\s*/y;
 const unsupported = () => error(415, 'Unsupported body type or encoding.');
@@ -29,7 +32,7 @@ export function requestType(req) {
   if (values.length !== 1) throw unsupported();
   const value = values[0], semicolon = value.indexOf(';');
   const type = (semicolon < 0 ? value : value.slice(0, semicolon)).trim().toLowerCase();
-  if (!mediaType.test(type)) throw unsupported();
+  if (!mediaType.test(type) || type === 'hum/upload') throw unsupported();
   let charset = false, pos = semicolon;
   while (pos >= 0 && pos < value.length) {
     parameter.lastIndex = pos;
@@ -46,9 +49,10 @@ export function requestType(req) {
 
 function decodeReply(bytes) {
   const reply = JSON.parse(utf8.decode(bytes));
-  if (!reply || typeof reply !== 'object' || Array.isArray(reply) || Object.keys(reply).length !== 6 ||
+  if (!reply || typeof reply !== 'object' || Array.isArray(reply) || Object.keys(reply).length !== (reply.route === undefined ? 6 : 7) ||
+      (reply.route !== undefined && (typeof reply.route !== 'string' || !reply.route.startsWith('/') || reply.route.length > 4096 || /[?#\p{Cc}]/u.test(reply.route))) ||
       !Number.isInteger(reply.status) || reply.status < 200 || reply.status > 599 ||
-      !(responseTypes.has(reply.kind) || reply.kind === 'empty' || reply.kind === 'redirect') ||
+      !(responseTypes.has(reply.kind) || reply.kind === 'empty' || reply.kind === 'redirect' || actions.get(reply.kind) === reply.status) ||
       typeof reply.body !== 'string' || typeof reply.title !== 'string' || typeof reply.allow !== 'string' || typeof reply.location !== 'string')
     throw new Error('Invalid response.');
   const {allow, location} = reply;
@@ -62,39 +66,94 @@ function decodeReply(bytes) {
 
 // Admission includes bodies still arriving and requests waiting for a worker.
 export async function httpApplication(worker, render, pageCsp, options) {
+  const {access, streams, operations, admit} = options;
+  const files = createFiles(options);
   const engine = await startEngine(worker, decodeReply, options);
   let admitted = 0;
+  function enter() {
+    if (!engine.available()) throw error(503, 'HTTP application unavailable.');
+    if (admitted >= 32) throw error(503, 'HTTP application busy.');
+    admitted++;
+  }
+  // The only trusted sources of the principal, session bit and correlation
+  // ID are the host's authentication and tracing layers, never HTTP fields.
+  function exchange(method, url, user, session, type, body, trace, res, active, upload) {
+    let line = [method, url, user, type, body].map(escapeField).join('\t');
+    if (session && worker.sessionField) line += '\tsession';
+    if (worker.traced) line += `\ttrace=${trace.requestId}`;
+    return engine.exchange(method, line + '\n', res, res ? trace : undefined, active, reply => {
+      // A socket message is a POST, but only an explicit publish accepts it.
+      if (reply.kind === 'publish') return streams.publication(reply, active);
+      if (!res) throw error(400, 'Expected a channel publication.');
+      if (reply.kind === 'upload') {
+        if (!upload || method === 'DELETE' || reply.body !== '') throw error(400, 'Expected a file write.');
+        return files.save(upload);
+      }
+      if (actions.has(reply.kind)) throw error(405, 'This response requires a read route.');
+    });
+  }
   return {
     get available() { return engine.available(); },
     settled: engine.settled,
-    async serve(req, res, user, type, path) {
-      if (!engine.available()) throw error(503, 'HTTP application unavailable.');
-      if (admitted >= 32) throw error(503, 'HTTP application busy.');
-      admitted++;
+    async serve(req, res, user, type, path, trace) {
+      // Charge account traffic to the verified principal and credential failures,
+      // sign-in and redirects to the transport. A scrape never needs a worker.
+      const account = access && path === endpoint;
+      let identity;
+      if (access && !account) {
+        try { identity = access(req, res, path, type, undefined, user); }
+        catch (cause) { admit(res, user); throw cause; }
+      }
+      const principal = identity?.user ?? user;
+      const active = identity?.active ?? always;
+      admit(res, principal);
+      if (identity?.redirect) return identity.redirect();
+      if (operations.scrape(req, res, path)) return;
+      enter();
       try {
-        const {access} = options;
-        // Only the session endpoint accepts credentials in a form. Reject an
-        // anonymous app upload before it can hold a body slot open.
-        let identity;
-        if (access && path !== endpoint) {
-          identity = access(req, res, path, type, undefined, user);
-          if (!identity) return;
-        }
-        const body = await readBody(req);
-        if (body && !requestTypes.has(type)) throw unsupported();
-        if (access && path === endpoint) {
+        if (account) {
+          const body = await readBody(req);
+          if (body && !requestTypes.has(type)) throw unsupported();
           access(req, res, path, type, body, user, (body, status) => {
             res.writeHead(status, {'Content-Type': 'text/html; charset=utf-8', 'Content-Security-Policy': pageCsp,
               'Referrer-Policy': 'same-origin'}).end(render({title: 'Account · Hum', body}));
           });
           return;
         }
-        // A cookie may have been revoked or expired during an upload.
-        if (identity?.session && body) identity = access(req, res, path, type, undefined, user);
-        const session = identity?.session && worker.sessionField;
-        const line = [req.method, req.url, identity?.user ?? user, type, body].map(escapeField).join('\t') + (session ? '\tsession\n' : '\n');
-        const reply = await engine.exchange(req.method, line, res);
+        const upgrade = streams.isUpgrade(res);
+        if (!upgrade && await files.serve(req, res, path)) return;
+        const upload = !['GET', 'HEAD', 'OPTIONS'].includes(req.method) && files.accepts(type)
+          ? await files.read(req, type) : undefined;
+        const body = upload ? upload.body : await readBody(req);
+        if (!upload && body && !requestTypes.has(type)) throw unsupported();
+        const reply = await exchange(req.method, req.url, principal, identity?.session,
+          upload ? 'hum/upload' : type, body, trace, res, active, upload);
         if (res.destroyed || !reply) return;
+        operations.reply(res, trace, reply);
+        if (upgrade && reply.kind !== 'websocket') throw error(reply.status >= 400 ? reply.status : 400, 'Upgrade denied.');
+        if (reply.kind === 'download') {
+          if (!['GET', 'HEAD'].includes(req.method)) throw error(400, 'Expected a file read.');
+          return await files.download(req, res, reply.body);
+        }
+        if (reply.kind === 'upload') {
+          if (!upload) throw error(400, 'Expected a file write.');
+          res.writeHead(201, {'Content-Type': 'application/json; charset=utf-8'}).end(upload.body);
+          return;
+        }
+        if (reply.kind === 'publish' && !['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method))
+          throw error(405, 'Publishing requires a write route.');
+        if (reply.kind === 'events' || reply.kind === 'websocket') {
+          const submit = async text => {
+            admit(null, principal);
+            enter();
+            try {
+              const result = await exchange('POST', req.url, principal, identity?.session, 'text/plain', text, trace, null, active);
+              return result.kind === 'publish';
+            } finally { admitted--; }
+          };
+          await streams.reply(req, res, reply, {active, submit});
+          return;
+        }
         if (reply.allow && (reply.status === 405 || req.method === 'OPTIONS')) res.setHeader('Allow', reply.allow);
         if (reply.kind === 'redirect') res.setHeader('Location', reply.location);
         const mime = responseTypes.get(reply.kind);

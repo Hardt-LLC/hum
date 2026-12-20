@@ -6,6 +6,10 @@ const bodyLimit = 65536;
 const httpGreeting = Buffer.from('http\t1');
 const sessionGreeting = Buffer.from('http\t1\tsession');
 const storedGreeting = Buffer.from('http\t2');
+const tracedGreeting = Buffer.from('http\t1\tsession\ttrace');
+const tracedStore = Buffer.from('http\t2\ttrace');
+const sqlGreeting = Buffer.from('http\t3\t');
+const sqlPrefix = Buffer.from('SQL\t');
 const grouped = process.platform !== 'win32';
 // The local Docker CLI needs its own configuration, not the general host environment.
 export const devEnv = () => Object.fromEntries(['PATH', 'HOME', 'DOCKER_CONFIG', 'DOCKER_CONTEXT', 'DOCKER_HOST',
@@ -70,8 +74,14 @@ export class Worker {
 
   async startup() {
     const frame = await this.exchange(undefined, bytes => {
-      this.stored = bytes.equals(storedGreeting);
-      this.sessionField = this.stored || bytes.equals(sessionGreeting);
+      if (bytes.subarray(0, sqlGreeting.length).equals(sqlGreeting)) {
+        if (bytes.length - sqlGreeting.length > bodyLimit) throw new Error('Oversized migration list.');
+        this.migrations = JSON.parse(utf8.decode(bytes.subarray(sqlGreeting.length)));
+        if (!Array.isArray(this.migrations)) throw new Error('Invalid migration list.');
+      }
+      this.stored = bytes.equals(storedGreeting) || bytes.equals(tracedStore);
+      this.traced = this.migrations !== undefined || bytes.equals(tracedGreeting) || bytes.equals(tracedStore);
+      this.sessionField = this.traced || this.stored || bytes.equals(sessionGreeting);
       if (!this.sessionField && !bytes.equals(httpGreeting)) return decodeFrame(bytes);
       this.idleTimeoutMs = 0; // One stateful application, not an idle document session.
       return 'http';
@@ -103,11 +113,11 @@ export class Worker {
     return frame.html;
   }
 
-  exchange(line, decode = decodeFrame) {
+  exchange(line, decode = decodeFrame, sql) {
     if (this.stopped) throw error(410, 'Session expired. Reload the page.');
     clearTimeout(this.timer);
     return new Promise((resolve, reject) => {
-      this.pending = { resolve, reject, decode, chunks: [], size: 0 };
+      this.pending = { resolve, reject, decode, sql, chunks: [], size: 0 };
       this.timer = setTimeout(() => this.stop(error(504, 'Worker response timed out.')), this.frameTimeoutMs).unref();
       if (line !== undefined) this.child.stdin.write(line);
     });
@@ -117,16 +127,31 @@ export class Worker {
     if (this.stopped) return;
     const p = this.pending;
     const end = chunk.indexOf(10);
-    if (!p || (p.size += chunk.length) > frameLimit || (end !== -1 && end !== chunk.length - 1))
+    if (!p || p.querying || (p.size += chunk.length) > frameLimit || (end !== -1 && end !== chunk.length - 1))
       return this.stop(error(502, 'Unexpected or oversized worker frame.'));
     if (end === -1) { p.chunks.push(chunk); return; }
     const tail = chunk.subarray(0, end);
     let frame;
     try {
+      let bytes = tail;
       if (p.chunks.length) {
         p.chunks.push(tail);
-        frame = p.decode(Buffer.concat(p.chunks, p.size - 1));
-      } else frame = p.decode(tail);
+        bytes = Buffer.concat(p.chunks, p.size - 1);
+      }
+      // A query and its result belong to this one pending request. The
+      // original deadline covers all queries, not a new timeout per query.
+      if (p.sql && bytes.subarray(0, sqlPrefix.length).equals(sqlPrefix)) {
+        if (bytes.length > bodyLimit + sqlPrefix.length || bytes.includes(13)) throw new Error('Invalid SQL request.');
+        p.querying = true;
+        p.size = p.chunks.length = 0;
+        p.sql(utf8.decode(bytes.subarray(sqlPrefix.length))).then(result => {
+          if (this.pending !== p) return;
+          p.querying = false;
+          this.child.stdin.write(result + '\n');
+        }, cause => this.stop(cause));
+        return;
+      }
+      frame = p.decode(bytes);
     } catch { return this.stop(error(502, 'Malformed worker frame.')); }
     this.pending = null;
     clearTimeout(this.timer);

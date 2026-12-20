@@ -135,6 +135,27 @@ fn bump(state: &mut u32, req: &Request) -> Response {
 }
 
 #[test]
+fn rank_handles_the_last_literal_bit_without_losing_precedence() {
+    assert_eq!(pattern_rank(&"/a".repeat(31)), Some(u32::MAX));
+    let parent = "/a".repeat(30);
+    assert_eq!(pattern_rank(&format!("{}/:id", parent)), Some(u32::MAX - 1));
+    assert_eq!(pattern_rank(&format!("{}/:id/final", parent)), None);
+}
+
+#[test]
+fn trace_fields_do_not_replace_authentication_or_enable_spoofed_metadata() {
+    let mut app = Router::new(());
+    app.read("/", |_, req| Response::text(200, req.request_id().unwrap_or("none")));
+    let id = "a0123456789abcdef0123456789abcde";
+    let request = format!("GET\t/\tlee\t\t\tsession\ttrace={}", id);
+    assert_eq!(app.receive(&request).unwrap().body(), id);
+    assert_eq!(app.handle("GET", "/", "", "").body(), "none");
+    for extra in ["trace=xx", "session", "trace=a0123456789abcdef0123456789abcde\tsession"] {
+        assert!(app.receive(&format!("GET\t/\t\t\t\t{}", extra)).is_none());
+    }
+}
+
+#[test]
 fn nested_groups_inherit_layers_and_unwind_only_entered_middleware() {
     let mut app = Router::new(0u32);
     app.middleware(ok, outer);

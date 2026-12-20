@@ -4,7 +4,10 @@ import { readFile } from 'node:fs/promises';
 import { createServer as httpServer } from 'node:http';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
-import { createAccess, sessionHost } from './auth.mjs';
+import { createAccess } from './auth.mjs';
+import { createOperations } from './operations.mjs';
+import { createSecurity } from './security.mjs';
+import { createStreams } from './streams.mjs';
 import { httpApplication, requestType } from './http.mjs';
 import { createPolicy } from './policy.mjs';
 import { Worker, error, eventLine } from './worker.mjs';
@@ -19,17 +22,6 @@ const routes = new Map([
 
 function send(res, status, type, body) {
   if (!res.destroyed) res.writeHead(status, {'Content-Type': `${type}; charset=utf-8`}).end(body);
-}
-
-function localRequest(req, access) {
-  const headers = req.headersDistinct;
-  if (headers.host?.length !== 1 || headers.origin?.length > 1 || headers['sec-fetch-site']?.length > 1) return false;
-  const host = req.headers.host?.toLowerCase();
-  const match = /^(?:localhost|127\.0\.0\.1|\[::1\])(?::(\d+))?$/.exec(host);
-  const local = match && Number(match[1] ?? 80) === req.socket.localPort;
-  return (local || (access && host === sessionHost(req.socket.localPort))) &&
-    (!('origin' in req.headers) || req.headers.origin === new URL(`http://${host}`).origin) &&
-    (!headers['sec-fetch-site'] || /^(same-origin|same-site|none)$/.test(headers['sec-fetch-site'][0]));
 }
 
 // Only the shell is host-owned. Both static output and live responses use the
@@ -51,6 +43,7 @@ export function renderDocument({title = 'Hum', lang = 'en', description, icon, s
 
 export function createServer({ command, args = [], css, title = 'Hum', lang = 'en', proxy, log,
   manifest, database, readers = 0, keys, sessionSeconds,
+  corsOrigins, requestsPerMinute, metrics = false, staticDir, uploadDir,
   maxSessions = 32, maxPerUser = proxy ? 6 : maxSessions, idleTimeoutMs = 15 * 60_000,
   frameTimeoutMs = 30_000, shutdownTimeoutMs = 15_000, workerEnv = proxy ? {} : undefined }) {
   if (typeof command !== 'string' || !command || command.includes('\0') || !Array.isArray(args) ||
@@ -58,8 +51,10 @@ export function createServer({ command, args = [], css, title = 'Hum', lang = 'e
   for (const n of [maxSessions, maxPerUser, idleTimeoutMs, frameTimeoutMs, shutdownTimeoutMs])
     if (!Number.isInteger(n) || n < 1 || n > 0x7fffffff) throw new RangeError('Invalid session limit or timeout.');
   if (!Number.isInteger(readers) || readers < 0 || readers > 8) throw new RangeError('Expected 0 to 8 read workers.');
-  const policy = proxy === undefined ? null : createPolicy(proxy);
+  const policy = proxy === undefined ? null : createPolicy({requestsPerMinute, ...proxy});
   const access = keys === undefined ? null : createAccess({keys, secure: !!policy, sessionSeconds, maxSessions, maxPerUser});
+  const security = createSecurity({policy, access, corsOrigins, requestsPerMinute});
+  const streams = createStreams();
   // The build supplies exact routes and worker arguments. A request path is
   // only ever a lookup key, never a filename or a command-line argument.
   const bundle = manifest && JSON.parse(readFileSync(manifest, 'utf8'));
@@ -73,6 +68,7 @@ export function createServer({ command, args = [], css, title = 'Hum', lang = 'e
   const jsBytes = policy && readFileSync(client);
   const cssBytes = policy && css && readFileSync(css);
   const sessions = new Map();
+  const operations = createOperations({metrics, log, sessions});
   const counts = new Map();
   const workers = new Set();
   let draining, probe, app, ready = !access;
@@ -119,22 +115,24 @@ export function createServer({ command, args = [], css, title = 'Hum', lang = 'e
   }
 
   function admit(res, user) {
-    const retry = policy?.admit(user);
+    const retry = security.admit(user);
     if (retry) {
-      res.setHeader('Retry-After', retry);
+      res?.setHeader('Retry-After', retry);
       throw error(429, 'Too many requests. Try again later.');
     }
   }
 
-  async function route(req, res, path, check) {
+  async function route(req, res, path, check, trace) {
     if (check) {
       if (app) requestType(req);
       const ok = path === '/healthz' || (ready && !draining && (!app || app.available));
       return send(res, ok ? 200 : 503, 'text/plain', ok ? 'ok' : 'unavailable');
     }
     if (draining) throw error(503, 'Service is shutting down.');
-    const user = policy ? policy.authenticate(req) : localRequest(req, access) ? 'local' : null;
-    if (!user) throw error(403, 'Request not permitted.');
+    const user = security.authorize(req, res, path, !!app);
+    if (user === null) return; // The CORS preflight has already been answered.
+    if (streams.isUpgrade(res) && (!app || req.method !== 'GET' || path.startsWith('/_hum/') || path === '/app.css'))
+      throw error(400, 'Upgrade denied.');
     if (!ready) throw error(503, 'Application unavailable.');
     if (app) {
       const type = requestType(req);
@@ -147,8 +145,7 @@ export function createServer({ command, args = [], css, title = 'Hum', lang = 'e
         }
         return send(res, 200, 'text/css', req.method === 'HEAD' ? undefined : cssBytes ?? await readFile(css));
       }
-      admit(res, user);
-      return app.serve(req, res, policy ? user : '', type, path);
+      return app.serve(req, res, user, type, path, trace);
     }
     const page = pages.get(path);
     const asset = assets.get(path);
@@ -201,21 +198,19 @@ export function createServer({ command, args = [], css, title = 'Hum', lang = 'e
     }
   }
 
-  const server = httpServer({requestTimeout: 30_000, headersTimeout: 15_000, connectionsCheckingInterval: 5000}, (req, res) => {
+  function dispatch(req, res) {
     const path = req.url.split('?', 1)[0];
+    security.headers(res);
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Content-Security-Policy', csp);
     res.setHeader('Referrer-Policy', 'no-referrer');
-    const check = req.method === 'GET' && (path === '/healthz' || path === '/readyz') &&
+    const check = !streams.isUpgrade(res) && req.method === 'GET' && (path === '/healthz' || path === '/readyz') &&
       (req.socket.remoteAddress === '127.0.0.1' || req.socket.remoteAddress === '::1');
-    if (log && !check) {
-      const start = performance.now();
-      res.once('close', () => log({event: 'request', method: req.method, route: app ? 'http' : routes.has(path) ? path : 'other',
-        status: res.writableFinished ? res.statusCode : 499, ms: Math.round(performance.now() - start), sessions: sessions.size}));
-    }
-    route(req, res, path, check).catch(e => {
+    const trace = check ? null : operations.start(req, res, path, app ? 'http' : routes.has(path) ? path : 'other');
+    route(req, res, path, check, trace).catch(e => {
       if (res.destroyed) return;
+      if (res.headersSent) { res.destroy(); return; }
       if (!req.complete) res.shouldKeepAlive = false;
       const status = e.status ?? 500;
       const message = e.status ? e.message : 'Internal server error.';
@@ -225,7 +220,9 @@ export function createServer({ command, args = [], css, title = 'Hum', lang = 'e
       }
       send(res, status, 'application/json', JSON.stringify({error: message}));
     });
-  });
+  }
+  const server = httpServer({requestTimeout: 30_000, headersTimeout: 15_000, connectionsCheckingInterval: 5000}, dispatch);
+  server.on('upgrade', (req, socket, head) => streams.upgrade(req, socket, head, dispatch));
   server.maxHeadersCount = 0; // Inspect duplicates even at the end; Node's byte cap still applies.
   server.maxConnections = 128;
   server.once('close', () => { if (!draining) stopAll(); });
@@ -239,9 +236,11 @@ export function createServer({ command, args = [], css, title = 'Hum', lang = 'e
       const mode = await worker.probe();
       if (mode === 'http') {
         app = await httpApplication(worker, reply => renderDocument({title: reply.title || title, lang,
-          stylesheet: css ? '/app.css' : undefined}, reply.body), pageCsp, {database, readers, startReader: launch, access});
-      } else if (access || readers) {
-        throw error(503, 'Access keys and read workers require an HTTP router.');
+          stylesheet: css ? '/app.css' : undefined}, reply.body), pageCsp,
+          {database, readers, startReader: launch, startWorker, access, staticDir, uploadDir, streams, operations, admit});
+        worker.closed.then(() => streams.close());
+      } else if (access || readers || staticDir || uploadDir || metrics || corsOrigins?.length) {
+        throw error(503, 'Configured HTTP services require an HTTP router.');
       }
       ready = true;
       return mode;
@@ -255,6 +254,7 @@ export function createServer({ command, args = [], css, title = 'Hum', lang = 'e
   server.drain = () => {
     if (draining) return draining;
     log?.({event: 'draining', sessions: sessions.size});
+    streams.close();
     draining = new Promise(resolve => {
       const deadline = setTimeout(() => {
         server.closeAllConnections();
@@ -285,6 +285,15 @@ async function main(argv) {
   options.database = process.env.HUM_DATABASE ?? options.database ?? (production ? '/var/lib/hum/app.sqlite' : undefined);
   options.readers = Number(process.env.HUM_READERS ?? 0);
   options.keys = process.env.HUM_KEYS;
+  options.staticDir = process.env.HUM_STATIC_DIR;
+  options.uploadDir = process.env.HUM_UPLOAD_DIR;
+  options.corsOrigins = process.env.HUM_CORS_ORIGINS?.split(',').map(value => value.trim());
+  if (process.env.HUM_REQUESTS_PER_MINUTE !== undefined) options.requestsPerMinute = Number(process.env.HUM_REQUESTS_PER_MINUTE);
+  for (const name of ['HUM_LOG', 'HUM_METRICS']) {
+    if (process.env[name] !== undefined && !/^[01]$/.test(process.env[name])) throw error(400, `Expected 0 or 1 for ${name}.`);
+  }
+  options.metrics = process.env.HUM_METRICS === '1';
+  if (production || process.env.HUM_LOG === '1') options.log = entry => console.log(JSON.stringify({time: new Date().toISOString(), ...entry}));
   if (process.env.HUM_SESSION_SECONDS !== undefined) options.sessionSeconds = Number(process.env.HUM_SESSION_SECONDS);
   if (production) {
     const manifest = new URL('../web/routes.json', import.meta.url);
@@ -292,12 +301,11 @@ async function main(argv) {
     const env = process.env;
     const limit = name => env[name] === undefined ? undefined : Number(env[name]);
     const secret = await readFile('/run/secrets/hum_proxy', 'utf8');
-    options.proxy = {origin: env.HUM_ORIGIN, secret: secret.replace(/\r?\n$/, ''), requestsPerMinute: limit('HUM_REQUESTS_PER_MINUTE')};
+    options.proxy = {origin: env.HUM_ORIGIN, secret: secret.replace(/\r?\n$/, '')};
     options.maxSessions = limit('HUM_MAX_SESSIONS');
     options.maxPerUser = limit('HUM_MAX_PER_USER');
     options.frameTimeoutMs = limit('HUM_FRAME_TIMEOUT_MS');
     options.idleTimeoutMs = limit('HUM_IDLE_TIMEOUT_MS');
-    options.log = entry => console.log(JSON.stringify({time: new Date().toISOString(), ...entry}));
   }
   const server = createServer({...options, command: argv[sep + 1], args: argv.slice(sep + 2)});
   let stopping = false;
@@ -309,7 +317,7 @@ async function main(argv) {
     await server.probe();
     if (stopping) return;
     server.listen(Number(port), production ? '0.0.0.0' : '127.0.0.1', () => {
-      if (production) options.log({event: 'ready', port: server.address().port});
+      if (options.log) options.log({event: 'ready', port: server.address().port});
       else console.log(`http://127.0.0.1:${server.address().port}`);
     });
   } catch (e) {

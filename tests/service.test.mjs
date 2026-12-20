@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { request } from 'node:http';
 import { createServer as tcpServer } from 'node:net';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { openStore } from '../host/store.mjs';
@@ -132,7 +132,7 @@ test('a worker unable to produce a first screen fails the startup probe', async 
 });
 
 test('a malformed HTTP reply retires the shared worker without exposing or resetting it', async t => {
-  const {server, send, logs} = await service(t, {command: process.execPath, args: ['-e', `
+  const {server, send, logs} = await service(t, {metrics: true, command: process.execPath, args: ['-e', `
     process.stdout.write('http\\t1\\n');
     process.stdin.once('data', () => console.log(JSON.stringify({status: 303, kind: 'redirect',
       body: '', title: '', allow: '', location: '//private-worker-output'})));
@@ -143,8 +143,102 @@ test('a malformed HTTP reply retires the shared worker without exposing or reset
   assert.equal((await send('/readyz')).status, 503);
   assert.equal((await send('/healthz')).status, 200);
   assert.equal((await send('/private-target', 'private-user')).status, 503);
+  assert.equal((await send('/_hum/metrics')).status, 403);
+  const scrape = await send('/_hum/metrics', 'private-user');
+  assert.equal(scrape.status, 200);
+  assert.match(scrape.text, /hum_http_requests_total\{method="GET",status="502"\} 1/);
   for (const value of ['private-worker-output', 'private-target', 'private-user'])
     assert.ok(!(failure.text + JSON.stringify(logs)).includes(value));
+});
+
+test('oversized raw SQL declarations and incompatible trace readers fail before readiness', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'hum-probe-'));
+  t.after(() => rmSync(dir, {recursive: true, force: true}));
+  for (const readers of [0, 1]) {
+    const {server, send} = await service(t, {database: ':memory:', readers, command: process.execPath, args: ['-e', `
+      if (${readers}) {
+        const fs = require('node:fs'), marker = ${JSON.stringify(join(dir, 'writer'))};
+        const first = !fs.existsSync(marker);
+        if (first) fs.writeFileSync(marker, '');
+        console.log(first ? 'http\\t2\\ttrace' : 'http\\t2');
+        require('node:readline').createInterface({input: process.stdin}).on('line', () => console.log('0'));
+      } else { console.log('http\\t3\\t' + ' '.repeat(65535) + '[]'); process.stdin.resume(); }
+    `]});
+    await assert.rejects(server.probe());
+    assert.equal((await send('/readyz')).status, 503);
+  }
+});
+
+test('a refused channel action rolls back SQL before the next request', async t => {
+  const {server, send} = await service(t, {database: ':memory:', command: process.execPath, args: ['-e', `
+    console.log('http\\t3\\t' + JSON.stringify([{id:'items', sql:'CREATE TABLE items(n INTEGER)'}]));
+    let writing;
+    require('node:readline').createInterface({input: process.stdin}).on('line', line => {
+      if (line.includes('\\t')) {
+        writing = line.startsWith('POST');
+        const call = writing ? ['execute', 'INSERT INTO items VALUES (1)', []] : ['query', 'SELECT count(*) AS n FROM items', []];
+        console.log('SQL\\t' + JSON.stringify(call));
+      } else console.log(JSON.stringify({status: writing ? 204 : 200, kind: writing ? 'publish' : 'json',
+        title: writing ? 'invalid channel' : '', body: line, allow: '', location: ''}));
+    });
+  `]});
+  await server.probe();
+  assert.equal((await send('/invalid', 'lee', 'write', {}, '{}')).status, 500);
+  assert.deepEqual(JSON.parse((await send('/items', 'lee')).text), [{n: 0}]);
+});
+
+test('a long SQL statement cannot block the worker deadline or commit earlier writes', {timeout: 6000}, async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'hum-deadline-'));
+  t.after(() => rmSync(dir, {recursive: true, force: true}));
+  const database = join(dir, 'data.sqlite');
+  const migrations = [{id:'items', sql:'CREATE TABLE items(n INTEGER)'}];
+  const {server, send} = await service(t, {database, frameTimeoutMs: 700, command: process.execPath, args: ['-e', `
+    console.log('http\\t3\\t' + JSON.stringify(${JSON.stringify(migrations)}));
+    require('node:readline').createInterface({input: process.stdin}).on('line', line => {
+      if (line.startsWith('POST')) console.log('SQL\\t["execute","INSERT INTO items VALUES (1)",[]]');
+      else if (line === '1') console.log('SQL\\t' + JSON.stringify(['query',
+        'SELECT count(*) AS n FROM json_each(?) a, json_each(?) b, json_each(?) c', Array(3).fill(JSON.stringify(Array(1500).fill(1)))]));
+      else console.log(JSON.stringify({status:204,kind:'empty',title:'',location:'',allow:'',body:''}));
+    });
+  `]});
+  await server.probe();
+  assert.equal((await send('/slow', 'lee', 'write', {}, '{}')).status, 504);
+  assert.equal((await send('/healthz')).status, 200);
+  await server.drain();
+  const {openSql} = await import('../host/sql.mjs');
+  const db = openSql(database, migrations);
+  try {
+    db.begin(true);
+    assert.equal(db.request('["query","SELECT count(*) AS n FROM items",[]]'), '[{"n":0}]');
+    db.finish(true);
+  } finally { db.close(); }
+});
+
+test('a refused upload leaves neither a committed file ID nor a speculative writer snapshot', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'hum-full-'));
+  t.after(() => rmSync(dir, {recursive: true, force: true}));
+  const uploadDir = join(dir, 'files'), database = join(dir, 'board.sqlite');
+  mkdirSync(uploadDir);
+  for (let i = 0; i < 1024; i++) writeFileSync(join(uploadDir, `hum-${i.toString(16).padStart(32, '0')}.blob`), '');
+  const {server, send} = await service(t, {database, uploadDir, command: process.execPath, args: ['-e', `
+    let state = 'null';
+    console.log('http\\t2\\ttrace');
+    require('node:readline').createInterface({input: process.stdin}).on('line', line => {
+      const [method, value, user, type, body] = line.split('\\t');
+      if (method === 'LOAD') { state = value || state; console.log(state); return; }
+      const write = method === 'POST';
+      if (write) state = JSON.stringify(JSON.parse(body).id);
+      console.log((write ? state : '') + '\\t' + JSON.stringify({status: write ? 201 : 200,
+        kind: write ? 'upload' : 'json', body: write ? '' : state, title: '', allow: '', location: ''}));
+    });
+  `]});
+  await server.probe();
+  const refused = await send('/files', 'lee', 'write', {'Content-Type': 'application/octet-stream'}, 'abc');
+  assert.equal(refused.status, 507);
+  assert.equal((await send('/latest', 'lee')).text, 'null');
+  await server.drain();
+  const store = openStore(database);
+  try { assert.equal(store.load(), 'null'); } finally { store.close(); }
 });
 
 test('disconnecting an active HTTP request does not deliver its reply to the next caller', {timeout: 5000}, async t => {

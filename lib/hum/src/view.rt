@@ -130,6 +130,12 @@ impl<M: Copy> View<M> {
         self.el(Tag::Form).on(Event::Submit, message)
     }
 
+    /// Submit a file through a native multipart form, never a live event.
+    pub fn multipart(&mut self, action: &str) -> Element<'_, M> {
+        if !local(action) { return self.el(Tag::Fieldset).attr(Attr::Disabled, ""); }
+        self.post(action).attribute("enctype", "multipart/form-data")
+    }
+
     /// A native form, not a live event. A nonlocal target disables submission.
     pub fn post(&mut self, action: &str) -> Element<'_, M> {
         if !local(action) {
