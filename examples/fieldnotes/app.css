@@ -95,6 +95,26 @@ button.quiet { padding: .45rem .2rem; border: 0; background: none; color: var(--
 .setup { padding: .7rem 0; border-block: 1px solid var(--rule); }
 .setup summary { cursor: pointer; padding-block: .55rem; font-weight: 650; }
 .setup code { overflow-wrap: anywhere; }
+.plate { display: block; max-width: 100%; max-height: 40rem; height: auto; margin: 1.8rem auto 0; object-fit: contain; }
+.marginalia, .review-shelf { max-width: 45rem; margin-inline: auto; border-top: 2px solid var(--ink); padding-top: 1.25rem; }
+.marginalia { margin-top: clamp(2.5rem, 7vw, 4.5rem); scroll-margin-top: 1rem; }
+.marginalia h2 { margin-top: .4rem; }
+.notes { list-style: none; padding: 0; margin-top: 1.25rem; }
+.notes li { padding: 1rem 0; border-bottom: 1px solid var(--rule); }
+.notes h3 { font-size: 1.45rem; margin-bottom: .45rem; }
+.notes h3 a { color: var(--ink); }
+.note-copy { font: 1.1rem/1.6 var(--serif); white-space: pre-wrap; overflow-wrap: anywhere; }
+.notes .byline { display: block; margin: .45rem 0; }
+.marginalia .empty-state, .review-shelf .empty-state { margin-top: 1rem; }
+.comment-form, .illustrate { display: grid; gap: .6rem; margin-top: 1.25rem; }
+.comment-form { border-left: 2px solid var(--pine); padding-left: clamp(.8rem, 3vw, 1.5rem); }
+.illustrate { padding-bottom: 1.5rem; margin-bottom: 1.5rem; border-bottom: 1px solid var(--rule); }
+.comment-form label, .illustrate label { font: 1.5rem/1.25 var(--serif); }
+.comment-form small, .illustrate small { color: var(--muted); }
+.comment-form button, .illustrate button { justify-self: start; }
+.illustrate input { min-width: 0; }
+.removal summary { width: fit-content; min-height: 44px; padding-block: .75rem; color: var(--rust); font: 650 .9rem/1.4 var(--sans); cursor: pointer; }
+.removal form { margin-top: .65rem; }
 /* Hum serves session forms outside the journal layout, on the same origin. */
 .access { width: min(31rem, calc(100% - var(--gutter) * 2)); margin: clamp(2rem, 8vw, 7rem) auto; padding: clamp(1.1rem, 4vw, 2.5rem); border: 1px solid var(--rule); border-top: 4px solid var(--pine); background: var(--sheet); }
 .access > header { margin-bottom: 1.5rem; }
@@ -131,7 +151,7 @@ button.quiet { padding: .45rem .2rem; border: 0; background: none; color: var(--
 }
 @media print {
   :root { background: white; color: black; }
-  .masthead nav, .skip, .search, .manuscript .back, .proof .actions, .margin-note, .colophon small { display: none; }
+  .masthead nav, .skip, .search, .manuscript .back, .proof .actions, .margin-note, .colophon small, .illustrate, .comment-form, .notes form { display: none; }
   #content { min-height: 0; }
   .prose { font-size: 12pt; }
 }

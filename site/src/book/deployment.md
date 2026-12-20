@@ -4,7 +4,7 @@ Build an app, check its behavior, and run a single instance on a private network
 
 ## Install the project generator {#install}
 
-On macOS or Linux, use Python 3.8+ to install the generator under your home directory. From the [pinned release](https://github.com/Hardt-LLC/hum/releases/tag/v0.1.0-alpha.9), save `install-hum.py` and `hum-cli.tar.gz.sha256` in a new directory. Inspect the installer before running it. The checksum file must come from the trusted release, not from the copy of the archive you want to check.
+On macOS or Linux, use Python 3.8+ to install the generator under your home directory. From the [pinned release](https://github.com/Hardt-LLC/hum/releases/tag/v0.1.0-alpha.10), save `install-hum.py` and `hum-cli.tar.gz.sha256` in a new directory. Inspect the installer before running it. The checksum file must come from the trusted release, not from the copy of the archive you want to check.
 
 ```
 python3 install-hum.py --sha256 "$(awk '{print $1}' hum-cli.tar.gz.sha256)"
@@ -24,7 +24,7 @@ For an offline install, save the same release archive alongside its trusted chec
 node --test tests/new.test.mjs
 ```
 
-Use `--prefix "$HOME/tools"` to choose a different prefix, and put that prefix's `bin` on PATH. Install directories must belong to you and must not be symlinks or writable by group or others. The installer refuses to replace an existing `bin/hum` or version directory. To uninstall, check the target with `readlink "$HOME/.local/bin/hum"`. If it points to this installation, remove just that link and `~/.local/share/hum/v0.1.0-alpha.9`. Substitute your prefix if you used one. Your generated projects are unaffected.
+Use `--prefix "$HOME/tools"` to choose a different prefix, and put that prefix's `bin` on PATH. Install directories must belong to you and must not be symlinks or writable by group or others. The installer refuses to replace an existing `bin/hum` or version directory. To uninstall, check the target with `readlink "$HOME/.local/bin/hum"`. If it points to this installation, remove just that link and `~/.local/share/hum/v0.1.0-alpha.10`. Substitute your prefix if you used one. Your generated projects are unaffected.
 
 On Linux the build container mounts the project read-only without permission overrides. The generated files respect your shell’s `umask`. If you use a private mask such as `077`, create a private parent directory, then generate the project inside it with `(umask 022; hum new --server board)`. Only `board` is mounted. Keep credentials outside that directory.
 
@@ -32,8 +32,8 @@ On Linux the build container mounts the project read-only without permission ove
 
 Run these commands from the project root. The default package is `app` in a starter project and `examples/desk` in the framework checkout. The default port is `4317`.
 
-`hum new [--server|--sql|--jobs|--fieldnotes] <destination>`
-: Create a [snapshot server](http.html#start) with `--server`, [Dispatch](dispatch-app.html#start) with `--sql`, a [background job service](jobs.html#reports) with `--jobs`, [Fieldnotes](fieldnotes.html) with `--fieldnotes`, or a [counter](first-app.html#package) without a flag. The parent directory must exist and the destination must not. In a framework checkout use `./hum new` instead. Generated projects use SQLite by default when storage is needed; no adapter install is required.
+`hum new [--server|--api|--sql|--jobs|--fieldnotes] [--ci] <destination>`
+: Create a [snapshot server](http.html#start) with `--server`, a [versioned records API](sql.html#records) with `--api`, [Dispatch](dispatch-app.html#start) with `--sql`, a [background job service](jobs.html#reports) with `--jobs`, [Fieldnotes](fieldnotes.html) with `--fieldnotes`, or a [counter](first-app.html#package) without a flag. Add `--ci` for a [GitHub Actions check](#tests). The parent directory must exist and the destination must not. In a framework checkout use `./hum new` instead. Generated projects use SQLite by default when storage is needed; no adapter install is required.
 `./hum fmt [package] [--check]`
 : Run the pinned upstream Rattle formatter on the package’s `.rt` sources. The first run builds the formatter. A parser failure leaves originals untouched. `--check` reports files that would change and exits nonzero without writing. Nested Bazel packages and standalone AnTT files are excluded.
 `./hum check [package]`
@@ -60,7 +60,7 @@ Run these commands from the project root. The default package is `app` in a star
 `./hum serve [package] [port]`
 : Serve the existing binary with the package’s `app.css`, if present.
 `./hum native [package] [port]`
-: Launch a previously built app with `--hum-native`. Set `HUM_NATIVE_WORKERS` to a worker count from 1 to 8. A snapshot-aware app can use `HUM_NATIVE_STORE` for [local persistence](native.html#store). The listener does not enforce host authentication. The default package in a full checkout is `examples/native`.
+: Launch a previously built app with `--hum-native`. Set `HUM_NATIVE_WORKERS` to a worker count from 1 to 8. Choose `HUM_NATIVE_STORE` for [a snapshot](native.html#store) or `HUM_NATIVE_PG_SOCKET` for [local PostgreSQL](native.html#postgres), according to the app’s entry point. The listener does not enforce host authentication. The default package in a full checkout is `examples/native`.
 `./hum worker [package] [args...]`
 : Run the binary over stdin and stdout without an HTTP server. Arguments after the package go to the binary.
 
@@ -69,6 +69,8 @@ For example, run `./hum watch examples/counter 4318`, edit `app.css`, then refre
 If a check fails, look above the watch status line for the compiler's original error and file location, when provided. Before the first successful check no app is serving. After that, a failed or superseded check leaves the last checked binary and assets in place; even a new tab opens the checked app. Fix the reported error and save. Wait for the recovery message before refreshing. Diagnostics stay in the terminal rather than being served to browsers.
 
 ## Run the tests {#tests}
+
+`hum new --api --ci records` includes `.github/workflows/hum.yml`. Push the generated project to a GitHub repository with Actions enabled. The workflow runs `./hum test` on pushes to `main` and manual dispatches. It uses a Linux runner and Node 24, restores locked adapters if present, and does not deploy the app. It does not execute unreviewed pull requests. Without `--ci` the generator leaves out the workflow.
 
 In a starter, `./hum test` builds the app, runs the Rattle library tests, then runs `tests/*.test.mjs` if present. The server starter includes a [test client example](http.html#testing) that submits a form and completes the new task over HTTP. Adapt this test when changing the example routes.
 

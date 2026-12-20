@@ -98,7 +98,7 @@ pub struct Response {
     allow: String,
     location: String,
     pattern: String,
-    conflict: Option<String>,
+    pub(crate) conflict: Option<String>,
 }
 
 impl Response {
@@ -195,32 +195,38 @@ impl Response {
 }
 
 type Handler<S> = fn(&mut S, &Request) -> Response;
+type FallibleHandler<S> = fn(&mut S, &Request) -> Result<Response, Response>;
 type Guard<S> = fn(&S, &Request) -> Option<Response>;
 type After<S> = fn(&S, &Request, Response) -> Response;
 
-enum Action<S> {
-    Read(fn(&S, &Request) -> Response),
-    Write(Handler<S>),
+enum ReadAction<S> {
+    Plain(fn(&S, &Request) -> Response),
+    Fallible(fn(&S, &Request) -> Result<Response, Response>),
     Document(Box<Response>),
 }
 
+enum WriteAction<S> { Plain(Handler<S>), Fallible(FallibleHandler<S>) }
+
+enum Action<S> { Read(ReadAction<S>), Write(WriteAction<S>) }
+
 // Pair the selected action with exactly the borrow its handler is allowed to use.
 enum Call<'a, S> {
-    Read(&'a S, fn(&S, &Request) -> Response),
-    Write(&'a mut S, Handler<S>),
-    Document(&'a S, &'a Response),
+    Read(&'a S, &'a ReadAction<S>),
+    Write(&'a mut S, &'a WriteAction<S>),
 }
 
 impl<S> Call<'_, S> {
     fn state(&self) -> &S {
-        match self { Self::Read(s, _) => *s, Self::Write(s, _) => &**s, Self::Document(s, _) => *s }
+        match self { Self::Read(s, _) => *s, Self::Write(s, _) => &**s }
     }
 
     fn handle(&mut self, request: &Request) -> Response {
         match self {
-            Self::Read(s, handler) => (*handler)(*s, request),
-            Self::Write(s, handler) => (*handler)(&mut **s, request),
-            Self::Document(_, page) => (**page).clone(),
+            Self::Read(s, ReadAction::Plain(handler)) => (*handler)(*s, request),
+            Self::Read(s, ReadAction::Fallible(handler)) => (*handler)(*s, request).unwrap_or_else(|error| error),
+            Self::Read(_, ReadAction::Document(page)) => (**page).clone(),
+            Self::Write(s, WriteAction::Plain(handler)) => (*handler)(&mut **s, request),
+            Self::Write(s, WriteAction::Fallible(handler)) => (*handler)(&mut **s, request).unwrap_or_else(|error| error),
         }
     }
 }
@@ -325,6 +331,14 @@ impl<S> Router<S> {
         self.scoped.truncate(layers);
     }
 
+    /// Apply the guard before any route or nested group registered in this scope.
+    pub fn guarded_group(&mut self, prefix: &str, guard: Guard<S>, register: impl FnOnce(&mut Self)) {
+        self.group(prefix, |group| {
+            group.guard(guard);
+            register(group);
+        });
+    }
+
     fn layer(&mut self, before: Guard<S>, after: Option<After<S>>) {
         let layers = if self.prefix.is_empty() { &mut self.routes.global } else { &mut self.scoped };
         layers.push(Layer { before, after });
@@ -357,12 +371,21 @@ impl<S> Router<S> {
         self.routes.patterns.push((pattern, endpoint));
     }
 
-    pub fn read(&mut self, path: &str, handler: fn(&S, &Request) -> Response) { self.add(0, path, Action::Read(handler)); }
-    pub fn get(&mut self, path: &str, handler: Handler<S>) { self.add(0, path, Action::Write(handler)); }
-    pub fn post(&mut self, path: &str, handler: Handler<S>) { self.add(1, path, Action::Write(handler)); }
-    pub fn put(&mut self, path: &str, handler: Handler<S>) { self.add(2, path, Action::Write(handler)); }
-    pub fn patch(&mut self, path: &str, handler: Handler<S>) { self.add(3, path, Action::Write(handler)); }
-    pub fn delete(&mut self, path: &str, handler: Handler<S>) { self.add(4, path, Action::Write(handler)); }
+    pub fn read(&mut self, path: &str, handler: fn(&S, &Request) -> Response) { self.add(0, path, Action::Read(ReadAction::Plain(handler))); }
+    pub fn get(&mut self, path: &str, handler: Handler<S>) { self.add(0, path, Action::Write(WriteAction::Plain(handler))); }
+    pub fn post(&mut self, path: &str, handler: Handler<S>) { self.add(1, path, Action::Write(WriteAction::Plain(handler))); }
+    pub fn put(&mut self, path: &str, handler: Handler<S>) { self.add(2, path, Action::Write(WriteAction::Plain(handler))); }
+    pub fn patch(&mut self, path: &str, handler: Handler<S>) { self.add(3, path, Action::Write(WriteAction::Plain(handler))); }
+    pub fn delete(&mut self, path: &str, handler: Handler<S>) { self.add(4, path, Action::Write(WriteAction::Plain(handler))); }
+
+    /// A fallible GET still takes a shared borrow. Both result arms run the entered after hooks.
+    pub fn try_read(&mut self, path: &str, handler: fn(&S, &Request) -> Result<Response, Response>) {
+        self.add(0, path, Action::Read(ReadAction::Fallible(handler)));
+    }
+    pub fn try_post(&mut self, path: &str, handler: FallibleHandler<S>) { self.add(1, path, Action::Write(WriteAction::Fallible(handler))); }
+    pub fn try_put(&mut self, path: &str, handler: FallibleHandler<S>) { self.add(2, path, Action::Write(WriteAction::Fallible(handler))); }
+    pub fn try_patch(&mut self, path: &str, handler: FallibleHandler<S>) { self.add(3, path, Action::Write(WriteAction::Fallible(handler))); }
+    pub fn try_delete(&mut self, path: &str, handler: FallibleHandler<S>) { self.add(4, path, Action::Write(WriteAction::Fallible(handler))); }
 
     pub(crate) fn catalog(&self) -> Vec<(&'static str, &str)> {
         let mut entries = Vec::new();
@@ -377,12 +400,12 @@ impl<S> Router<S> {
 
     pub(crate) fn document(&mut self, path: &str, response: Response) {
         assert!(self.prefix.is_empty(), "register documents at the root");
-        self.add(0, path, Action::Document(Box::new(response)));
+        self.add(0, path, Action::Read(ReadAction::Document(Box::new(response))));
     }
 
     pub(crate) fn reads_only(&self) -> bool {
         self.routes.fixed.values().flatten().chain(self.routes.patterns.iter().map(|(_, e)| e))
-            .all(|e| e.method != 0 || !matches!(e.action, Action::Write(_)))
+            .all(|e| e.method != 0 || matches!(e.action, Action::Read(_)))
     }
 }
 
@@ -473,10 +496,9 @@ impl<S> Routes<S> {
         };
         let request = Request { method: method.to_string(), route, params, user: user.to_string(), roles: roles.to_string(),
             session, request_id: id.to_string(), body };
-        let mut response = match endpoint.action {
-            Action::Read(handler) => state.read(|s| endpoint.invoke(&self.global, Call::Read(s, handler), &request)),
-            Action::Write(handler) => state.write(|s| endpoint.invoke(&self.global, Call::Write(s, handler), &request)),
-            Action::Document(ref page) => state.read(|s| endpoint.invoke(&self.global, Call::Document(s, &**page), &request)),
+        let mut response = match &endpoint.action {
+            Action::Read(action) => state.read(|s| endpoint.invoke(&self.global, Call::Read(s, action), &request)),
+            Action::Write(action) => state.write(|s| endpoint.invoke(&self.global, Call::Write(s, action), &request)),
         };
         // Only a registered literal or a route pattern can reach the log.
         // Never substitute the requested path for a captured parameter.

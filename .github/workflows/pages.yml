@@ -51,6 +51,7 @@ jobs:
       - name: Check Rattle verdicts, CLI, host and both SQL drivers
         env:
           HUM_BROWSER: chrome
+          HUM_TEST_NATIVE_PG: '1'
           HUM_TEST_POSTGRES: postgres://postgres:hum-ci-only@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/hum_test
           HUM_TEST_DISPATCH: postgres://postgres:hum-ci-only@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/hum_dispatch
           HUM_TEST_CATALOG: postgres://postgres:hum-ci-only@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/hum_catalog
@@ -121,6 +122,12 @@ jobs:
           cd "$RUNNER_TEMP/reports"
           ./hum build
           ./hum migrate
+      - name: Build and test the installed records API with its local library
+        run: |
+          "$RUNNER_TEMP/installer/.local/bin/hum" new --api --ci "$RUNNER_TEMP/records"
+          cd "$RUNNER_TEMP/records"
+          test -s .github/workflows/hum.yml
+          ./hum test
       - name: Check the standalone journal and export the board contract
         run: |
           mkdir "$RUNNER_TEMP/journal"

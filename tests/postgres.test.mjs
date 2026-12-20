@@ -12,6 +12,7 @@ const list = db => call(db, 'query', 'SELECT id,body FROM notes ORDER BY id');
 test('unsafe connection options fail without including credentials', async () => {
   for (const url of ['postgres://user:private-secret@remote.invalid/app?sslmode=disable',
     'postgresql://user:private-secret@localhost/app?host=remote.invalid',
+    'postgresql://:private-secret@localhost/app',
     'postgres://user:private-secret@localhost/app?options=-csearch_path=other']) {
     await assert.rejects(openDatabase(url, []), {message:'Could not open or migrate SQL database'});
   }
@@ -101,7 +102,23 @@ test('PostgreSQL router on a dedicated disposable database', {skip:!target && 's
       assert.equal(await call(deferred, 'execute', 'INSERT INTO links VALUES (?)', [37]), 1);
       await assert.rejects(deferred.finish(true), {message:'SQL transaction could not finish'});
     } finally { await deferred.close(); }
-    const reopened = await openDatabase(target, steps);
+    // An out-of-budget wire frame must stop at the socket, not inside pg's text decoder.
+    const oversized = await openDatabase(target, steps);
+    try {
+      await oversized.begin(false);
+      assert.equal(await write(oversized, 3, 'must not persist'), 1);
+      assert.equal(await call(oversized, 'query', "SELECT repeat('x',524288) AS body"), null);
+      await assert.rejects(oversized.finish(true), /could not finish/);
+    } finally { await oversized.close(); }
+    const previous = process.env.PGREPLICATION;
+    let reopened;
+    try {
+      process.env.PGREPLICATION = 'true';
+      reopened = await openDatabase(target, steps);
+    } finally {
+      if (previous === undefined) delete process.env.PGREPLICATION;
+      else process.env.PGREPLICATION = previous;
+    }
     try {
       await reopened.begin(true);
       assert.deepEqual(await list(reopened), [{id:1,body:'first'}, {id:2,body:memo}]);

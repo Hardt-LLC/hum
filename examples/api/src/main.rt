@@ -1,0 +1,15 @@
+//! One records API, hosted on SQLite or PostgreSQL or served directly by Rattle.
+#![dialect(Rust)]
+
+use hum::{Database, Native, Response, Router};
+use hum_records::{MIGRATIONS, routes};
+
+fn main() -> std::io::Result<()> {
+    let mut app = Router::new(Database::new());
+    app.read("/", |_, _| Response::text(200, "POST JSON {\"body\":\"Hello\"} to /records/first, then GET /records/first.\n"));
+    app.group("/records", routes);
+    match Native::from_args()? {
+        Some(native) => native.serve_postgres(app, "hum", "hum", MIGRATIONS),
+        None => app.run_sql(MIGRATIONS),
+    }
+}

@@ -40,7 +40,7 @@ async function service(t, options = {}) {
       let text = '';
       res.setEncoding('utf8');
       for await (const chunk of res) text += chunk;
-      return {status: res.statusCode, text, retry: res.headers['retry-after']};
+      return {status: res.statusCode, text, retry: res.headers['retry-after'], connection: res.headers.connection};
     });
     return {req, result};
   }
@@ -151,6 +151,24 @@ test('a malformed HTTP reply retires the shared worker without exposing or reset
     assert.ok(!(failure.text + JSON.stringify(logs)).includes(value));
 });
 
+test('a stalled PostgreSQL handshake cannot leave startup or drain pending', {timeout: 4500}, async t => {
+  const listener = tcpServer(socket => socket.resume());
+  listener.listen(0, '127.0.0.1');
+  await once(listener, 'listening');
+  t.after(() => listener.close());
+  const database = `postgres://app@127.0.0.1:${listener.address().port}/test`;
+  const {server, send} = await service(t, {database, frameTimeoutMs: 700, command: process.execPath,
+    args: ['-e', `console.log('http\\t3\\t[]'); process.stdin.resume()`]});
+  const connection = once(listener, 'connection');
+  const refused = assert.rejects(server.probe(), {status: 504});
+  const [socket] = await connection;
+  const closed = once(socket, 'close');
+  await refused;
+  assert.equal((await send('/readyz')).status, 503);
+  await server.drain();
+  await closed;
+});
+
 test('only a PostgreSQL router can open a second writer', async t => {
   for (const writers of [0, 1.5, 9]) assert.throws(() => createServer({command: 'hum', writers}), RangeError);
   for (const greeting of ['http\t1', 'http\t2', 'http\t3\t[]']) {
@@ -241,6 +259,21 @@ test('a long SQL statement cannot block the worker deadline or commit earlier wr
     assert.equal(db.request('["query","SELECT count(*) AS n FROM items",[]]'), '[{"n":0}]');
     db.finish(true);
   } finally { db.close(); }
+});
+
+test('a disabled multipart upload can finish sending and receive the 415 on a reusable connection', async t => {
+  const {server, start} = await service(t, {args: ['worker', 'examples/gateway']});
+  await server.probe();
+  const arrived = once(server, 'request');
+  const {req, result} = start('/files', 'lee', 'write', {'Content-Type': 'multipart/form-data; boundary=split'});
+  req.write('--split\r\nContent-Disposition: form-data; name="file"; filename="a.png"\r\n\r\n');
+  // Split the envelope at the server, not just across two writes in one packet.
+  await arrived;
+  req.end('\x00\xff\r\n--split--\r\n', 'latin1');
+  const {status, text, connection} = await result;
+  assert.equal(status, 415);
+  assert.match(JSON.parse(text).error, /HUM_UPLOAD_DIR/);
+  assert.equal(connection, 'keep-alive');
 });
 
 test('a refused upload leaves neither a committed file ID nor a speculative writer snapshot', async t => {

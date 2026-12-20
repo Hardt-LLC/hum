@@ -39,16 +39,24 @@ jq -r 'select(.type == "pool") | [.round,.writer_connections,.requests_per_secon
 
 Compare writer counts on the same machine. These are independent updates, not simultaneous edits to one row, six-request CRUD cycles or a comparison to a differently sized Gin or Axum pool.
 
+## Measure native SQL separately {#native-sql}
+
+After each Hum pool pair, the script creates another empty database and starts the **same Rattle executable** with `--hum-native 1 --postgres`. The client checks that the server owns exactly one local PostgreSQL session. The CRUD, list and HTML workloads, CPU placement, durability settings and response checks stay the same. The client still uses TCP to audit committed rows. The server uses a Unix socket, one shared connection and no Node host. It closes a persistent HTTP connection after 128 requests. These differences make this a separate deployment measurement, not a fourth equal-pool competitor.
+
+```
+jq -r 'select(.type == "native-sql") | [.round,.scenario,.requests_per_second,.p95_us] | @tsv' .hum/service-bench.jsonl
+```
+
 ## Read service evidence {#service-results}
 
-The [alpha.9 release](https://github.com/Hardt-LLC/hum/releases/tag/v0.1.0-alpha.9) pairs the service results with raw trials and runner details. Use the hosted comparison for a SQL service and the separate native measurement for the single JSON counter route. Different runner hardware can change the numbers even when the code is unchanged.
+The [alpha.10 release](https://github.com/Hardt-LLC/hum/releases/tag/v0.1.0-alpha.10) pairs the service results with raw trials and runner details. Filter by `type`: `trial` for the three hosted service stacks, `pool` for writer scaling, `native-sql` for direct PostgreSQL. The counter baseline is a different workload. Different runner hardware can change the numbers even when the code is unchanged.
 
 For a narrower measurement, build `./hum build bench/service/codec` and run `./hum worker bench/service/codec`. It checks a 16-row JSON round trip, then times decoding and encoding separately over five batches of 100 operations. The medians include allocation and dropping the decoded rows or encoded string, not the database, process communication or HTTP. The service artifact includes this output as `codec.txt`. See [request timings](operations.html#timing) to separate SQL calls and finalization on a running server.
 
 `service-bench.jsonl` starts with an environment record (image IDs/digests, executable hashes, Node and driver versions, CPU placement, limits and load). Each subsequent row identifies the framework, scenario, round and position. Throughput counts **HTTP requests**, not CRUD cycles. The aggregate p50, p95 and p99 are nearest-rank **microseconds per HTTP request**, including body consumption and validation; `operations` breaks these out by CRUD step. Compare one scenario at a time and retain the individual trials:
 
 ```
-jq -r 'select(.scenario == "postgres-crud") | [.round,.framework,.requests,.requests_per_second,.p95_us] | @tsv' .hum/service-bench.jsonl
+jq -r 'select(.type == "trial" and .scenario == "postgres-crud") | [.round,.framework,.requests,.requests_per_second,.p95_us] | @tsv' .hum/service-bench.jsonl
 ```
 
 For hosted evidence, open [Compare HTTP servers](https://github.com/Hardt-LLC/hum/actions/workflows/benchmark.yml), choose **Run workflow**, select the branch and choose `measure` (or `smoke` to check correctness only). Or dispatch and download with GitHub CLI, substituting the revision and successful run ID:

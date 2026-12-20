@@ -69,7 +69,7 @@ async function exchange(port, method, fields = '', payload = '', path = '/api/co
   } finally { client.socket.destroy(); }
 }
 
-async function startNative(t, workers, example = 'native', store) {
+async function startNative(t, workers, example = 'native', store, postgres) {
   const reservation = createServer();
   reservation.listen(0, host);
   await once(reservation, 'listening');
@@ -79,6 +79,7 @@ async function startNative(t, workers, example = 'native', store) {
   const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith('HUM_')));
   if (workers !== undefined) env.HUM_NATIVE_WORKERS = String(workers);
   if (store !== undefined) env.HUM_NATIVE_STORE = store;
+  if (postgres !== undefined) env.HUM_NATIVE_PG_SOCKET = postgres;
   const child = spawn('./hum', ['native', `examples/${example}`, String(port)], {env, stdio: ['ignore', 'ignore', 'pipe']});
   let log = '';
   child.stderr.setEncoding('utf8').on('data', chunk => { log = (log + chunk).slice(-4096); });
@@ -293,6 +294,75 @@ async function tempStore(t) {
 }
 
 const docker = promisify(execFile);
+
+test('native PostgreSQL binds text, rolls back refused moves and checks history before listening', {
+  skip: !process.env.HUM_TEST_NATIVE_PG, timeout: 60000,
+}, async t => {
+  // Own both the socket volume and the server; no credentials, TCP or existing databases.
+  const run = async (...args) => (await docker('docker', args)).stdout.trim();
+  const socket = await run('volume', 'create');
+  let pg;
+  t.after(async () => {
+    if (pg) await run('rm', '-fv', pg);
+    await run('volume', 'rm', socket);
+  });
+  pg = await run('run', '-d', '--network', 'none', '-v', `${socket}:/var/run/postgresql`,
+    '-e', 'POSTGRES_PASSWORD=disposable', 'postgres:17-alpine', '-c', 'listen_addresses=');
+  const sql = (...args) => run('exec', pg, 'psql', '-XAt', '-v', 'ON_ERROR_STOP=1', '-U', 'postgres', ...args);
+  await run('exec', pg, 'timeout', '25', 'sh', '-c', 'until [ "$(cat /proc/1/comm)" = postgres ] && pg_isready -q; do sleep .1; done');
+  await sql('-c', 'CREATE ROLE hum LOGIN', '-c', 'CREATE DATABASE hum OWNER hum');
+  const db = command => sql('-d', 'hum', '-c', command);
+  // Stop all native listeners before the parent removes the socket volume.
+  await t.test('concurrent updates, rollback and immutable history', async t => {
+    const start = () => startNative(t, 2, 'api', undefined, socket);
+    const port = await start();
+    const send = (path, method, fields) => {
+      const body = JSON.stringify(fields);
+      return exchange(port, method, `Content-Type: application/json\r\nContent-Length: ${Buffer.byteLength(body)}\r\n`, body, path);
+    };
+    const text = "A '?' and a ; — café\nline two";
+    assert.equal((await send('/records/a', 'POST', {body: text})).status, 201);
+    assert.equal((await send('/records/b', 'POST', {body: 'occupied'})).status, 201);
+    assert.equal((await send('/records/a/move/b', 'POST', {revision: 1})).status, 409);
+    assert.equal(await db("SELECT body FROM hum_records WHERE record_key='a'"), text);
+    const writes = await Promise.all(['day', 'night'].map(body => send('/records/a', 'PUT', {revision: 1, body})));
+    assert.deepEqual(writes.map(r => r.status).sort(), [200, 409]);
+    const saved = {key: 'a', revision: 2, body: writes[0].status === 200 ? 'day' : 'night'};
+    assert.equal((await send('/records/a/move/c', 'POST', {revision: 1})).status, 409);
+    await crashNative(port);
+    const next = await start();
+    assert.deepEqual(JSON.parse((await exchange(next, 'GET', '', '', '/records/a')).body), saved);
+    await db("UPDATE hum_migrations SET sql = sql || ' ' WHERE step=1");
+    await assert.rejects(start(), /migration/i);
+    assert.equal(await db('SELECT count(*) FROM hum_records'), '2');
+  });
+  await sql('-c', 'ALTER DATABASE hum RENAME TO records', '-c', 'CREATE DATABASE hum OWNER hum');
+  await t.test('Dispatch serves CSS, HTML and a JSON API from the same transaction history', async t => {
+    const port = await startNative(t, 1, 'dispatch', undefined, socket);
+    assert.equal((await exchange(port, 'GET', '', '', '/app.css')).body, await readFile('examples/dispatch/app.css', 'utf8'));
+    const note = 'body=Check+%3Cgate%3E';
+    const fields = `Content-Type: application/x-www-form-urlencoded\r\nContent-Length: ${note.length}\r\n`;
+    assert.equal((await exchange(port, 'POST', fields, note, '/notes')).status, 303);
+    assert.match((await exchange(port, 'GET', '', '', '/')).body, /Check &lt;gate&gt;/);
+    assert.ok(JSON.parse((await exchange(port, 'GET', '', '', '/api/notes')).body).some(n => n.body === 'Check <gate>'));
+    const session = "SELECT pid FROM pg_stat_activity WHERE application_name='hum-native'";
+    const original = await db(session);
+    assert.match(original, /^\d+$/);
+    await db(`CREATE TABLE permitted(id integer PRIMARY KEY); INSERT INTO permitted SELECT id FROM notes;
+      ALTER TABLE notes ADD FOREIGN KEY(id) REFERENCES permitted(id) DEFERRABLE INITIALLY DEFERRED`);
+    // A rejection at COMMIT leaves an idle, reusable session and no new note.
+    assert.equal((await exchange(port, 'POST', fields, note, '/notes')).status, 500);
+    assert.equal(await db(session), original);
+    assert.equal(await db('SELECT next_id FROM note_sequence'), '5');
+    await db(`SELECT pg_terminate_backend(${original}, 2000)`);
+    assert.equal((await exchange(port, 'POST', fields, note, '/notes')).status, 503);
+    assert.equal((await exchange(port, 'GET', '', '', '/app.css')).status, 200);
+    assert.equal(await db(session), '');
+    assert.equal((await exchange(port, 'GET', '', '', '/api/notes')).status, 200);
+    assert.match(await db(session), /^\d+$/);
+    assert.equal(await db('SELECT count(*) FROM notes'), '4');
+  });
+});
 async function crashNative(port) {
   // Kill the app's container, not the attached Docker client (which would leave it running).
   const {stdout} = await docker('docker', ['ps', '--format', '{{.ID}}\t{{.Ports}}']);

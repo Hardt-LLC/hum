@@ -12,16 +12,22 @@ import { testClient } from '../host/testing.mjs';
 
 const pkg = 'examples/fieldnotes', posts = '/api/posts';
 const as = token => ({headers: {Authorization: `Bearer ${token}`}});
+const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC', 'base64');
+function imageForm(data) {
+  const form = new FormData();
+  form.append('file', new Blob([data], {type:'image/png'}), 'harbor.png');
+  return form;
+}
 function directory(t) {
   const dir = mkdtempSync(join(tmpdir(), 'hum-fieldnotes-'));
   t.after(() => rmSync(dir, {recursive: true, force: true}));
   return dir;
 }
-async function keyed(t) {
+async function keyed(t, options = {}) {
   const keys = join(directory(t), 'keys');
   const issue = user => as(execFileSync('./hum', ['key', user, keys], {encoding: 'utf8'}).trim());
   const alice = issue('alice'), bob = issue('bob');
-  return {app: await testClient(t, {pkg, keys}), alice, bob};
+  return {app: await testClient(t, {pkg, keys, ...options}), alice, bob};
 }
 async function value(response, status = 200) {
   assert.equal(response.status, status);
@@ -41,6 +47,8 @@ test('without authentication the reading room opens, but nobody can create or pu
   assert.match(notice, /HUM_ACCOUNTS/);
   assert.doesNotMatch(notice, /href="\/_hum\/session"/);
   for (const r of [await app.form('/posts', {title: 'One', body: 'Two'}),
+    await app.request('/admin'), await app.request('/api/admin'),
+    await app.json('POST', `${posts}/${id}/comments`, {body: 'Not signed in'}),
     await app.json('POST', posts, {title: 'One', body: 'Two'}),
     await app.json('PATCH', `${posts}/${id}`, {title: 'One', body: 'Two', revision: 1}),
     await app.json('POST', `${posts}/${id}/publish`, {revision: 1})]) assert.equal(r.status, 401);
@@ -106,7 +114,7 @@ test('PostgreSQL conflict returns the losing form, not raw JSON or a replay', {s
   await admin.connect();
   let ours = false;
   t.after(async () => {
-    try { if (ours) await admin.query('DROP TABLE IF EXISTS public.fieldnotes_posts, public.fieldnotes_sequence, public.hum_migrations'); }
+    try { if (ours) await admin.query('DROP TABLE IF EXISTS public.fieldnotes_comments, public.fieldnotes_comment_sequence, public.fieldnotes_posts, public.fieldnotes_sequence, public.hum_migrations'); }
     finally { await admin.end(); }
   });
   assert.equal((await admin.query("SELECT 1 FROM pg_class WHERE relnamespace='public'::regnamespace LIMIT 1")).rowCount, 0,
@@ -114,7 +122,7 @@ test('PostgreSQL conflict returns the losing form, not raw JSON or a replay', {s
   ours = true;
   const keys = join(directory(t), 'keys');
   const alice = as(execFileSync('./hum', ['key', 'alice', keys], {encoding:'utf8'}).trim());
-  const app = await testClient(t, {pkg, keys, database, writers:2});
+  const app = await testClient(t, {pkg, keys, database, writers:2, uploadDir:directory(t)});
   const draft = await value(await app.json('POST', posts, {title:'Coast', body:'Original'}, alice), 201);
   const path = `/posts/${draft.id}`;
   await admin.query('BEGIN');
@@ -140,6 +148,12 @@ test('PostgreSQL conflict returns the losing form, not raw JSON or a replay', {s
   const current = await value(await app.request('/api' + path, alice));
   assert.equal(current.body, rejected ? '<One>' : '<Two>');
   assert.equal(current.revision, 2);
+  const api = '/api' + path;
+  await value(await app.request(api + '/image?revision=2', {...alice, method:'POST', body:imageForm(png)}), 201);
+  const printed = await value(await app.json('POST', api + '/publish', {revision:3}, alice));
+  assert.equal(printed.image, path + '/image');
+  const note = await value(await app.json('POST', api + '/comments', {body:'Read on the coast.'}, alice), 201);
+  assert.deepEqual((await value(await app.request(api + '/comments', alice))).comments, [note]);
 });
 
 test('search treats wildcards and the escape character as text and keeps the cursor inside the search', async t => {
@@ -178,6 +192,70 @@ test('search treats wildcards and the escape character as text and keeps the cur
   const next = await value(await app.request(`/api/drafts?q=margin&before=${start.next_before}`, alice));
   assert.deepEqual(next.posts.map(p => p.id), [ids[12]]);
   assert.equal(next.next_before, null);
+});
+
+test('comments are attributed by the host, paged, escaped and confined to published posts', async t => {
+  const {app, alice, bob} = await keyed(t);
+  const draft = await value(await app.json('POST', posts, {title:'Pebbles', body:'A new shore.'}, alice), 201);
+  const path = `/posts/${draft.id}`, api = '/api' + path, thread = api + '/comments';
+  for (const viewer of [alice, bob]) {
+    assert.equal((await app.request(thread, viewer)).status, 404);
+    assert.equal((await app.json('POST', thread, {body:'Too soon'}, viewer)).status, 404);
+  }
+  const off = await app.request(api + '/image?revision=1', {...alice, method:'POST', body:imageForm(png)});
+  assert.equal(off.status, 415); assert.match((await off.json()).error, /HUM_UPLOAD_DIR/);
+  assert.deepEqual(await value(await app.request(api, alice)), draft);
+  await value(await app.json('POST', api + '/publish', {revision:1}, alice));
+  for (const fields of [{body:' '}, {body:'x'.repeat(501)}, {body:'By me', author:'alice'}]) {
+    assert.equal((await app.json('POST', thread, fields, bob)).status, 422);
+  }
+  const body = 'Water <rising> & falling';
+  const saved = await app.form(path + '/comments', {body}, bob);
+  assert.equal(saved.status, 303); assert.equal(saved.headers.get('location'), path + '#comments');
+  const first = (await value(await app.request(thread, alice))).comments[0];
+  assert.deepEqual(first, {id:first.id, post_id:draft.id, body, author:'bob'});
+  assert.match(await (await app.request(path, alice)).text(), /Water &lt;rising&gt; &amp; falling/);
+  assert.deepEqual((await value(await app.request(posts + '/1/comments', bob))).comments, []);
+  for (let i = 0; i < 12; i++) await value(await app.json('POST', thread, {body:`Reading ${i}`}, alice), 201);
+  const page = await value(await app.request(thread, bob));
+  assert.equal(page.comments.length, 12); assert.ok(!page.comments.some(c => c.id === first.id));
+  const older = await value(await app.request(`${thread}?before=${page.next_before}`, bob));
+  assert.deepEqual(older, {comments:[first], next_before:null});
+  const shared = await app.request(`${path}?source=letter&before=${page.next_before}`, bob);
+  assert.equal(shared.status, 200);
+  assert.match(await shared.text(), /Water &lt;rising&gt; &amp; falling/);
+  assert.equal((await app.request(`${path}?before=2&before=1`, bob)).status, 400);
+  assert.equal((await app.request(thread + '?source=letter', bob)).status, 400);
+  assert.equal((await app.request(thread + '?before=0', bob)).status, 400);
+});
+
+test('a draft illustration is validated before revision commit, private until publication and not replaceable', async t => {
+  const {app, alice, bob} = await keyed(t, {uploadDir:directory(t)});
+  const draft = await value(await app.json('POST', posts, {title:'Harbor', body:'Low tide.'}, alice), 201);
+  const path = `/posts/${draft.id}`, api = '/api' + path;
+  function upload(target, data, init, revision = 1) {
+    return app.request(`${target}/image?revision=${revision}`, {...init, method:'POST', body:imageForm(data)});
+  }
+  assert.equal((await upload(api, png, bob)).status, 404);
+  assert.equal((await upload(api, Buffer.from('<svg/>'), alice)).status, 422);
+  assert.deepEqual(await value(await app.request(api, alice)), draft);
+  assert.equal((await app.request(path + '/image', alice)).status, 404);
+  const saved = await upload(path, png, alice);
+  assert.equal(saved.status, 303); assert.equal(saved.headers.get('location'), path);
+  const withImage = await value(await app.request(api, alice));
+  assert.equal(withImage.revision, 2); assert.equal(withImage.image, path + '/image');
+  assert.equal((await app.request(path + '/image', bob)).status, 404);
+  assert.equal((await upload(api, png, alice, 2)).status, 409);
+  assert.equal((await app.json('POST', api + '/publish', {revision:1}, alice)).status, 409);
+  await value(await app.json('POST', api + '/publish', {revision:2}, alice));
+  assert.equal((await upload(api, png, alice, 3)).status, 409);
+  const inline = await app.request(withImage.image, bob);
+  assert.equal(inline.headers.get('content-type'), 'image/png');
+  assert.deepEqual(Buffer.from(await inline.arrayBuffer()), png);
+  const second = await value(await app.json('POST', posts, {title:'North bank', body:'See the reeds.'}, alice), 201);
+  const receipt = await value(await upload(`${posts}/${second.id}`, png, alice), 201);
+  assert.equal(receipt.content_type, 'image/png'); assert.equal(receipt.size, png.length);
+  assert.match(receipt.id, /^[a-f0-9]{32}$/);
 });
 
 test('the final revision is reserved for publication and never wraps after restart', async t => {
@@ -221,4 +299,15 @@ test('a moderator mapped by the identity provider can review and publish another
   const revised = await value(await app.json('PATCH', path, {title: 'A folded map', body: row.body, revision: 1}, moderator));
   const printed = await value(await app.json('POST', path + '/publish', {revision: 2}, moderator));
   assert.deepEqual(printed, {...revised, revision: 3, status: 'published', author: 'alice'});
+  const comment = await value(await app.json('POST', path + '/comments', {body:'Read at noon.'}, alice), 201);
+  const remove = `/admin/comments/${comment.id}/remove`;
+  for (const target of ['/admin', '/api/admin']) assert.equal((await app.request(target, alice)).status, 403);
+  assert.equal((await app.form(remove, {}, alice)).status, 403);
+  assert.equal((await app.request(`/api/admin/comments/${comment.id}`, {...alice, method:'DELETE'})).status, 403);
+  assert.match(await (await app.request('/admin', moderator)).text(), /Read at noon\./);
+  assert.equal((await value(await app.request('/api/admin', moderator))).comments[0].id, comment.id);
+  const removed = await app.form(remove, {}, moderator);
+  assert.equal(removed.status, 303); assert.equal(removed.headers.get('location'), '/admin');
+  assert.deepEqual((await value(await app.request(path + '/comments', alice))).comments, []);
+  assert.equal((await app.request(`/api/admin/comments/${comment.id}`, {...moderator, method:'DELETE'})).status, 404);
 });

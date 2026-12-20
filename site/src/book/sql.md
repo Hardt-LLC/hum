@@ -1,6 +1,6 @@
 # SQL databases
 
-Use a SQL router when your application needs tables, joins or atomic updates across rows. Use typed columns for reads, joins and writes, or static SQL for more complex statements. Both paths bind values through the same host connection and commit the request before reporting success.
+Use a SQL router when your application needs tables, joins or atomic updates across rows. Use typed columns for reads, joins and writes, or static SQL for more complex statements. Both paths bind values through the request’s database connection and commit before reporting success.
 
 ## Run the ledger {#ledger}
 
@@ -18,6 +18,55 @@ curl http://127.0.0.1:4317/entries
 ```
 
 The first call returns `201` with `{"id":1,"memo":"Paper","cents":750}`. `GET /entries` and `GET /` list the newest 64 expenses, newest first. An expense that exceeds the remaining balance returns `409`; neither the entry nor a budget change survives. Stop and restart the same command to see the committed entries again. Choose `HUM_DATABASE=:memory:` for a fresh, disposable ledger each time.
+
+## Build a versioned records API {#records}
+
+Start a standalone service with the [installed generator](deployment.html#install), or use `./hum new` from a checkout. The [API archive](../hum-api.tar.gz) contains the same app, local package and tests without the optional CI workflow.
+
+```
+hum new --api --ci records
+cd records
+./hum test
+./hum dev
+```
+
+The default service uses SQLite. In a second terminal try two edits based on the same revision:
+
+```
+base=http://127.0.0.1:4317/records
+curl -i --json '{"body":"Draft"}' "$base/cover"
+curl -i -X PUT --json '{"body":"First edit","revision":1}' "$base/cover"
+curl -i -X PUT --json '{"body":"Late edit","revision":1}' "$base/cover"
+curl -i "$base/cover"
+```
+
+Creation returns `201` and revision `1`. The first edit returns `200` and revision `2`. The late edit returns `409`; the final read still says `First edit`. Reopen the record before editing again. Keys are case-sensitive and use 1–64 ASCII letters, digits, hyphens or underscores. A body must have 1–2,000 characters after trimming.
+
+```
+curl -i --json '{"revision":2}' "$base/cover/move/front"
+curl -i -X DELETE --json '{"revision":1}' "$base/front"
+```
+
+Moving a record reserves the old key and creates the new record at revision `1`. An occupied destination causes a `409` and rolls back both changes. Deletion returns `204`. Deleted and moved keys read as `404` but cannot be reused: a stale editor can never change a different record under its old name. These reserved keys consume storage.
+
+## Reuse a route package {#package}
+
+The starter’s `app/BUILD.bazel` depends on `//lib/hum_records` alongside `//lib/hum`. The [library](https://github.com/Hardt-LLC/hum/blob/main/lib/hum_records/src/lib.rt) owns the SQL and handlers. The [binary](https://github.com/Hardt-LLC/hum/blob/main/examples/api/src/main.rt) chooses their prefix, access policy and transport:
+
+```rt
+use hum::{Database, Router};
+use hum_records::{MIGRATIONS, routes};
+
+fn main() -> std::io::Result<()> {
+    let mut app = Router::new(Database::new());
+    app.group("/records", routes);
+    app.run_sql(MIGRATIONS)
+}
+```
+
+In another project copy `lib/hum_records` and add its dependency label. For an existing database, append `Migration::History(MIGRATIONS)` to the existing [migration sequence](#migrations), never replace old steps. All mounts use the same table. Everyone admitted to the starter can read and change all records. Use [a guarded group](http.html#guards) to restrict access, or add ownership checks in the package for per-record rules. Review `tests/records.test.mjs` before changing key or conflict behavior.
+
+The generated binary also supports [native PostgreSQL](native.html#postgres). Use a fresh dedicated database for each app. Running `./hum test` uses temporary data, not your development database.
 
 ## Declare migrations {#migrations}
 

@@ -47,6 +47,19 @@ for (const driver of ['SQLite', 'PostgreSQL']) {
       const existing = await admin.query("SELECT 1 FROM pg_class WHERE relnamespace = 'public'::regnamespace LIMIT 1");
       assert.equal(existing.rowCount, 0, 'HUM_TEST_DISPATCH must point to a separate, empty disposable database');
       empty = true;
+      await t.test('a request deadline withdraws readiness and releases its PostgreSQL session without a late commit', async t => {
+        const base = await serve(t, 'dispatch', undefined, {database, frameTimeoutMs: 1500});
+        await admin.query('BEGIN');
+        try {
+          await admin.query('SELECT next_id FROM note_sequence FOR UPDATE');
+          const response = await fetch(base + '/api/notes', json('POST', {body: 'expired write'}));
+          assert.equal(response.status, 504);
+          assert.equal((await fetch(base + '/readyz')).status, 503);
+        } finally { await admin.query('ROLLBACK'); }
+        // Wait for the contested row. A restarted request must not observe a late write.
+        assert.equal((await admin.query('SELECT next_id FROM note_sequence FOR UPDATE')).rows[0].next_id, 4);
+        assert.equal((await admin.query("SELECT 1 FROM notes WHERE body='expired write'")).rowCount, 0);
+      });
       await t.test('competing writers return one conflict without replaying or retiring the service', async t => {
         const base = await serve(t, 'dispatch', undefined, {database, writers: 2});
         const update = () => fetch(base + '/api/notes/1', json('PATCH', {status: 'resolved'}));

@@ -27,7 +27,8 @@ function archive(chapters, output) {
   const source = [
     ...template.flatMap(([dir, files]) => files.map(file => join(dir, file))),
     'README.md', 'package.json', 'package-lock.json', 'host/new.mjs', 'install-hum.py',
-    ...['counter', 'desk', 'server', 'gateway', 'ledger', 'native', 'jobs', 'dispatch', 'catalog', 'fieldnotes'].flatMap(app =>
+    'host/ci.yml', 'lib/hum_records/BUILD.bazel', 'lib/hum_records/src/lib.rt', 'tests/records.test.mjs',
+    ...['counter', 'desk', 'server', 'api', 'gateway', 'ledger', 'native', 'jobs', 'dispatch', 'catalog', 'fieldnotes'].flatMap(app =>
       ['BUILD.bazel', 'src/main.rt'].map(file => `examples/${app}/${file}`)),
     ...['counter', 'desk', 'server', 'gateway', 'dispatch', 'fieldnotes'].map(app => `examples/${app}/app.css`),
     ...['Dockerfile', '.dockerignore', 'bench.sh', 'client/main.go', 'client/main_test.go', 'gin/go.mod', 'gin/go.sum',
@@ -49,6 +50,7 @@ function archive(chapters, output) {
     ['site/src/counter.txt', '../../examples/counter/src/main.rt'],
     ['site/src/server.txt', '../../examples/server/src/main.rt'],
     ['examples/server/src/app.css', '../app.css'],
+    ['examples/dispatch/src/app.css', '../app.css'],
   ]) {
     if (readlinkSync(join(root, file)) !== target) throw new Error(`Unexpected source link: ${file}`);
     source.push(file);
@@ -58,7 +60,7 @@ function archive(chapters, output) {
   execFileSync('tar', ['-czf', join(output, 'hum-cli.tar.gz'), '--', ...cliFiles], {cwd: root, env});
   const temp = mkdtempSync(join(tmpdir(), 'hum-download-'));
   try {
-    for (const [name, example] of [['starter', 'counter'], ['server', 'server'], ['sql', 'dispatch'], ['jobs', 'jobs'], ['fieldnotes', 'fieldnotes']]) {
+    for (const [name, example] of [['starter', 'counter'], ['server', 'server'], ['api', 'api'], ['sql', 'dispatch'], ['jobs', 'jobs'], ['fieldnotes', 'fieldnotes']]) {
       const cwd = createProject(join(temp, name), example);
       execFileSync('tar', ['-czf', join(output, `hum-${name}.tar.gz`), '.'], {cwd, env});
     }
@@ -101,14 +103,14 @@ function build(bundleDir) {
     return;
   }
   const files = [...assets.map(name => '/assets/' + name), '/hum.tar.gz', '/hum-starter.tar.gz', '/hum-server.tar.gz',
-    '/hum-sql.tar.gz', '/hum-jobs.tar.gz', '/hum-fieldnotes.tar.gz', '/hum-cli.tar.gz'];
+    '/hum-api.tar.gz', '/hum-sql.tar.gz', '/hum-jobs.tar.gz', '/hum-fieldnotes.tar.gz', '/hum-cli.tar.gz'];
   const manifest = pathToFileURL(join(output, 'routes.json'));
   writeFileSync(manifest, JSON.stringify({pages: [...pages], assets: files.map(path => [path, types[extname(path)]])}));
   return manifest;
 }
 
 export function siteServer() {
-  if (['HUM_KEYS', 'HUM_IDENTITY', 'HUM_ACCOUNTS', 'HUM_REDIS', 'HUM_REDIS_NAMESPACE', 'HUM_JOB_ROLE',
+  if (['HUM_KEYS', 'HUM_IDENTITY', 'HUM_ACCOUNTS', 'HUM_MAIL_DIR', 'HUM_REDIS', 'HUM_REDIS_NAMESPACE', 'HUM_JOB_ROLE',
     'HUM_CORS_ORIGINS', 'HUM_STATIC_DIR', 'HUM_UPLOAD_DIR'].some(k => process.env[k] !== undefined) ||
       Number(process.env.HUM_READERS ?? 0) !== 0 || Number(process.env.HUM_WRITERS ?? 1) !== 1 || Number(process.env.HUM_METRICS ?? 0) !== 0) {
     throw new Error('Configured HTTP services require an HTTP router.');

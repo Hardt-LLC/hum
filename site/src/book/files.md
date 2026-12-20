@@ -62,6 +62,12 @@ fn main() -> std::io::Result<()> {
 
 When a stored or SQL handler returns `save_upload()`, the host saves the bytes before committing the proposed state change, even if the client disconnects. A failed save rolls that change back. A later database failure can leave an unreferenced file. For in-memory `run()` handlers there is no automatic rollback.
 
+## Serve a private illustration {#png}
+
+Use `Response::save_png()` for a JSON receipt or `Response::save_png_redirect("/posts/4")` for a local form redirect. Save `req.upload().id()` in the same SQL request. Return `Response::inline_png(id)` from a read handler **after** checking who may see the post. Only PNG objects saved through the validating path are eligible for inline display. `ui.image(path, description)` renders an image with alternative text. See the [Fieldnotes example](fieldnotes.html#community).
+
+In addition to the file limit, images must be static, non-interlaced 8-bit grayscale or RGB, optionally with alpha. The host allows up to 2,048 pixels per side, 1,048,576 pixels total and 1,024 chunks per PNG. The host validates checksums, compressed data and scanlines, strips metadata and refuses invalid images with `422` before committing SQL. The receipt size describes the submitted file, not the stored image.
+
 ## Know the limits {#limits}
 
 One upload carries at most **1 MiB** of file bytes, including when sent in chunks. Multipart input must contain exactly one file part named `file` with a quoted, nonempty filename (at most 255 UTF-8 bytes and no path separators or control characters). The boundary is limited to 70 characters and part headers to 4 KiB. Additional fields, nested forms, transfer encodings within parts and malformed envelopes are rejected. Use raw `application/octet-stream` when a name is unnecessary. A zero-byte file is valid unless the route rejects it.

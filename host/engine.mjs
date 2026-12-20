@@ -21,11 +21,13 @@ function lane(worker) {
 
 export async function startEngine(worker, decodeReply, {database, readers = 0, writers = 1, startPeer, startWorker}) {
   const writer = lane(worker), all = [writer], writePool = [writer], readPool = [];
+  const postgres = /^postgres(?:ql)?:\/\//i.test(database);
   let store, committed, retired = false;
   function retire() {
     if (retired) return;
     retired = true;
     for (const slot of all) {
+      slot.closePg?.();
       slot.worker.stop(unavailable());
       if (slot.sql?.pending) slot.sql.signal('SIGKILL');
       slot.sql?.stop(unavailable());
@@ -34,10 +36,38 @@ export async function startEngine(worker, decodeReply, {database, readers = 0, w
   }
   worker.closed.then(retire);
 
-  // A fixed pool: each Rattle worker leases the same connection for its entire
-  // lifetime. The pipe cannot interleave statements from two transactions.
+  // Startup and finalization run outside the Rattle frame timer. A timeout
+  // withdraws every lane, including a session still waiting on migration locks.
+  async function bounded(operation) {
+    let timer;
+    const deadline = new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        reject(error(504, 'Database response timed out.'));
+        retire();
+      }, worker.frameTimeoutMs).unref();
+    });
+    try {
+      const result = await Promise.race([operation, deadline]);
+      if (retired) throw unavailable();
+      return result;
+    } finally { clearTimeout(timer); }
+  }
+
+  // One asynchronous PostgreSQL connection per Rattle worker. Only synchronous
+  // SQLite needs a killable child so a long statement cannot stall HTTP.
   async function connect(slot) {
     if (retired) throw unavailable();
+    if (postgres) {
+      const {openPostgres} = await import('./postgres.mjs');
+      if (retired) throw unavailable();
+      try {
+        slot.pg = await bounded(openPostgres(database, worker.migrations, retire, close => { slot.closePg = close; }));
+      } catch (cause) {
+        if (cause.status === 504) throw cause;
+        throw error(503, 'Cannot open or migrate the SQL database.');
+      }
+      return;
+    }
     slot.sql = startWorker({command: process.execPath, args: [fileURLToPath(new URL('./sql-worker.mjs', import.meta.url))],
       frameTimeoutMs: worker.frameTimeoutMs, idleTimeoutMs: 0, env: {NODE_EXTRA_CA_CERTS: process.env.NODE_EXTRA_CA_CERTS}});
     slot.sql.closed.then(retire);
@@ -48,7 +78,7 @@ export async function startEngine(worker, decodeReply, {database, readers = 0, w
   try {
     if (!worker.migrations && /^[a-z][a-z0-9+.-]*:\/\//i.test(database))
       throw error(503, 'Database URLs require a SQL router.');
-    if (writers > 1 && (!worker.migrations || !/^postgres(?:ql)?:\/\//i.test(database)))
+    if (writers > 1 && (!worker.migrations || !postgres))
       throw error(503, 'Parallel writes require a PostgreSQL router.');
     if (worker.stored) {
       const {openStore} = await import('./store.mjs');
@@ -58,7 +88,7 @@ export async function startEngine(worker, decodeReply, {database, readers = 0, w
       committed = await load(worker, existing);
       if (existing === undefined) store.save(committed);
     } else if (worker.migrations) {
-      if (readers && !/^postgres(?:ql)?:\/\//i.test(database)) throw error(503, 'SQL read workers require PostgreSQL.');
+      if (readers && !postgres) throw error(503, 'SQL read workers require PostgreSQL.');
       await connect(writer);
     } else if (readers) throw error(503, 'Read workers require a stored or PostgreSQL router.');
     if (retired) throw unavailable();
@@ -78,6 +108,7 @@ export async function startEngine(worker, decodeReply, {database, readers = 0, w
     }));
   } catch (cause) {
     retire();
+    if (postgres) await Promise.all(all.map(slot => slot.closePg?.()));
     throw cause.status ? cause : error(503, 'Cannot open the Hum database. Check its path, permissions and exclusive lock.');
   }
 
@@ -87,22 +118,28 @@ export async function startEngine(worker, decodeReply, {database, readers = 0, w
     if (res?.destroyed) return;
     if (!available()) throw unavailable();
     if (!await active()) throw error(401, 'Session expired.');
-    const {sql} = slot;
+    const {sql, pg} = slot;
     const start = performance.now();
     if (trace) trace.queueMs = start - trace.queued;
     let reply, next, refused, deliver, transaction = false;
     try {
-      if (sql) {
+      if (sql || pg) {
         // Begin on the first statement, not on dispatch. Rejections and
         // documentation routes need neither a transaction nor a pipe trip.
         let failed = false;
         reply = await slot.worker.exchange(line, decodeReply, async payload => {
-          const op = transaction ? 'SQL' : read ? 'read' : 'write';
           const before = trace?.measureSql ? performance.now() : 0;
           if (trace) trace.statements++;
           try {
-            const result = await sql.exchange(op + '\t' + payload + '\n', decodeText);
-            if (result === 'failed') throw unavailable();
+            let result;
+            if (pg) {
+              if (!transaction) await pg.begin(read);
+              result = await pg.request(payload);
+            } else {
+              const op = transaction ? 'SQL' : read ? 'read' : 'write';
+              result = await sql.exchange(op + '\t' + payload + '\n', decodeText);
+              if (result === 'failed') throw unavailable();
+            }
             transaction = true;
             if (result === 'null') failed = true;
             return result;
@@ -139,15 +176,20 @@ export async function startEngine(worker, decodeReply, {database, readers = 0, w
         const commit = !refused && reply.status < 400;
         const before = trace?.measureSql ? performance.now() : 0;
         try {
-          const result = await sql.exchange(commit ? 'commit\n' : 'rollback\n', decodeText);
-          if (result === 'conflict') {
+          if (pg) {
+            const committed = await bounded(pg.finish(commit));
+            if (!pg.conflicted && committed !== commit) throw unavailable();
+          } else {
+            const result = await sql.exchange(commit ? 'commit\n' : 'rollback\n', decodeText);
+            if (result !== (commit ? 'committed' : 'discarded')) throw unavailable();
+          }
+          if (pg?.conflicted) {
             // Return before any queued publication. No automatic replay: a
             // handler may also have performed work outside this transaction.
             if (!read && reply.conflict !== undefined)
               return {kind: 'html', status: 409, title: 'Transaction conflict', body: reply.conflict, route: reply.route};
             return {kind: 'json', status: 409, body: '{"error":"Transaction conflict. Reload and try again."}', route: reply.route};
           }
-          if (result !== (commit ? 'committed' : 'discarded')) throw unavailable();
         } finally {
           if (trace?.measureSql) trace.finishMs = performance.now() - before;
         }
@@ -181,7 +223,10 @@ export async function startEngine(worker, decodeReply, {database, readers = 0, w
   return {
     available,
     // Disconnected callers can have a write in flight after the HTTP listener closes.
-    settled: () => Promise.all(all.map(slot => slot.tail)),
+    async settled() {
+      await Promise.all(all.map(slot => slot.tail));
+      if (postgres) await Promise.all(all.map(slot => slot.closePg()));
+    },
     // Queue the entire tick, including Redis acquisition and post-commit
     // publication. Shutdown must not split either from the SQL transaction.
     schedule(task, prepare) {

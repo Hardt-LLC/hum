@@ -1,0 +1,270 @@
+//! A socket worker leases a PostgreSQL session, never a client-selected DSN.
+//! The application and database are trusted. Bind runtime data, not SQL text.
+mod wire;
+
+use super::{Handler, Head, Native, checked};
+use crate::{Database, Json, Response, Router, dispatch};
+use crate::http::Routes;
+use crate::query::Migration;
+use std::cell::Cell;
+use std::io;
+use std::rc::Rc;
+use wire::Connection;
+
+fn allowed(op: &str, tokens: &str) -> bool {
+    let mut words = tokens.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').filter(|s| !s.is_empty()).peekable();
+    let first = words.next().unwrap_or("");
+    let write = matches!(first, "insert" | "update" | "delete");
+    let valid = match op {
+        "query" => first == "select",
+        "execute" => write,
+        "migrate" => write || matches!((first, words.peek().copied()), ("create", Some("table" | "index" | "unique")) |
+            ("alter", Some("table")) | ("drop", Some("table" | "index"))),
+        _ => false,
+    };
+    if !valid { return false; }
+    !words.any(|word| word.len() > 63 || word.starts_with("pg_") || matches!(word,
+        "hum_migrations" | "information_schema" | "returning" | "with" | "rollback" | "temp" | "temporary" |
+        "set_config" | "nextval" | "setval" | "currval" | "schema" | "tablespace" | "trigger" | "rule" | "operator" |
+        "inherit" | "inherits" | "partition" | "owner" | "regclass" | "regproc" | "regprocedure"))
+}
+
+// Only literal '?' characters survive rewriting. Adjacent apostrophes in a
+// quoted string close and reopen it with no intervening SQL token.
+fn statement(op: &str, sql: &str, count: usize) -> Option<String> {
+    let source = sql.trim();
+    let source = source.strip_suffix(';').unwrap_or(source);
+    let mut parsed = String::with_capacity(source.len());
+    let mut tokens = String::with_capacity(source.len());
+    let mut quoted = false;
+    let mut index = 0;
+    let mut previous = ' ';
+    for ch in source.chars() {
+        if ch == '\'' {
+            if !quoted && previous.is_ascii_alphanumeric() { return None; }
+            quoted = !quoted;
+            tokens.push(' ');
+        } else if !quoted {
+            if !ch.is_ascii() || matches!(ch, '\0' | '$' | ':' | '"' | ';' | '\\' | '`' | '@' | '[' | ']') ||
+               (previous == '-' && ch == '-') || (previous == '/' && ch == '*') ||
+               (previous == '?' && (ch == '?' || ch.is_ascii_digit())) { return None; }
+            if op == "query" && ch == '(' && parsed.ends_with("hum_sum") {
+                let start = parsed.len() - 7;
+                if start == 0 || !matches!(parsed.as_bytes()[start - 1], b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_') {
+                    parsed.truncate(start);
+                    parsed.push_str("SUM");
+                }
+            }
+            tokens.push(ch.to_ascii_lowercase());
+            if ch == '?' {
+                index += 1;
+                parsed.push('$');
+                parsed.push_str(&index.to_string());
+                previous = ch;
+                continue;
+            }
+        }
+        parsed.push(ch);
+        previous = ch;
+    }
+    if quoted || index != count || !allowed(op, &tokens) { return None; }
+    if op == "query" { Some(format!("SELECT * FROM ({}) AS hum_result LIMIT 257", parsed)) }
+    else { Some(parsed) }
+}
+
+fn fits(op: &str, sql: &str, params: &[Json]) -> bool {
+    let mut bytes = 6 + wire::quoted_size(op) + wire::quoted_size(sql);
+    for (i, value) in params.iter().enumerate() {
+        if i > 0 { bytes += 1; }
+        bytes += match value {
+            Json::String(s) if s.len() <= 65536 => wire::quoted_size(s),
+            Json::Number(_) => value.encode().len(),
+            Json::Null => 4,
+            _ => return false,
+        };
+        if bytes > 65536 { return false; }
+    }
+    bytes <= 65536
+}
+
+impl Connection {
+    fn control(&mut self, sql: &str, expected: &str, ready: u8) -> Option<()> {
+        let reply = self.exchange(sql, &[])?;
+        if reply.command == expected && self.state == ready { Some(()) } else { None }
+    }
+
+    pub(crate) fn request(&mut self, read: bool, op: &str, sql: &str, params: &[Json]) -> Option<Json> {
+        if !fits(op, sql, params) { return None; }
+        let source = statement(op, sql, params.len())?;
+        if self.state == b'I' {
+            let begin = if read { "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY" } else { "BEGIN ISOLATION LEVEL SERIALIZABLE" };
+            self.control(begin, "BEGIN", b'T')?;
+        }
+        if self.state != b'T' { return None; }
+        let reply = self.exchange(&source, params)?;
+        if self.state != b'T' { return None; }
+        if op == "query" && reply.columns && reply.command.starts_with("SELECT ") {
+            return Some(Json::Array(reply.rows));
+        }
+        if op != "execute" || reply.columns { return None; }
+        let count = reply.command.strip_prefix("INSERT 0 ").or_else(|| reply.command.strip_prefix("UPDATE "))
+            .or_else(|| reply.command.strip_prefix("DELETE "))?;
+        Some(Json::u32(count.parse::<u32>().ok()?))
+    }
+
+    fn finish(&mut self, response: Response, failed: bool, read: bool) -> Response {
+        let commit = dispatch::commit_sql(response.status(), failed, self.state == b'T');
+        if self.state == b'T' || self.state == b'E' {
+            let action = if commit { "COMMIT" } else { "ROLLBACK" };
+            if self.control(action, action, b'I').is_none() {
+                // A deferred constraint can reject COMMIT, then confirm an idle
+                // session. A missing ReadyForQuery is an unknown outcome instead.
+                if !commit || self.state != b'I' { self.state = 0; }
+                else if !self.conflict { return Response::error(500, "Database commit refused"); }
+            }
+        }
+        if self.state != b'I' {
+            return Response::error(503, "Database session lost. Check stored state before retrying.");
+        }
+        if self.conflict {
+            self.conflict = false;
+            if !read {
+                if let Some(html) = response.conflict {
+                    let mut page = Response::new(409, "html", html);
+                    page.title = "Transaction conflict".to_string();
+                    return checked(page);
+                }
+            }
+            return Response::error(409, "Transaction conflict. Reload and try again.");
+        }
+        if dispatch::sql_status(response.status(), failed) != response.status() {
+            return Response::error(500, "Database operation failed");
+        }
+        response
+    }
+}
+
+// Use the hosted adapter's advisory lock and append-only history. Never adopt
+// an unrelated database, even if it happens to contain a table of that name.
+fn migrate(conn: &mut Connection, steps: &[(&str, &str)]) -> Option<()> {
+    conn.control("BEGIN ISOLATION LEVEL READ COMMITTED", "BEGIN", b'T')?;
+    conn.exchange("SELECT 1 AS locked FROM pg_advisory_xact_lock(1215655219, 1)", &[])?;
+    let catalog = conn.exchange("SELECT 1 AS valid FROM pg_class WHERE relnamespace='public'::regnamespace AND relname='hum_migrations'
+        AND relkind='r' AND relpersistence='p' AND NOT (relispartition OR relhassubclass OR relhasrules OR relhastriggers OR relrowsecurity)
+        AND obj_description(oid,'pg_class')='Hum SQL migration ledger v1'", &[])?;
+    if catalog.rows.is_empty() {
+        let occupied = conn.exchange("SELECT 1 AS occupied WHERE EXISTS (SELECT FROM pg_depend
+            WHERE refclassid='pg_namespace'::regclass AND refobjid='public'::regnamespace)
+            OR EXISTS (SELECT FROM pg_namespace WHERE nspname NOT IN ('public','information_schema') AND left(nspname,3)<>'pg_')", &[])?;
+        if !occupied.rows.is_empty() { return None; }
+        conn.exchange("CREATE TABLE public.hum_migrations (step integer PRIMARY KEY, id text UNIQUE NOT NULL, sql text NOT NULL)", &[])?;
+        conn.exchange("COMMENT ON TABLE public.hum_migrations IS 'Hum SQL migration ledger v1'", &[])?;
+    } else {
+        let signature = conn.exchange("SELECT 1 AS valid WHERE
+            (SELECT array_agg(attname::text || ':' || atttypid::text ORDER BY attnum) FROM pg_attribute
+             WHERE attrelid='public.hum_migrations'::regclass AND attnum>0) = ARRAY['step:23','id:25','sql:25']
+            AND NOT EXISTS (SELECT FROM pg_attribute WHERE attrelid='public.hum_migrations'::regclass AND attnum>0
+             AND (NOT attnotnull OR atthasdef OR attidentity<>'' OR attgenerated<>''))
+            AND (SELECT array_agg(pg_get_constraintdef(oid) ORDER BY contype) FROM pg_constraint
+             WHERE conrelid='public.hum_migrations'::regclass AND contype<>'n') = ARRAY['PRIMARY KEY (step)','UNIQUE (id)']", &[])?;
+        if signature.rows.len() != 1 { return None; }
+    }
+    let history = conn.exchange("SELECT step FROM ONLY public.hum_migrations ORDER BY step LIMIT 129", &[])?;
+    if history.rows.len() > steps.len() { return None; }
+    for (i, &(id, sql)) in steps.iter().enumerate() {
+        let values = [Json::u32((i + 1) as u32), Json::string(id), Json::string(sql)];
+        if i < history.rows.len() {
+            if conn.exchange("SELECT step FROM ONLY public.hum_migrations WHERE step=$1 AND id COLLATE \"C\"=$2 AND sql COLLATE \"C\"=$3", &values)?.rows.len() != 1 { return None; }
+        } else {
+            conn.exchange(&statement("migrate", sql, 0)?, &[])?;
+            conn.exchange("INSERT INTO public.hum_migrations(step,id,sql) VALUES ($1,$2,$3)", &values)?;
+        }
+    }
+    conn.control("COMMIT", "COMMIT", b'I')
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Config { user: &'static str, database: &'static str, steps: &'static [(&'static str, &'static str)] }
+
+impl Config {
+    fn connect(&self) -> Option<Connection> {
+        let mut conn = Connection::open(self.user, self.database)?;
+        migrate(&mut conn, self.steps)?;
+        Some(conn)
+    }
+}
+
+pub(crate) enum Session { Ready(Connection), Reconnect(Config) }
+
+impl Session {
+    pub(crate) fn connection(self) -> Option<Connection> {
+        match self { Self::Ready(conn) => Some(conn), Self::Reconnect(config) => config.connect() }
+    }
+}
+
+struct Lane<'a> {
+    routes: &'a Routes<Database>,
+    config: Config,
+    connection: Option<Connection>,
+}
+
+impl Handler for Lane<'_> {
+    fn response(&mut self, head: &Head<'_>, body: &str) -> Response {
+        // A new request may reconnect on its first SQL call. Static routes do
+        // not depend on recovery and an ambiguous write is never replayed.
+        let current = self.connection.take().map(Session::Ready).unwrap_or(Session::Reconnect(self.config));
+        let read = matches!(head.method, "GET" | "HEAD" | "OPTIONS");
+        let session = Rc::new(Cell::new(Some(current)));
+        let guard = Rc::new(Cell::new(false));
+        let mut db = Database { blocked: guard.clone(), read_only: read, calls: Cell::new(0), postgres: Some(session.clone()) };
+        let response = checked(self.routes.handle_local(&mut db, head.method, head.target, head.media, body));
+        let failed = guard.get() || db.blocked.get();
+        guard.set(true);
+        match session.take() {
+            None => Response::error(503, "PostgreSQL unavailable"),
+            Some(Session::Reconnect(_)) => {
+                if dispatch::sql_status(response.status(), failed) != response.status() { Response::error(500, "Database operation failed") }
+                else { response }
+            },
+            Some(Session::Ready(mut connection)) => {
+                let reply = connection.finish(response, failed, read);
+                if connection.state == b'I' { self.connection = Some(connection); }
+                reply
+            },
+        }
+    }
+}
+
+impl Native {
+    /// Serve an existing SQL router over a private, local PostgreSQL socket.
+    pub fn serve_postgres(self, mut app: Router<Database>, user: &'static str, database: &'static str, steps: &'static [(&'static str, &'static str)]) -> io::Result<()> {
+        if !self.postgres || !app.reads_only() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "Native SQL requires HUM_NATIVE_PG_SOCKET and read-only GET handlers"));
+        }
+        crate::sql::migration_steps(&[Migration::History(steps)], false)?;
+        self.mount(&mut app)?;
+        let (_, routes) = app.into_parts();
+        let config = Config { user, database, steps };
+        let mut lanes = Vec::with_capacity(self.workers);
+        for _ in 0..self.workers {
+            let connection = config.connect().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "PostgreSQL connection or migration failed"))?;
+            lanes.push(Lane { routes: &routes, config, connection: Some(connection) });
+        }
+        self.workers(lanes)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn parameters_never_change_the_sql_program() {
+    let parsed = statement("query", "SELECT 'it''s ?;' AS literal, ? AS n;", 1).unwrap();
+    assert_eq!(parsed, "SELECT * FROM (SELECT 'it''s ?;' AS literal, $1 AS n) AS hum_result LIMIT 257");
+    for sql in ["SELECT ?1", "SELECT $1", "SELECT ?; COMMIT", "SELECT ? -- ?", "SELECT ? FROM hum_migrations", "SELECT '?'", "SELECT E'?' , ?"] {
+        assert!(statement("query", sql, 1).is_none());
+    }
+    assert_eq!(statement("query", "SELECT CAST(hum_sum(n) AS BIGINT), 'hum_sum(', other_hum_sum(n) FROM ledger", 0).unwrap(),
+        "SELECT * FROM (SELECT CAST(SUM(n) AS BIGINT), 'hum_sum(', other_hum_sum(n) FROM ledger) AS hum_result LIMIT 257");
+    assert!(statement("execute", "COMMIT", 0).is_none());
+    assert!(statement("execute", "DELETE FROM hum_migrations", 0).is_none());
+    assert!(statement("migrate", "DROP TABLE hum_migrations", 0).is_none());
+}

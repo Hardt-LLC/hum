@@ -45,3 +45,13 @@ test('a client cannot forge a host upload from a private media type', async t =>
   const invalid = await fetch(base + '/files', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}'});
   assert.equal(invalid.status, 415);
 });
+
+test('invalid socket messages return validation errors rather than publishing', async t => {
+  const base = await serve(t, 'gateway');
+  for (const [type, body] of [['application/json', '{"message":"hello"}'], ['text/plain', ''],
+    ['text/plain', 'é'.repeat(513)]]) {
+    const reply = await fetch(base + '/socket', {method: 'POST', headers: {'Content-Type': type}, body});
+    assert.equal(reply.status, 422);
+    assert.equal(typeof (await reply.json()).error, 'string');
+  }
+});

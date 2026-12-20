@@ -114,6 +114,8 @@ test('failed or refused requests discard earlier writes even if the handler igno
       () => call(db, 'execute', 'DELETE FROM notes; SELECT 1'),
       () => call(db, 'query', 'SELECT ?', []), () => call(db, 'query', 'SELECT ?1', [1]),
       () => call(db, 'query', 'SELECT ?', [{}]), () => db.request('["query","SELECT ?",[9007199254740991.1]]'),
+      () => db.request('["query","SELECT ?",[1e0]]'), () => db.request('["query","SELECT ?",[1.0000]]'),
+      () => db.request('["query","SELECT ?",[9007199254740992]]'),
       () => call(db, 'query', 'SELECT 9007199254740993 AS n'), () => call(db, 'query', "SELECT x'00' AS bytes"),
       () => call(db, 'execute', "DELETE FROM 'hum_migrations'"),
       () => call(db, 'query', "SELECT * FROM main.'sQLite_schema'"),

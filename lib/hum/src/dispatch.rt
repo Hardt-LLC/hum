@@ -121,6 +121,22 @@ pub(crate) fn manage(user: &str, owner: &str, elevated: bool) -> bool
     user == owner
 }
 
+/// A successful compare-and-swap must fit a signed SQL INTEGER. The SQL
+/// predicate must still check the observed revision in the database.
+#[total]
+pub fn next_revision(current: u32, expected: u32) -> Option<u32>
+    ensures accepted {
+        (n : ℕ) → result ≡ Some n → (current ≡ expected) × (0 < current) ×
+        (n ≡ current + 1) × (n < 2147483648)
+    }
+    ensures complete {
+        current ≡ expected → 0 < current → current < 2147483647 → result ≡ Some (current + 1)
+    }
+{
+    if current != expected || current == 0 || current >= 2147483647 { return None; }
+    Some(current + 1)
+}
+
 /// Publication consumes an observed draft revision. Reserve room to advance
 /// it by one in both SQLite and PostgreSQL's signed INTEGER column.
 #[total]
@@ -134,10 +150,32 @@ pub(crate) fn publish(allowed: bool, published: bool, revision: u32, expected: u
         revision < 2147483647 → result ≡ Some (revision + 1)
     }
 {
-    if !allowed || published || revision != expected || revision == 0 || revision >= 2147483647 {
-        return None;
+    if !allowed || published { return None; }
+    next_revision(revision, expected)
+}
+
+/// Charge each statement once, before touching a connection. A read-only
+/// dispatch cannot acquire a mutation even through a moved Database handle.
+#[total]
+pub(crate) fn statement(calls: u32, read_only: bool, write: bool, bytes: usize, bindings: usize) -> Option<u32>
+    ensures accepted {
+        (n : ℕ) → result ≡ Some n → (n ≡ calls + 1) × (n < 129) ×
+        (bytes < 8193) × (bindings < 65) × (read_only ≡ true → write ≡ false)
     }
-    Some(revision + 1)
+    ensures reads { calls < 128 → bytes < 8193 → bindings < 65 → write ≡ false → result ≡ Some (calls + 1) }
+    ensures writes { calls < 128 → bytes < 8193 → bindings < 65 → read_only ≡ false → result ≡ Some (calls + 1) }
+{
+    if calls >= 128 || bytes > 8192 || bindings > 64 || (read_only && write) { return None; }
+    Some(calls + 1)
+}
+
+/// Only a live, unpoisoned transaction with a checked success can request COMMIT.
+#[total]
+pub(crate) fn commit_sql(status: u16, failed: bool, active: bool) -> bool
+    ensures accepted { result ≡ true → (active ≡ true) × (failed ≡ false) × (199 < status) × (status < 400) }
+    ensures complete { active ≡ true → failed ≡ false → 199 < status → status < 400 → result ≡ true }
+{
+    active && !failed && status >= 200 && status < 400
 }
 
 /// A poisoned transaction must not return a commit-eligible response, even if

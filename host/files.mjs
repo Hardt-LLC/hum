@@ -1,7 +1,9 @@
-import { randomBytes } from 'node:crypto';
+import { hash, randomBytes } from 'node:crypto';
 import { closeSync, constants as fs, fstatSync, lstatSync, openSync, opendirSync, readSync, realpathSync } from 'node:fs';
 import { link, lstat, open, realpath, unlink } from 'node:fs/promises';
 import { extname, join, relative, resolve, sep } from 'node:path';
+import { promisify } from 'node:util';
+import { crc32, inflate } from 'node:zlib';
 import { error } from './worker.mjs';
 
 const binary = 'application/octet-stream', multipart = 'multipart/form-data';
@@ -38,7 +40,7 @@ function entries(path, visit) {
 
 // Snapshot only operator-selected regular files. URL strings are literal map
 // keys, never decoded, joined, or passed to the filesystem on a request.
-function staticFiles(directory) {
+function staticFiles(directory, mail) {
   const assets = new Map();
   let count = 0, total = 0;
   function walk(dir, prefix, depth) {
@@ -49,6 +51,7 @@ function staticFiles(directory) {
       const path = join(dir, entry.name), key = prefix + '/' + entry.name;
       const listed = lstatSync(path, big);
       if (listed.isSymbolicLink() || realpathSync.native(path) !== path) return;
+      if (mail && same(listed, mail.stat)) throw new Error('HUM_MAIL_DIR cannot appear inside static assets.');
       if (listed.isDirectory()) return walk(path, key, depth + 1);
       if (!regular(listed)) return;
       const fd = openSync(path, readFlags);
@@ -66,29 +69,37 @@ function staticFiles(directory) {
       } finally { closeSync(fd); }
     });
   }
-  if (directory) walk(directory.path, '/static', 0);
+  if (directory) {
+    if (mail && same(directory.stat, mail.stat)) throw new Error('HUM_MAIL_DIR cannot be the static directory.');
+    walk(directory.path, '/static', 0);
+  }
   return assets;
 }
 
-async function collect(req, limit) {
+async function collect(req, limit, enabled) {
   const declared = req.headers['content-length'] === undefined ? undefined : Number(req.headers['content-length']);
   if (declared > limit) throw tooLarge();
   let data, size = 0;
   for await (const chunk of req.iterator({destroyOnReturn: false})) {
     if (!chunk.length) continue;
-    if (size + chunk.length > limit) throw tooLarge();
-    if (size + chunk.length > declared) throw error(400, 'Invalid upload length.');
+    const offset = size;
+    size += chunk.length;
+    if (size > limit) throw tooLarge();
+    if (size > declared) throw error(400, 'Invalid upload length.');
+    // A form can still be streaming when the host knows it will return 415.
+    // Discard within the normal byte budget so the client can finish writing.
+    if (!enabled) continue;
     if (!data) data = chunk;
     else {
-      if (size === data.length) {
+      if (offset === data.length) {
         const target = Buffer.allocUnsafe(declared ?? limit);
         data.copy(target); data = target;
       }
-      chunk.copy(data, size);
+      chunk.copy(data, offset);
     }
-    size += chunk.length;
   }
   if (declared !== undefined && declared !== size) throw error(400, 'Incomplete upload.');
+  if (!enabled) throw error(415, 'File uploads are disabled. The operator must configure HUM_UPLOAD_DIR before starting the host.');
   return data?.subarray(0, size) ?? Buffer.alloc(0);
 }
 
@@ -146,6 +157,73 @@ function part(body, boundary) {
   throw malformed();
 }
 
+const pngSignature = Buffer.from('89504e470d0a1a0a', 'hex');
+const decompress = promisify(inflate);
+const invalidImage = () => error(422, 'Choose a non-interlaced, 8-bit grayscale or RGB PNG (with or without alpha), at most 2,048 pixels per side, 1,048,576 pixels in total and 1,024 chunks.');
+
+// Keep only pixel data and simple transparency. In particular, never pass
+// animation, compressed profiles, text, private chunks or trailing bytes to a browser.
+async function raster(data) {
+  if (data.length > fileLimit) throw tooLarge();
+  if (!data.subarray(0, 8).equals(pngSignature)) throw invalidImage();
+  const parts = [];
+  let keep, segment = 0, rowBytes, height, color, palette = false, transparency = false, closed = false, ended = false;
+  for (let pos = 8, count = 0; pos < data.length;) {
+    if (++count > 1024 || pos + 12 > data.length) throw invalidImage();
+    const size = data.readUInt32BE(pos), start = pos + 8, end = start + size;
+    if (end + 4 > data.length || crc32(data.subarray(pos + 4, end)) !== data.readUInt32BE(end)) throw invalidImage();
+    const type = data.toString('latin1', pos + 4, start);
+    if (!/^[A-Za-z]{2}[A-Z][A-Za-z]$/.test(type) || (count === 1 && type !== 'IHDR')) throw invalidImage();
+    if (parts.length && type !== 'IDAT') closed = true;
+    let keepChunk = true;
+    switch (type) {
+      case 'IHDR': {
+        if (count !== 1 || size !== 13) throw invalidImage();
+        const width = data.readUInt32BE(start); height = data.readUInt32BE(start + 4); color = data[start + 9];
+        if (!width || !height || width > 2048 || height > 2048 || width * height > 1048576 || data[start + 8] !== 8 ||
+          ![0, 2, 4, 6].includes(color) || data[start + 10] || data[start + 11] || data[start + 12]) throw invalidImage();
+        rowBytes = 1 + width * ({0:1, 2:3, 4:2, 6:4}[color]);
+        break;
+      }
+      case 'PLTE':
+        if (palette || transparency || parts.length || (color !== 2 && color !== 6) || !size || size > 768 || size % 3) throw invalidImage();
+        palette = true; keepChunk = false; break; // Optional suggested palette on truecolor images.
+      case 'tRNS':
+        if (transparency || parts.length || !((color === 0 && size === 2) || (color === 2 && size === 6))) throw invalidImage();
+        for (let i = start; i < end; i += 2) if (data[i] !== 0) throw invalidImage();
+        transparency = true; break;
+      case 'IDAT':
+        if (closed) throw invalidImage();
+        parts.push(data.subarray(start, end)); break;
+      case 'IEND':
+        if (size || end + 4 !== data.length || !parts.length) throw invalidImage();
+        ended = true; break;
+      default:
+        if (type[0] === type[0].toUpperCase() || ['acTL', 'fcTL', 'fdAT'].includes(type)) throw invalidImage();
+        keepChunk = false;
+    }
+    if (!keepChunk) {
+      (keep ??= []).push(data.subarray(segment, pos));
+      segment = end + 4;
+    }
+    pos = end + 4;
+  }
+  if (!ended) throw invalidImage();
+  const compressed = parts.length === 1 ? parts[0] : Buffer.concat(parts);
+  const length = rowBytes * height;
+  let decoded;
+  try { decoded = await decompress(compressed, {maxOutputLength:length, info:true}); }
+  catch (e) {
+    if (['Z_DATA_ERROR', 'Z_BUF_ERROR', 'Z_NEED_DICT', 'ERR_BUFFER_TOO_LARGE', 'ERR_TRAILING_JUNK_AFTER_STREAM_END'].includes(e.code)) throw invalidImage();
+    throw e;
+  }
+  if (decoded.engine.bytesWritten !== compressed.length || decoded.buffer.length !== length) throw invalidImage();
+  for (let i = 0; i < length; i += rowBytes) if (decoded.buffer[i] > 4) throw invalidImage();
+  if (!keep) return data;
+  keep.push(data.subarray(segment));
+  return Buffer.concat(keep);
+}
+
 function sendBytes(req, res, type, size, data) {
   res.setHeader('Content-Type', type);
   res.setHeader('Content-Length', size);
@@ -154,29 +232,31 @@ function sendBytes(req, res, type, size, data) {
   res.writeHead(200).end(req.method === 'HEAD' ? undefined : data);
 }
 
-export function createFiles({staticDir, uploadDir}) {
+export function createFiles({staticDir, uploadDir, mailDir}) {
   const assetsRoot = root(staticDir), spool = root(uploadDir);
   if (assetsRoot && spool && (contains(assetsRoot.path, spool.path) || contains(spool.path, assetsRoot.path))) throw new Error('Use separate static and upload directories.');
-  const assets = staticFiles(assetsRoot), saved = new Map();
-  let used = 0, pending = 0;
+  const assets = staticFiles(assetsRoot, assetsRoot && root(mailDir)), saved = new Map();
+  let used = 0;
+  const pending = new Set();
   if (spool) {
     let count = 0;
     entries(spool.path, entry => {
       if (++count > 4096) throw new Error('Too many upload directory entries.');
-      const match = /^hum-([0-9a-f]{32})\.blob$/.exec(entry.name);
+      const match = /^hum-([0-9a-f]{32})\.(blob|png)$/.exec(entry.name);
       if (!match || !entry.isFile()) return;
       const path = join(spool.path, entry.name), stat = lstatSync(path, big);
       if (!regular(stat)) return;
       if (stat.size > fileLimit || (used += Number(stat.size)) > spoolLimit || saved.size >= objectLimit) throw new Error('Upload store exceeds capacity.');
-      saved.set(match[1], {path, stat});
+      if (saved.has(match[1])) throw new Error('Duplicate upload ID.');
+      saved.set(match[1], {path, stat, png:match[2] === 'png'});
     });
   }
   async function checkSpool() {
     if (!spool || await realpath(spool.path) !== spool.path || !same(await lstat(spool.path, big), spool.stat)) throw notFound();
   }
-  async function download(req, res, id) {
+  async function download(req, res, id, inline = false) {
     const file = saved.get(id);
-    if (!file) throw notFound();
+    if (!file || (inline && !file.png)) throw notFound();
     let handle;
     try {
       await checkSpool();
@@ -185,7 +265,7 @@ export function createFiles({staticDir, uploadDir}) {
       if (!regular(stat) || !same(stat, file.stat) || stat.size !== file.stat.size) throw notFound();
       const size = Number(stat.size);
       let data;
-      if (req.method !== 'HEAD') {
+      if (inline || req.method !== 'HEAD') {
         data = Buffer.allocUnsafe(size);
         for (let used = 0; used < size;) {
           const {bytesRead} = await handle.read(data, used, size - used, null);
@@ -193,19 +273,32 @@ export function createFiles({staticDir, uploadDir}) {
           used += bytesRead;
         }
       }
-      sendBytes(req, res, binary, size, data);
+      if (inline) {
+        // Cache only validation of these exact bytes. A filename, timestamp
+        // or matching inode/size is not enough to present a file inline.
+        const fingerprint = hash('sha256', data);
+        if (file.verified !== fingerprint) {
+          try { if (await raster(data) !== data) throw notFound(); }
+          catch (e) { if (e.status === 422) throw notFound(); throw e; }
+          file.verified = fingerprint;
+        }
+        res.setHeader('Content-Disposition', 'inline');
+        res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
+      }
+      sendBytes(req, res, inline ? 'image/png' : binary, size, data);
     } catch (e) {
       if (['ELOOP', 'ENOENT', 'ENOTDIR'].includes(e.code)) throw notFound();
       throw e;
     } finally { await handle?.close(); }
   }
-  async function save(upload) {
+  async function save(upload, png = false) {
     if (!upload) throw error(400, 'Expected a file upload.');
-    const {id, data} = upload;
+    const id = upload.id, data = png ? await raster(upload.data) : upload.data;
     await checkSpool();
-    if (saved.size + pending >= objectLimit || used + data.length > spoolLimit) throw error(507, 'Upload store is full.');
-    pending++; used += data.length;
-    const path = join(spool.path, 'hum-' + id + '.blob'), staging = join(spool.path, '.hum-' + id + '.part');
+    if (saved.has(id) || pending.has(id)) throw error(409, 'Upload ID is already in use.');
+    if (saved.size + pending.size >= objectLimit || used + data.length > spoolLimit) throw error(507, 'Upload store is full.');
+    pending.add(id); used += data.length;
+    const path = join(spool.path, 'hum-' + id + (png ? '.png' : '.blob')), staging = join(spool.path, '.hum-' + id + '.part');
     let created = false, committed = false;
     try {
       const handle = await open(staging, 'wx', 0o600);
@@ -215,19 +308,19 @@ export function createFiles({staticDir, uploadDir}) {
       // Publish all bytes or none. Unlike rename(), link() cannot replace an existing file.
       await link(staging, path);
       await unlink(staging); created = false;
-      saved.set(id, {path, stat}); committed = true;
+      saved.set(id, {path, stat, png}); committed = true;
     } finally {
-      pending--;
+      pending.delete(id);
       if (!committed) used -= data.length;
       if (created) await unlink(staging);
     }
   }
   return {
-    accepts: type => !!spool && (type === binary || type === multipart),
+    handles: type => type === multipart || (!!spool && type === binary),
     async read(req, type) {
-      if (!spool || (type !== binary && type !== multipart)) throw error(415, 'File uploads are not enabled for this body type.');
-      const boundary = type === multipart && boundaryOf(req.headers['content-type']);
-      const body = await collect(req, fileLimit + (boundary ? headerLimit + 2 * boundaryLimit + 16 : 0));
+      const form = type === multipart;
+      const boundary = form && spool && boundaryOf(req.headers['content-type']);
+      const body = await collect(req, fileLimit + (form ? headerLimit + 2 * boundaryLimit + 16 : 0), !!spool);
       const {name, content_type, data} = boundary ? part(body, boundary) : {name: '', content_type: binary, data: body};
       if (data.length > fileLimit) throw tooLarge();
       const id = randomBytes(16).toString('hex');

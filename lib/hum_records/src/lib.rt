@@ -1,0 +1,99 @@
+//! Versioned text records. Deleted and moved keys stay reserved so a stale
+//! editor cannot overwrite a new object that happens to reuse the same key.
+#![dialect(Rust)]
+
+use hum::{Bind, Database, Fields, Invalid, Json, Request, Response, Router, next_revision};
+
+pub const MIGRATIONS: &[(&str, &str)] = &[("hum-records-v1",
+    "CREATE TABLE hum_records(record_key TEXT PRIMARY KEY, body TEXT, revision INTEGER NOT NULL CHECK(revision BETWEEN 1 AND 2147483647))")];
+
+/// Mount inside a Router group. Register any access policy before this call.
+pub fn routes(app: &mut Router<Database>) {
+    app.try_read("/:key", read);
+    app.try_post("/:key", create);
+    app.try_put("/:key", replace);
+    app.try_delete("/:key", remove);
+    app.try_post("/:key/move/:target", move_record);
+}
+
+struct Text<'a> { body: &'a str }
+struct Edit<'a> { body: &'a str, revision: u32 }
+struct Version { revision: u32 }
+
+impl<'a> Bind<'a> for Text<'a> {
+    fn bind(fields: Fields<'a>) -> Result<Self, Invalid> {
+        fields.only(&["body"])?;
+        Ok(Self { body: fields.text("body", 2000)? })
+    }
+}
+
+impl<'a> Bind<'a> for Edit<'a> {
+    fn bind(fields: Fields<'a>) -> Result<Self, Invalid> {
+        fields.only(&["body", "revision"])?;
+        Ok(Self { body: fields.text("body", 2000)?, revision: fields.u32("revision", 1, 2147483647)? })
+    }
+}
+
+impl<'a> Bind<'a> for Version {
+    fn bind(fields: Fields<'a>) -> Result<Self, Invalid> {
+        fields.only(&["revision"])?;
+        Ok(Self { revision: fields.u32("revision", 1, 2147483647)? })
+    }
+}
+
+fn key<'a>(req: &'a Request, field: &str) -> Result<&'a str, Response> {
+    req.params().single(field).filter(|s| !s.is_empty() && s.len() <= 64 &&
+        s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'))
+        .ok_or_else(|| Response::error(400, "Use a key of 1 to 64 letters, digits, hyphens or underscores"))
+}
+
+fn find(db: &Database, name: &str) -> Result<Json, Response> {
+    db.query("SELECT record_key AS key, body, revision FROM hum_records WHERE record_key = ? AND body IS NOT NULL", vec![Json::string(name)])?
+        .pop().ok_or_else(|| Response::error(404, "Record not found"))
+}
+
+fn read(db: &Database, req: &Request) -> Result<Response, Response> {
+    Ok(Response::json(200, find(db, key(req, "key")?)?))
+}
+
+fn insert(db: &mut Database, name: &str, body: &str) -> Result<Response, Response> {
+    let count = db.execute("INSERT INTO hum_records(record_key,body,revision) VALUES (?,?,1) ON CONFLICT(record_key) DO NOTHING",
+        vec![Json::string(name), Json::string(body)])?;
+    if count != 1 { return Err(Response::error(409, "Key already used")); }
+    Ok(Response::json(201, find(db, name)?))
+}
+
+fn create(db: &mut Database, req: &Request) -> Result<Response, Response> {
+    insert(db, key(req, "key")?, req.bind_json::<Text>()?.body)
+}
+
+fn conflict() -> Response { Response::error(409, "Revision changed or exhausted") }
+
+fn change(db: &mut Database, name: &str, expected: u32, body: Json) -> Result<Json, Response> {
+    let old = find(db, name)?;
+    let revision = old.get("revision").and_then(Json::as_u32).ok_or_else(conflict)?;
+    let next = next_revision(revision, expected).ok_or_else(conflict)?;
+    let count = db.execute("UPDATE hum_records SET body = ?, revision = ? WHERE record_key = ? AND revision = ? AND body IS NOT NULL",
+        vec![body, Json::u32(next), Json::string(name), Json::u32(expected)])?;
+    if count != 1 { return Err(conflict()); }
+    Ok(old)
+}
+
+fn replace(db: &mut Database, req: &Request) -> Result<Response, Response> {
+    let edit = req.bind_json::<Edit>()?;
+    let name = key(req, "key")?;
+    change(db, name, edit.revision, Json::string(edit.body))?;
+    Ok(Response::json(200, find(db, name)?))
+}
+
+fn remove(db: &mut Database, req: &Request) -> Result<Response, Response> {
+    change(db, key(req, "key")?, req.bind_json::<Version>()?.revision, Json::Null)?;
+    Ok(Response::empty(204))
+}
+
+fn move_record(db: &mut Database, req: &Request) -> Result<Response, Response> {
+    let target = key(req, "target")?;
+    let old = change(db, key(req, "key")?, req.bind_json::<Version>()?.revision, Json::Null)?;
+    // A duplicate destination returns 409, rolling back the source tombstone.
+    insert(db, target, old.get("body").and_then(Json::as_str).ok_or_else(conflict)?)
+}

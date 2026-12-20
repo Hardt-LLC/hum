@@ -6,12 +6,12 @@ use hum::{Attr, Request, Response, Router, Tag::*};
 fn main() -> std::io::Result<()> {
     let mut app = Router::new(());
     app.read("/", home);
-    app.post("/files", upload);
+    app.try_post("/files", upload);
     app.read("/files/:id", download);
     app.read("/events", events);
     app.read("/socket", socket);
-    app.post("/socket", publish);
-    app.read("/trace/:value", trace);
+    app.try_post("/socket", publish);
+    app.try_read("/trace/:value", trace);
     app.run()
 }
 
@@ -43,9 +43,9 @@ fn home(_: &(), _: &Request) -> Response {
     })
 }
 
-fn upload(_: &mut (), req: &Request) -> Response {
-    if req.upload().is_none() { return Response::error(415, "Expected a file"); }
-    Response::save_upload()
+fn upload(_: &mut (), req: &Request) -> Result<Response, Response> {
+    req.upload().ok_or_else(|| Response::error(415, "Expected a file"))?;
+    Ok(Response::save_upload())
 }
 
 fn download(_: &(), req: &Request) -> Response {
@@ -55,16 +55,13 @@ fn download(_: &(), req: &Request) -> Response {
 fn events(_: &(), _: &Request) -> Response { Response::events("updates") }
 fn socket(_: &(), _: &Request) -> Response { Response::websocket("updates") }
 
-fn publish(_: &mut (), req: &Request) -> Response {
-    match req.text() {
-        Some(text) if !text.is_empty() && text.len() <= 1024 => Response::publish("updates", text),
-        _ => Response::error(422, "Expected 1 to 1024 bytes of text"),
-    }
+fn publish(_: &mut (), req: &Request) -> Result<Response, Response> {
+    let text = req.text().filter(|text| !text.is_empty() && text.len() <= 1024)
+        .ok_or_else(|| Response::error(422, "Expected 1 to 1024 bytes of text"))?;
+    Ok(Response::publish("updates", text))
 }
 
-fn trace(_: &(), req: &Request) -> Response {
-    match req.request_id() {
-        Some(id) => Response::text(200, id),
-        None => Response::error(503, "Request IDs require the Hum host"),
-    }
+fn trace(_: &(), req: &Request) -> Result<Response, Response> {
+    let id = req.request_id().ok_or_else(|| Response::error(503, "Request IDs require the Hum host"))?;
+    Ok(Response::text(200, id))
 }

@@ -1,4 +1,4 @@
-//! Synchronous, request-scoped SQL over the host's existing worker pipe.
+//! One revocable handle per dispatch, over the worker pipe or a native session.
 use crate::{Json, Response, Router};
 use crate::jobs::{Dispatcher, Job, JOB_MIGRATIONS};
 use crate::query::{Assignment, Migration, Model, Predicate, Select, Statement, Table};
@@ -11,22 +11,30 @@ const MAX_BYTES: usize = 65536;
 
 fn sql_error() -> Response { Response::error(500, "Database operation failed") }
 
-/// A handle to this request's host transaction, not a database connection.
+/// A handle to this request's transaction, not a database connection.
 /// `query` takes a shared borrow; mutations require `&mut Database`.
 pub struct Database {
-    // An inactive, failed or completed dispatch may no longer use the pipe.
-    blocked: Rc<Cell<bool>>,
+    pub(crate) blocked: Rc<Cell<bool>>,
+    pub(crate) postgres: Option<Rc<Cell<Option<crate::native::postgres::Session>>>>,
+    pub(crate) read_only: bool,
+    pub(crate) calls: Cell<u32>,
 }
 
 impl Database {
-    pub fn new() -> Self { Self { blocked: Rc::new(Cell::new(true)) } }
+    pub fn new() -> Self { Self { blocked: Rc::new(Cell::new(true)), postgres: None, read_only: true, calls: Cell::new(0) } }
 
     fn call(&self, op: &str, sql: &str, params: Vec<Json>) -> Option<Json> {
         if self.blocked.get() { return None; }
         // Fail closed even if the handler ignores an oversized call, malformed
         // reply, unsupported binding, I/O failure, or unexpected result type.
         self.blocked.set(true);
-        if sql.len() > 8192 || params.len() > 64 { return None; }
+        self.calls.set(crate::dispatch::statement(self.calls.get(), self.read_only, op == "execute", sql.len(), params.len())?);
+        if let Some(session) = &self.postgres {
+            let mut connection = session.take()?.connection()?;
+            let result = connection.request(self.read_only, op, sql, &params);
+            session.set(Some(crate::native::postgres::Session::Ready(connection)));
+            return result;
+        }
         let mut payload = String::with_capacity(sql.len() + 24);
         payload.push('[');
         crate::json::write_string(&mut payload, op);
@@ -109,7 +117,7 @@ impl Database {
 
 // Encode each step once, preserving the exact SQL text. The host still checks
 // the complete declaration against its own policy and existing migration log.
-fn migration_steps(migrations: &[Migration<'_>], jobs: bool) -> io::Result<String> {
+pub(crate) fn migration_steps(migrations: &[Migration<'_>], jobs: bool) -> io::Result<String> {
     let mut steps = String::from("[");
     let mut ids = HashSet::new();
     let mut job_prefix = 0;
@@ -164,6 +172,8 @@ impl Router<Database> {
         // the Database out of &mut state. Never reactivate a previous handle.
         let guard = Rc::new(Cell::new(false));
         self.state.blocked = guard.clone();
+        self.state.calls.set(0);
+        self.state.read_only = matches!(request.split_once('\t'), Some(("GET" | "HEAD" | "OPTIONS", _)));
         let response = match request.split_once('\t') {
             Some((op @ ("TICK" | "RESERVE" | "PERFORM"), args)) =>
                 jobs.and_then(|dispatcher| dispatcher.command(&mut self.state, op, args)),
@@ -221,6 +231,25 @@ impl Router<Database> {
             out.flush()?;
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn transactions_stop_before_an_out_of_bounds_statement_or_revision() {
+    use crate::dispatch::{commit_sql, next_revision, statement};
+    assert_eq!(statement(127, true, false, 8192, 64), Some(128));
+    assert_eq!(statement(128, false, false, 1, 0), None);
+    assert_eq!(statement(0, true, true, 1, 0), None);
+    assert_eq!(statement(0, false, true, 8193, 0), None);
+    assert_eq!(statement(0, false, true, 1, 65), None);
+    assert!(commit_sql(303, false, true));
+    assert!(!commit_sql(204, true, true));
+    assert!(!commit_sql(200, false, false));
+    assert!(!commit_sql(400, false, true));
+    assert_eq!(next_revision(2147483646, 2147483646), Some(2147483647));
+    assert_eq!(next_revision(2147483647, 2147483647), None);
+    assert_eq!(next_revision(1, 2), None);
+    assert_eq!(next_revision(0, 0), None);
 }
 
 #[cfg(test)]

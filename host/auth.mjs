@@ -46,21 +46,22 @@ function cookie(req, name) {
   return found;
 }
 
-function form(user, invalid, provider) {
+function form(user, invalid, provider, recovery = '') {
   // Principal IDs are restricted to the proxy's ASCII alphabet. The submitted
   // key is never echoed, even on failure. This page works without a script.
   const content = user
-    ? `<h1>Your session</h1><p>Signed in as ${user}</p><form class="add" method="post" action="${endpoint}"><a href="/">Back to app</a><button name="logout" value="1">Sign out</button></form>`
-    : provider?.oauth ? `<h1>Sign in</h1><p>Use your identity provider to sign in to this server.</p><form method="post" action="${endpoint}"><button name="login" value="1">Sign in with identity provider</button></form>`
+    ? `<h1>Your session</h1><p>Signed in as ${user}</p>${recovery}<form class="add" method="post" action="${endpoint}"><a href="/">Back to app</a><button name="logout" value="1">Sign out</button></form>`
+    : provider?.oauth ? `<h1>Sign in</h1><p>Use your identity provider to sign in to this server.</p><form method="post" action="${endpoint}">${provider.choices ? provider.choices.map(id => `<button name="provider" value="${id}">Sign in with ${id}</button>`).join(' ') : '<button name="login" value="1">Sign in with identity provider</button>'}</form>`
     : provider ? '<h1>Private API</h1><p>This server requires a bearer access token from its identity provider.</p>'
     : `<h1>Sign in</h1><p>Use the access key from this server’s administrator.</p><form method="post" action="${endpoint}"><label for="access">Access key</label><div class="add"><input id="access" type="password" name="key" autocomplete="current-password" required${invalid ? ' aria-invalid="true" aria-describedby="error"' : ''}><button>Sign in</button></div></form>${invalid ? '<p role="alert" id="error">Invalid access key. Check the key and try again.</p>' : ''}`;
   return `<main class="access"><header><small>Hum / Private server</small></header>${content}</main>`;
 }
 
-export function createAccess({keys, identity, accounts: accountPath, secure, origin, shared, sessionSeconds = 3600, maxSessions = 32, maxPerUser = maxSessions}) {
+export function createAccess({keys, identity, accounts: accountPath, mailDir, staticDir, uploadDir, secure, origin, shared, sessionSeconds = 3600, maxSessions = 32, maxPerUser = maxSessions}) {
   if ([keys, identity, accountPath].filter(value => value !== undefined).length !== 1)
     throw new TypeError('Configure exactly one Hum credential source.');
   const local = accountPath !== undefined;
+  const mail = mailDir !== undefined;
   if (local && shared) throw new TypeError('Local password accounts cannot share sessions across hosts.');
   let passwords;
   if (!Number.isSafeInteger(sessionSeconds) || sessionSeconds < 1 || sessionSeconds > 86400) throw configError();
@@ -148,7 +149,20 @@ export function createAccess({keys, identity, accounts: accountPath, secure, ori
     if (path === endpoint) {
       if (req.method === 'GET' && wantsPage) {
         if (!dedicated) return login();
-        if (local && !current) return show(accountForm(req.url === endpoint + '?signup'), 200);
+        if (local) {
+          const page = req.url.slice((endpoint + '?').length);
+          if (!current) {
+            const pages = mail ? ['signup','verify','recover','reset'] : ['signup'];
+            return show(accountForm(pages.includes(page) ? page : 'login', undefined, mail), 200);
+          }
+          if (mail) {
+            if (!passwords.verified(current.user)) {
+              if (page === 'enroll' || page === 'confirm') return show(accountForm(page, undefined, true), 200);
+              return show(form(current.user, false, null, `<p><a href="${endpoint}?enroll">Add a recovery email</a></p>`), 200);
+            }
+            return show(form(current.user, false, null, '<p>Recovery email verified.</p>'), 200);
+          }
+        }
         return show(form(current?.user, false, provider), 200);
       }
       if (req.method === 'POST' || req.method === 'DELETE') {
@@ -169,21 +183,29 @@ export function createAccess({keys, identity, accounts: accountPath, secure, ori
         }
         if (local) {
           if (!native || auth) return deny();
-          const result = await passwords.authenticate(body, secure ? proxyUser : undefined);
-          if (!result.user) {
-            if (wantsPage) return show(accountForm(result.signup, result.message), result.status);
-            throw error(result.status, result.message);
+          const result = await passwords.authenticate(body, {proxyUser: secure ? proxyUser : undefined, current,
+            active: () => live(sessions.get(id)), site: secure ? origin : `http://${sessionHost(req.socket.localPort)}`,
+            revoke: user => { for (const [key, value] of sessions) if (value.user === user) sessions.delete(key); }});
+          let reply = result;
+          if (result.user) {
+            if (await issueSession({user:result.user, principal:result.principal, roles:noRoles}, current ? id : undefined, result.commit)) return redirect('/');
+            reply = result.conflict;
           }
-          const issued = await issueSession({user: result.user, principal: result.principal, roles: noRoles}, current ? id : undefined, result.register);
-          if (!issued) {
-            const message = 'That username is taken. Choose another or sign in.';
-            if (wantsPage) return show(accountForm(true, message), 409);
-            throw error(409, message);
+          if (wantsPage) show(reply.page === 'account' ? form(current.user, false, null, `<p>${reply.message}</p>`) :
+            accountForm(reply.page, reply.message, mail), reply.status);
+          else if (reply.status >= 400) throw error(reply.status, reply.message);
+          else res.writeHead(reply.status, {'Content-Type':'application/json; charset=utf-8'}).end(JSON.stringify({message:reply.message}));
+          if (reply.deliver) {
+            // Send the same acknowledgement before even looking up membership. Drain tracks this task.
+            await new Promise(resolve => setImmediate(resolve));
+            try { reply.deliver(); } catch { console.error('Hum could not queue account mail. Check the private spool and account store.'); }
           }
-          return redirect('/');
+          return;
         }
-        if (native && provider?.oauth && body === 'login=1') {
-          const flow = await provider.start(req.headers.host, cookie(req, bindingName), proxyUser, current ? id : undefined);
+        if (native && provider?.oauth) {
+          const selection = provider.choices ? /^provider=([a-z][a-z0-9-]{0,31})$/.exec(body)?.[1] : body === 'login=1' ? '' : undefined;
+          if (selection === undefined) return deny();
+          const flow = await provider.start(selection, req.headers.host, cookie(req, bindingName), proxyUser, current ? id : undefined);
           setCookie(bindingName, flow.binding, flow.seconds, 'Lax');
           // A link starts a new navigation. A form redirect would subject
           // every subsequent login and MFA origin to this page's form-action.
@@ -223,7 +245,7 @@ export function createAccess({keys, identity, accounts: accountPath, secure, ori
       : account.expires === undefined ? undefined : () => Date.now() < account.expires;
     return {user: local ? account.principal : user, roles, session: !auth, active};
   }
-  if (local) access.open = async () => { passwords = await openAccounts(accountPath); return passwords.close; };
+  if (local) access.open = async () => { passwords = await openAccounts(accountPath, {mailDir, staticDir, uploadDir}); return passwords.close; };
   access.callback = !!provider?.oauth;
   access.account = path => path === endpoint || access.callback && path === callbackEndpoint;
   return access;

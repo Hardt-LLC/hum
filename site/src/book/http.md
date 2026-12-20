@@ -44,14 +44,14 @@ Here’s a complete smaller app. Replace `app/src/main.rt` in a starter and run 
 
 use hum::{Json, Request, Response, Router, Tag};
 
-fn home(_: &mut (), _: &Request) -> Response {
+fn home(_: &(), _: &Request) -> Response {
     Response::html(200, "Hello", |ui| {
         ui.el(Tag::H1).text("Hello");
         ui.el(Tag::A).href("/api/hello/Ada").text("Read as JSON");
     })
 }
 
-fn hello(_: &mut (), req: &Request) -> Response {
+fn hello(_: &(), req: &Request) -> Response {
     let name = req.params().single("name").unwrap();
     Response::json(200, Json::object(vec![
         ("hello", Json::string(name)),
@@ -60,8 +60,8 @@ fn hello(_: &mut (), req: &Request) -> Response {
 
 fn main() -> std::io::Result<()> {
     let mut app = Router::new(());
-    app.get("/", home);
-    app.get("/api/hello/:name", hello);
+    app.read("/", home);
+    app.read("/api/hello/:name", hello);
     app.run()
 }
 ```
@@ -98,7 +98,9 @@ Each client starts a real worker on a private loopback port, uses a separate in-
 
 ## Choose a route {#routes}
 
-Register `read`, `get`, `post`, `put`, `patch` or `delete` with a pattern and a handler. Both `get` and `read` register GET routes. Use `read` for read-only access and for every GET on a [stored router](state.html#readers). Use `/` for the root. A `:name` captures one nonempty path segment. Names contain ASCII letters, digits or underscores and must be unique within the pattern. Use at most 31 segments. There are no wildcards or automatic trailing-slash redirects.
+Register `read`, `get`, `post`, `put`, `patch` or `delete` with a pattern and a handler returning `Response`. For a handler returning `Result<Response, Response>`, use `try_read`, `try_post`, `try_put`, `try_patch` or `try_delete`. Both forms use the same route table. Use `read` or `try_read` for GET: they borrow `&State` and work on a [stored router](state.html#readers). The older `get` takes `&mut State` and is not accepted for stored reads.
+
+Use `/` for the root. A `:name` captures one nonempty path segment. Names contain ASCII letters, digits or underscores and must be unique within the pattern. Use at most 31 segments. There are no wildcards or automatic trailing-slash redirects.
 
 Hum compares paths for the requested method. A literal wins over a capture at the first differing segment, regardless of registration order. `GET /posts/top` can coexist with `GET /posts/:id`. A second `GET /posts/:name` would be ambiguous and fails at registration.
 
@@ -143,14 +145,38 @@ struct NewTask<'a> {
 }
 ```
 
-```rt Inside a JSON handler
-let input = match req.bind_json::<NewTask>() {
-    Ok(task) => task,
-    Err(error) => return error,
-};
+To accept either a JSON object or a URL-encoded form at **one** endpoint, use `bind_body`. Add these handlers and registrations to `NewTask` above for a small in-memory app:
+
+```rt Create by body; find by query
+use hum::{Request, Response, Router};
+
+fn add_task(titles: &mut Vec<String>, req: &Request) -> Result<Response, Response> {
+    let task: NewTask<'_> = req.bind_body()?;
+    if titles.iter().any(|title| title.as_str() == task.title) {
+        return Err(Response::error(409, "Task already exists"));
+    }
+    titles.push(task.title.to_string());
+    Ok(Response::text(201, task.title))
+}
+
+fn find_task(titles: &Vec<String>, req: &Request) -> Result<Response, Response> {
+    let search: NewTask<'_> = req.bind_query()?;
+    let title = titles.iter().find(|title| title.as_str() == search.title)
+        .ok_or_else(|| Response::error(404, "Task not found"))?;
+    Ok(Response::text(200, title))
+}
+
+fn main() -> std::io::Result<()> {
+    let mut app = Router::new(Vec::<String>::new());
+    app.try_post("/tasks", add_task);
+    app.try_read("/tasks", find_task);
+    app.run()
+}
 ```
 
-Use `bind_form`, `bind_query` or `bind_params` to read a different source. They never merge values. A binding error returns `400` for parameters or a query and `422` for a parsed body. A different media type returns `415`. The error object names the `field` and explains the `error` without copying the submitted value.
+`POST /tasks` now accepts `--json '{"title":"Review"}'` or `--data-urlencode 'title=Review'` from curl. `GET /tasks?title=Review` looks up the saved title. The `?` returns the original error response; both `Ok` and `Err` pass through the entered response middleware. If a database operation has its own error type, map it to a client-safe `Response` before `?`. Returning `Err` alone does not undo changes to an in-memory model.
+
+`bind_body` uses the declared body type, never guesses from the bytes, and never fills in missing fields from a query or path. Plain text, a body with no type, and upload metadata are not forms: they get `415`. Keep `bind_json` or `bind_form` when a route must accept only that format. Use `bind_query` or `bind_params` for URL inputs. A binding error returns `400` for parameters or a query and `422` for a parsed body. Field errors name the `field` and explain the `error` without copying the submitted value.
 
 An `ApiInput` rejects unknown fields. All fields are required except `Option<T>`; an explicit JSON `null` still fails. Use `Vec<T>` for a JSON array or a repeated form/query name. For application-specific parsing or validation, implement `Bind<'a>` by hand. Its `bind(fields: Fields<'a>) -> Result<Self, Invalid>` method has these building blocks:
 
@@ -195,7 +221,16 @@ app.group("/api/tasks", |tasks| {
 });
 ```
 
-Use `guard(require_user)` for an entry check alone, or `middleware(before, after)` to transform a response too. This pair requires an identity and avoids disclosing which record was missing.
+Use `guard(require_user)` for an entry check alone, or `middleware(before, after)` to transform a response too. To protect only some routes without changing siblings, use `guarded_group(prefix, guard, register)`. Here anyone can list tasks, but only signed-in users can create one at the same path:
+
+```rt Guard only writes
+app.read("/api/tasks", list);
+app.guarded_group("/api/tasks", require_user, |tasks| {
+    tasks.post("/", create);
+});
+```
+
+The guard applies to every registration inside the callback, including nested groups. This pair of functions requires an identity and avoids disclosing which record was missing when used together as middleware:
 
 ```rt A guard for the task server
 fn require_user(_: &Board, req: &Request) -> Option<Response> {

@@ -40,7 +40,7 @@ cd board
 ./hum dev
 ```
 
-Prefer not to clone the repository? [Install the project generator](https://hardt-llc.github.io/hum/docs/deployment.html#install) and run `hum new --server board`. Use `--sql` for a SQL-backed team board, `--fieldnotes` for a journal with local accounts, `--jobs` for a report queue, or omit the flag for an interactive counter. Each project includes its own `./hum`.
+Prefer not to clone the repository? [Install the project generator](https://hardt-llc.github.io/hum/docs/deployment.html#install) and run `hum new --server board`. Use `--api` for versioned records, `--sql` for a SQL-backed team board, `--fieldnotes` for a community journal, `--jobs` for a report queue, or omit the flag for an interactive counter. Each project includes its own `./hum`. Add `--ci` before the destination to run the project’s checks in GitHub Actions on pushes to `main`.
 
 Open [127.0.0.1:4317](http://127.0.0.1:4317/). In a second terminal, add a task and mark it complete on a fresh server:
 
@@ -76,6 +76,28 @@ HUM_KEYS="$keys" ./hum serve
 
 Save the printed key. The file contains only account IDs and key digests. Visit the local address for a sign-in form, or use a Bearer key for API calls. [State and access](https://hardt-llc.github.io/hum/docs/state.html) covers the dedicated browser hostname, session lifetime, revocation and database backups. The [server starter](https://hardt-llc.github.io/hum/hum-server.tar.gz) requires a server, not a static host.
 
+### Build a versioned JSON API
+
+```sh
+./hum new --api --ci ../records
+cd ../records
+./hum test
+./hum dev
+```
+
+In another terminal, create a record and try two updates based on the same revision:
+
+```sh
+url=http://127.0.0.1:4317/records/cover
+curl -i --json '{"body":"Draft"}' "$url"
+curl -i -X PUT --json '{"body":"Saved","revision":1}' "$url"
+curl -i -X PUT --json '{"body":"Stale","revision":1}' "$url"
+```
+
+The first edit advances the revision. The second returns `409` without replacing the saved text. [The starter](https://hardt-llc.github.io/hum/hum-api.tar.gz) includes a [reusable route package](lib/hum_records/src/lib.rt), [HTTP tests](tests/records.test.mjs) and an [entry point](examples/api/src/main.rt) that mounts it under `/records`. Use `try_read` and `try_post` to propagate errors with `?`, `bind_body` for a shared JSON/form input and `guarded_group` to apply access checks before a whole group. See [routing and middleware](https://hardt-llc.github.io/hum/docs/http.html#guards).
+
+The records API and Dispatch can also [serve PostgreSQL directly from Rattle](https://hardt-llc.github.io/hum/docs/native.html#postgres). This experimental mode uses one private Unix-socket session per worker, validates migrations before listening and never replays a write. Choose the Node host for remote databases, sign-in, uploads and jobs.
+
 ### Build a SQL app
 
 [Dispatch](examples/dispatch/src/main.rt) is a shift handoff log. Add a note in a browser, resolve it through the API, then reload the page to see the change. [Try it in one tab](https://hardt-llc.github.io/hum/try/dispatch/) or [download the SQL starter](https://hardt-llc.github.io/hum/hum-sql.tar.gz). The demo runs the same Rattle executable with a private, disposable SQLite database. A shared server needs no client JavaScript.
@@ -102,10 +124,13 @@ For independent PostgreSQL writes, set `HUM_WRITERS=4` to run four writers inste
 ```sh
 ./hum new --fieldnotes ../journal
 cd ../journal
-HUM_ACCOUNTS=.hum/data/accounts.sqlite ./hum dev
+mkdir -p -m 700 .hum/uploads
+HUM_UPLOAD_DIR="$PWD/.hum/uploads" HUM_ACCOUNTS=.hum/data/accounts.sqlite ./hum dev
 ```
 
-Open [the dedicated session host](http://hum-4317.localhost:4317/), create an account and save a draft. [Fieldnotes](https://hardt-llc.github.io/hum/docs/fieldnotes.html) serves HTML and JSON from [the same program](examples/fieldnotes/src/main.rt). Writers can find, edit and publish their own drafts. Two competing edits cannot both advance a revision. The losing form keeps its submitted copy. A published post appears in the searchable reading room. Back up the account store and the application database together. Without an authentication source, local visitors can only read published posts.
+Open [the dedicated session host](http://hum-4317.localhost:4317/), create an account and save a draft. [Fieldnotes](https://hardt-llc.github.io/hum/docs/fieldnotes.html) serves HTML and JSON from [the same program](examples/fieldnotes/src/main.rt). Writers can find, edit and publish their own drafts. Two competing edits cannot both advance a revision. The losing form keeps its submitted copy. Attach a PNG to a draft, publish it and leave a comment from another account. A [moderator](https://hardt-llc.github.io/hum/docs/fieldnotes.html#community) can review drafts and remove comments at `/admin`. Back up the account store, application database and private uploads together. Without an authentication source, local visitors can only read published posts.
+
+Set `HUM_MAIL_DIR` to a separate private outbox to require [email verification and enable password recovery](https://hardt-llc.github.io/hum/docs/identity.html#local-mail). Hum writes `.eml` files; you supply the relay. Back up the account file before the first upgrade. For assigned roles, choose [one or more OpenID Connect providers](https://hardt-llc.github.io/hum/docs/identity.html#providers) instead of local accounts.
 
 ### Choose a service example
 
@@ -215,7 +240,7 @@ HUM_BROWSER=chrome npm run test:export
 
 If you don't have Chrome, run `npx playwright install chromium` and omit `HUM_BROWSER=chrome`.
 
-Set `HUM_BROWSER=chrome` on `./hum test` for browser-based OIDC. For the full integration run, use **five separate empty disposable PostgreSQL databases** (`HUM_TEST_POSTGRES`, `HUM_TEST_DISPATCH`, `HUM_TEST_CATALOG`, `HUM_TEST_FIELDNOTES`, `HUM_TEST_JOBS`) and a disposable Redis server (`HUM_TEST_REDIS`). Supply connection URLs, never application databases: the tests create and drop tables and write expiring Redis keys. Omit a variable to skip its integration checks. CI supplies all six URLs and Chrome.
+Set `HUM_BROWSER=chrome` on `./hum test` for browser-based OIDC. For the full integration run, use **five separate empty disposable PostgreSQL databases** (`HUM_TEST_POSTGRES`, `HUM_TEST_DISPATCH`, `HUM_TEST_CATALOG`, `HUM_TEST_FIELDNOTES`, `HUM_TEST_JOBS`) and a disposable Redis server (`HUM_TEST_REDIS`). Supply connection URLs, never application databases: the tests create and drop tables and write expiring Redis keys. Omit a variable to skip its integration checks. Set `HUM_TEST_NATIVE_PG=1` to exercise the native driver in its own disposable Docker cluster. CI enables this check and supplies all six URLs and Chrome.
 
 After `./hum test`, run `./hum worker bench/routes` for a [routing microbenchmark](bench/routes/src/main.rt). It times `Router::handle` over five batches of 500 GETs after warmup, with one or 64 literal paths and one overlapping capture. The median includes target parsing and an empty response, not sockets, worker startup, authentication or SQLite. It does not measure HTTP throughput.
 
@@ -295,7 +320,7 @@ The [event resolver](lib/hum/src/dispatch.rt) is a `#[total]` function. Its two 
 
 For HTTP routes, `extend` checks each bit appended to a path rank without overflow, and `prefer` accepts a candidate if and only if the method matches and the rank is strictly higher. For a stored write, `commit_size` accepts exactly a 200–399 response and a nonempty snapshot of at most 64 KiB that fits beside its reply in a 2 MiB frame. These [total functions](https://hardt-llc.github.io/hum/docs/dispatch.html) do not prove URL decoding, handler behavior, SQL transactions, disk durability or authorization.
 
-The [access and transaction contracts](https://hardt-llc.github.io/hum/docs/dispatch.html#access) reject session or role metadata without a principal, require an exact role match in a bounded slot, and prevent a failed SQL transaction from returning a commit-eligible status. `manage` requires an authenticated owner or an elevated grant. `publish` requires authorization, a draft and a matching positive revision with space to advance. These predicates do not verify the credential source, the application's choice of permissions or the database engine.
+The [access and transaction contracts](https://hardt-llc.github.io/hum/docs/dispatch.html#access) reject session or role metadata without a principal, require an exact role match in a bounded slot, and prevent a failed SQL transaction from returning a commit-eligible status. `manage` requires an authenticated owner or an elevated grant. `publish` requires authorization, a draft and a matching positive revision with space to advance. `statement` limits SQL work and denies writes during reads. `commit_sql` gates native commits, and `next_revision` rejects stale or overflowing increments. These predicates do not verify the credential source, the application's choice of permissions or the database engine.
 
 The `hum` script pins an [unofficial toolchain image](https://github.com/martinshane/rattle-toolchain) by digest, based on [upstream revision 3237c1496](https://github.com/anthropics/rattle/tree/3237c1496bb7566637d2bacf51c67d8c984d4e56). The default `checked=take` trusts prechecked upstream logic and standard library results. The build checks this project's contracts and proofs locally.
 
@@ -394,6 +419,7 @@ Methods other than `GET`, `HEAD` and `OPTIONS` require an `Origin` matching `HUM
 | `HUM_READERS` | 0 | Add up to 8 read workers on a snapshot or PostgreSQL router. |
 | `HUM_WRITERS` | 1 | Set the total writer count, 1–8. Multiple writers require PostgreSQL. |
 | `HUM_ACCOUNTS` | unset | Enable local password registration on one host with a separate private SQLite path. Do not combine with keys, an identity provider or Redis. |
+| `HUM_MAIL_DIR` | unset | Require verified email and enable password reset for local accounts. Mount an existing private, writable outbox and configure a relay. |
 | `HUM_REDIS`, `HUM_REDIS_NAMESPACE` | unset | Configure both for shared HTTP sessions or PostgreSQL job dispatch. Connection loss withdraws readiness. |
 | `HUM_JOB_ROLE` | both | With Redis jobs, use `producer` to reserve work or `consumer` to execute it. |
 | `HUM_REQUESTS_PER_MINUTE` | 240 | App requests share a 60-second window starting at the user's first request. Excess requests get `429` with `Retry-After`. |

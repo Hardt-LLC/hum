@@ -39,7 +39,7 @@ names!(Attr {
     AriaCurrent => "aria-current", AriaExpanded => "aria-expanded", AriaControls => "aria-controls",
     AriaDescribedBy => "aria-describedby", AriaInvalid => "aria-invalid",
     AriaLabelledBy => "aria-labelledby", AriaSelected => "aria-selected", AriaHasPopup => "aria-haspopup",
-    Width => "width", Height => "height", Download => "download", ClosedBy => "closedby",
+    Width => "width", Height => "height", Download => "download", ClosedBy => "closedby", Accept => "accept",
 });
 
 fn relative(url: &str) -> bool {
@@ -116,7 +116,9 @@ impl<M: Copy> View<M> {
     /// Load a local image, never an arbitrary external resource. Finish with .empty().
     pub fn image(&mut self, src: &str, alt: &str) -> Element<'_, M> {
         let image = self.el(Tag::Img);
-        let image = if relative(src) { image.attribute("src", src) } else { image };
+        let image = if (relative(src) && !src.contains('\\') && !src.chars().any(char::is_control)) || local(src) {
+            image.attribute("src", src)
+        } else { image };
         image.attribute("alt", alt)
     }
 

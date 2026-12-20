@@ -1,7 +1,7 @@
 //! One shift log, shared by HTML forms and an HTTP API on SQLite or PostgreSQL.
 #![dialect(Rust)]
 
-use hum::{Attr, Bind, Component, Database, Fields, Invalid, Json, Layout, Page, Request, Response, Router, Tag::*, View};
+use hum::{Attr, Bind, Component, Database, Fields, Invalid, Json, Layout, Native, Page, Request, Response, Router, Tag::*, View};
 
 const MIGRATIONS: &[(&str, &str)] = &[
     ("notes", "CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT NOT NULL, author TEXT, status TEXT NOT NULL CHECK(status IN ('open','resolved')))"),
@@ -22,7 +22,10 @@ fn main() -> std::io::Result<()> {
         notes.patch("/:id", update);
         notes.delete("/:id", remove);
     });
-    app.run_sql(MIGRATIONS)
+    match Native::from_args()? {
+        Some(native) => native.stylesheet(include_str!("app.css")).serve_postgres(app, "hum", "hum", MIGRATIONS),
+        None => app.run_sql(MIGRATIONS),
+    }
 }
 
 struct Draft<'a> { body: &'a str }

@@ -1,5 +1,39 @@
 import { isIP } from 'node:net';
-import { changes, invalid, maxCalls, maxRows, migrationsValid, parseCall, rowEncoder, staticStatement } from './database.mjs';
+import { Transform } from 'node:stream';
+import { Client, Connection, Query } from 'pg';
+import { changes, invalid, maxBytes, maxCalls, maxRows, migrationsValid, parseCall, rowEncoder, staticStatement } from './database.mjs';
+
+// pg buffers and decodes an entire message before emitting a row. Check the
+// 1-byte tag + 4-byte length on the plaintext stream, even after a TLS upgrade.
+// Allow protocol overhead and wide column descriptions beyond the JSON limit.
+class BoundedConnection extends Connection {
+  attachListeners(stream) {
+    let header = 0, size = 0, remaining = 0;
+    super.attachListeners(stream.pipe(new Transform({
+      transform(chunk, _, done) {
+        let i = 0;
+        while (i < chunk.length) {
+          if (remaining) {
+            const n = Math.min(remaining, chunk.length - i);
+            remaining -= n;
+            i += n;
+          } else {
+            if (header) size = size * 256 + chunk[i];
+            i++;
+            if (++header < 5) continue;
+            if (size < 4 || size > 4 * maxBytes) {
+              stream.destroy(invalid());
+              return done();
+            }
+            remaining = size - 4;
+            header = size = 0;
+          }
+        }
+        done(null, chunk);
+      },
+    })));
+  }
+}
 
 function connectionOptions(database) {
   const url = new URL(database);
@@ -15,8 +49,11 @@ function connectionOptions(database) {
       !(v === 'verify-full' || v === 'require' || (v === 'disable' && local)))) throw invalid();
   const tls = options.length ? options[0][1] !== 'disable' : !local;
   const [user, password, name] = [url.username, url.password, url.pathname.slice(1)].map(decodeURIComponent);
-  if ([user, password, name].some(s => s.includes('\0'))) throw invalid();
-  return {host, port:url.port ? Number(url.port) : 5432, user, password, database:name,
+  // A missing credential must never select PGUSER, PGPASSWORD or ~/.pgpass
+  // from the HTTP host's environment. Passwordless local auth remains valid.
+  if (!user || [user, password, name].some(s => s.includes('\0'))) throw invalid();
+  return {host, port:url.port ? Number(url.port) : 5432, user, password: password || (() => ''), database:name,
+    sslnegotiation:'postgres', replication:'false',
     ssl:tls ? {rejectUnauthorized:true} : false, connectionTimeoutMillis:5000,
     client_encoding:'UTF8', options:'-c standard_conforming_strings=on -c search_path=public',
     statement_timeout:30000, lock_timeout:5000, application_name:'hum'};
@@ -124,7 +161,7 @@ function scalar(oid, value) {
   }
   return oid === 700 || oid === 701 ? Number(value) : value;
 }
-function queryRows(client, Query, sql, values, name) {
+function queryRows(client, sql, values, name) {
   // The outer bound detects overflow, not silent truncation. Stream rows rather
   // than letting the client retain up to 257 individually large row objects.
   const query = new Query({text:`SELECT * FROM (${sql}) AS hum_result LIMIT ${maxRows + 1}`,
@@ -157,8 +194,8 @@ function queryRows(client, Query, sql, values, name) {
 // Never translate a timeout or a lost connection during COMMIT into a conflict.
 const conflict = cause => cause.code === '40001' || cause.code === '40P01' || cause.code === '55P03';
 
-export async function openPostgres(database, migrations, disconnect) {
-  let client, Query, broken = false;
+export async function openPostgres(database, migrations, disconnect, registerClose) {
+  let client, closing, connected = false, broken = false;
   let phase = 'idle', readOnly = false, failed = false, conflicted = false, calls = 0;
   // A plan belongs to one server session. The transformed SQL includes the
   // binding casts; never share a name between int4, int8 and inferred types.
@@ -177,23 +214,35 @@ export async function openPostgres(database, migrations, disconnect) {
     }
     return plan;
   }
-  async function close() {
-    if (phase === 'closed') return;
+  function close() {
+    if (phase === 'closed') return closing;
     phase = 'closed';
-    if (client) await client.end().catch(() => {});
+    if (!client) return;
+    const stream = client.connection.stream;
+    if (!connected) {
+      // Calling end() before ReadyForQuery suppresses pg's connect callback.
+      if (!stream.closed) {
+        closing = new Promise(resolve => stream.once('close', resolve));
+        stream.destroy();
+      }
+    } else {
+      const force = setTimeout(() => stream.destroy(), 1000).unref();
+      closing = client.end().finally(() => clearTimeout(force));
+    }
+    return closing;
   }
   try {
     migrationsValid(migrations);
     const steps = migrations.map(({id, sql}) => ({id, sql}));
     const options = connectionOptions(database);
-    const pg = await import('pg');
-    Query = pg.Query;
-    client = new pg.Client(options);
+    client = new Client({...options, connection: new BoundedConnection({ssl: options.ssl})});
+    registerClose?.(close);
     client.on('error', () => {
       broken = true;
       if (phase !== 'closed') disconnect?.(); // Withdraw readiness even when there is no pending query.
     });
     await client.connect();
+    connected = true;
     await migrate(client, steps);
   } catch {
     await close(); // Disconnect rolls back the entire migration batch.
@@ -222,7 +271,7 @@ export async function openPostgres(database, migrations, disconnect) {
         if (readOnly && mode !== 'query') throw invalid();
         const {source, name} = plan(mode, sql, values);
         if (mode === 'query') {
-          const rows = await queryRows(client, Query, source, values, name);
+          const rows = await queryRows(client, source, values, name);
           if (readOnly && results.size < 8) results.set(payload, rows);
           return rows;
         }
