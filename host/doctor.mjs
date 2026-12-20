@@ -37,10 +37,10 @@ else {
 }
 const generator = existsSync('host/new.mjs');
 const modules = generator ? 'node_modules' : 'host/node_modules';
-for (const [feature, names] of [['postgres', ['pg']], ['identity', ['jose', 'oauth4webapi']], ['websocket', ['ws']], ['redis', ['ioredis']]]) {
+for (const [feature, names] of [['postgres', ['pg']], ['identity', ['jose', 'oauth4webapi']], ['websocket', ['ws']], ['redis', ['ioredis']], ['s3', ['aws4']]]) {
   const installed = names.every(name => existsSync(`${modules}/${name}/package.json`));
   report(installed ? 'OK' : 'INFO', installed ? `${feature} installed` : `Optional in a project: ./hum add ${feature}`);
 }
 if (!process.exitCode) report('INFO', generator
-  ? 'Choose a starter with new: counter (default), --server (snapshot), --sql (Dispatch), or --jobs (reports).'
+  ? 'Choose a starter with new: counter (default), --server, --api, --sql, --jobs, --fieldnotes, --relay or --triage.'
   : 'Run ./hum watch to serve this project on loopback.');

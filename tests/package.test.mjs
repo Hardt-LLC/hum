@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -12,11 +12,17 @@ const pkg = 'hum_packages/notices';
 const src = 'snapshots/notices';
 const lock = 'hum-packages.lock';
 const commit = '63227cda8dea90f99c4bf3866ff692f5847fc8be';
-function fixture(t) {
+function fixture(t, copyCatalog = false) {
   const root = mkdtempSync(join(tmpdir(), 'hum-package-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const path = (...names) => join(root, ...names);
-  const run = (...args) => spawnSync(process.execPath, [cli, ...args], { cwd: root, encoding: 'utf8', timeout: 90_000 });
+  const entry = copyCatalog ? path('host/package.mjs') : cli;
+  if (copyCatalog) {
+    mkdirSync(path('host'));
+    copyFileSync(cli, entry);
+    cpSync(new URL('../lib/hum_records', import.meta.url), path('lib/hum_records'), { recursive: true });
+  }
+  const run = (...args) => spawnSync(process.execPath, [entry, ...args], { cwd: root, encoding: 'utf8', timeout: 90_000 });
   const ok = (...args) => { const r = run(...args); assert.equal(r.status, 0, r.stderr); return r.stdout; };
   const fail = (...args) => { const r = run(...args); assert.equal(r.status, 1, r.stderr); return r.stderr; };
   mkdirSync(path(src, 'src/text'), { recursive: true });
@@ -28,6 +34,116 @@ function fixture(t) {
   return { path, ok, fail, install };
 }
 
+const records = 'hum_records', old = '0.1.0-alpha.10', current = '0.1.0-alpha.11';
+const recordsFile = 'hum_packages/hum_records/src/lib.rt';
+const firstHash = 'f4613263d537f217492c5082aeafd7b1f3e6ca841a546f8d520c3cf0205b77db';
+const secondHash = 'feb0a6b51166ce4adef36e06e2d0f344d07403b645736fc7a0427c069049c9d9';
+
+test('catalog search filters names and descriptions without touching a project', t => {
+  const { path, ok, fail } = fixture(t);
+  assert.match(ok('search'), /hum_csv/);
+  const match = ok('search', 'CURSOR');
+  assert.match(match, /hum_pagination/);
+  assert.doesNotMatch(match, /hum_records|hum_csv/);
+  assert.doesNotMatch(ok('search', 'unknown-name'), /hum_/);
+  const versions = ok('versions', records);
+  assert.ok(versions.includes(old) && versions.includes(current));
+  for (const name of ['../hum_records', 'unknown', 'constructor', '__proto__']) {
+    fail('versions', name); fail('install', name, current);
+  }
+  for (const version of ['latest', '^0.1.0', '../src', 'constructor', '0.0.0']) fail('install', records, version);
+  assert.equal(existsSync(path(lock)), false);
+});
+
+test('catalog pins install actual releases, update only explicitly, and restore offline', t => {
+  const { path, ok, fail } = fixture(t);
+  const hash = () => createHash('sha256').update(readFileSync(path(recordsFile))).digest('hex');
+  ok('install', records, old);
+  ok('install', 'hum_csv', '0.1.0'); ok('install', 'hum_pagination', '0.1.0');
+  const original = readFileSync(path(lock));
+  assert.equal(hash(), firstHash);
+  fail('install', records, current);
+  fail('update', records, 'latest');
+  assert.deepEqual(readFileSync(path(lock)), original);
+  rmSync(path('hum_packages'), { recursive: true });
+  ok('restore'); ok('verify');
+  assert.equal(hash(), firstHash);
+  ok('update', records, current);
+  assert.ok(ok('list').includes(current));
+  assert.equal(hash(), secondHash);
+  const upgraded = JSON.parse(readFileSync(path(lock)));
+  assert.deepEqual(upgraded.packages.filter(p => p.name !== records), JSON.parse(original).packages.filter(p => p.name !== records));
+  rmSync(path('hum_packages'), { recursive: true });
+  ok('restore'); ok('verify');
+  assert.equal(hash(), secondHash);
+});
+
+test('offline updates install just the selected pin even in a partial checkout', t => {
+  const { path, ok, install } = fixture(t);
+  install();
+  ok('install', records, old);
+  const unrelated = JSON.parse(readFileSync(path(lock))).packages.find(p => p.name === 'notices');
+  rmSync(path(pkg), { recursive: true });
+  rmSync(path(src), { recursive: true });
+  ok('update', records, current);
+  assert.equal(createHash('sha256').update(readFileSync(path(recordsFile))).digest('hex'), secondHash);
+  rmSync(path('hum_packages'), { recursive:true });
+  ok('update', records, old);
+  assert.equal(createHash('sha256').update(readFileSync(path(recordsFile))).digest('hex'), firstHash);
+  assert.equal(existsSync(path(pkg)), false);
+  assert.deepEqual(JSON.parse(readFileSync(path(lock))).packages.find(p => p.name === 'notices'), unrelated);
+});
+
+test('a read-only retired source directory never strands a partially committed update', t => {
+  const { path, ok, fail } = fixture(t);
+  ok('install', records, old);
+  const original = readFileSync(path(lock)), dir = path('hum_packages/hum_records/src');
+  chmodSync(dir, 0o500);
+  try {
+    if (process.getuid() !== 0) {
+      fail('update', records, current);
+      assert.deepEqual(readFileSync(path(lock)), original);
+      ok('verify');
+    }
+  } finally { chmodSync(dir, 0o700); }
+  ok('update', records, current);
+  ok('verify');
+});
+
+test('catalog updates reject edited vendor inputs and cannot replace unrelated local pins', t => {
+  const { path, ok, fail } = fixture(t);
+  ok('install', records, old);
+  const pinned = readFileSync(path(lock));
+  writeFileSync(path(recordsFile), 'edited module');
+  fail('update', records, current); fail('restore');
+  assert.equal(readFileSync(path(recordsFile), 'utf8'), 'edited module');
+  assert.deepEqual(readFileSync(path(lock)), pinned);
+  rmSync(path('hum_packages'), { recursive: true }); rmSync(path(lock));
+  ok('install', records, 'local', src);
+  const local = readFileSync(path(lock));
+  fail('update', records, current);
+  assert.deepEqual(readFileSync(path(lock)), local);
+  ok('verify');
+});
+
+test('catalog digests bind both the bundled snapshot and the version in the project lock', t => {
+  const { path, ok, fail } = fixture(t, true);
+  writeFileSync(path('lib/hum_records/src/lib.rt'), 'different bytes');
+  fail('install', records, current);
+  assert.equal(existsSync(path(lock)), false);
+  ok('install', records, old);
+  const pinned = readFileSync(path(lock));
+  fail('update', records, current);
+  assert.deepEqual(readFileSync(path(lock)), pinned);
+  ok('verify');
+  const data = JSON.parse(pinned);
+  data.packages[0].source.version = current;
+  writeFileSync(path(lock), JSON.stringify(data));
+  fail('verify');
+  rmSync(path('hum_packages'), { recursive: true });
+  fail('restore');
+  assert.equal(existsSync(path(recordsFile)), false);
+});
 test('nested source survives a clean restore; verified vendored packages need no source', t => {
   const { path, ok, install } = fixture(t);
   install();

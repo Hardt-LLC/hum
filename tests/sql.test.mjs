@@ -57,6 +57,25 @@ test('bound values keep their SQLite types and exact Unicode contents after rest
   } finally { db.close(); }
 });
 
+test('row buffers preserve special names and charge separators, escapes and UTF-8 against the wire limit', () => {
+  const db = openSql(':memory:', []);
+  const sql = "SELECT ? || printf('%0*d', ?, 0) AS __proto__, 1 AS toJSON UNION ALL SELECT NULL, 2";
+  const expected = value => [{['__proto__']: value, toJSON: 1}, {['__proto__']: null, toJSON: 2}];
+  const prefix = '雪\n"';
+  const width = 65536 - Buffer.byteLength(JSON.stringify(expected(prefix)));
+  try {
+    for (const n of [width, width + 1, 1]) {
+      db.begin(true);
+      const fits = n <= width;
+      assert.deepEqual(call(db, 'query', sql, [prefix, n]), fits ? expected(prefix + '0'.repeat(n)) : null);
+      assert.equal(db.finish(true), fits);
+    }
+    db.begin(true);
+    assert.equal(call(db, 'query', 'SELECT 1 AS id, 2 AS id WHERE 0'), null);
+    assert.equal(db.finish(true), false);
+  } finally { db.close(); }
+});
+
 test('SQL values survive embedded NULs and reserved names are not a substring filter', () => {
   const db = openSql(':memory:', [
     {id: 'archive', sql: 'CREATE TABLE hum_migrations_archive(body TEXT)'},

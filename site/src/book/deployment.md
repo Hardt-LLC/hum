@@ -4,7 +4,7 @@ Build an app, check its behavior, and run a single instance on a private network
 
 ## Install the project generator {#install}
 
-On macOS or Linux, use Python 3.8+ to install the generator under your home directory. From the [pinned release](https://github.com/Hardt-LLC/hum/releases/tag/v0.1.0-alpha.11), save `install-hum.py` and `hum-cli.tar.gz.sha256` in a new directory. Inspect the installer before running it. The checksum file must come from the trusted release, not from the copy of the archive you want to check.
+On macOS or Linux, use Python 3.8+ to install the generator under your home directory. From the [pinned release](https://github.com/Hardt-LLC/hum/releases/tag/v0.1.0-alpha.12), save `install-hum.py` and `hum-cli.tar.gz.sha256` in a new directory. Inspect the installer before running it. The checksum file must come from the trusted release, not from the copy of the archive you want to check.
 
 ```
 python3 install-hum.py --sha256 "$(awk '{print $1}' hum-cli.tar.gz.sha256)"
@@ -24,7 +24,7 @@ For an offline install, save the same release archive alongside its trusted chec
 node --test tests/new.test.mjs
 ```
 
-Use `--prefix "$HOME/tools"` to choose a different prefix, and put that prefix's `bin` on PATH. Install directories must belong to you and must not be symlinks or writable by group or others. The installer refuses to replace an existing `bin/hum` or version directory. To uninstall, check the target with `readlink "$HOME/.local/bin/hum"`. If it points to this installation, remove just that link and `~/.local/share/hum/v0.1.0-alpha.11`. Substitute your prefix if you used one. Your generated projects are unaffected.
+Use `--prefix "$HOME/tools"` to choose a different prefix, and put that prefix's `bin` on PATH. Install directories must belong to you and must not be symlinks or writable by group or others. The installer refuses to replace an existing `bin/hum` or version directory. To uninstall, check the target with `readlink "$HOME/.local/bin/hum"`. If it points to this installation, remove just that link and `~/.local/share/hum/v0.1.0-alpha.12`. Substitute your prefix if you used one. Your generated projects are unaffected.
 
 On Linux the build container mounts the project read-only without permission overrides. The generated files respect your shell’s `umask`. If you use a private mask such as `077`, create a private parent directory, then generate the project inside it with `(umask 022; hum new --server board)`. Only `board` is mounted. Keep credentials outside that directory.
 
@@ -32,8 +32,8 @@ On Linux the build container mounts the project read-only without permission ove
 
 Run these commands from the project root. The default package is `app` in a starter project and `examples/desk` in the framework checkout. The default port is `4317`.
 
-`hum new [--server|--api|--sql|--jobs|--fieldnotes|--relay] [--ci] <destination>`
-: Create a [snapshot server](http.html#start) with `--server`, a [versioned records API](sql.html#records) with `--api`, [Dispatch](dispatch-app.html#start) with `--sql`, a [background job service](jobs.html#reports) with `--jobs`, [Fieldnotes](fieldnotes.html) with `--fieldnotes`, [Relay](streams.html#relay) with `--relay`, or a [counter](first-app.html#package) without a flag. Add `--ci` for a [GitHub Actions check](#tests). The parent directory must exist and the destination must not. In a framework checkout use `./hum new` instead. Generated projects use SQLite by default when storage is needed. Relay includes pinned WebSocket manifests under `host/`. Commit both manifests so CI can restore the adapter. Run `./hum add websocket` before testing locally.
+`hum new [--server|--api|--sql|--jobs|--fieldnotes|--relay|--triage] [--ci] <destination>`
+: Create a [snapshot server](http.html#start) with `--server`, a [versioned records API](sql.html#records) with `--api`, [Dispatch](dispatch-app.html#start) with `--sql`, a [background job service](jobs.html#reports) with `--jobs`, [Fieldnotes](fieldnotes.html) with `--fieldnotes`, [Relay](streams.html#relay) with `--relay`, [Triage](triage.html) with `--triage`, or a [counter](first-app.html#package) without a flag. Add `--ci` for a [GitHub Actions check](#tests). The parent directory must exist and the destination must not. In a framework checkout use `./hum new` instead. Generated projects use SQLite by default when storage is needed. Relay includes pinned WebSocket manifests under `host/`. Commit both manifests so CI can restore the adapter. Run `./hum add websocket` before testing locally.
 `./hum fmt [package] [--check]`
 : Run the pinned upstream Rattle formatter on the package’s `.rt` sources. The first run builds the formatter. A parser failure leaves originals untouched. `--check` reports files that would change and exits nonzero without writing. Nested Bazel packages and standalone AnTT files are excluded.
 `./hum check [package]`
@@ -42,8 +42,10 @@ Run these commands from the project root. The default package is `app` in a star
 : Build and [export the router’s OpenAPI JSON](openapi.html#export) on stdout without opening a port or a store. Defaults to `examples/server` in a checkout.
 `./hum doctor`
 : Check Node, SQLite, tar, Docker, the cached toolchain and optional packages. Missing prerequisites exit nonzero. Warnings include an uncached image or low memory. The check does not pull an image or connect to your application database.
-`./hum add postgres identity websocket redis`
+`./hum add postgres identity websocket redis s3`
 : Choose one or more adapters. A standalone starter installs pinned packages with npm under `host/`. Keep `host/package.json`, `host/package-lock.json` and `host/runtime-lock.json` in source control. Restore with `npm ci --prefix host --ignore-scripts`. The framework checkout uses its root manifest and installs the development tools as well.
+`./hum package search [TEXT]`
+: [Find a bundled library](packages.html#install), then run `./hum package versions NAME` and `./hum package install NAME VERSION`. Switch catalog releases with `./hum package update NAME VERSION`. Versions are exact, never ranges.
 `./hum package install NAME github OWNER/REPO COMMIT PACKAGE_PATH`
 : [Pin a Rattle dependency](packages.html#install) and generate its Bazel target. Use `./hum package list`, `./hum package verify` and `./hum package restore` to inspect the lock, check offline and restore missing sources. Every build verifies the installed set before running Docker.
 `./hum migrate [package] [--status|--check]`
@@ -63,7 +65,7 @@ Run these commands from the project root. The default package is `app` in a star
 `./hum serve [package] [port]`
 : Serve the existing binary with the package’s `app.css`, if present.
 `./hum native [package] [port]`
-: Launch a previously built app with `--hum-native`. Set `HUM_NATIVE_WORKERS` to a worker count from 1 to 8. Choose `HUM_NATIVE_STORE` for [a snapshot](native.html#store) or `HUM_NATIVE_PG_SOCKET` for [local PostgreSQL](native.html#postgres), according to the app’s entry point. The listener does not enforce host authentication. The default package in a full checkout is `examples/native`.
+: Launch a previously built app with `--hum-native`. Set `HUM_NATIVE_WORKERS` to a worker count from 1 to 8. Choose `HUM_NATIVE_STORE` for [a snapshot](native.html#store) or `HUM_NATIVE_PG_SOCKET` for [local PostgreSQL](native.html#postgres), according to the app’s entry point. Use [`HUM_NATIVE_KEYS`](native.html#keys) to require machine bearer keys. Hosted credentials are not accepted. The default package in a full checkout is `examples/native`.
 `./hum pg-tunnel {up|socket|down} NAME`
 : Start, locate or remove a [verified PostgreSQL connector](postgres.html#native-tls). Pass its socket volume to `HUM_NATIVE_PG_SOCKET` and optionally set [a smaller session pool](native.html#pool) with `HUM_NATIVE_PG_POOL`. This verifies the database link, not the HTTP client.
 `./hum worker [package] [args...]`

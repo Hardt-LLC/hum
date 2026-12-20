@@ -122,6 +122,8 @@ The [Rattle contracts](dispatch.html#routes) check how each segment extends the 
 : A parsed `Json`. Use `get("title").and_then(Json::as_str)` for a string, `as_bool` for a boolean or `as_u32` for an unsigned integer literal. No string or number coercion. Duplicate decoded keys and more than 32 nested containers are rejected.
 `req.text()`
 : The `text/plain` body, without trimming.
+`req.context()`
+: Values supplied by [application middleware](#context) for this request only. No headers, query parameters or body fields are copied into it automatically.
 `req.user()`
 : The ID authenticated by the [private proxy](deployment.html#release), a [key or a session](state.html#keys), or `None` on an anonymous local server. A client-supplied identity header does not sign a user in.
 `req.can_manage(owner, role)`
@@ -251,6 +253,46 @@ fn hide_missing(_: &Board, _: &Request, response: Response) -> Response {
 Root middleware applies to all routes. Inside a group, register middleware before the routes or nested groups that should inherit it. Leaving a group restores the previous prefix and policy. Entry checks run outside in, in registration order. The first `Some(response)` skips the handler. Response functions run in reverse order for entered layers only, including the layer that stopped dispatch.
 
 Automatic OPTIONS, routing failures and malformed bodies bypass this chain. Authentication does not grant access to any particular record. Check permissions before reading or changing it.
+
+## Validate once and share the result {#context}
+
+`scope` applies middleware to a set of registrations without adding a path prefix. A policy is just a function that registers layers: call it in any scope or group that needs the same checks. Here two URLs accept `?limit=3`, while a third route needs no query parameter:
+
+```rt Share a validated result limit
+use hum::{ContextValue, Request, Response, Router, Tag};
+
+fn bounded_list(routes: &mut Router<Vec<String>>) {
+    routes.provide("limit", |_, req| {
+        let limit = req.query().u32("limit").filter(|n| *n >= 1 && *n <= 50)
+            .ok_or_else(|| Response::error(400, "Expected one limit from 1 to 50"))?;
+        Ok(ContextValue::U32(limit))
+    });
+}
+
+fn recent(items: &Vec<String>, req: &Request) -> Response {
+    let limit = req.context().u32("limit").unwrap(); // Supplied by bounded_list.
+    Response::html(200, "Recent items", |ui| {
+        for item in items.iter().rev().take(limit as usize) { ui.el(Tag::P).text(item); }
+    })
+}
+
+fn main() -> std::io::Result<()> {
+    let mut app = Router::new(vec!["First".to_string(), "Second".to_string()]);
+    app.scope(|routes| {
+        bounded_list(routes);
+        routes.read("/recent", recent);
+        routes.group("/archives", |archives| archives.read("/recent", recent));
+    });
+    app.read("/count", |items, _| Response::text(200, &items.len().to_string()));
+    app.run()
+}
+```
+
+`provide` runs in the same order as `guard` and `middleware`. An `Ok` value becomes visible through `req.context()` to subsequent entry checks, the handler (including `typed!` with `request`) and entered after hooks. An `Err(response)` skips later layers and the handler; earlier after hooks still run. If a later guard denies the request, its after hook also sees the values supplied so far. The next dispatch always starts empty, even on the same connection.
+
+Use `ContextValue::Text`, `U32` or `Bool` and read with `text`, `u32` or `boolean`. A missing key or a different type returns `None`; `get` borrows the enum if you need to distinguish the two. A request holds up to 16 distinct values; keys are application string constants of 1–64 bytes, and text values are limited to 1,024 UTF-8 bytes each. An invalid key fails at registration. Publishing a duplicate key, a seventeenth value or oversized text stops dispatch with `500`: these are policy errors. Validate user input in the provider and return a client-safe `400` or `422` yourself.
+
+Context does not change `req.user()`, roles, session status or body. For example, a value named `user` is only application data, not a principal. Always use the authentication and permission methods for access decisions.
 
 ## Run the process {#process}
 

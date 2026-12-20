@@ -1,5 +1,5 @@
 use crate::{Bind, Fields, Invalid, Request, Response, Router, Tag};
-use crate::http::pattern_rank;
+use crate::http::{ContextValue, pattern_rank};
 
 struct Report<'a> {
     name: &'a str,
@@ -365,6 +365,88 @@ fn nested_groups_inherit_layers_and_unwind_only_entered_middleware() {
     assert!(app.reads_only());
     app.get("/legacy", |_, _| Response::empty(204));
     assert!(!app.reads_only());
+}
+
+fn page_policy(routes: &mut Router<u32>) {
+    routes.provide("page", |_, req| {
+        let page = req.query().u32("page").filter(|n| *n > 0 && *n <= 50)
+            .ok_or_else(|| Response::text(400, "invalid page"))?;
+        Ok(ContextValue::U32(page))
+    });
+    routes.middleware(ok, |_, req, reply| {
+        Response::text(reply.status(), &format!("page {}: {}", req.context().u32("page").unwrap(), reply.body()))
+    });
+}
+
+fn record_slot(total: &mut u32, req: &Request, slot: Slot) -> Response {
+    *total += req.context().u32("page").unwrap();
+    Response::text(201, &format!("{}:{}", req.context().text("user").unwrap(), slot.slot))
+}
+
+#[test]
+fn scoped_context_runs_before_binding_and_unwinds_without_lending_authority() {
+    let mut app = Router::new(0u32);
+    app.scope(|paged| {
+        page_policy(paged);
+        paged.group("/slots", |slots| {
+            slots.provide("user", |_, _| Ok(ContextValue::Text("admin".to_string())));
+            slots.middleware(|_, req| {
+                if req.context().text("user") != Some("admin") { return Some(Response::empty(500)); }
+                if req.user().is_none() { Some(Response::text(403, "anonymous")) } else { None }
+            }, inner);
+            slots.post("/:slot", crate::typed!(record_slot; request, path));
+        });
+        paged.read("/public", |_, req| Response::text(200, req.context().text("user").unwrap_or("no label")));
+    });
+    // Root middleware still applies to earlier routes, outside all scoped layers.
+    app.middleware(ok, outer);
+    let submit = "POST\t/slots/3?page=2\tlee\t\t";
+    assert_eq!(app.receive(submit).unwrap().body(), "outer(page 2: inner(admin:3))");
+    let denied = app.receive("POST\t/slots/no?page=4&user=admin\t\t\t").unwrap();
+    assert_eq!(denied.status(), 403);
+    assert_eq!(denied.body(), "outer(page 4: inner(anonymous))");
+    let invalid = app.receive("POST\t/slots/3?page=1&page=2\tlee\t\t").unwrap();
+    assert_eq!(invalid.status(), 400);
+    assert_eq!(invalid.body(), "outer(invalid page)");
+    assert_eq!(app.state, 2);
+    assert_eq!(app.handle("GET", "/public?page=3", "", "").body(), "outer(page 3: no label)");
+    app.read("/plain", |_, req| Response::empty(if req.context().u32("page").is_none() { 204 } else { 409 }));
+    assert_eq!(app.receive("GET\t/plain?page=8\t\t\t").unwrap().status(), 204);
+}
+
+#[test]
+fn context_rejects_overflow_and_shadowing_before_the_handler() {
+    let mut app = Router::new(0u32);
+    app.provide("tag", |_, req| Ok(ContextValue::Text(req.text().unwrap_or("").to_string())));
+    app.group("/duplicate", |group| {
+        group.provide("tag", |_, _| Ok(ContextValue::Bool(true)));
+        group.post("/", |s, _| { *s += 1; Response::empty(204) });
+    });
+    app.post("/", |s, req| { *s += 1; Response::text(201, req.context().text("tag").unwrap()) });
+    assert_eq!(app.handle("POST", "/duplicate", "text/plain", "first").status(), 500);
+    assert_eq!(app.handle("POST", "/", "text/plain", &"é".repeat(513)).status(), 500);
+    let limit = "é".repeat(512);
+    assert_eq!(app.handle("POST", "/", "text/plain", &limit).body(), limit.as_str());
+    assert_eq!(app.state, 1);
+}
+
+#[test]
+fn a_full_context_remains_readable_but_a_nested_provider_cannot_overfill_it() {
+    let mut app = Router::new(());
+    for key in ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p"] {
+        app.provide(key, |_, _| Ok(ContextValue::Bool(true)));
+    }
+    app.scope(|extra| {
+        extra.provide("q", |_, _| Ok(ContextValue::U32(1)));
+        extra.read("/extra", |_, _| Response::empty(204));
+    });
+    app.read("/", |_, req| {
+        if req.context().boolean("p") == Some(true) && req.context().u32("p").is_none() {
+            Response::empty(204)
+        } else { Response::empty(409) }
+    });
+    assert_eq!(app.handle("GET", "/extra", "", "").status(), 500);
+    assert_eq!(app.handle("GET", "/", "", "").status(), 204);
 }
 
 #[test]

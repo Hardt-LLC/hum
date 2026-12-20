@@ -48,11 +48,20 @@ jobs:
           package-manager-cache: false
       - name: Install pinned adapters and browser dependencies
         run: npm ci --ignore-scripts
+      - name: Fetch the pinned S3 test server
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl --fail --silent --show-error --location --proto '=https' -o gateway.tar.gz \
+            https://github.com/versity/versitygw/releases/download/v1.12.0/versitygw_v1.12.0_Linux_x86_64.tar.gz
+          echo '15b44981a0e50e3c96eaa44c416b396a12122fe3f625e71f2db1c26cf36d508e  gateway.tar.gz' | sha256sum -c -
+          tar -xzf gateway.tar.gz versitygw_v1.12.0_Linux_x86_64/versitygw
       - name: Check Rattle verdicts, CLI, host and both SQL drivers
         env:
           HUM_BROWSER: chrome
           HUM_TEST_NATIVE_PG: '1'
           HUM_TEST_NATIVE_TLS: '1'
+          HUM_TEST_S3_GATEWAY: ${{ runner.temp }}/versitygw_v1.12.0_Linux_x86_64/versitygw
+          HUM_TEST_TRIAGE: postgres://postgres:hum-ci-only@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/hum_triage
           HUM_TEST_POSTGRES: postgres://postgres:hum-ci-only@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/hum_test
           HUM_TEST_DISPATCH: postgres://postgres:hum-ci-only@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/hum_dispatch
           HUM_TEST_CATALOG: postgres://postgres:hum-ci-only@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/hum_catalog
@@ -63,6 +72,7 @@ jobs:
           docker exec ${{ job.services.postgres.id }} createdb -U postgres hum_dispatch
           docker exec ${{ job.services.postgres.id }} createdb -U postgres hum_catalog
           docker exec ${{ job.services.postgres.id }} createdb -U postgres hum_journal
+          docker exec ${{ job.services.postgres.id }} createdb -U postgres hum_triage
           docker exec ${{ job.services.postgres.id }} createdb -U postgres hum_jobs
           # Exercise fresh logins and rotation without access to keys outside Hum.
           docker exec ${{ job.services.redis.id }} redis-cli -e ACL SETUSER hum-ci reset on '>hum-ci-only' '~hum:*' \
@@ -103,12 +113,12 @@ jobs:
           tar -xzf .hum/site/hum-sql.tar.gz -C "$RUNNER_TEMP/dispatch"
           cd "$RUNNER_TEMP/dispatch"
           ./hum add postgres
-          ./hum add identity websocket redis
+          ./hum add identity websocket redis s3
           # Release staging can live under a symlinked temporary directory.
           mkdir -p "$RUNNER_TEMP/stage/host"
           ln -s "$RUNNER_TEMP/stage" "$RUNNER_TEMP/release"
           node host/adapters.mjs release "$RUNNER_TEMP/release/host"
-          (cd "$RUNNER_TEMP/stage/host" && node --input-type=module -e 'import "pg"; import "jose"; import "oauth4webapi"; import "ws"; import "ioredis";')
+          (cd "$RUNNER_TEMP/stage/host" && node --input-type=module -e 'import "pg"; import "jose"; import "oauth4webapi"; import "ws"; import "ioredis"; import "aws4";')
           ./hum build
           ./hum migrate --status | grep -q pending
           test ! -e .hum/data/app.sqlite
@@ -142,6 +152,17 @@ jobs:
           mv hum_packages "$RUNNER_TEMP/installed"
           ./hum package restore
           mv lib/hum_records "$RUNNER_TEMP/bundled"
+          ./hum test
+      - name: Test the standalone inbox and its offline catalog
+        run: |
+          "$RUNNER_TEMP/installer/.local/bin/hum" new --triage --ci "$RUNNER_TEMP/inbox"
+          cd "$RUNNER_TEMP/inbox"
+          ./hum package install hum_records 0.1.0-alpha.10
+          ./hum package update hum_records 0.1.0-alpha.11
+          ./hum package install hum_csv 0.1.0
+          ./hum package install hum_pagination 0.1.0
+          mv hum_packages "$RUNNER_TEMP/inbox-libraries"
+          ./hum package restore
           ./hum test
       - name: Exercise the installed WebSocket room with its optional adapter
         run: |

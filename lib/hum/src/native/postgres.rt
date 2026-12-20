@@ -288,7 +288,7 @@ impl Handler for Lane<'_> {
         let session = Rc::new(Cell::new(Some(current)));
         let guard = Rc::new(Cell::new(false));
         let mut db = Database { blocked: guard.clone(), read_only: read, calls: Cell::new(0), postgres: Some(session.clone()) };
-        let response = checked(self.routes.handle_local(&mut db, head.method, head.target, head.media, body));
+        let response = checked(self.routes.handle_local(&mut db, head.method, head.target, head.media, body, head.user, head.roles));
         let failed = guard.get() || db.blocked.get();
         guard.set(true);
         match session.take() {

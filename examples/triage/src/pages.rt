@@ -1,0 +1,327 @@
+use super::*;
+
+struct Shell<'a> { req: &'a Request }
+impl Layout for Shell<'_> {
+    fn render<C: FnOnce(&mut Page)>(&self, ui: &mut Page, _: &str, content: C) {
+        ui.el(A).class("skip").href("#main").text("Skip to content");
+        ui.el(Header).class("bar").with(|ui| {
+            ui.el(Div).class("bar-inner").with(|ui| {
+                ui.el(A).class("wordmark").href("/").text("Triage");
+                ui.el(Span).class("product-label").text("Shared issue inbox");
+                ui.el(Nav).label("Account navigation").with(|ui| {
+                    if self.req.user().is_some() { ui.el(A).href("/").text("Workspaces"); }
+                    if self.req.has_session() { ui.post("/_hum/session").with(|ui| {
+                        ui.el(Button).class("bar-button").attr(Attr::Name, "logout").attr(Attr::Value, "1").text("Sign out");
+                    }); }
+                });
+            });
+        });
+        ui.el(Main).attr(Attr::Id, "main").attr(Attr::TabIndex, "-1").with(content);
+        ui.el(Footer).class("foot").with(|ui| {
+            ui.el(Span).text("Triage / Team operations");
+            if let Some(who) = self.req.user() { ui.el(Span).text(&format!("Signed in as {}", display(who))); }
+        });
+    }
+}
+fn page(req: &Request, status: u16, title: &str, content: impl FnOnce(&mut Page)) -> Response {
+    Response::page(status, &format!("{} · Triage", title), &Shell { req }, content)
+}
+// Short names are for display only. Controls submit and compare full account IDs.
+fn display(who: &str) -> &str {
+    if let Some((subject, name)) = who.strip_prefix("local.").and_then(|s| s.split_once('.')) {
+        if subject.len() == 32 && subject.bytes().all(|b| b.is_ascii_hexdigit()) { return name; }
+    }
+    if who.is_empty() { "Unassigned" } else { who }
+}
+fn status_name(value: &str) -> &str {
+    match value { "open" => "Incoming", "active" => "In progress", "closed" => "Resolved", _ => "All statuses" }
+}
+fn kicker(ui: &mut Page, label: &str) { ui.el(P).class("kicker").text(label); }
+fn hidden(ui: &mut Page, key: &str, value: &str) {
+    ui.el(Input).attr(Attr::Type, "hidden").attr(Attr::Name, key).attr(Attr::Value, value).empty();
+}
+fn option(ui: &mut Page, value: &str, title: &str, current: &str) {
+    let item = ui.el(Choice).attr(Attr::Value, value);
+    if value == current { item.attr(Attr::Selected, "").text(title); } else { item.text(title); }
+}
+// HTML maxlength counts UTF-16 code units. Allow two for each Unicode scalar;
+// the form and JSON binders enforce the actual, shared character limit.
+fn input(ui: &mut Page, key: &str, title: &str, value: &str, max: &str) {
+    ui.el(Label).attr(Attr::For, key).text(title);
+    ui.el(Input).attr(Attr::Type, "text").attr(Attr::Id, key).attr(Attr::Name, key).attr(Attr::Value, value)
+        .attr(Attr::MaxLength, max).attr(Attr::Required, "").empty();
+}
+fn copy_fields(ui: &mut Page, title: &str, details: &str) {
+    input(ui, "title", "Issue title", title, "200");
+    ui.el(Label).attr(Attr::For, "details").text("Details");
+    ui.el(Textarea).attr(Attr::Id, "details").attr(Attr::Name, "details").attr(Attr::Rows, "4")
+        .attr(Attr::MaxLength, "3200").attr(Attr::Required, "").text(details);
+}
+fn status_chip(ui: &mut Page, value: &str) {
+    ui.el(Span).class(&format!("chip {}", value)).text(status_name(value));
+}
+fn trail(ui: &mut Page, space: &Json, active: &str) {
+    ui.el(Nav).class("trail").label("Workspace navigation").with(|ui| {
+        ui.el(A).href("/").text("Workspaces");
+        ui.el(A).href(&workspace_path(num(space, "id"))).text(txt(space, "name"));
+        ui.el(Span).attr(Attr::AriaCurrent, "page").text(active);
+    });
+}
+fn hero(ui: &mut Page, label: &str, title: &str, description: &str) {
+    ui.el(Header).class("hero").with(|ui| {
+        kicker(ui, label);
+        ui.el(H1).text(title);
+        ui.el(P).class("lede").text(description);
+    });
+}
+fn empty(ui: &mut Page, title: &str, message: &str) {
+    ui.el(Div).class("empty").with(|ui| { ui.el(H3).text(title); ui.el(P).text(message); });
+}
+fn pager(ui: &mut Page, url: &str, title: &str) { ui.el(A).class("pager").href(url).text(title); }
+
+pub(super) fn welcome(req: &Request) -> Response {
+    page(req, 200, "Shared issue inbox", |ui| {
+        hero(ui, "Intake / Assignment / Resolution", "Triage", "Give every issue a home, a next step and someone to see it through.");
+        ui.el(Section).class("welcome").with(|ui| {
+            kicker(ui, "Workspace access"); ui.el(H2).text("Connect your team’s accounts");
+            ui.el(P).text("This inbox is private. Accounts are not configured on this host, so no workspace data is available.");
+            ui.el(P).with(|ui| { ui.text("Start the server with "); ui.el(Code).text("HUM_ACCOUNTS=.hum/data/accounts.sqlite"); ui.text(" and open the dedicated hum-PORT.localhost:PORT address to sign in or create an account."); });
+        });
+    })
+}
+fn recovery(ui: &mut Page, req: &Request) {
+    if let Some(form) = req.form() {
+        if form.get("title").is_some() || form.get("details").is_some() {
+            ui.el(Section).class("saved-copy").with(|ui| {
+                ui.el(H2).text("Your submitted copy");
+                for (key, max) in [("title", 100usize), ("details", 1600usize)] {
+                    if let Some(s) = form.single(key) {
+                        // Limit recovery output even for an intentionally oversized invalid submission.
+                        ui.el(P).class("prose").text(&normalized(s).take(max).collect::<String>());
+                    }
+                }
+                for (key, label) in [("status", "Status"), ("assignee", "Assignment")] {
+                    if let Some(s) = form.single(key).filter(|v| v.len() <= 128) {
+                        ui.el(P).class("meta").text(&format!("{}: {}", label, if key == "status" { status_name(s) } else { display(s) }));
+                    }
+                }
+            });
+        }
+    }
+}
+fn back(ui: &mut Page, req: &Request) {
+    if let Some(team) = req.params().u32("team") {
+        if let Some(issue) = req.params().u32("issue") { ui.el(A).class("button").href(&issue_path(team, issue)).text("Open the latest issue"); }
+        else { ui.el(A).class("button").href(&workspace_path(team)).text("Open workspace"); }
+    } else { ui.el(A).class("button").href("/").text("Open workspaces"); }
+}
+pub(super) fn notice(req: &Request, code: u16, message: &str) -> Response {
+    page(req, code, "Workspace notice", |ui| {
+        kicker(ui, &format!("Workspace / {}", code));
+        ui.el(H1).text(if code == 404 { "Not found" } else if code == 401 { "Sign-in required" } else { "Request not completed" });
+        ui.el(P).class("lede").attr(Attr::Role, "alert").text(message);
+        if code == 422 { recovery(ui, req); }
+        if matches!(code, 401 | 403 | 404) { ui.el(A).class("button").href("/").text("Open workspaces"); } else { back(ui, req); }
+    })
+}
+fn conflict(ui: &mut Page, req: &Request) {
+    kicker(ui, "Editing / Revision conflict");
+    ui.el(H1).text("Your changes were not saved.");
+    ui.el(P).class("lede").attr(Attr::Role, "alert").text("Another revision took priority. Copy anything you want to keep, then open the latest issue before editing again.");
+    recovery(ui, req); back(ui, req);
+}
+pub(super) fn stale(req: &Request) -> Response {
+    if api(req) { Response::error(409, "Revision conflict. Reload the issue before editing.") }
+    else { page(req, 409, "Revision conflict", |ui| conflict(ui, req)) }
+}
+pub(super) fn with_conflict(req: &Request, response: Response) -> Response {
+    response.on_conflict(|ui| Shell { req }.render(ui, "Write conflict", |ui| {
+        if req.params().get("issue").is_some() { conflict(ui, req); }
+        else {
+            kicker(ui, "Workspace / Write conflict"); ui.el(H1).text("Another change took priority.");
+            ui.el(P).class("lede").attr(Attr::Role, "alert").text("This submission was not saved. Review the workspace before submitting again.");
+            recovery(ui, req);
+            if req.path().ends_with("/accept") { ui.el(A).class("button").href("/").text("Open workspaces"); }
+            else { back(ui, req); }
+        }
+    }))
+}
+
+pub(super) fn home(req: &Request, who: &str, rows: &[Json], next: Option<u32>) -> Response {
+    page(req, 200, "Your workspaces", |ui| {
+        hero(ui, "Dispatch desk / Directory", "Your workspaces", "Open a team inbox or accept an invitation. Issues stay inside the workspace where they were reported.");
+        ui.el(Div).class("split").with(|ui| {
+            ui.el(Section).class("panel").with(|ui| {
+                ui.el(H2).class("panel-title").text("Workspace directory");
+                if rows.is_empty() { empty(ui, "No workspaces on this page", "Create a workspace, or give a teammate your account ID so they can invite you."); }
+                else { ui.el(Ul).class("directory").with(|ui| { for row in rows {
+                    let role = txt(row, "role");
+                    let path = workspace_path(num(row, "id"));
+                    ui.el(Li).with(|ui| {
+                        ui.el(Div).with(|ui| {
+                            kicker(ui, if role == "invited" { "Pending invitation" } else { role });
+                            if role == "invited" { ui.el(H3).text(txt(row, "name")); }
+                            else { ui.el(H3).with(|ui| { ui.el(A).href(&path).text(txt(row, "name")); }); }
+                        });
+                        if role == "invited" { ui.post(&format!("{}/accept", path)).with(|ui| { ui.el(Button).text("Accept invitation"); }); }
+                    });
+                } }); }
+                if let Some(n) = next { pager(ui, &format!("/?before={}", n), "Older workspaces"); }
+            });
+            ui.el(Aside).class("rail").with(|ui| {
+                ui.el(Section).class("station").with(|ui| {
+                    kicker(ui, "New team"); ui.el(H2).text("Create a workspace");
+                    ui.post("/workspaces").class("fields").with(|ui| { input(ui, "name", "Workspace name", "", "128"); ui.el(Button).text("Create workspace"); });
+                });
+                ui.el(Section).class("identity").with(|ui| {
+                    kicker(ui, "Invitation address"); ui.el(H2).text("Your account ID");
+                    ui.el(P).text("Share this ID with the workspace owner. It is an address, not a password.");
+                    ui.el(Code).attr(Attr::Id, "account-id").text(who);
+                });
+            });
+        });
+    })
+}
+pub(super) fn members(req: &Request, space: &Json, rows: &[Json]) -> Response {
+    let path = workspace_path(num(space, "id"));
+    let owner = txt(space, "role") == "owner";
+    page(req, 200, "Team directory", |ui| {
+        trail(ui, space, "Team directory");
+        hero(ui, "Workspace / People", "Team directory", "Owners invite people. Members work the queue, assign issues and record resolutions.");
+        ui.el(Div).class("split").with(|ui| {
+            ui.el(Section).class("panel").with(|ui| {
+                ui.el(H2).class("panel-title").text(if owner { "Members and invitations" } else { "Workspace members" });
+                ui.el(Ul).class("directory").with(|ui| { for row in rows {
+                    let who = txt(row, "account"); let role = txt(row, "role");
+                    ui.el(Li).with(|ui| {
+                        ui.el(Div).with(|ui| {
+                            kicker(ui, if role == "invited" { "Invitation pending" } else { role });
+                            ui.el(H3).text(display(who));
+                            if display(who) != who { ui.el(Code).class("meta").text(who); }
+                        });
+                        if role == "invited" && owner {
+                            ui.post(&format!("{}/cancel", path)).with(|ui| { hidden(ui, "account", who); ui.el(Button).class("secondary").text("Cancel invitation"); });
+                        } else if owner && role == "member" {
+                            ui.el(Details).class("removal").with(|ui| {
+                                ui.el(Summary).text("Remove member");
+                                ui.el(P).text("This person will lose workspace access. Clear or reassign their issues first.");
+                                ui.post(&format!("{}/remove", path)).with(|ui| { hidden(ui, "account", who); ui.el(Button).class("secondary").text("Confirm removal"); });
+                            });
+                        }
+                    });
+                } });
+            });
+            ui.el(Aside).class("rail").with(|ui| {
+                if owner { ui.el(Section).class("station").with(|ui| {
+                    kicker(ui, "Membership"); ui.el(H2).text("Invite a teammate");
+                    ui.el(P).text("Ask for the account ID on their Workspaces page. The invitation will appear there, ready to accept.");
+                    ui.post(&format!("{}/invites", path)).class("fields").with(|ui| {
+                        input(ui, "account", "Account ID", "", "128"); ui.el(Button).text("Send invitation");
+                    });
+                    ui.el(Small).text(&format!("{} of 24 seats reserved, including pending invitations.", rows.len()));
+                }); }
+                ui.el(A).class("back").href(&path).text("Back to the inbox");
+            });
+        });
+    })
+}
+pub(super) fn queue(req: &Request, space: &Json, rows: &[Json], next: Option<u32>, status: &str, scope: &str) -> Response {
+    let team = num(space, "id"); let path = workspace_path(team);
+    page(req, 200, txt(space, "name"), |ui| {
+        trail(ui, space, "Issue inbox");
+        ui.el(Header).class("queue-head").with(|ui| {
+            ui.el(Div).with(|ui| { kicker(ui, "Workspace / Shared inbox"); ui.el(H1).text(txt(space, "name")); });
+            ui.el(A).class("button secondary").href(&format!("{}/members", path)).text("Team directory");
+        });
+        ui.el(Div).class("split").with(|ui| {
+            ui.el(Section).class("panel").with(|ui| {
+                ui.el(H2).class("panel-title").text("Issue inbox");
+                ui.el(Form).class("filters").label("Filter issue inbox").with(|ui| {
+                    ui.el(Div).with(|ui| { ui.el(Label).attr(Attr::For, "status").text("Status");
+                        ui.el(Select).attr(Attr::Id, "status").attr(Attr::Name, "status").with(|ui| {
+                            for key in ["all", "open", "active", "closed"] { option(ui, key, status_name(key), status); }
+                        }); });
+                    ui.el(Div).with(|ui| { ui.el(Label).attr(Attr::For, "scope").text("Assignment");
+                        ui.el(Select).attr(Attr::Id, "scope").attr(Attr::Name, "scope").with(|ui| {
+                            for (key, label) in [("all", "Everyone"), ("mine", "Assigned to me"), ("unassigned", "Unassigned")] { option(ui, key, label, scope); }
+                        }); });
+                    ui.el(Button).class("secondary").text("Apply filters");
+                });
+                if rows.is_empty() {
+                    if status == "all" && scope == "all" && req.query().get("before").is_none() {
+                        empty(ui, "The inbox is clear", "Report the first issue using the intake form. New issues arrive unassigned.");
+                    } else { empty(ui, "No matching issues", "Try another status or assignment to see more of the inbox."); }
+                } else { ui.el(Ol).class("queue").with(|ui| { for row in rows {
+                    let issue = num(row, "id");
+                    ui.el(Li).with(|ui| {
+                        ui.el(Span).class("ticket").text(&format!("#{:03}", issue));
+                        ui.el(Div).class("subject").with(|ui| {
+                            ui.el(H3).with(|ui| { ui.el(A).href(&issue_path(team, issue)).text(txt(row, "title")); });
+                            ui.el(Small).text(display(assigned(row)));
+                        });
+                        status_chip(ui, txt(row, "status"));
+                    });
+                } }); }
+                if let Some(n) = next { pager(ui, &format!("{}?status={}&scope={}&before={}", path, status, scope, n), "Older issues"); }
+                if status != "all" || scope != "all" || req.query().get("before").is_some() { pager(ui, &path, "Reset inbox filters"); }
+            });
+            ui.el(Aside).class("rail").with(|ui| {
+                ui.el(Section).class("station").with(|ui| {
+                    kicker(ui, "Intake / New issue"); ui.el(H2).text("Report an issue");
+                    ui.el(P).text("Say what happened and what needs attention. Your team can assign it from the inbox.");
+                    ui.post(&format!("{}/issues", path)).class("fields").with(|ui| { copy_fields(ui, "", ""); ui.el(Button).text("Create issue"); });
+                });
+            });
+        });
+    })
+}
+pub(super) fn detail(req: &Request, space: &Json, row: &Json, people: &[Json], log: &[Json], next: Option<u32>) -> Response {
+    let issue = num(row, "id"); let path = issue_path(num(space, "id"), issue); let rev = num(row, "revision");
+    page(req, 200, txt(row, "title"), |ui| {
+        trail(ui, space, &format!("Issue #{}", issue));
+        ui.el(Header).class("hero issue-head").with(|ui| {
+            kicker(ui, &format!("Issue #{:03} / Revision {}", issue, rev)); ui.el(H1).text(txt(row, "title"));
+            ui.el(Div).class("byline").with(|ui| { status_chip(ui, txt(row, "status")); ui.el(Span).text(&format!("Reported by {}", display(txt(row, "reporter")))); });
+        });
+        ui.el(Div).class("split detail").with(|ui| {
+            ui.el(Section).class("editor").with(|ui| {
+                kicker(ui, "Working copy"); ui.el(H2).text("Issue details");
+                ui.post(&format!("{}/edit", path)).class("fields").with(|ui| {
+                    hidden(ui, "revision", &rev.to_string()); copy_fields(ui, txt(row, "title"), txt(row, "details"));
+                    ui.el(Div).class("twin").with(|ui| {
+                        ui.el(Div).with(|ui| { ui.el(Label).attr(Attr::For, "status").text("Status");
+                            ui.el(Select).attr(Attr::Id, "status").attr(Attr::Name, "status").with(|ui| {
+                                for key in ["open", "active", "closed"] {
+                                    if key != "active" || txt(row, "status") != "closed" { option(ui, key, status_name(key), txt(row, "status")); }
+                                }
+                            }); });
+                        ui.el(Div).with(|ui| { ui.el(Label).attr(Attr::For, "assignee").text("Assigned to");
+                            ui.el(Select).attr(Attr::Id, "assignee").attr(Attr::Name, "assignee").with(|ui| {
+                                option(ui, "", "Unassigned", assigned(row));
+                                for person in people {
+                                    let who = txt(person, "account");
+                                    let label = display(who);
+                                    if label == "Unassigned" || people.iter().any(|p| txt(p, "account") != who && display(txt(p, "account")) == label) {
+                                        option(ui, who, &format!("{} ({})", label, who), assigned(row));
+                                    } else { option(ui, who, label, assigned(row)); }
+                                }
+                            }); });
+                    });
+                    ui.el(Button).text("Save changes");
+                });
+            });
+            ui.el(Section).class("history").attr(Attr::Id, "activity").with(|ui| {
+                kicker(ui, "Record / Newest first"); ui.el(H2).text("Activity history");
+                ui.el(Ol).with(|ui| { for entry in log {
+                    ui.el(Li).with(|ui| {
+                        ui.el(Small).text(&format!("Revision {} · {}", num(entry, "revision"), txt(entry, "recorded")));
+                        ui.el(H3).text(txt(entry, "event"));
+                        ui.el(P).text(&format!("{} · {} · {}", display(txt(entry, "actor")), status_name(txt(entry, "status")), display(assigned(entry))));
+                    });
+                } });
+                if let Some(n) = next { pager(ui, &format!("{}?before={}#activity", path, n), "Earlier activity"); }
+                if req.query().get("before").is_some() { pager(ui, &format!("{}#activity", path), "Latest activity"); }
+            });
+        });
+    })
+}

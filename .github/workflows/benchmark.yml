@@ -61,13 +61,14 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: 63227cda8dea90f99c4bf3866ff692f5847fc8be # v0.1.0-alpha.10
+          ref: 364ff745fd050ff06051330757e19b28d4dcf9e0 # v0.1.0-alpha.11
           path: prior
           persist-credentials: false
       - name: Build the checked SQL application and comparators
         run: |
           test "$(uname -m)" = x86_64
-          (cd prior && ./hum build bench/service/app)
+          cmp bench/service/codec/src/main.rt prior/bench/service/codec/src/main.rt
+          (cd prior && ./hum build bench/service/app && ./hum build bench/service/codec)
           ./hum build bench/service/app
           ./hum build bench/service/codec
           bench/service/bench.sh build
@@ -85,7 +86,12 @@ jobs:
             docker info --format 'Storage: {{.Driver}}, CPUs: {{.NCPU}}, kernel: {{.KernelVersion}}'
           } > results/runner.txt
           mode=run; if [[ $PROFILE == smoke ]]; then mode=smoke; fi
-          ./hum worker bench/service/codec | tee results/codec.txt
+          {
+            for version in prior . . prior prior .; do
+              printf '%s ' "$version"
+              (cd "$version" && ./hum worker bench/service/codec)
+            done
+          } | tee results/codec.txt
           HUM_BENCH_BASELINE="$PWD/prior" bench/service/bench.sh "$mode" > results/service-bench.jsonl
           cat results/service-bench.jsonl
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

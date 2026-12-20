@@ -1,10 +1,11 @@
 import { hash, randomBytes } from 'node:crypto';
-import { closeSync, constants as fs, fstatSync, lstatSync, openSync, opendirSync, readSync, realpathSync } from 'node:fs';
+import { closeSync, constants as fs, fstatSync, lstatSync, openSync, opendirSync, readSync, realpathSync, statSync } from 'node:fs';
 import { link, lstat, open, realpath, unlink } from 'node:fs/promises';
 import { extname, join, relative, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
 import { crc32, inflate } from 'node:zlib';
 import { error } from './worker.mjs';
+import { createS3 } from './s3.mjs';
 
 const binary = 'application/octet-stream', multipart = 'multipart/form-data';
 const fileLimit = 1024 * 1024, headerLimit = 4096, boundaryLimit = 70;
@@ -40,7 +41,7 @@ function entries(path, visit) {
 
 // Snapshot only operator-selected regular files. URL strings are literal map
 // keys, never decoded, joined, or passed to the filesystem on a request.
-function staticFiles(directory, mail) {
+function staticFiles(directory, mail, s3Config) {
   const assets = new Map();
   let count = 0, total = 0;
   function walk(dir, prefix, depth) {
@@ -52,6 +53,7 @@ function staticFiles(directory, mail) {
       const listed = lstatSync(path, big);
       if (listed.isSymbolicLink() || realpathSync.native(path) !== path) return;
       if (mail && same(listed, mail.stat)) throw new Error('HUM_MAIL_DIR cannot appear inside static assets.');
+      if (s3Config && same(listed, s3Config)) throw error(503, 'HUM_S3 cannot appear inside static assets.');
       if (listed.isDirectory()) return walk(path, key, depth + 1);
       if (!regular(listed)) return;
       const fd = openSync(path, readFlags);
@@ -99,7 +101,7 @@ async function collect(req, limit, enabled) {
     }
   }
   if (declared !== undefined && declared !== size) throw error(400, 'Incomplete upload.');
-  if (!enabled) throw error(415, 'File uploads are disabled. The operator must configure HUM_UPLOAD_DIR before starting the host.');
+  if (!enabled) throw error(415, 'File uploads are disabled. The operator must configure HUM_UPLOAD_DIR or HUM_S3 before starting the host.');
   return data?.subarray(0, size) ?? Buffer.alloc(0);
 }
 
@@ -232,10 +234,28 @@ function sendBytes(req, res, type, size, data) {
   res.writeHead(200).end(req.method === 'HEAD' ? undefined : data);
 }
 
-export function createFiles({staticDir, uploadDir, mailDir}) {
-  const assetsRoot = root(staticDir), spool = root(uploadDir);
+async function verifyInline(data) {
+  try { if (await raster(data) !== data) throw notFound(); }
+  catch (e) { if (e.status === 422) throw notFound(); throw e; }
+}
+function sendObject(req, res, inline, size, data) {
+  if (inline) {
+    res.setHeader('Content-Disposition', 'inline');
+    res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
+  }
+  sendBytes(req, res, inline ? 'image/png' : binary, size, data);
+}
+
+export function createFiles({staticDir, uploadDir, s3, mailDir, css, pageScript}) {
+  if (s3 !== undefined && uploadDir !== undefined) throw error(503, 'Choose either HUM_S3 or HUM_UPLOAD_DIR.');
+  const remote = s3 === undefined ? null : createS3(s3, fileLimit);
+  if (remote) for (const path of [css, pageScript]) {
+    const asset = path && statSync(path, {...big, throwIfNoEntry:false});
+    if (asset && same(asset, remote.configStat)) throw error(503, 'HUM_S3 cannot be a published application asset.');
+  }
+  const assetsRoot = root(staticDir), spool = root(uploadDir), enabled = !!(remote || spool);
   if (assetsRoot && spool && (contains(assetsRoot.path, spool.path) || contains(spool.path, assetsRoot.path))) throw new Error('Use separate static and upload directories.');
-  const assets = staticFiles(assetsRoot, assetsRoot && root(mailDir)), saved = new Map();
+  const assets = staticFiles(assetsRoot, assetsRoot && root(mailDir), remote?.configStat), saved = new Map();
   let used = 0;
   const pending = new Set();
   if (spool) {
@@ -255,6 +275,11 @@ export function createFiles({staticDir, uploadDir, mailDir}) {
     if (!spool || await realpath(spool.path) !== spool.path || !same(await lstat(spool.path, big), spool.stat)) throw notFound();
   }
   async function download(req, res, id, inline = false) {
+    if (remote) {
+      const {size, data} = await remote.get(id, req.method === 'HEAD', inline);
+      if (inline) await verifyInline(data);
+      return sendObject(req, res, inline, size, data);
+    }
     const file = saved.get(id);
     if (!file || (inline && !file.png)) throw notFound();
     let handle;
@@ -278,14 +303,11 @@ export function createFiles({staticDir, uploadDir, mailDir}) {
         // or matching inode/size is not enough to present a file inline.
         const fingerprint = hash('sha256', data);
         if (file.verified !== fingerprint) {
-          try { if (await raster(data) !== data) throw notFound(); }
-          catch (e) { if (e.status === 422) throw notFound(); throw e; }
+          await verifyInline(data);
           file.verified = fingerprint;
         }
-        res.setHeader('Content-Disposition', 'inline');
-        res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
       }
-      sendBytes(req, res, inline ? 'image/png' : binary, size, data);
+      sendObject(req, res, inline, size, data);
     } catch (e) {
       if (['ELOOP', 'ENOENT', 'ENOTDIR'].includes(e.code)) throw notFound();
       throw e;
@@ -294,6 +316,7 @@ export function createFiles({staticDir, uploadDir, mailDir}) {
   async function save(upload, png = false) {
     if (!upload) throw error(400, 'Expected a file upload.');
     const id = upload.id, data = png ? await raster(upload.data) : upload.data;
+    if (remote) return remote.put(id, data, png);
     await checkSpool();
     if (saved.has(id) || pending.has(id)) throw error(409, 'Upload ID is already in use.');
     if (saved.size + pending.size >= objectLimit || used + data.length > spoolLimit) throw error(507, 'Upload store is full.');
@@ -316,11 +339,11 @@ export function createFiles({staticDir, uploadDir, mailDir}) {
     }
   }
   return {
-    handles: type => type === multipart || (!!spool && type === binary),
+    handles: type => type === multipart || (enabled && type === binary),
     async read(req, type) {
       const form = type === multipart;
-      const boundary = form && spool && boundaryOf(req.headers['content-type']);
-      const body = await collect(req, fileLimit + (form ? headerLimit + 2 * boundaryLimit + 16 : 0), !!spool);
+      const boundary = form && enabled && boundaryOf(req.headers['content-type']);
+      const body = await collect(req, fileLimit + (form ? headerLimit + 2 * boundaryLimit + 16 : 0), enabled);
       const {name, content_type, data} = boundary ? part(body, boundary) : {name: '', content_type: binary, data: body};
       if (data.length > fileLimit) throw tooLarge();
       const id = randomBytes(16).toString('hex');

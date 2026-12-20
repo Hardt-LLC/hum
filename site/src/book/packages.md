@@ -1,35 +1,79 @@
 # Pin a Rattle library
 
-A Hum package is a tree of Rattle source, not an executable installer. Hum imports the modules under `src/`, writes its own Bazel rule and records a SHA-256 digest for each module in `hum-packages.lock`. Building uses the local files under `hum_packages/`; it never resolves a tag or fetches a library.
+A Hum package contains Rattle source, not an installer. Hum imports the modules under `src/`, writes its own Bazel rule and records a SHA-256 digest for each module in `hum-packages.lock`. Building uses the files under `hum_packages/`; it does not resolve a version or fetch a library.
 
-## Install the published records library {#install}
+## Find and install a catalog release {#install}
 
-Start with an API starter so there's already a consumer of `hum_records::routes` and `hum_records::MIGRATIONS`:
+Every generated project includes the Hum source catalog. Search by name or description, then choose an **exact** version:
 
 ```
 ./hum new --api records-client
 cd records-client
-./hum package install hum_records github Hardt-LLC/hum 63227cda8dea90f99c4bf3866ff692f5847fc8be lib/hum_records
+./hum package search
+./hum package search cursor
+./hum package versions hum_records
+./hum package install hum_records 0.1.0-alpha.10
 ./hum package list
 ```
 
-This imports the public library from Hum `v0.1.0-alpha.10`. The **commit**, not the release name, is the pin. Its `src/lib.rt` has SHA-256 `f4613263d537f217492c5082aeafd7b1f3e6ca841a546f8d520c3cf0205b77db`. GitHub installs require HTTPS access to `api.github.com` and `raw.githubusercontent.com`; there is no token, Git checkout or archive extraction. Use `.` as the package path when `src/lib.rt` is at the repository root.
+`search` prints a name, the newest bundled version and a description; `versions` lists the available pins newest first. Neither contacts a registry. The catalog includes:
 
-In `app/BUILD.bazel`, replace `//lib/hum_records` with `//hum_packages/hum_records`. Leave the other dependencies and `app/src/main.rt` unchanged. The generated rule exports a library with the installed name; the existing import in Rattle still works.
+- `hum_records` (`0.1.0-alpha.11`, `0.1.0-alpha.10`) mounts versioned text records and their SQL migration.
+- `hum_csv` (`0.1.0`) writes UTF-8 CSV rows with empty cells, quoted text and embedded line breaks.
+- `hum_pagination` (`0.1.0`) validates an offset cursor and page size, then borrows a window of an ordered slice.
+
+In `app/BUILD.bazel`, replace `//lib/hum_records` with `//hum_packages/hum_records`. The API starter already uses `hum_records::routes` and `hum_records::MIGRATIONS`; leave the imports alone. Run `./hum package verify`, `./hum build` and `./hum serve`. In another terminal, `curl -i --json '{"body":"First edition"}' http://127.0.0.1:4317/records/first` returns `201` on a fresh database. `GET /records/first` returns the stored body.
+
+## Change one pin deliberately {#update}
 
 ```
+./hum package update hum_records 0.1.0-alpha.11
 ./hum package verify
 ./hum build
-./hum serve
 ```
 
-From another terminal, `curl -i --json '{"body":"First edition"}' http://127.0.0.1:4317/records/first` returns `201` on a fresh database. `GET /records/first` returns the stored body. The bundled copy at `lib/hum_records` is no longer a dependency of this app.
+`install` never replaces a pin. `update` changes only an existing catalog pin: it verifies **every installed package**, checks the selected snapshot against the catalog, then publishes the new lock and vendored sources. Modified or untracked files block the change. If only some packages are present, the updated package is installed and other missing pins are left alone. Run `restore` before building to fetch any still missing. Review and commit the lock diff with your application. To select an earlier source version, use the same command with that exact version; changing source does **not** undo database migrations. There are no ranges, floating tags or automatic updates. The two records snapshots are the published sources from Hum alpha.10 and alpha.11 respectively, not two names for the same bytes.
 
-For an unpublished library, place a snapshot in the project, for example `snapshots/notices/src/lib.rt`, then run `./hum package install notices local snapshots/notices`. Use `//hum_packages/notices` in your app's `deps`. The snapshot path is project-relative; absolute paths, `..` and symlinks are not supported. Snapshot the **source**, not someone else's generated build tree.
+## Use CSV and pagination together {#csv}
+
+```
+./hum package install hum_csv 0.1.0
+./hum package install hum_pagination 0.1.0
+```
+
+Add `//hum_packages/hum_csv` and `//hum_packages/hum_pagination` to `deps` in `app/BUILD.bazel`. For a small compilable consumer, add this route to the API starter after `let mut app = Router::new(Database::new());`, then run `./hum build` and `./hum serve`:
+
+```rt Inside the API starter
+app.read("/sample", |_, _| {
+    let names = ["Orchard, North", "Market \"A\"", "Hill"];
+    let page = hum_pagination::Page::parse(None, Some("2")).unwrap();
+    let first = page.window(&names);
+    let mut csv = String::new();
+    hum_csv::write_row(&mut csv, &["name"]);
+    for name in first.items { hum_csv::write_row(&mut csv, &[*name]); }
+    Response::text(200, &csv)
+});
+```
+
+`curl http://127.0.0.1:4317/sample` returns a header and two rows. `write_row` appends to the supplied buffer, quotes every field, doubles literal quotes and ends each row with CRLF. One empty field is `""`; a slice with no fields returns `false` and writes nothing. CSV quoting preserves the text; it is not a spreadsheet formula sanitizer.
+
+For another page, pass `first.next.as_deref()` as the cursor to `Page::parse` **only when `next` is `Some`**. `None` denotes a new first page on input and the last page on output. With request parameters, handle `PageError::Cursor` and `PageError::Size` as bad input rather than using `unwrap`. An absent page size defaults to 25; supplied sizes must be decimal `1` through `100` without padding or signs. Cursors have the form `v1.<offset>`, where the offset is a canonical unsigned decimal index that fits `usize`. A valid cursor past the end returns no rows. This is offset pagination over a stable order, not an authorization token or a snapshot of changing rows.
+
+## Pin another source {#sources}
+
+A local snapshot remains project-relative. For example, place a library at `snapshots/notices/src/lib.rt`, run `./hum package install notices local snapshots/notices` and add `//hum_packages/notices` to the app's `deps`. Absolute paths, `..` and symlinks are not supported. Snapshot the **source**, not a generated build tree.
+
+For GitHub, supply a repository, the full immutable commit and the package directory (`.` for the repository root). For example, in a project that does not already have `hum_records` locked:
+
+```
+./hum package install hum_records github Hardt-LLC/hum 63227cda8dea90f99c4bf3866ff692f5847fc8be lib/hum_records
+```
+
+This imports the same alpha.10 library as the catalog's `0.1.0-alpha.10`; its `src/lib.rt` has SHA-256 `f4613263d537f217492c5082aeafd7b1f3e6ca841a546f8d520c3cf0205b77db`. GitHub pins require HTTPS access to `api.github.com` for installation and `raw.githubusercontent.com` for file downloads. No Git checkout, archive extraction or access token is used. Catalog updates never replace a local or GitHub pin.
 
 ## Verify offline and restore a clean checkout {#restore}
 
-Commit `hum-packages.lock` and the app's updated `BUILD.bazel`. Commit `hum_packages/` too for offline builds; alternatively commit each local input snapshot or keep its exact bytes available at the locked path. Preserve the upstream license and notices when redistributing code. Only Rattle modules are imported, not neighboring license files.
+Commit `hum-packages.lock` and the app's updated `BUILD.bazel`. Commit `hum_packages/` too for builds without restoring first. If you omit it, retain the bundled catalog snapshots or local inputs needed by the lock. Preserve upstream license and notices when redistributing code. Only Rattle modules are imported, not neighboring license files.
 
 ```
 ./hum package list
@@ -37,8 +81,8 @@ Commit `hum-packages.lock` and the app's updated `BUILD.bazel`. Commit `hum_pack
 ./hum package verify
 ```
 
-`list` reads the lock. `verify` checks the exact installed set, module digests and generated build rules **without network access**. `restore` verifies everything already installed, then recreates *missing packages* using the lock. On a clean online checkout, GitHub modules come from their exact commit and must match their locked hashes. If every package is already present, neither the network nor the original snapshots are needed. Offline package resolution does not install the compiler image or runtime dependencies.
+`list` reads the lock. `verify` checks the exact installed set, module digests and generated build rules **without network access**. `restore` verifies installed packages first, then recreates *missing packages* from their locked sources. Catalog restores work offline using the matching reviewed snapshot; GitHub restores download files from the exact commit. If all packages are already installed, neither the network nor the input snapshots are needed. Offline package resolution does not install the compiler image or runtime dependencies. Existing v1 local and GitHub locks need no migration.
 
-Restore never repairs modified files in place or silently changes the lock. If verification reports drift, inspect the change. To discard edits to one package, move its entire directory **outside** `hum_packages/` and run `restore`. If a local input changed, recover its original bytes first. Simultaneous writers are refused. After a killed writer, confirm no package command is running, move `.hum-package-write` out of the project if present, then run `restore`.
+Restore never repairs modified files in place or silently changes the lock. Inspect any reported drift. To discard edits, move the entire affected package directory **outside** `hum_packages/` and run `restore`. Recover the original bytes of a changed input snapshot first. Simultaneous writers are refused. After a killed writer, confirm no package command is running, move `.hum-package-write` out of the project if present, then run `restore`.
 
-The lock is a review boundary, not a publisher signature. Review the source and lock together, and build in a trusted workspace. Hum does not execute upstream build files, hooks or install scripts. Packages must have a `src/lib.rt`; only `.rt` files and nonempty module directories with lowercase ASCII identifier names are supported below `src/`. The generated library depends on Hum and Rattle's standard library only: there is no registry, version solver, transitive installation or native build step. Each library is limited to 256 modules, 1 MiB per module and 8 MiB total.
+The lock is a review boundary, not a publisher signature. Review the source and lock together and build in a trusted workspace. Hum does not execute upstream build files, hooks or install scripts. Packages must have `src/lib.rt`; only `.rt` files and nonempty module directories with lowercase ASCII identifier names are supported below `src/`. The generated library depends on Hum and Rattle's standard library only. There is no version solver, transitive installation or native build step. Each library is limited to 256 modules, 1 MiB per module and 8 MiB total.

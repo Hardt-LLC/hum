@@ -27,20 +27,20 @@ function archive(chapters, output) {
   const source = [
     ...template.flatMap(([dir, files]) => files.map(file => join(dir, file))),
     'README.md', 'package.json', 'package-lock.json', 'host/new.mjs', 'install-hum.py',
-    'host/ci.yml', 'lib/hum_records/BUILD.bazel', 'lib/hum_records/src/lib.rt', 'tests/records.test.mjs',
-    ...['counter', 'desk', 'server', 'api', 'gateway', 'ledger', 'native', 'jobs', 'dispatch', 'catalog', 'fieldnotes', 'relay'].flatMap(app =>
+    'host/ci.yml', 'tests/records.test.mjs',
+    ...['counter', 'desk', 'server', 'api', 'gateway', 'ledger', 'native', 'jobs', 'dispatch', 'catalog', 'fieldnotes', 'relay', 'triage'].flatMap(app =>
       ['BUILD.bazel', 'src/main.rt'].map(file => `examples/${app}/${file}`)),
-    'examples/relay/app.js',
-    ...['counter', 'desk', 'server', 'gateway', 'dispatch', 'fieldnotes', 'relay'].map(app => `examples/${app}/app.css`),
+    'examples/relay/app.js', 'examples/triage/src/pages.rt',
+    ...['counter', 'desk', 'server', 'gateway', 'dispatch', 'fieldnotes', 'relay', 'triage'].map(app => `examples/${app}/app.css`),
     ...['Dockerfile', '.dockerignore', 'bench.sh', 'client/main.go', 'client/main_test.go', 'gin/go.mod', 'gin/go.sum',
       'gin/main.go', 'axum/Cargo.toml', 'axum/Cargo.lock', 'axum/src/main.rs'].map(file => `bench/http/${file}`),
-    ...['Dockerfile', 'bench.sh', 'client.mjs', 'client.test.mjs', 'app/BUILD.bazel', 'app/src/main.rt', 'gin/go.mod',
+    ...['Dockerfile', 'bench.sh', 'client.mjs', 'client.test.mjs', 'rows.mjs', 'app/BUILD.bazel', 'app/src/main.rt', 'gin/go.mod',
       'gin/go.sum', 'gin/main.go', 'axum/Cargo.toml', 'axum/Cargo.lock', 'axum/src/main.rs'].map(file => `bench/service/${file}`),
     'examples/desk/src/screen.rt', 'bench/routes/BUILD.bazel', 'bench/routes/src/main.rt', 'tests/serve.mjs',
     'bench/service/codec/BUILD.bazel', 'bench/service/codec/src/main.rt',
     ...['auth', 'board', 'browser', 'catalog', 'export', 'fieldnotes', 'files', 'gateway', 'http', 'live', 'new', 'operations', 'policy', 'release', 'security', 'tools',
       'service', 'site', 'sql', 'state', 'store', 'streams', 'watch', 'dispatch', 'identity', 'jobs', 'native', 'postgres', 'redis',
-      'package', 'pg-tunnel', 'relay', 'relay-browser'].map(name => `tests/${name}.test.mjs`),
+      'package', 'pg-tunnel', 'relay', 'relay-browser', 's3', 'triage', 'triage-browser'].map(name => `tests/${name}.test.mjs`),
     'site/build.mjs', 'site/demo.mjs', 'site/dispatch.js', 'site/dispatch-worker.js', 'site/BUILD.bazel', ...assets.map(file => `site/assets/${file}`),
     ...['main', 'home', 'docs', 'book', 'prose', 'listing'].map(name => `site/src/${name}.rt`),
     ...chapters.map(slug => `site/src/book/${slug}.md`),
@@ -62,7 +62,7 @@ function archive(chapters, output) {
   execFileSync('tar', ['-czf', join(output, 'hum-cli.tar.gz'), '--', ...cliFiles], {cwd: root, env});
   const temp = mkdtempSync(join(tmpdir(), 'hum-download-'));
   try {
-    for (const [name, example] of [['starter', 'counter'], ['server', 'server'], ['api', 'api'], ['sql', 'dispatch'], ['jobs', 'jobs'], ['fieldnotes', 'fieldnotes'], ['relay', 'relay']]) {
+    for (const [name, example] of [['starter', 'counter'], ['server', 'server'], ['api', 'api'], ['sql', 'dispatch'], ['jobs', 'jobs'], ['fieldnotes', 'fieldnotes'], ['relay', 'relay'], ['triage', 'triage']]) {
       const cwd = createProject(join(temp, name), example);
       execFileSync('tar', ['-czf', join(output, `hum-${name}.tar.gz`), '.'], {cwd, env});
     }
@@ -73,6 +73,8 @@ function archive(chapters, output) {
 
 function build(bundleDir) {
   const frames = execFileSync(command, [...args, '--export'], { encoding: 'utf8', maxBuffer: 8 * 1024 * 1024, timeout: 30000 });
+  const lines = frames.trimEnd().split('\n');
+  const index = JSON.parse(lines.pop());
   // The starter archive runs tar from a different working directory.
   const output = bundleDir ? resolve(bundleDir) : join(root, '.hum/site');
   if (!bundleDir) {
@@ -81,10 +83,13 @@ function build(bundleDir) {
   }
   mkdirSync(join(output, 'assets'), {recursive: true});
   for (const file of assets) copyFileSync(join(root, 'site/assets', file), join(output, 'assets', file));
+  if (!bundleDir) {
+    writeFileSync(join(output, 'assets/docs.js'), `import { setupSearch } from './site.js';\nsetupSearch(${JSON.stringify(index)});\n`);
+  }
 
   const pages = new Map();
   const chapters = [];
-  for (const line of frames.trimEnd().split('\n')) {
+  for (const line of lines) {
     const [file, title, description, html] = line.split('\t');
     const guide = /^docs\/([a-z-]+)\.html$/.exec(file);
     if ((!guide && file !== 'index.html') || !html || pages.has('/' + file)) throw new Error('Invalid site frame');
@@ -92,6 +97,7 @@ function build(bundleDir) {
     const base = guide ? '../assets/' : './assets/';
     const page = { title, description, args: [file], icon: base + 'mark.svg', stylesheet: base + 'site.css', script: base + 'site.js' };
     if (!bundleDir) {
+      if (guide) page.script = base + 'docs.js';
       page.canonical = 'https://hardt-llc.github.io/hum/' + file.replace(/\bindex\.html$/, '');
       page.preview = 'https://hardt-llc.github.io/hum/assets/hummingbird.webp';
       writeFileSync(join(output, file), renderDocument(page, html));
@@ -105,7 +111,7 @@ function build(bundleDir) {
     return;
   }
   const files = [...assets.map(name => '/assets/' + name), '/hum.tar.gz', '/hum-starter.tar.gz', '/hum-server.tar.gz',
-    '/hum-api.tar.gz', '/hum-sql.tar.gz', '/hum-jobs.tar.gz', '/hum-fieldnotes.tar.gz', '/hum-relay.tar.gz', '/hum-cli.tar.gz'];
+    '/hum-api.tar.gz', '/hum-sql.tar.gz', '/hum-jobs.tar.gz', '/hum-fieldnotes.tar.gz', '/hum-relay.tar.gz', '/hum-triage.tar.gz', '/hum-cli.tar.gz'];
   const manifest = pathToFileURL(join(output, 'routes.json'));
   writeFileSync(manifest, JSON.stringify({pages: [...pages], assets: files.map(path => [path, types[extname(path)]])}));
   return manifest;
@@ -113,7 +119,7 @@ function build(bundleDir) {
 
 export function siteServer() {
   if (['HUM_KEYS', 'HUM_IDENTITY', 'HUM_ACCOUNTS', 'HUM_MAIL_DIR', 'HUM_REDIS', 'HUM_REDIS_NAMESPACE', 'HUM_JOB_ROLE',
-    'HUM_CORS_ORIGINS', 'HUM_STATIC_DIR', 'HUM_UPLOAD_DIR', 'HUM_PAGE_SCRIPT'].some(k => process.env[k] !== undefined) ||
+    'HUM_CORS_ORIGINS', 'HUM_STATIC_DIR', 'HUM_UPLOAD_DIR', 'HUM_S3', 'HUM_NATIVE_KEYS', 'HUM_PAGE_SCRIPT'].some(k => process.env[k] !== undefined) ||
       Number(process.env.HUM_READERS ?? 0) !== 0 || Number(process.env.HUM_WRITERS ?? 1) !== 1 || Number(process.env.HUM_METRICS ?? 0) !== 0) {
     throw new Error('Configured HTTP services require an HTTP router.');
   }

@@ -74,6 +74,33 @@ One upload carries at most **1 MiB** of file bytes, including when sent in chunk
 
 The upload directory must already exist, be writable by the host and be dedicated to a single running host. IDs and bytes survive a restart with the same directory. No client filename is used on disk and no existing object is overwritten. A full store (1,024 objects or 64 MiB of file data) rejects new saves with **507**; an oversized request receives **413**. Use a storage quota if you also need a limit on filesystem overhead. Stop the host before archiving or pruning the directory. A crash during a save can leave a staging file or an unacknowledged object; application state and file storage do not form one transaction.
 
+## Store uploads in a private S3 bucket {#s3}
+
+To share files across hosts or keep them off the application disk, install the `s3` adapter with `./hum add s3`. Create a dedicated **private** bucket on a service that supports path-style S3 requests, Signature Version 4 and conditional `PutObject` with `If-None-Match: *`. Do not enable anonymous reads. Grant the host `s3:PutObject` and `s3:GetObject` on `arn:aws:s3:::YOUR-BUCKET/hum/*`. Hum does not create or list buckets, delete objects, or need administrative credentials.
+
+Create a private regular JSON file outside your project, public assets and image build context. Only its absolute path goes in `HUM_S3`. The following values illustrate its shape; supply credentials using your secret manager, not a command line or a checked-in file.
+
+```json
+{
+  "endpoint": "https://s3.us-east-1.amazonaws.com",
+  "region": "us-east-1",
+  "bucket": "my-private-hum-uploads",
+  "accessKeyId": "YOUR_ACCESS_KEY_ID",
+  "secretAccessKey": "YOUR_SECRET_ACCESS_KEY"
+}
+```
+
+For temporary credentials include a `sessionToken` string. Set the file mode to `0400` or `0600`; symlinks, hard links, macOS ACLs and group/world-readable files are rejected. Keep parent directories under operator control. For a release, run `./hum add s3` **before** building the image, mount the file read-only where the host user (UID 1000 in the supplied image) can read it, and set `HUM_S3` to the path **inside** the container. For example, locally:
+
+```
+unset HUM_UPLOAD_DIR
+HUM_S3=/absolute/private/uploads.json ./hum dev examples/gateway
+```
+
+Use the same routes, forms, IDs and receipts as local storage. All hosts sharing files need the same bucket; switching stores does not migrate existing IDs. The endpoint must be a canonical HTTPS origin, without credentials, a path, query or fragment. TLS certificates are verified. Plain HTTP is accepted only on literal loopback IP addresses for local testing. Hum uses no environment credentials or AWS profiles and never follows a redirect or returns a signed URL. Restart the host after rotating credentials.
+
+The 1 MiB per-file limit and inline PNG checks apply to both adapters. Hum enforces local aggregate quotas only for the directory adapter; set object-store quotas, retention and lifecycle policies at the provider. Only Hum should write the `hum/` prefix. Binary downloads and verified inline PNGs pass through the authorized host route, with host-selected headers. The host gives each object-store request five seconds and does not retry a write. A duplicate ID fails with **409**; a failed write or timeout returns **503** and prevents the proposed SQL or stored-state change from committing. A lost acknowledgment or later database failure can leave an unreferenced object. Reconcile storage against application records before deleting anything.
+
 ## Publish a static directory {#static}
 
 `curl "$base/static/hello.txt"` reads the example above. With `HUM_STATIC_DIR` enabled, `/static/` accepts only `GET` and `HEAD`. Host authentication still applies. These files do not go through Rattle route guards: publish only files suitable for **every** caller admitted by the host. Keep both directories and their parents under operator control, never writable by untrusted local users.

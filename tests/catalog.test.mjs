@@ -29,7 +29,7 @@ for (const driver of ['SQLite', 'PostgreSQL']) {
       let ours = false;
       t.after(async () => {
         try {
-          if (ours) await admin.query('DROP TABLE IF EXISTS public.catalog_items, public.catalog_brands, public.hum_migrations');
+          if (ours) await admin.query('DROP TABLE IF EXISTS public.catalog_features, public.catalog_items, public.catalog_brands, public.hum_migrations');
         } finally { await admin.end(); }
       });
       const existing = await admin.query("SELECT 1 FROM pg_class WHERE relnamespace = 'public'::regnamespace LIMIT 1");
@@ -84,6 +84,27 @@ for (const driver of ['SQLite', 'PostgreSQL']) {
       assert.equal(collectionCall?.statements, 1, 'loading three parent collections does not query each brand');
       assert.deepEqual(await list('/brands/items?size=1&after_id=1'), [{brand:archive, items:[]}]);
       assert.deepEqual(await list('/brands/items?after_id=8'), []);
+
+      const feature = (brand_id, item_id, replaces) => fetch(base + '/brands/featured', {method:'POST',
+        headers:{'Content-Type':'application/json'}, body:JSON.stringify({brand_id, item_id, replaces})});
+      assert.equal((await feature(1, 2)).status, 201);
+      assert.equal((await feature(1, 4)).status, 201);
+      assert.equal((await feature(7, 2)).status, 201); // An item can appear under multiple brands.
+      assert.deepEqual(await list('/brands/featured?size=1'), [{brand:first, items:[a, c]}]);
+      const featured = await fetch(base + '/brands/featured?size=3');
+      assert.equal(featured.status, 200);
+      assert.deepEqual(await featured.json(), [{brand:first, items:[a, c]}, {brand:archive, items:[c]}, {brand, items:[]}]);
+      assert.equal(events.find(e => e.event === 'request' && e.requestId === featured.headers.get('x-request-id'))?.statements, 1);
+      assert.deepEqual(await list('/brands/featured?after_id=1&size=1'), [{brand:archive, items:[c]}]);
+      assert.deepEqual(await list('/brands/featured?after_id=8'), []);
+      assert.equal((await feature(7, 17, 4)).status, 409); // New link was inserted before checking the old one.
+      assert.deepEqual(await list('/brands/featured?after_id=1&size=1'), [{brand:archive, items:[c]}]);
+      assert.equal((await feature(7, 17, 2)).status, 201);
+      assert.deepEqual(await list('/brands/featured?after_id=1&size=1'), [{brand:archive, items:[b]}]);
+      assert.deepEqual(await list('/brands/featured?size=1'), [{brand:first, items:[a, c]}]);
+      assert.equal((await feature(7, 17)).status, 409);
+      assert.equal((await feature(7, 99)).status, 409);
+      assert.equal((await feature(7, 17, 17)).status, 422);
       assert.deepEqual(await list('/items/related?size=2'), [
         {id:4, name:'Loose leaf', rank:1, brand:null},
         {id:17, name:"Mica's ?; 雪", rank:1, brand:{id:1, name:'Field Press', imprint:'Independent'}},
@@ -160,7 +181,9 @@ for (const driver of ['SQLite', 'PostgreSQL']) {
     });
     await t.test('an exact grouped total can cancel after intermediate signed 64-bit overflow', async t => {
       const values = Array.from({length:2050}, (_, i) => `(${i + 500},'Page',${i < 1025 ? '-' : ''}9007199254740991,1)`);
-      const seed = `DELETE FROM catalog_items; INSERT INTO catalog_items(id,name,display_rank,brand_id) VALUES ${values.join(',')}`;
+      const seed = `DELETE FROM catalog_features; DELETE FROM catalog_items;
+        INSERT INTO catalog_items(id,name,display_rank,brand_id) VALUES ${values.join(',')};
+        INSERT INTO catalog_features(brand_id,item_id) SELECT 1,id FROM catalog_items WHERE id < 757`;
       if (admin) await admin.query(seed);
       else {
         const {DatabaseSync} = await import('node:sqlite');
@@ -169,6 +192,8 @@ for (const driver of ['SQLite', 'PostgreSQL']) {
       }
       const base = await serve(t, 'catalog', undefined, {database});
       assert.equal((await fetch(base + '/brands/items?after_id=0&size=1')).status, 500, 'more than 256 joined rows cannot be truncated');
+      assert.equal((await fetch(base + '/brands/featured?after_id=0&size=1')).status, 500, 'a through page never splits a parent with 257 links');
+      assert.deepEqual((await (await fetch(base + '/brands/featured?after_id=1&size=1')).json())[0].items, []);
       const response = await fetch(base + '/items/stats');
       assert.equal(response.status, 200);
       assert.deepEqual(await response.json(), [{brand_id:1, items:2050, ranked:2050, min:-9007199254740991, max:9007199254740991, total:0}]);

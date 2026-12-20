@@ -26,5 +26,11 @@ fn main() -> io::Result<()> {
     app.read("/", home);
     app.read("/api/count", count);
     app.post("/api/count", increment);
+    app.guarded_group("/api/access/:owner", |_, req| {
+        let owner = req.params().single("owner").unwrap();
+        if req.can_manage(owner, "operator") { None } else { Some(Response::error(403, "Owner or operator required")) }
+    }, |access| access.read("/", |_, req| Response::json(200, Json::object(vec![
+        ("user", Json::string(req.user().unwrap())), ("session", Json::Bool(req.has_session())),
+    ]))));
     match Native::from_args()? { Some(native) => native.serve(app), None => app.run() }
 }

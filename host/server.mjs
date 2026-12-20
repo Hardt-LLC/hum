@@ -45,7 +45,7 @@ export function renderDocument({title = 'Hum', lang = 'en', description, icon, s
 
 export function createServer({ command, args = [], css, title = 'Hum', lang = 'en', proxy, log,
   manifest, database, readers = 0, writers = 1, keys, identity, accounts, mailDir, sessionSeconds, redis, redisNamespace, jobRole,
-  corsOrigins, requestsPerMinute, metrics = false, staticDir, uploadDir, pageScript,
+  corsOrigins, requestsPerMinute, metrics = false, staticDir, uploadDir, s3, pageScript,
   maxSessions = 32, maxPerUser = proxy ? 6 : maxSessions, idleTimeoutMs = 15 * 60_000,
   frameTimeoutMs = 30_000, shutdownTimeoutMs = 15_000, workerEnv = proxy ? {} : undefined }) {
   if (typeof command !== 'string' || !command || command.includes('\0') || !Array.isArray(args) ||
@@ -86,7 +86,7 @@ export function createServer({ command, args = [], css, title = 'Hum', lang = 'e
   const operations = createOperations({metrics, log, sessions});
   const counts = new Map();
   const workers = new Set();
-  let draining, probe, app, ready = !access && !shared;
+  let draining, probe, app, ready = !access && !shared && s3 === undefined;
 
   function stopAll() {
     for (const worker of workers) worker.stop();
@@ -263,10 +263,10 @@ export function createServer({ command, args = [], css, title = 'Hum', lang = 'e
         }
         app = await httpApplication(worker, (reply, nonce) => renderDocument({title: reply.title || title, lang,
           stylesheet: css ? '/app.css' : undefined, script: nonce ? '/app.js' : undefined, nonce}, reply.body), pageCsp,
-          {database, readers, writers, startPeer: launch, startWorker, access, shared, jobRole, staticDir, uploadDir, mailDir, streams, operations, admit, pageScript});
+          {database, readers, writers, startPeer: launch, startWorker, access, shared, jobRole, staticDir, uploadDir, s3, mailDir, streams, operations, admit, css, pageScript});
         worker.closed.then(() => streams.close());
         if (draining) app.stopScheduling();
-      } else if (shared || access || readers || writers > 1 || staticDir || uploadDir || metrics || corsOrigins?.length || pageScript) {
+      } else if (shared || access || readers || writers > 1 || staticDir || uploadDir || s3 !== undefined || metrics || corsOrigins?.length || pageScript) {
         throw error(503, 'Configured HTTP services require an HTTP router.');
       }
       ready = true;
@@ -301,6 +301,7 @@ export function createServer({ command, args = [], css, title = 'Hum', lang = 'e
 }
 
 async function main(argv) {
+  if (process.env.HUM_NATIVE_KEYS !== undefined) throw error(400, 'HUM_NATIVE_KEYS is for the native server, not the Node host.');
   const sep = argv.indexOf('--');
   if (sep < 0 || !argv[sep + 1]) throw error(400, 'Usage: node host/server.mjs [--production] [--port N] [--title TEXT] [--css FILE] [--lang LANG] -- COMMAND [ARGS...]');
   const {values} = parseArgs({args: argv.slice(0, sep), options: {
@@ -322,6 +323,7 @@ async function main(argv) {
   options.identity = process.env.HUM_IDENTITY;
   options.staticDir = process.env.HUM_STATIC_DIR;
   options.uploadDir = process.env.HUM_UPLOAD_DIR;
+  options.s3 = process.env.HUM_S3;
   if (!production) options.pageScript = process.env.HUM_PAGE_SCRIPT;
   options.corsOrigins = process.env.HUM_CORS_ORIGINS?.split(',').map(value => value.trim());
   if (process.env.HUM_REQUESTS_PER_MINUTE !== undefined) options.requestsPerMinute = Number(process.env.HUM_REQUESTS_PER_MINUTE);

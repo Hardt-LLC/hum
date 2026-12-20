@@ -16,6 +16,42 @@ enum Body {
     Text(String),
 }
 
+/// An owned, validated value supplied by application middleware.
+/// Text is limited to 1,024 UTF-8 bytes; none of these values grants authority.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ContextValue { Text(String), U32(u32), Bool(bool) }
+
+/// Middleware values for this dispatch only. An unused context allocates nothing.
+pub struct Context {
+    values: Vec<(&'static str, ContextValue)>,
+}
+
+impl Context {
+    pub fn get(&self, key: &str) -> Option<&ContextValue> {
+        self.values.iter().find(|(name, _)| *name == key).map(|(_, value)| value)
+    }
+
+    pub fn text(&self, key: &str) -> Option<&str> {
+        match self.get(key) { Some(ContextValue::Text(value)) => Some(value.as_str()), _ => None }
+    }
+
+    pub fn u32(&self, key: &str) -> Option<u32> {
+        match self.get(key) { Some(ContextValue::U32(value)) => Some(*value), _ => None }
+    }
+
+    pub fn boolean(&self, key: &str) -> Option<bool> {
+        match self.get(key) { Some(ContextValue::Bool(value)) => Some(*value), _ => None }
+    }
+
+    fn insert(&mut self, key: &'static str, value: ContextValue) -> Option<Response> {
+        if self.values.len() >= 16 || self.get(key).is_some() || matches!(&value, ContextValue::Text(text) if text.len() > 1024) {
+            return Some(Response::error(500, "Invalid middleware context"));
+        }
+        self.values.push((key, value));
+        None
+    }
+}
+
 pub struct Request {
     method: String,
     route: Route,
@@ -25,6 +61,7 @@ pub struct Request {
     session: bool,
     request_id: String,
     body: Body,
+    context: Context,
 }
 
 impl Request {
@@ -32,6 +69,7 @@ impl Request {
     pub fn path(&self) -> &str { self.route.path() }
     pub fn params(&self) -> &Data { &self.params }
     pub fn query(&self) -> &Data { self.route.query() }
+    pub fn context(&self) -> &Context { &self.context }
 
     /// Only the host can supply an authenticated principal.
     pub fn user(&self) -> Option<&str> {
@@ -238,13 +276,20 @@ impl<S> Call<'_, S> {
     }
 }
 
-struct Layer<S> {
-    before: Guard<S>,
-    after: Option<After<S>>,
+type Provider<S> = fn(&S, &Request) -> Result<ContextValue, Response>;
+
+enum Layer<S> {
+    Check(Guard<S>, Option<After<S>>),
+    Provide(&'static str, Provider<S>),
 }
 
 impl<S> Clone for Layer<S> {
-    fn clone(&self) -> Self { Self { before: self.before, after: self.after } }
+    fn clone(&self) -> Self {
+        match self {
+            Self::Check(before, after) => Self::Check(*before, *after),
+            Self::Provide(key, derive) => Self::Provide(*key, *derive),
+        }
+    }
 }
 
 struct Endpoint<S> {
@@ -278,6 +323,7 @@ pub struct Router<S> {
     routes: Routes<S>,
     prefix: String,
     scoped: Vec<Layer<S>>,
+    in_scope: bool,
 }
 
 // A leading 1 followed by one bit per segment (literal = 1). Only routes of
@@ -321,21 +367,29 @@ fn allow(methods: u8) -> String {
 impl<S> Router<S> {
     pub fn new(state: S) -> Self {
         Router { state, routes: Routes { fixed: HashMap::new(), patterns: Vec::new(), global: Vec::new() },
-                 prefix: String::new(), scoped: Vec::new() }
+                 prefix: String::new(), scoped: Vec::new(), in_scope: false }
     }
 
     pub(crate) fn into_parts(self) -> (S, Routes<S>) { (self.state, self.routes) }
 
+    /// Limit middleware to the routes registered here, without changing their paths.
+    pub fn scope(&mut self, register: impl FnOnce(&mut Self)) {
+        let previous = self.in_scope;
+        let layers = self.scoped.len();
+        self.in_scope = true;
+        register(self);
+        self.in_scope = previous;
+        self.scoped.truncate(layers);
+    }
+
     /// Register a path prefix. A child `/` names the group root, not a trailing slash.
     pub fn group(&mut self, prefix: &str, register: impl FnOnce(&mut Self)) {
         let path_len = self.prefix.len();
-        let layers = self.scoped.len();
         assert!(prefix.starts_with('/') && prefix != "/", "expected a non-root group prefix");
         self.prefix.push_str(prefix);
         pattern_rank(&self.prefix).expect("invalid HTTP group prefix");
-        register(self);
+        self.scope(register);
         self.prefix.truncate(path_len);
-        self.scoped.truncate(layers);
     }
 
     /// Apply the guard before any route or nested group registered in this scope.
@@ -346,16 +400,21 @@ impl<S> Router<S> {
         });
     }
 
-    fn layer(&mut self, before: Guard<S>, after: Option<After<S>>) {
-        let layers = if self.prefix.is_empty() { &mut self.routes.global } else { &mut self.scoped };
-        layers.push(Layer { before, after });
+    fn layer(&mut self, layer: Layer<S>) {
+        if self.in_scope { self.scoped.push(layer); } else { self.routes.global.push(layer); }
+    }
+
+    /// Publish a validated value for later layers and the handler. An error stops entry.
+    pub fn provide(&mut self, key: &'static str, derive: Provider<S>) {
+        assert!(!key.is_empty() && key.len() <= 64, "expected a context key of 1 to 64 bytes");
+        self.layer(Layer::Provide(key, derive));
     }
 
     /// Root guards apply to all routes. In a group, register guards before its routes.
-    pub fn guard(&mut self, guard: Guard<S>) { self.layer(guard, None); }
+    pub fn guard(&mut self, guard: Guard<S>) { self.layer(Layer::Check(guard, None)); }
 
     /// Enter in registration order. Even on denial, unwind entered layers in reverse.
-    pub fn middleware(&mut self, before: Guard<S>, after: After<S>) { self.layer(before, Some(after)); }
+    pub fn middleware(&mut self, before: Guard<S>, after: After<S>) { self.layer(Layer::Check(before, Some(after))); }
 
     fn add(&mut self, method: u8, path: &str, action: Action<S>) {
         assert!(path.starts_with('/'), "expected an absolute HTTP path");
@@ -456,21 +515,21 @@ impl<S> Routes<S> {
 impl<S> Router<S> {
     /// Dispatch without a socket. Supply the bare media type, not its charset parameters.
     pub fn handle(&mut self, method: &str, target: &str, content_type: &str, body: &str) -> Response {
-        self.routes.handle_local(&mut self.state, method, target, content_type, body)
+        self.routes.handle_local(&mut self.state, method, target, content_type, body, "", "")
     }
 
-    fn dispatch(&mut self, method: &str, target: &str, user: &str, session: bool, roles: &str, id: &str, content_type: &str, body: &str) -> Response {
+    pub(crate) fn dispatch(&mut self, method: &str, target: &str, user: &str, session: bool, roles: &str, id: &str, content_type: &str, body: &str) -> Response {
         self.routes.dispatch(State::Local(&mut self.state), method, target, user, session, roles, id, content_type, body)
     }
 }
 
 impl<S> Routes<S> {
-    pub(crate) fn handle_local(&self, state: &mut S, method: &str, target: &str, content_type: &str, body: &str) -> Response {
-        self.dispatch(State::Local(state), method, target, "", false, "", "", content_type, body)
+    pub(crate) fn handle_local(&self, state: &mut S, method: &str, target: &str, content_type: &str, body: &str, user: &str, roles: &str) -> Response {
+        self.dispatch(State::Local(state), method, target, user, false, roles, "", content_type, body)
     }
 
-    pub(crate) fn handle_native(&self, state: &RwLock<S>, method: &str, target: &str, content_type: &str, body: &str) -> Response {
-        self.dispatch(State::Shared(state), method, target, "", false, "", "", content_type, body)
+    pub(crate) fn handle_native(&self, state: &RwLock<S>, method: &str, target: &str, content_type: &str, body: &str, user: &str, roles: &str) -> Response {
+        self.dispatch(State::Shared(state), method, target, user, false, roles, "", content_type, body)
     }
 
     fn dispatch(&self, state: State<'_, S>, method: &str, target: &str, user: &str, session: bool, roles: &str, id: &str, content_type: &str, body: &str) -> Response {
@@ -501,11 +560,11 @@ impl<S> Routes<S> {
             _ if body.is_empty() => Body::None,
             _ => return Response::error(415, "Unsupported media type"),
         };
-        let request = Request { method: method.to_string(), route, params, user: user.to_string(), roles: roles.to_string(),
-            session, request_id: id.to_string(), body };
+        let mut request = Request { method: method.to_string(), route, params, user: user.to_string(), roles: roles.to_string(),
+            session, request_id: id.to_string(), body, context: Context { values: Vec::new() } };
         let mut response = match &endpoint.action {
-            Action::Read(action) => state.read(|s| endpoint.invoke(&self.global, Call::Read(s, action), &request)),
-            Action::Write(action) => state.write(|s| endpoint.invoke(&self.global, Call::Write(s, action), &request)),
+            Action::Read(action) => state.read(|s| endpoint.invoke(&self.global, Call::Read(s, action), &mut request)),
+            Action::Write(action) => state.write(|s| endpoint.invoke(&self.global, Call::Write(s, action), &mut request)),
         };
         // Only a registered literal or a route pattern can reach the log.
         // Never substitute the requested path for a captured parameter.
@@ -516,18 +575,24 @@ impl<S> Routes<S> {
 
 impl<S> Endpoint<S> {
     // Keep guards, handler and after hooks on the same borrow, including on denial.
-    fn invoke(&self, global: &[Layer<S>], mut call: Call<'_, S>, request: &Request) -> Response {
+    fn invoke(&self, global: &[Layer<S>], mut call: Call<'_, S>, request: &mut Request) -> Response {
         let layers = global.iter().chain(self.layers.iter());
         let mut remaining = global.len() + self.layers.len();
         let mut denied = None;
         for layer in layers.clone() {
             remaining -= 1;
-            denied = (layer.before)(call.state(), request);
+            denied = match layer {
+                Layer::Check(before, _) => before(call.state(), request),
+                Layer::Provide(key, derive) => match derive(call.state(), request) {
+                    Ok(value) => request.context.insert(*key, value),
+                    Err(response) => Some(response),
+                },
+            };
             if denied.is_some() { break; }
         }
         let mut response = match denied { Some(response) => response, None => call.handle(request) };
         for layer in layers.rev().skip(remaining) {
-            if let Some(after) = layer.after { response = after(call.state(), request, response); }
+            if let Layer::Check(_, Some(after)) = layer { response = after(call.state(), request, response); }
         }
         response
     }

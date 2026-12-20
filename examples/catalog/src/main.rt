@@ -14,6 +14,9 @@ const BRAND_ID: Integer = BRANDS.integer("id");
 const BRAND_NAME: Text = BRANDS.text("name");
 
 const IMPRINT: Text = BRANDS.text("imprint");
+const FEATURES: Table = Table::new("catalog_features");
+const FEATURE_BRAND: Integer = FEATURES.integer("brand_id");
+const FEATURE_ITEM: Integer = FEATURES.integer("item_id");
 
 hum::model! { struct Item(ITEMS) { id: i64 => ID, name: String => NAME, rank: i64 => RANK, brand_id: Option<i64> => ITEM_BRAND } }
 hum::model! { struct Brand(BRANDS) { id: i64 => BRAND_ID, name: String => BRAND_NAME, imprint: String => IMPRINT } }
@@ -139,8 +142,13 @@ fn brands(db: &Database, req: &Request) -> Response {
 
 fn brand_items(db: &Database, req: &Request) -> Response {
     let args = match req.bind_query::<BrandPage>() { Ok(v) => v, Err(e) => return e };
-    let relation = BRANDS.left_join(ITEMS, BRAND_ID.matches(ITEM_BRAND));
-    match db.select(relation.collection::<Brand, Item>(ID, args.after, args.size)) {
+    let page = if req.path() == "/brands/featured" {
+        BRANDS.left_join(FEATURES, BRAND_ID.matches(FEATURE_BRAND))
+            .through::<Brand, Item>(FEATURE_ITEM, ID, Order::Desc, args.after, args.size)
+    } else {
+        BRANDS.left_join(ITEMS, BRAND_ID.matches(ITEM_BRAND)).collection::<Brand, Item>(ID, args.after, args.size)
+    };
+    match db.select(page) {
         Ok(groups) => Response::json(200, Json::Array(groups.into_iter().map(|(brand, items)| {
             let items = items.into_iter().map(|item| Json::object(vec![("id", Json::i64(item.id)),
                 ("name", Json::String(item.name)), ("rank", Json::i64(item.rank)), ("brand_id", number(item.brand_id))])).collect();
@@ -148,6 +156,32 @@ fn brand_items(db: &Database, req: &Request) -> Response {
         }).collect())),
         Err(error) => error,
     }
+}
+
+struct Feature { brand: i64, item: i64, replaces: Option<i64> }
+impl<'a> Bind<'a> for Feature {
+    fn bind(f: Fields<'a>) -> Result<Self, Invalid> {
+        f.only(&["brand_id", "item_id", "replaces"])?;
+        let brand = i64::from(f.u32("brand_id", 1, u32::MAX)?);
+        let item = i64::from(f.u32("item_id", 1, u32::MAX)?);
+        let replaces = if f.has("replaces") { Some(i64::from(f.u32("replaces", 1, u32::MAX)?)) } else { None };
+        if replaces == Some(item) { return Err(Invalid::new("replaces", "Choose a different item to replace")); }
+        Ok(Self { brand, item, replaces })
+    }
+}
+
+fn feature(db: &mut Database, req: &Request) -> Response {
+    let input = match req.bind_json::<Feature>() { Ok(v) => v, Err(e) => return e };
+    Response::from(db.transaction(|tx| {
+        let inserted = tx.execute("INSERT INTO catalog_features(brand_id,item_id) SELECT catalog_brands.id,catalog_items.id FROM catalog_brands INNER JOIN catalog_items ON catalog_items.id = ? WHERE catalog_brands.id = ? ON CONFLICT (brand_id,item_id) DO NOTHING",
+            vec![Json::i64(input.item), Json::i64(input.brand)])?;
+        if inserted != 1 { return Err(Response::error(409, "Cannot feature this item for this brand")); }
+        if let Some(old) = input.replaces {
+            let removed = tx.delete(FEATURES, vec![FEATURE_BRAND.eq(input.brand), FEATURE_ITEM.eq(old)])?;
+            if removed != 1 { return Err(Response::error(409, "The item to replace is not featured by this brand")); }
+        }
+        Ok(Response::empty(201))
+    }))
 }
 
 struct Stats { min: Option<i64>, size: u32 }
@@ -179,7 +213,9 @@ fn main() -> std::io::Result<()> {
     app.read("/items/stats", stats);
     app.read("/brands", brands);
     app.read("/brands/items", brand_items);
+    app.read("/brands/featured", brand_items);
     app.post("/brands", add_brand);
+    app.post("/brands/featured", feature);
     app.post("/items", import);
     app.run_schema(&[
         Migration::Create("brands", BRANDS, &[BRAND_ID.column().primary_key(), BRAND_NAME.column().required()]),
@@ -189,5 +225,6 @@ fn main() -> std::io::Result<()> {
         Migration::AddColumn("brand-imprint", BRANDS, IMPRINT.add_default("Independent")),
         Migration::Index("brand-rank-index", "catalog_brand_rank", ITEMS, &[ITEM_BRAND.column(), RANK.column()]),
         Migration::Index("brand-item-index", "catalog_brand_item", ITEMS, &[ITEM_BRAND.column(), ID.column()]),
+        Migration::Sql("featured-items", "CREATE TABLE catalog_features(brand_id BIGINT NOT NULL REFERENCES catalog_brands(id),item_id BIGINT NOT NULL REFERENCES catalog_items(id),PRIMARY KEY (brand_id,item_id))"),
     ])
 }

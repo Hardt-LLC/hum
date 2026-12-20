@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { chmod, copyFile, link, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { createConnection, createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -69,7 +70,7 @@ async function exchange(port, method, fields = '', payload = '', path = '/api/co
   } finally { client.socket.destroy(); }
 }
 
-async function startNative(t, workers, example = 'native', store, postgres, pool) {
+async function startNative(t, workers, example = 'native', store, postgres, pool, keys) {
   const reservation = createServer();
   reservation.listen(0, host);
   await once(reservation, 'listening');
@@ -81,6 +82,7 @@ async function startNative(t, workers, example = 'native', store, postgres, pool
   if (store !== undefined) env.HUM_NATIVE_STORE = store;
   if (postgres !== undefined) env.HUM_NATIVE_PG_SOCKET = postgres;
   if (pool !== undefined) env.HUM_NATIVE_PG_POOL = String(pool);
+  if (keys !== undefined) env.HUM_NATIVE_KEYS = keys;
   const child = spawn('./hum', ['native', `examples/${example}`, String(port)], {env, stdio: ['ignore', 'ignore', 'pipe']});
   let log = '';
   child.stderr.setEncoding('utf8').on('data', chunk => { log = (log + chunk).slice(-4096); });
@@ -93,7 +95,7 @@ async function startNative(t, workers, example = 'native', store, postgres, pool
   while (child.exitCode === null && child.signalCode === null && Date.now() < deadline) {
     try {
       const {status} = await exchange(port, 'HEAD', '', '', '/');
-      assert.equal(status, 200);
+      assert.equal(status, keys === undefined ? 200 : 401);
       return port;
     } catch (e) {
       // Docker may publish the port just before the app has bound its listener.
@@ -107,6 +109,8 @@ async function startNative(t, workers, example = 'native', store, postgres, pool
 
 test('native counter over loopback TCP', {timeout: 75000}, async t => {
   const port = await startNative(t);
+  const spoofed = 'X-Hum-User: alice\r\nX-Hum-Roles: operator\r\nAuthorization: Bearer unconfigured\r\n';
+  assert.equal((await exchange(port, 'GET', spoofed, '', '/api/access/alice')).status, 403);
 
   await t.test('keeps the same socket across HEAD, pipelined OPTIONS, POST body and GET', async () => {
     const client = await connect(port);
@@ -294,6 +298,112 @@ async function tempStore(t) {
   return dir;
 }
 
+const bearer = key => `Authorization: Bearer ${key}\r\n`;
+
+async function nativeKeys(t) {
+  const path = join(await tempStore(t), 'keys');
+  const token = () => randomBytes(32).toString('hex');
+  const alice = token(), bot = token(), limitedBot = token();
+  await writeFile(path, `alice - ${alice}\nrobot operator,moderator ${bot}\nrobot - ${limitedBot}\n`, {mode: 0o600});
+  return {path, alice, bot, limitedBot};
+}
+
+for (const workers of [1, 4]) test(`native bearer keys bind each request to its own principal (${workers} workers)`, {timeout: 25000}, async t => {
+  const {path, alice, bot, limitedBot} = await nativeKeys(t);
+  const port = await startNative(t, workers, 'native', undefined, undefined, undefined, path);
+  const spoof = 'X-Hum-User: robot\r\nX-Hum-Roles: operator\r\nCookie: hum=session\r\n';
+  for (const fields of [spoof, bearer(alice.slice(1)), bearer(alice + '0'), bearer('a'.repeat(1024)),
+    bearer(alice) + bearer(alice), bearer(alice) + bearer(bot), `Authorization: Basic ${alice}\r\n`,
+    `Authorization: Bearer \t${alice}\r\n`,
+    bearer(alice.slice(0, -1) + (alice.endsWith('0') ? '1' : '0'))]) {
+    const denied = await exchange(port, 'POST', fields);
+    assert.equal(denied.status, 401);
+    assert.match(denied.headers.get('www-authenticate'), /^Bearer\b/);
+    assert.ok(!denied.body.includes(alice) && !denied.body.includes(bot));
+  }
+  assert.equal((await exchange(port, 'GET', bearer(alice))).body, '0');
+  assert.equal((await exchange(port, 'GET', `Authorization: bEaReR   ${alice}\r\n`, '', '/api/access/alice')).status, 200);
+  assert.equal((await exchange(port, 'GET', bearer(alice) + spoof, '', '/api/access/robot')).status, 403);
+  assert.equal((await exchange(port, 'GET', bearer(limitedBot), '', '/api/access/alice')).status, 403,
+    'two keys for the same user must not combine their roles');
+  assert.equal((await exchange(port, 'POST', 'Content-Type: text/plain\r\nContent-Length: 40\r\n')).status, 401,
+    'an unauthenticated request need not finish sending its body');
+  assert.equal((await exchange(port, 'GET', bearer(bot) + 'Origin: http://other.test\r\n')).status, 403);
+  const client = await connect(port);
+  try {
+    client.socket.write(request('GET', bearer(alice) + spoof, '/api/access/alice') +
+      request('GET', bearer(bot), '/api/access/alice') + request('HEAD', '', '/api/count') + request('POST', bearer(bot)));
+    for (const user of ['alice', 'robot']) {
+      const reply = await client.response('GET');
+      assert.equal(reply.status, 200);
+      assert.deepEqual(JSON.parse(reply.body), {user, session: false});
+      assert.ok(!reply.headers.has('set-cookie'));
+    }
+    const denied = await client.response('HEAD');
+    assert.deepEqual([denied.status, denied.body], [401, '']);
+    await client.eof();
+    assert.equal((await exchange(port, 'GET', bearer(alice))).body, '0');
+  } finally { client.socket.destroy(); }
+});
+
+test('native bearer gate covers snapshot reads, writes, route discovery and the stylesheet', {timeout: 25000}, async t => {
+  const keys = await nativeKeys(t), dir = await tempStore(t);
+  const port = await startNative(t, 4, 'server', dir, undefined, undefined, keys.path);
+  const before = await readFile(join(dir, 'snapshot.json'), 'utf8');
+  for (const [method, path] of [['GET', '/app.css?v=1'], ['HEAD', '/docs'], ['OPTIONS', '/api/tasks'],
+    ['POST', '/api/tasks'], ['PATCH', '/api/tasks/1'], ['DELETE', '/missing']]) {
+    const reply = await exchange(port, method, '', '', path);
+    assert.equal(reply.status, 401);
+    assert.ok(!reply.headers.has('allow'));
+  }
+  assert.equal(await readFile(join(dir, 'snapshot.json'), 'utf8'), before);
+  const home = await exchange(port, 'GET', bearer(keys.alice), '', '/');
+  assert.match(home.body, /Signed in as alice/);
+  assert.doesNotMatch(home.body, /Sign out/);
+  assert.equal((await exchange(port, 'HEAD', bearer(keys.alice), '', '/app.css')).status, 200);
+  assert.equal((await exchange(port, 'OPTIONS', bearer(keys.alice), '', '/api/tasks')).status, 204);
+  const body = 'title=Stored+with+a+key';
+  const fields = bearer(keys.alice) + `Content-Type: application/x-www-form-urlencoded\r\nContent-Length: ${body.length}\r\n`;
+  assert.equal((await exchange(port, 'POST', fields, body, '/tasks')).status, 303);
+  assert.ok(JSON.parse(await readFile(join(dir, 'snapshot.json'), 'utf8')).tasks.some(task => task.title === 'Stored with a key'));
+});
+
+test('a cached executable without native key support cannot start a keyed listener', async t => {
+  const {path} = await nativeKeys(t), root = await tempStore(t);
+  await copyFile('hum', join(root, 'hum'));
+  await mkdir(join(root, '.hum/bin/app'), {recursive:true});
+  await copyFile('.hum/bin/examples/counter/counter', join(root, '.hum/bin/app/app'));
+  const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith('HUM_')));
+  await assert.rejects(promisify(execFile)('./hum', ['native'], {
+    cwd:root, env:{...env, HUM_NATIVE_KEYS:path}, timeout:10000,
+  }), e => e.code === 2 && /rebuild/i.test(e.stderr) && !/Experimental native HTTP/.test(e.stderr));
+});
+
+test('invalid or exposed native key files never start a fresh snapshot', {timeout: 45000}, async t => {
+  const {path, alice} = await nativeKeys(t), dir = await tempStore(t);
+  const reject = async file => {
+    await assert.rejects(startNative(t, 1, 'server', dir, undefined, undefined, file), e => /key/i.test(e.message) && !e.message.includes(alice));
+    await assert.rejects(readFile(join(dir, 'snapshot.json')), {code: 'ENOENT'});
+  };
+  await symlink(path, path + '.link');
+  await reject(path + '.link');
+  await chmod(path, 0o644);
+  await reject(path);
+  await chmod(path, 0o600);
+  await link(path, path + '.other');
+  await reject(path);
+  await rm(path + '.other');
+  if (process.platform === 'darwin') {
+    await promisify(execFile)('/bin/chmod', ['+a', 'everyone allow read', path]);
+    await reject(path);
+    await promisify(execFile)('/bin/chmod', ['-N', path]);
+  }
+  for (const text of ['', 'x'.repeat(16385), `alice ${alice}\n`, `alice operator ${alice}\nrobot - ${alice}\n`]) {
+    await writeFile(path, text);
+    await reject(path);
+  }
+});
+
 const docker = promisify(execFile);
 
 test('native PostgreSQL binds text, rolls back refused moves and checks history before listening', {
@@ -399,6 +509,17 @@ test('native PostgreSQL binds text, rolls back refused moves and checks history 
     assert.ok(reads.every(reply => reply.status === 200 && JSON.parse(reply.body).length === 4));
     assert.match(await db(session), /^\d+$/);
     assert.equal(await db('SELECT count(*) FROM notes'), '4');
+  });
+  await t.test('native SQL handlers receive only the mapped key user and roles', async t => {
+    const keys = await nativeKeys(t);
+    const port = await startNative(t, 4, 'dispatch', undefined, socket, 1, keys.path);
+    const remove = fields => exchange(port, 'DELETE', fields, '', '/api/notes/1');
+    assert.equal((await remove('')).status, 401);
+    assert.equal((await remove(bearer(keys.alice) + 'X-Hum-Roles: moderator\r\n')).status, 403);
+    assert.match((await exchange(port, 'GET', bearer(keys.alice), '', '/')).body, /Signed in as alice/);
+    assert.equal(await db('SELECT count(*) FROM notes WHERE id=1'), '1');
+    assert.equal((await remove(bearer(keys.bot))).status, 204);
+    assert.equal(await db('SELECT count(*) FROM notes WHERE id=1'), '0');
   });
 });
 async function crashNative(port) {

@@ -1,7 +1,9 @@
 //! A bounded HTTP/1.1 socket loop for a loopback-published container.
+mod auth;
 mod persistence;
 pub(crate) mod postgres;
 
+use auth::Keys;
 use crate::{Page, Response, Router, Snapshot};
 use crate::http::Routes;
 use std::fmt::Write as FmtWrite;
@@ -28,6 +30,7 @@ const DRAIN_MILLIS: u64 = 250;
 /// Options for a loopback-published native HTTP site. No host services are enabled.
 pub struct Native {
     workers: usize,
+    keys: Option<Keys>,
     store: bool,
     postgres: bool,
     pg_pool: Option<usize>,
@@ -39,10 +42,10 @@ impl Native {
         if !(1..=MAX_WORKERS).contains(&workers) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "Expected 1 to 8 native workers"));
         }
-        Ok(Self { workers, store: false, postgres: false, pg_pool: None, stylesheet: None })
+        Ok(Self { workers, keys: None, store: false, postgres: false, pg_pool: None, stylesheet: None })
     }
 
-    /// No arguments selects the hosted worker. Storage flags follow an explicit worker count.
+    /// No arguments selects the hosted worker. Native keys and storage require an explicit worker count.
     pub fn from_args() -> io::Result<Option<Self>> {
         let mut args = std::env::args();
         let _program = args.next_bytes();
@@ -51,7 +54,13 @@ impl Native {
 
     fn parse<'a>(mut next: impl FnMut() -> Option<&'a [u8]>) -> io::Result<Option<Self>> {
         let Some(flag) = next() else { return Ok(None); };
-        let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "Expected --hum-native [WORKERS [--store|--postgres [POOL]]] (1 <= POOL <= WORKERS <= 8)");
+        if flag == b"--hum-probe-native-keys" && next().is_none() {
+            let mut out = io::stdout().lock();
+            out.write_all(b"hum-native-keys-v1\n")?;
+            out.flush()?;
+            std::process::exit(0);
+        }
+        let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "Expected --hum-native [WORKERS [--keys] [--store|--postgres [POOL]]] (1 <= POOL <= WORKERS <= 8)");
         let count = |s: &[u8]| -> io::Result<usize> {
             if s.len() == 1 && matches!(s[0], b'1'..=b'8') { Ok((s[0] - b'0') as usize) }
             else { Err(invalid()) }
@@ -62,7 +71,10 @@ impl Native {
             Some(value) => count(value)?,
         };
         let mut native = Self::new(workers)?;
-        if let Some(flag) = next() {
+        let mut storage = next();
+        let keyed = storage == Some(b"--keys".as_slice());
+        if keyed { storage = next(); }
+        if let Some(flag) = storage {
             if flag == b"--store" { native.store = true; }
             else if flag == b"--postgres" {
                 native.postgres = true;
@@ -74,6 +86,8 @@ impl Native {
             } else { return Err(invalid()); }
             if next().is_some() { return Err(invalid()); }
         }
+        // Authenticate the configuration before opening a store or migrating a database.
+        if keyed { native.keys = Some(Keys::load()?); }
         Ok(Some(native))
     }
 
@@ -91,6 +105,8 @@ struct Head<'a> {
     method: &'a str,
     target: &'a str,
     media: &'a str,
+    user: &'a str,
+    roles: &'a str,
     length: usize,
     close: bool,
 }
@@ -105,7 +121,7 @@ fn loopback(host: &str) -> bool {
     !port.starts_with('0') && port.len() <= 5 && port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok()
 }
 
-fn parse_head(input: &str) -> Result<Head<'_>, u16> {
+fn parse_head<'a>(input: &'a str, keys: Option<&'a Keys>) -> Result<Head<'a>, u16> {
     if input.len() > MAX_HEAD { return Err(431); }
     let mut lines = input.strip_suffix("\r\n\r\n").ok_or(400u16)?.split("\r\n");
     let mut words = lines.next().ok_or(400u16)?.split(' ');
@@ -119,6 +135,7 @@ fn parse_head(input: &str) -> Result<Head<'_>, u16> {
         return Err(400);
     }
     let (mut host, mut origin, mut media, mut length) = (None, None, None, None);
+    let mut authorization = None;
     let mut close = false;
     for (i, line) in lines.enumerate() {
         if i >= 32 { return Err(431); }
@@ -129,6 +146,9 @@ fn parse_head(input: &str) -> Result<Head<'_>, u16> {
         if name.eq_ignore_ascii_case("Host") {
             if host.is_some() || !loopback(value) { return Err(403); }
             host = Some(value);
+        } else if keys.is_some() && name.eq_ignore_ascii_case("Authorization") {
+            if authorization.is_some() { return Err(401); }
+            authorization = Some(value);
         } else if name.eq_ignore_ascii_case("Origin") {
             if origin.is_some() { return Err(403); }
             origin = Some(value);
@@ -164,13 +184,17 @@ fn parse_head(input: &str) -> Result<Head<'_>, u16> {
     let length = length.unwrap_or(0);
     if length != 0 && matches!(method, "GET" | "HEAD" | "OPTIONS") { return Err(400); }
     if length != 0 && media.is_none() { return Err(415); }
-    Ok(Head { method, target, length, media: media.unwrap_or(""), close })
+    let (user, roles) = match keys {
+        Some(keys) => keys.principal(authorization.ok_or(401u16)?).ok_or(401u16)?,
+        None => ("", ""),
+    };
+    Ok(Head { method, target, length, media: media.unwrap_or(""), close, user, roles })
 }
 
 fn reason(status: u16) -> &'static str {
     match status {
         200 => "OK", 201 => "Created", 204 => "No Content", 205 => "Reset Content", 303 => "See Other", 304 => "Not Modified",
-        400 => "Bad Request", 403 => "Forbidden", 404 => "Not Found", 405 => "Method Not Allowed",
+        400 => "Bad Request", 401 => "Unauthorized", 403 => "Forbidden", 404 => "Not Found", 405 => "Method Not Allowed",
         408 => "Request Timeout", 409 => "Conflict", 413 => "Content Too Large", 414 => "URI Too Long", 415 => "Unsupported Media Type", 422 => "Unprocessable Content",
         431 => "Request Header Fields Too Large", 500 => "Internal Server Error", 501 => "Not Implemented", 503 => "Service Unavailable", _ => "",
     }
@@ -197,11 +221,12 @@ fn checked(response: Response) -> Response {
 }
 
 impl Reply {
-    fn new(head_only: bool, response: Response, close: bool, styled: bool) -> Self {
+    fn new(head_only: bool, response: Response, close: bool, styled: bool, keyed: bool) -> Self {
         let status = response.status();
         let connection = if close { "close" } else { "keep-alive" };
         let style_policy = if styled { " style-src 'self';" } else { "" };
         let mut head = format!("HTTP/1.1 {} {}\r\nConnection: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: same-origin\r\nContent-Security-Policy: default-src 'none';{} form-action 'self'; frame-ancestors 'none'; base-uri 'none'\r\n", status, reason(status), connection, style_policy);
+        if keyed && status == 401 { head.push_str("WWW-Authenticate: Bearer realm=\"Hum\"\r\n"); }
         for (name, value) in [("Allow", response.allow()), ("Location", response.location())] {
             if !value.is_empty() { head.push_str(name); head.push_str(": "); head.push_str(value); head.push_str("\r\n"); }
         }
@@ -275,25 +300,26 @@ trait Handler {
 
 impl<S> Handler for &mut Router<S> {
     fn response(&mut self, head: &Head<'_>, body: &str) -> Response {
-        checked(self.handle(head.method, head.target, head.media, body))
+        checked(self.dispatch(head.method, head.target, head.user, false, head.roles, "", head.media, body))
     }
 }
 
 impl<S> Handler for (&Routes<S>, &RwLock<S>) {
     fn response(&mut self, head: &Head<'_>, body: &str) -> Response {
-        checked(self.0.handle_native(self.1, head.method, head.target, head.media, body))
+        checked(self.0.handle_native(self.1, head.method, head.target, head.media, body, head.user, head.roles))
     }
 }
 
-struct Site<A> {
+struct Site<'a, A> {
     app: A,
     styled: bool,
+    keys: Option<&'a Keys>,
 }
 
-impl<A: Handler> Site<A> {
+impl<A: Handler> Site<'_, A> {
     #[unconfined]
     fn reply(&mut self, head: &Head<'_>, body: &str, close: bool) -> Reply {
-        Reply::new(head.method == "HEAD", self.app.response(head, body), close, self.styled)
+        Reply::new(head.method == "HEAD", self.app.response(head, body), close, self.styled, self.keys.is_some())
     }
 }
 
@@ -330,7 +356,7 @@ impl Client {
     }
 
     #[unconfined]
-    fn read<A: Handler>(&mut self, site: &mut Site<A>, scratch: &mut [u8], now: Instant) -> Result<Turn, u16> {
+    fn read<A: Handler>(&mut self, site: &mut Site<'_, A>, scratch: &mut [u8], now: Instant) -> Result<Turn, u16> {
         if now.duration_since(self.since) >= Duration::from_secs(READ_SECONDS) {
             return if self.input.len() == self.start { Ok(Turn::Done) } else { Err(408) };
         }
@@ -361,7 +387,7 @@ impl Client {
                 _ => { self.scanned = bytes.len(); return Ok(Turn::Progress); },
             },
         };
-        let head = parse_head(std::str::from_utf8(&bytes[..end]).map_err(|_| 400u16)?)?;
+        let head = parse_head(std::str::from_utf8(&bytes[..end]).map_err(|_| 400u16)?, site.keys)?;
         let frame_len = end + head.length;
         if bytes.len() < frame_len {
             // A fragmented body does not cause a header scan on every read.
@@ -381,13 +407,13 @@ impl Client {
     }
 
     #[unconfined]
-    fn tick<A: Handler>(&mut self, site: &mut Site<A>, scratch: &mut [u8], now: Instant) -> Turn {
+    fn tick<A: Handler>(&mut self, site: &mut Site<'_, A>, scratch: &mut [u8], now: Instant) -> Turn {
         match &mut self.phase {
             Phase::Reading => match self.read(site, scratch, now) {
                 Ok(turn) => turn,
                 Err(status) => {
                     let head_only = self.input[self.start..].starts_with(b"HEAD ");
-                    self.phase = Phase::Writing(Reply::new(head_only, Response::error(status, reason(status)), true, site.styled));
+                    self.phase = Phase::Writing(Reply::new(head_only, Response::error(status, reason(status)), true, site.styled, site.keys.is_some()));
                     self.since = now;
                     Turn::Progress
                 },
@@ -458,15 +484,27 @@ fn wait_ready(listener: &TcpListener, clients: &[Client], capacity: usize) -> io
 }
 
 #[unconfined]
-fn bind() -> io::Result<TcpListener> {
-    let listener = TcpListener::bind("0.0.0.0:4317")?;
+fn bind(keys: Option<&Keys>) -> io::Result<TcpListener> {
+    if keys.is_none() {
+        // Direct entry points (run_native or Native::new) do not parse launcher options.
+        // Never publish an anonymous listener when the launcher explicitly required keys.
+        let mut args = std::env::args();
+        let _program = args.next_bytes();
+        if args.next_bytes() == Some(b"--hum-native".as_slice()) {
+            while let Some(arg) = args.next_bytes() {
+                if arg == b"--keys" { return Err(io::Error::new(io::ErrorKind::InvalidInput, "Native keys require Native::from_args")); }
+            }
+        }
+    }
+    // Never forward a keyed launch to a cached pre-authentication server on 4317.
+    let listener = TcpListener::bind(if keys.is_some() { "0.0.0.0:4318" } else { "0.0.0.0:4317" })?;
     // All workers use the same listener. Its blocking mode must never change under an accept.
     listener.set_nonblocking(true)?;
     Ok(listener)
 }
 
 #[unconfined]
-fn serve<A: Handler>(listener: &TcpListener, mut site: Site<A>, capacity: usize, stopping: &AtomicBool) -> io::Result<()> {
+fn serve<A: Handler>(listener: &TcpListener, mut site: Site<'_, A>, capacity: usize, stopping: &AtomicBool) -> io::Result<()> {
     let mut clients: Vec<Client> = Vec::with_capacity(capacity);
     let mut scratch = [0u8; READ_CHUNK];
     while !stopping.load(Ordering::Relaxed) {
@@ -497,12 +535,12 @@ fn serve<A: Handler>(listener: &TcpListener, mut site: Site<A>, capacity: usize,
 impl<S> Router<S> {
     /// Serve inside the CLI's loopback-published container. State need not be Send or Sync.
     #[unconfined]
-    pub fn run_native(self) -> io::Result<()> { self.serve_local(false) }
+    pub fn run_native(self) -> io::Result<()> { self.serve_local(false, None) }
 
     #[unconfined]
-    fn serve_local(mut self, styled: bool) -> io::Result<()> {
-        let listener = bind()?;
-        serve(&listener, Site { app: &mut self, styled }, MAX_CLIENTS, &AtomicBool::new(false))
+    fn serve_local(mut self, styled: bool, keys: Option<&Keys>) -> io::Result<()> {
+        let listener = bind(keys)?;
+        serve(&listener, Site { app: &mut self, styled, keys }, MAX_CLIENTS, &AtomicBool::new(false))
     }
 }
 
@@ -527,7 +565,7 @@ impl Native {
     pub fn serve<S: Send + Sync>(self, mut app: Router<S>) -> io::Result<()> {
         if self.store || self.postgres { return Err(io::Error::new(io::ErrorKind::InvalidInput, "This application does not support a native store")); }
         self.mount(&mut app)?;
-        if self.workers == 1 { return app.serve_local(self.stylesheet.is_some()); }
+        if self.workers == 1 { return app.serve_local(self.stylesheet.is_some(), self.keys.as_ref()); }
         let (state, routes) = app.into_parts();
         self.workers(vec![(&routes, &RwLock::new(state)); self.workers])
     }
@@ -548,16 +586,17 @@ impl Native {
     fn workers<A: Handler + Send>(&self, mut apps: Vec<A>) -> io::Result<()> {
         let workers = apps.len();
         let styled = self.stylesheet.is_some();
-        let listener = bind()?;
+        let keys = self.keys.as_ref();
+        let listener = bind(keys)?;
         let stopping = AtomicBool::new(false);
-        if workers == 1 { return serve(&listener, Site { app: apps.pop().unwrap(), styled }, MAX_CLIENTS, &stopping); }
+        if workers == 1 { return serve(&listener, Site { app: apps.pop().unwrap(), styled, keys }, MAX_CLIENTS, &stopping); }
         thread::scope(|scope| {
             let mut handles = Vec::with_capacity(workers);
             for (index, app) in apps.into_iter().enumerate() {
                 let capacity = MAX_CLIENTS / workers + if index < MAX_CLIENTS % workers { 1 } else { 0 };
                 let (listener, stopping) = (&listener, &stopping);
                 let started = thread::Builder::new().spawn_scoped(scope, move || {
-                    let result = serve(listener, Site { app, styled }, capacity, stopping);
+                    let result = serve(listener, Site { app, styled, keys }, capacity, stopping);
                     if result.is_err() { stopping.store(true, Ordering::Relaxed); }
                     result
                 });
@@ -600,7 +639,10 @@ mod tests {
         assert!(matches!(Native::parse(|| invalid_utf8.next()), Err(error) if error.kind() == io::ErrorKind::InvalidInput));
         for args in [&["unknown"][..], &["--hum-nativ"], &["--hum-native", "0"], &["--hum-native", "9"],
                      &["--hum-native", "01"], &["--hum-native", "+1"], &["--hum-native", "1", "unexpected"],
-                     &["--hum-native", "--store"], &["--hum-native", "8", "--store", "extra"]] {
+                     &["--hum-native", "--store"], &["--hum-native", "8", "--store", "extra"],
+                     &["--hum-native", "--keys"], &["--hum-native", "1", "--store", "--keys"],
+                     &["--hum-native", "4", "--postgres", "2", "--keys"], &["--hum-native", "1", "--keys", "--keys"],
+                     &["--hum-native", "1", "--keys", "token"]] {
             assert!(matches!(parse(args), Err(error) if error.kind() == io::ErrorKind::InvalidInput));
         }
     }
@@ -637,7 +679,7 @@ mod tests {
         let state = RwLock::new(state);
         for (method, path, shared) in [("GET", "/read", true), ("HEAD", "/read", true), ("HEAD", "/increment", false)] {
             thread::scope(|scope| {
-                let worker = scope.spawn(|| routes.handle_native(&state, method, path, "", "").status());
+                let worker = scope.spawn(|| routes.handle_native(&state, method, path, "", "", "", "").status());
                 gate.wait(); // The handler holds its borrow until the next rendezvous.
                 let can_read = state.try_read().is_ok();
                 let can_write = state.try_write().is_ok();
@@ -661,7 +703,7 @@ mod tests {
 
     #[test]
     fn same_origin_uses_published_host_and_port() {
-        let head = parse_head("POST /api/count HTTP/1.1\r\nhOsT: 127.0.0.1:8123\r\nOrigin: http://127.0.0.1:8123\r\nContent-Length: 0\r\n\r\n").unwrap();
+        let head = parse_head("POST /api/count HTTP/1.1\r\nhOsT: 127.0.0.1:8123\r\nOrigin: http://127.0.0.1:8123\r\nContent-Length: 0\r\n\r\n", None).unwrap();
         assert_eq!(head.method, "POST");
         assert_eq!(head.target, "/api/count");
         assert_eq!(head.length, 0);
@@ -670,7 +712,7 @@ mod tests {
                        "Host: localhost:8123\r\nOrigin: http://localhost:4317\r\n",
                        "Host: localhost\r\nOrigin: http://localhost\r\nOrigin: http://localhost\r\n",
                        "Host: localhost\r\nSec-Fetch-Site: cross-site\r\n"] {
-            assert!(parse_head(&format!("POST /api/count HTTP/1.1\r\n{}\r\n", fields)).is_err());
+            assert!(parse_head(&format!("POST /api/count HTTP/1.1\r\n{}\r\n", fields), None).is_err());
         }
     }
 
@@ -680,10 +722,10 @@ mod tests {
                        "Content-Length: +1", "Content-Length: 65537", "Content-Length : 2",
                        "Content-Type: hum/upload", "X-Header: ok\nInjected: value", " folded: header",
                        "Content-Encoding: gzip", "Expect: 100-continue", "Upgrade: websocket"] {
-            assert!(parse_head(&format!("POST / HTTP/1.1\r\nHost: [::1]\r\n{}\r\n\r\n", fields)).is_err());
+            assert!(parse_head(&format!("POST / HTTP/1.1\r\nHost: [::1]\r\n{}\r\n\r\n", fields), None).is_err());
         }
-        assert!(parse_head("GET / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 8\r\n\r\n").is_err());
-        let head = parse_head("POST / HTTP/1.1\r\nHost: [::1]:8000\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: 65536\r\n\r\n").unwrap();
+        assert!(parse_head("GET / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 8\r\n\r\n", None).is_err());
+        let head = parse_head("POST / HTTP/1.1\r\nHost: [::1]:8000\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: 65536\r\n\r\n", None).unwrap();
         assert_eq!(head.media, "application/json");
         assert_eq!(head.length, 65536);
     }
@@ -692,10 +734,10 @@ mod tests {
     fn only_local_http_request_lines_are_accepted() {
         for line in ["GET //other/ HTTP/1.1", "GET http://localhost/ HTTP/1.1", "GET /#frag HTTP/1.1",
                      "GET /a\\b HTTP/1.1", "GET  / HTTP/1.1", "GET / HTTP/1.0", "GET / HTTP/1.1 extra"] {
-            assert!(parse_head(&format!("{}\r\nHost: localhost\r\n\r\n", line)).is_err());
+            assert!(parse_head(&format!("{}\r\nHost: localhost\r\n\r\n", line), None).is_err());
         }
-        assert!(parse_head("GET / HTTP/1.1\r\nHost: localhost\r\n").is_err());
+        assert!(parse_head("GET / HTTP/1.1\r\nHost: localhost\r\n", None).is_err());
         let too_many = "X-Tiny: x\r\n".repeat(32);
-        assert!(parse_head(&format!("GET / HTTP/1.1\r\nHost: localhost\r\n{}\r\n", too_many)).is_err());
+        assert!(parse_head(&format!("GET / HTTP/1.1\r\nHost: localhost\r\n{}\r\n", too_many), None).is_err());
     }
 }

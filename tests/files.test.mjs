@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
@@ -159,6 +159,34 @@ test('published files survive restart; replacing an object with a symlink does n
   assert.equal((await fetch(base + id)).status, 404);
   files = createFiles({uploadDir});
   assert.equal((await fetch(base + id, {method: 'HEAD'})).status, 404);
+});
+
+test('direct Node host startup does not silently ignore native access keys', () => {
+  const result = spawnSync(process.execPath, ['host/server.mjs', '--', process.execPath, '-e', 'process.exit(0)'],
+    {env:{PATH:process.env.PATH, HUM_NATIVE_KEYS:'private-native-credentials'}, encoding:'utf8', timeout:3000});
+  assert.equal(result.status, 1); assert.match(result.stderr, /HUM_NATIVE_KEYS/);
+  assert.doesNotMatch(result.stderr, /private-native-credentials/);
+});
+
+test('a failed S3 put rolls back the Fieldnotes illustration and its SQL revision', async t => {
+  const {testClient} = await import('../host/testing.mjs');
+  const service = createServer((req, res) => { req.resume(); res.writeHead(403).end('private provider detail'); });
+  service.listen(0, '127.0.0.1'); await once(service, 'listening');
+  t.after(() => new Promise(resolve => { service.close(resolve); service.closeAllConnections(); }));
+  const {dir} = roots(t), s3 = join(dir, 's3.json'), keys = join(dir, 'keys');
+  writeFileSync(s3, JSON.stringify({endpoint:`http://127.0.0.1:${service.address().port}`, region:'us-east-1',
+    bucket:'private-uploads', accessKeyId:'alice', secretAccessKey:'test-only'}), {mode:0o600});
+  const key = execFileSync('./hum', ['key', 'alice', keys], {encoding:'utf8'}).trim();
+  const init = {headers:{Authorization:`Bearer ${key}`}};
+  const app = await testClient(t, {pkg:'examples/fieldnotes', keys, s3});
+  const created = await app.json('POST', '/api/posts', {title:'A private draft', body:'Attach a sketch.'}, init);
+  assert.equal(created.status, 201);
+  const before = await created.json(), post = `/api/posts/${before.id}`, form = new FormData();
+  form.append('file', new Blob([png()], {type:'image/png'}), 'sketch.png');
+  const refused = await app.request(`${post}/image?revision=1`, {...init, method:'POST', body:form});
+  assert.equal(refused.status, 503); assert.doesNotMatch(await refused.text(), /private provider detail/);
+  assert.deepEqual(await (await app.request(post, init)).json(), before);
+  assert.equal((await app.request(`${post}/image`, init)).status, 404);
 });
 
 test('gateway saves only authorized uploads and serves their exact bytes through GET and HEAD', async t => {
