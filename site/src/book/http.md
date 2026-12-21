@@ -138,6 +138,8 @@ Except for [binary or multipart uploads](files.html), a body must be UTF-8, at m
 The starter uses one type for both `POST /api/tasks` and the native `POST /tasks` form. `ApiInput` derives the binding and its [OpenAPI schema](openapi.html#operations). The trimmed title borrows the request; the board copies it only after validation succeeds.
 
 ```rt A shared input type
+#![dialect(Rust)]
+
 use hum::ApiInput;
 
 #[derive(ApiInput)]
@@ -147,14 +149,19 @@ struct NewTask<'a> {
 }
 ```
 
-Use `typed!` at registration to choose where each handler argument comes from. Add these handlers and registrations to `NewTask` above for a small in-memory app:
+Use `typed!` at registration to choose where each handler argument comes from. For a runnable example, put `NewTask` above and the following code in `app/src/main.rt` of a server starter. The API and form share the same handler; the group decides how to show a duplicate to someone submitting a form.
 
 ```rt Create by body; find by query
-use hum::{HttpResult, Response, Router, typed};
+use hum::{HttpResult, Request, Response, Router, typed};
 
-fn add_task(titles: &mut Vec<String>, task: NewTask<'_>) -> HttpResult {
+struct Duplicate;
+impl From<Duplicate> for Response {
+    fn from(_: Duplicate) -> Response { Response::error(409, "Task already exists") }
+}
+
+fn add_task(titles: &mut Vec<String>, task: NewTask<'_>) -> HttpResult<Duplicate> {
     if titles.iter().any(|title| title.as_str() == task.title) {
-        return Err(Response::error(409, "Task already exists"));
+        return Err(Duplicate);
     }
     titles.push(task.title.to_string());
     Ok(Response::text(201, task.title))
@@ -166,19 +173,38 @@ fn find_task(titles: &Vec<String>, search: NewTask<'_>) -> HttpResult {
     Ok(Response::text(200, title))
 }
 
+fn form_fault(_: &Vec<String>, req: &Request, fault: &Response) -> Option<Response> {
+    if req.form().is_none() || fault.status() != 409 { return None; }
+    Some(Response::html(409, "Duplicate task", |ui| ui.text("Choose a different title.")))
+}
+
 fn main() -> std::io::Result<()> {
     let mut app = Router::new(Vec::<String>::new());
-    app.post("/tasks", typed!(add_task; body));
-    app.read("/tasks", typed!(find_task; query));
+    app.group_with("/tasks", |tasks| tasks.on_error(form_fault), |tasks| {
+        tasks.post("/", typed!(add_task; body));
+        tasks.read("/", typed!(find_task; query));
+    });
     app.run()
 }
 ```
 
-`POST /tasks` accepts `--json '{"title":"Review"}'` or `--data-urlencode 'title=Review'` from curl. `GET /tasks?title=Review` looks up the saved title. After guards pass, Hum binds the listed arguments in order. The first binding error skips the handler. Successes and errors pass through the same response middleware. Returning an error does not undo changes made by a handler to an in-memory model.
+Run `./hum dev` and try the same title in both formats:
+
+```
+base=http://127.0.0.1:4317/tasks
+curl -i --json '{"title":"Review"}' "$base"       # 201, plain text
+curl -i --data-urlencode 'title=Review' "$base"  # 409, HTML
+curl -i --json '{"title":"Review"}' "$base"       # 409, JSON
+curl -i "$base?title=Review"                      # 200, still only one task
+```
+
+After guards pass, Hum binds the listed arguments in order. The first binding error skips the handler. Successes and errors pass through the same response middleware. Returning an error does not undo changes made by a handler to an in-memory model.
 
 Use `path` for captures, `query` for URL queries, `json` or `form` for exactly one format, or `body` for either format. Sources never merge. `typed!(replace; path, json)`, as used in the [records API](sql.html#records), calls `replace(state, key, edit)` only after both types validate. Add `request` as an argument when a handler also needs `&Request`, for example to check the authenticated principal. A handler returns `Response`, `HttpResult` (`Result<Response, Response>`), or `HttpResult<MyError>` with `From<MyError> for Response` to define the client-safe error once.
 
 Malformed JSON or URL encoding gets `400`. Binding errors get `400` for path or query and `422` for a parsed body. Field errors name the `field` and explain the `error` without copying the submitted value. Plain text and upload metadata are not JSON objects or forms: a body binder rejects them with `415`. The explicit `req.bind_params()`, `bind_query()`, `bind_json()`, `bind_form()` and `bind_body()` methods remain available in ordinary handlers.
+
+For a nested JSON object you already parsed, `let row: NewTask<'_> = value.bind()?;` uses the same binder as `req.bind_json()`. It borrows from this `&Json` only; fields on a parent object cannot supply a missing value. In a batch, validate every row before changing in-memory state. A non-object or invalid row gets `422`.
 
 An `ApiInput` rejects unknown fields. All fields are required except `Option<T>`; an explicit JSON `null` still fails. Use `Vec<T>` for a JSON array or a repeated form/query name. For application-specific parsing or validation, implement `Bind<'a>` by hand. Its `bind(fields: Fields<'a>) -> Result<Self, Invalid>` method has these building blocks:
 
@@ -210,6 +236,8 @@ After accepting a form, return `Response::redirect("/")`. The browser follows th
 
 Use `Response::json(status, value)` for data, `Response::error(status, message)` for a JSON object with an `error` field, `Response::text(status, text)` for plain text or `Response::empty(204)` when there’s no representation. Build values with `Json::object`, `Json::Array`, `Json::string`, `Json::u32`, `Json::Bool` and `Json::Null`. `Json::parse` and `encode` also work outside a handler.
 
+For a JSON batch that someone will paste into a form, `Response::json_for_form(status, value)` escapes control characters that would otherwise be rejected by the form decoder. The [admin transfer screen](first-app.html#admin) uses this for exports. JSON clients get the same values after parsing.
+
 The response must fit in a 2 MiB worker frame, including JSON escaping, metadata and any [snapshot](state.html#commit). An oversized reply becomes a `500` error. A stored router rolls the model back. `run()` does not.
 
 ## Group routes and apply middleware {#guards}
@@ -234,6 +262,8 @@ app.guarded_group("/api/tasks", require_user, |tasks| {
 });
 ```
 
+For a module that already has a registration function, `group_with(prefix, configure, register)` runs **both** callbacks in one group, in that order. For example, `app.group_with("/records", |r| r.require(Policy::User), routes)` mounts the [records API](sql.html#records) for authenticated callers only. Import `hum::Policy`. Use a named `configure` function when several modules share the same checks or error format. Neither the policy nor the prefix affects later siblings.
+
 The guard applies to every registration inside the callback, including nested groups. This pair of functions requires an identity and avoids disclosing which record was missing when used together as middleware:
 
 ```rt A guard for the task server
@@ -252,7 +282,9 @@ fn hide_missing(_: &Board, _: &Request, response: Response) -> Response {
 
 Root middleware applies to all routes. Inside a group, register middleware before the routes or nested groups that should inherit it. Leaving a group restores the previous prefix and policy. Entry checks run outside in, in registration order. The first `Some(response)` skips the handler. Response functions run in reverse order for entered layers only, including the layer that stopped dispatch.
 
-Automatic OPTIONS, routing failures and malformed bodies bypass this chain. Authentication does not grant access to any particular record. Check permissions before reading or changing it.
+Use `on_error(map)` when only failures need a response hook. It receives `(&State, &Request, &Response)` if the status **at its turn during unwind** is `400`–`599`. Return `None` to keep the fault, or `Some(response)` to replace it with another error. A `2xx` or `3xx` replacement leaves the original failure intact; this hook cannot make a failed SQL write look successful. Ordinary `middleware` retains its existing ability to change status. Register `on_error` **before** a policy if you want to see its denials. Inner hooks run before outer ones, so the outer hook sees the result of any inner conversion. The [typed task example](#binding) keeps API errors as JSON and turns a duplicate form submission into an HTML page without cloning the response.
+
+Automatic OPTIONS, routing failures and malformed bodies bypass this chain, as do transport errors and transaction failures detected after dispatch. Authentication does not grant access to any particular record. Check permissions before reading or changing it.
 
 ## Limit, audit and cache a group {#service-layers}
 

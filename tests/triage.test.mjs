@@ -261,17 +261,26 @@ test('billing is tenant-local, revisioned and replay-safe after restart', async 
     assert.equal((await post('/invites',{account:'bob'})).status,201);
     assert.equal((await post('/accept',{},bob)).status,204);
     assert.equal((await app.request(team+'/billing',bob)).status,403);
+    const activate = {revision:1,payment:'external-1',reference:'team-capture'};
+    assert.equal((await post('/billing/activate',activate,bob)).status,403);
+    assert.equal((await post('/billing/activate',activate,kim)).status,404);
+    for (const [actor,link] of [[kim,'Open workspaces'],[alice,'Open workspace billing']]) {
+      const failure = await app.form(team.slice(4)+'/billing/activate', {...activate,revision:'1'}, actor);
+      assert.equal(failure.status,404);
+      assert.ok((await failure.text()).includes(`>${link}</a>`));
+    }
     assert.equal((await app.request(team+'/billing',kim)).status,404);
     assert.equal((await post('/billing/authorize',auth,kim)).status,404);
     assert.equal((await post('/grant',{account:'bob'})).status,204);
     assert.equal((await app.request(team+'/billing',bob)).status,200);
-    for (const path of ['/billing/authorize','/billing/settle','/billing/subscription']) assert.equal((await post(path,auth,bob)).status,403);
+    for (const path of ['/billing/authorize','/billing/settle','/billing/subscription','/billing/activate']) assert.equal((await post(path,auth,bob)).status,403);
     assert.equal((await post('/billing/authorize',{...auth,cents:0})).status,422);
     const invalid = await app.form(team.slice(4)+'/billing/authorize',{revision:'1',reference:'embedded space',cents:'10'},alice);
     assert.equal(invalid.status,422); assert.match(await invalid.text(), /external reference/i);
     const missing = {revision:1,kind:'refund',payment:'foreign-ref',reference:'refund',cents:100};
     assert.equal((await app.json('POST',other+'/billing/authorize',{...auth,reference:'foreign-ref'},kim)).status,204);
     assert.equal((await post('/billing/settle',missing)).status,404);
+    assert.equal((await post('/billing/activate',{...activate,payment:'foreign-ref'})).status,404);
     assert.equal((await post('/billing/authorize',auth)).status,204);
     assert.equal((await post('/billing/authorize',{...auth,revision:2})).status,409);
     // Identifiers belong to the recording workspace, not a global lookup.
@@ -315,17 +324,42 @@ test('the last monthly issue unit is consumed only by a committed issue; cancell
   const final = await Promise.all([issue('A'),issue('B')]);
   assert.deepEqual(final.map(r => r.status).sort(),[201,409]);
   assert.equal((await billing()).issues_used,limit);
-  assert.equal((await sub(1,'team','active')).status,204);
-  assert.equal((await sub(1,'starter','active')).status,409);
+  const authorize = (revision,reference,cents) => app.json('POST',team+'/billing/authorize',{revision,reference,cents},alice);
+  const activate = (revision,payment,reference,extra={}) => app.json('POST',team+'/billing/activate',{revision,payment,reference,...extra},alice);
+  assert.equal((await authorize(1,'small',2499)).status,204);
+  assert.equal((await authorize(2,'sale',7500)).status,204);
+  const before = await billing();
+  assert.equal((await activate(3,'sale','cap',{cents:1})).status,422);
+  assert.equal((await activate(3,'small','cap')).status,409);
+  assert.equal((await activate(2,'sale','cap')).status,409);
+  // The collision occurs on the ledger insert, after the plan and revision update.
+  assert.equal((await activate(3,'sale','small')).status,409);
+  assert.deepEqual(await billing(),before);
+  assert.equal((await issue('still full')).status,409);
+  assert.equal((await activate(3,'sale','cap')).status,204);
+  const upgraded = await billing();
+  assert.deepEqual([upgraded.plan,upgraded.status,upgraded.revision,upgraded.period,upgraded.issues_used,upgraded.issue_limit],['team','active',4,before.period,20,200]);
+  const [entry,auth] = (await json(await app.request(team+'/billing?payment=sale',alice))).activity;
+  assert.deepEqual([entry.revision,entry.actor,entry.event,entry.reference,entry.cents,entry.captured,entry.uncaptured], [4,'alice','Team activated with capture','cap',2500,2500,5000]);
+  assert.equal(auth.captured,0);
+  assert.equal((await activate(4,'sale','unneeded')).status,409);
+  assert.equal((await sub(3,'starter','active')).status,409);
+  assert.equal((await sub(4,'starter','active')).status,204);
+  // A fresh revision after a manual downgrade must not make the same capture usable again.
+  const downgraded = await billing();
+  assert.equal((await activate(5,'sale','cap')).status,409);
+  assert.deepEqual(await billing(),downgraded);
+  assert.equal((await issue('starter again')).status,409);
+  assert.equal((await activate(5,'sale','new-cap')).status,204);
   assert.equal((await issue('next')).status,201);
-  assert.equal((await sub(2,'starter','active')).status,409);
-  assert.equal((await sub(2,'team','canceled')).status,204);
+  assert.equal((await sub(6,'starter','active')).status,409);
+  assert.equal((await sub(6,'team','canceled')).status,204);
   assert.equal((await issue('canceled')).status,409);
   assert.equal((await app.request(team+'/issues/1',alice)).status,200);
-  assert.equal((await sub(3,'team','active')).status,204);
+  assert.equal((await sub(7,'team','active')).status,204);
   const finalState = await billing();
   assert.equal(finalState.issues_used,limit+1);
-  assert.equal(finalState.revision,4);
+  assert.equal(finalState.revision,8);
   assert.deepEqual(finalState.activity.slice(0,3).map(r => [r.plan,r.status]),[['team','active'],['team','canceled'],['team','active']]);
 });
 
@@ -473,5 +507,13 @@ test('a PostgreSQL revision race commits only the winner and a removed member lo
     const inbox = await json(await app.request(team+'/issues',alice));
     assert.equal(inbox.usage.issues_used,20); assert.equal(accepted.id,20);
     assert.deepEqual(inbox.issues.filter(r => r.title.startsWith('Intake ')).map(r => r.title),[accepted.title]);
+    assert.equal((await app.json('POST',team+'/billing/authorize',{revision:3,reference:'team-sale',cents:5000},alice)).status,204);
+    const upgrades = await overlap('SELECT team_id FROM triage_subscriptions WHERE team_id=$1 FOR UPDATE',[id],
+      'UPDATE triage_subscriptions SET revision%', () => ['upgrade-a','upgrade-b'].map(reference =>
+        app.json('POST',team+'/billing/activate',{revision:4,payment:'team-sale',reference},alice)));
+    assert.deepEqual(upgrades.map(r => r.status).sort(),[204,409]);
+    const upgraded = await json(await app.request(team+'/billing?payment=team-sale',alice));
+    assert.deepEqual(upgraded.activity.map(r => [r.revision,r.reference,r.captured]),[[5,upgrades[0].status === 204 ? 'upgrade-a' : 'upgrade-b',2500],[4,'team-sale',0]]);
+    assert.deepEqual([upgraded.plan,upgraded.issues_used,upgraded.issue_limit],['team',20,200]);
   });
 });

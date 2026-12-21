@@ -39,7 +39,7 @@ function archive(chapters, output) {
       'gin/go.sum', 'gin/main.go', 'axum/Cargo.toml', 'axum/Cargo.lock', 'axum/src/main.rs'].map(file => `bench/service/${file}`),
     'examples/desk/src/screen.rt', 'bench/routes/BUILD.bazel', 'bench/routes/src/main.rt', 'tests/serve.mjs',
     'bench/service/codec/BUILD.bazel', 'bench/service/codec/src/main.rt',
-    ...['app/BUILD.bazel', 'app/src/main.rt', 'run.sh', 'drill.mjs'].map(file => `bench/reliability/${file}`),
+    ...['app/BUILD.bazel', 'app/src/main.rt', 'run.sh', 'drill.mjs', 'postgres.sh', 'postgres.mjs'].map(file => `bench/reliability/${file}`),
     ...['auth', 'board', 'browser', 'catalog', 'export', 'fieldnotes', 'files', 'gateway', 'generate', 'http', 'ledger', 'live', 'new', 'operations', 'policy', 'release', 'security', 'tools',
       'service', 'site', 'sql', 'state', 'store', 'streams', 'watch', 'dispatch', 'identity', 'jobs', 'native', 'postgres', 'redis',
       'package', 'pg-tunnel', 'relay', 'relay-browser', 's3', 'triage', 'triage-browser'].map(name => `tests/${name}.test.mjs`),

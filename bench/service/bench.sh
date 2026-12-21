@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-image=hum-service-bench:alpha17
+image=hum-service-bench:alpha18
 postgres=postgres:17.12-alpine@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325
 usage() { echo 'Usage: bench/service/bench.sh {build|run|smoke|clean}' >&2; exit 2; }
 [[ $# == 1 ]] || usage
@@ -29,7 +29,7 @@ if [[ -n $baseline ]]; then
   prior=$baseline/.hum/bin/bench/service/app/app
   [[ $baseline = /* && -x $prior && -f $baseline/host/server.mjs ]]
   revision=$(git -C "$baseline" rev-parse HEAD)
-  [[ $revision == c6fd3e48c1c77be767c29157dfae0e5f18cdc855 ]] || { echo 'Expected the pinned alpha.16 checkout.' >&2; exit 1; }
+  [[ $revision == d1dea3e5424157cb2fd872396eda5816a73d7b74 ]] || { echo 'Expected the pinned alpha.17 checkout.' >&2; exit 1; }
   cmp bench/service/app/src/main.rt "$baseline/bench/service/app/src/main.rt"
   printf '{"type":"baseline","revision":"%s","app_sha256":"%s"}\n' "$revision" "$(sha256sum "$prior" | cut -d' ' -f1)"
 fi
@@ -128,12 +128,12 @@ run_round() {
       fi
       local runtime=(-e HUM_DATABASE="$url" -e HUM_READERS=2 -e HUM_WRITERS="${writers:-1}") label=$name
       if [[ $name == hum-tcp ]]; then runtime=(); fi
-      if [[ $position == native || $position == native-split ]]; then
+      if [[ $position == native || $position == native-split || $position == timing-split ]]; then
         local socket
         socket=$(docker inspect --format '{{range .Mounts}}{{if eq .Destination "/var/run/postgresql"}}{{.Name}}{{end}}{{end}}' "$pg")
         runtime=(--mount "type=volume,src=$socket,dst=/pg,readonly,volume-nocopy")
         label=hum-native
-        if [[ $position == native-split ]]; then label=hum-split; fi
+        if [[ $position != native ]]; then label=hum-split; fi
       fi
       if [[ $revision = baseline ]]; then
         worker=$prior
@@ -202,6 +202,18 @@ run_round() {
             fi
           done
         done
+      fi
+    fi
+    # Never add clocks, extra bytes or client parsing to one half of a pair.
+    # Run the timed binary separately against another fresh database.
+    if [[ $series == trial && ( $name == hum-tcp || $name == hum ) ]]; then
+      "${sql[@]}" -c 'ALTER DATABASE native RENAME TO before_timing' -c 'CREATE DATABASE native OWNER bench' >&2
+      if [[ $name == hum-tcp ]]; then
+        args=(/bench/app --hum-native 8 --timing --postgres-tcp 127.0.0.1:5432 3 --readers 2)
+        measure "$url" '' timing
+      else
+        args=(/bench/app --hum-native 8 --timing --postgres 3 --readers 2)
+        measure "${dsn/service/native}" '' timing-split
       fi
     fi
     docker rm -fv "$pg" >/dev/null; pg=''

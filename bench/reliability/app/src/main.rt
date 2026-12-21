@@ -8,6 +8,7 @@ use std::io::Write;
 use std::time::Duration;
 
 const SCHEMA: &[(&str, &str)] = &[("counters", "CREATE TABLE counters(slot INTEGER PRIMARY KEY, hits INTEGER NOT NULL CHECK(hits > 0)) STRICT")];
+const PG_SCHEMA: &[(&str, &str)] = &[("receipts", "CREATE TABLE receipts(slot INTEGER NOT NULL, seq BIGINT NOT NULL, PRIMARY KEY(slot,seq))")];
 
 fn slot(req: &Request) -> Result<Json, Response> {
     req.params().u32("slot").filter(|n| *n <= 32).map(Json::u32)
@@ -20,18 +21,68 @@ fn increment(db: &mut Database, req: &Request) -> Result<Response, Response> {
 }
 
 #[unconfined]
+fn mark(path: &str) -> Result<(), Response> {
+    OpenOptions::new().create(true).append(true).open(path).and_then(|mut f| f.write_all(b"x"))
+        .map_err(|_| Response::error(500, "Cannot mark interrupt boundary"))
+}
+
+#[unconfined]
 fn interrupt(db: &mut Database, req: &Request) -> Result<Response, Response> {
     let reply = increment(db, req)?;
     // The host hasn't received a handler response or committed. Signal the
     // driver out of band; a second dispatch also produces a second marker.
-    OpenOptions::new().create(true).append(true).open("attempts").and_then(|mut f| f.write_all(b"x"))
-        .map_err(|_| Response::error(500, "Cannot mark interrupt boundary"))?;
+    mark("attempts")?;
     std::thread::sleep(Duration::from_secs(15));
     Ok(reply)
 }
 
+// The PostgreSQL profile records the identity of every acknowledged write, not
+// just a total: replacing a missing receipt with an extra one must fail the audit.
+fn receipt_key(req: &Request) -> Result<Vec<Json>, Response> {
+    let seq = req.params().u32("seq").ok_or_else(|| Response::error(400, "Invalid receipt sequence"))?;
+    Ok(vec![slot(req)?, Json::u32(seq)])
+}
+
+fn receipt(db: &mut Database, req: &Request) -> Result<Response, Response> {
+    db.execute("INSERT INTO receipts(slot,seq) VALUES (?,?)", receipt_key(req)?)?;
+    Ok(Response::empty(204))
+}
+
+#[unconfined]
+fn interrupt_receipt(db: &mut Database, req: &Request) -> Result<Response, Response> {
+    mark("dispatches")?; // Count even a replay which fails before it reaches SQL.
+    let reply = receipt(db, req)?;
+    mark("attempts")?; // The INSERT succeeded; the host has not received the reply or committed.
+    std::thread::sleep(Duration::from_secs(15));
+    Ok(reply)
+}
+
+// Keep a real write open without depending on PostgreSQL's lock timeout.
+#[unconfined]
+fn drain_receipt(db: &mut Database, req: &Request) -> Result<Response, Response> {
+    let reply = receipt(db, req)?;
+    mark("draining")?;
+    for _ in 0..800 {
+        if OpenOptions::new().read(true).open("release").is_ok() { return Ok(reply); }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    Err(Response::error(500, "Drain barrier timed out"))
+}
+
 fn main() -> std::io::Result<()> {
     let mut app = Router::new(Database::new());
+    let mut args = std::env::args();
+    let _program = args.next_bytes();
+    if args.next_bytes() == Some(b"--postgres".as_slice()) {
+        app.try_post("/receipt/:slot/:seq", receipt);
+        app.try_post("/interrupt/:slot/:seq", interrupt_receipt);
+        app.try_post("/drain/:slot/:seq", drain_receipt);
+        app.try_read("/receipt/:slot/:seq", |db, req| {
+            let rows = db.query("SELECT slot,seq FROM receipts WHERE slot = ? AND seq = ?", receipt_key(req)?)?;
+            Ok(Response::json(200, Json::Array(rows)))
+        });
+        return app.run_sql(PG_SCHEMA);
+    }
     app.try_post("/count/:slot", increment);
     app.try_post("/interrupt/:slot", interrupt);
     app.try_read("/count/:slot", |db, req| {

@@ -154,9 +154,12 @@ fn bind_pairs<'a, T: Bind<'a>>(data: &'a Data, status: u16) -> Result<T, Respons
     T::bind(Fields(Source::Pairs(data))).map_err(|err| err.response(status))
 }
 
-fn bind_object<'a, T: Bind<'a>>(value: &'a Json) -> Result<T, Response> {
-    if !matches!(value, Json::Object(_)) { return Err(Invalid::new("", "Expected an object").response(422)); }
-    T::bind(Fields(Source::Object(value))).map_err(|err| err.response(422))
+impl Json {
+    /// Bind one already-parsed object (for example a row in a JSON batch), without copying it.
+    pub fn bind<'a, T: Bind<'a>>(&'a self) -> Result<T, Response> {
+        if !matches!(self, Json::Object(_)) { return Err(Invalid::new("", "Expected an object").response(422)); }
+        T::bind(Fields(Source::Object(self))).map_err(|err| err.response(422))
+    }
 }
 
 impl Request {
@@ -175,12 +178,12 @@ impl Request {
 
     pub fn bind_json<'a, T: Bind<'a>>(&'a self) -> Result<T, Response> {
         let value = self.json().ok_or_else(|| Response::error(415, "Expected JSON"))?;
-        bind_object(value)
+        value.bind()
     }
 
     /// Accept a JSON object or a URL-encoded form. Never guess a body type or merge query fields.
     pub fn bind_body<'a, T: Bind<'a>>(&'a self) -> Result<T, Response> {
-        if let Some(value) = self.json() { return bind_object(value); }
+        if let Some(value) = self.json() { return value.bind(); }
         if let Some(data) = self.form() { return bind_pairs(data, 422); }
         Err(Response::error(415, "Expected JSON or a URL-encoded form"))
     }

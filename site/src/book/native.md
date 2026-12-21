@@ -24,6 +24,29 @@ curl "$base/api/count"
 
 On a fresh process the response bodies are `0`, `1`, and `1`: JSON numbers, not strings or objects. All clients share the same in-memory counter. Stop the listener with Ctrl-C; restarting resets it. To use a different host port, change the last argument to `./hum native` and use that port in the URL.
 
+## Package the listener without a host runtime {#image}
+
+For a machine that should not need Node or the compiler image, build on a trusted machine and transfer just the resulting `linux/amd64` image. From a checkout:
+
+```sh
+./hum release --native examples/native hum-counter:native
+```
+
+In a generated native starter use `./hum release --native app hum-counter:native`. The command runs the library tests, checks the compiler verdict and probes the executable for `Native::from_args()` support. It builds from `scratch` with only the application and license notices. There is no shell, npm, Node host, toolchain, data or key file in the image. Use it for native HTTP only, **not** with the hosted Compose stack or `./hum deploy`.
+
+Create the private machine [key file](#keys) below. With `keys` set to its absolute path, run on a trusted Docker Engine 28+ host:
+
+```sh
+uid="$(id -u):$(id -g)"
+if docker info --format '{{json .SecurityOptions}}' | grep -q name=rootless; then uid=0:0; fi
+docker run --rm --init --read-only --cap-drop ALL --security-opt no-new-privileges \
+  --platform linux/amd64 --user "$uid" -p 127.0.0.1:4317:4318 \
+  --mount "type=bind,src=$keys,dst=/run/secrets/hum_native_keys,readonly" \
+  hum-counter:native
+```
+
+The default command runs one worker with `--keys` and refuses to start without a valid file. Arguments after the image name **replace** that default: keep `--keys` when changing worker count or adding options, for example `4 --keys --sessions 120 --rate-limit 60`. The image entry point supplies `--hum-native`. The executable reads arguments, not the `HUM_NATIVE_*` variables used by the project launcher. You are responsible for private mount permissions and network isolation. Keep the [listener restrictions](#boundary) in place.
+
 ## Require a machine bearer key {#keys}
 
 By default, anyone who can reach this listener can call its routes. Set `HUM_NATIVE_KEYS` to require a bearer credential on **every request**, including HTML, `/app.css`, `HEAD`, `OPTIONS` and requests on an already authenticated connection. This works with any worker count, in memory, with snapshots, or with PostgreSQL. Keys alone do not enable sessions. For trusted machine clients you can also [issue short-lived handles](#native-sessions) or [limit requests per key](#native-quota). None of these settings adds incoming TLS, browser login or a proxy. Keep the port on loopback.
@@ -84,11 +107,13 @@ rm -f "$client/header" && rmdir "$client"
 
 The first GET returns `"buildbot"`; `DELETE` returns `204`, and the final GET returns `401`. The handle inherits **only** its issuing key’s user and roles. It passes `Policy::Session` and `req.has_session()`; a machine key alone does not. A handle cannot issue or renew handles. Deleting a handle revokes only the one presented, never another session or the machine key. POST and DELETE accept no query or body. No cookie is read or set. Use `req.has_browser_session()` to show a hosted sign-out form only for a browser session. Reserve the literal `/_hum/native/session` path for the listener when enabling sessions.
 
+To retire **every handle issued by one key**, send a bodyless `DELETE /_hum/native/sessions` with that machine key, not a handle. The plural path is also reserved when sessions are enabled. The listener returns `204` even when there was nothing to revoke. Other keys keep their sessions, even for the same user. Neither operation resets the quota or disables the issuing key. If the key itself escaped, replace it and restart.
+
 `HUM_NATIVE_SESSION_TTL` accepts `1`–`3600` seconds (decimal, no leading zero). Expiry is measured from issue with a monotonic clock; use does not extend it. Linux `getrandom` supplies 32 random bytes per handle. A short or failed entropy read returns `503` rather than minting a weaker token. There are at most eight live handles per key (`429` when full) and 128 per listener (`503` when full); failed issuance does not evict live handles. Revocation and expiry prevent future admissions across all workers, including on open connections. They do not undo work already admitted. Restarting clears every handle; none are stored in snapshots or PostgreSQL. Like the machine key, a stolen handle authorizes its holder until it expires or is revoked. Protect it in transit, in client storage and in logs.
 
 ## Limit requests per machine key {#native-quota}
 
-`HUM_NATIVE_RATE_LIMIT=60` permits up to 60 authenticated requests per key in each fixed 60-second window. The setting accepts integers `1`–`10000` (no leading zero) and requires `HUM_NATIVE_KEYS`, **not** sessions. The bearer key and all its handles share one allowance across connections and workers. Two different keys keep separate allowances even when mapped to the same user. Ordinary reads, writes, static routes, session issuance and rejected session operations spend quota. A valid handle can still revoke itself after exhaustion. A denied request returns `429` without entering an application handler, acquiring a SQL lease or mutating a snapshot. Windows start with the listener, not at wall-clock minute boundaries; counts restart with the process. This is not an IP limiter, a cap on unauthenticated connections or a distributed quota.
+`HUM_NATIVE_RATE_LIMIT=60` permits up to 60 authenticated requests per key in each fixed 60-second window. The setting accepts integers `1`–`10000` (no leading zero) and requires `HUM_NATIVE_KEYS`, **not** sessions. The bearer key and all its handles share one allowance across connections and workers. Two different keys keep separate allowances even when mapped to the same user. Ordinary reads, writes, static routes, session issuance and rejected session operations spend quota. A valid handle can still revoke itself after exhaustion, and a machine key can still retire all its own handles. A denied request returns `429` without entering an application handler, acquiring a SQL lease or mutating a snapshot. Windows start with the listener, not at wall-clock minute boundaries; counts restart with the process. This is not an IP limiter, a cap on unauthenticated connections or a distributed quota.
 
 Both options are off by default. Either one selects the `--hum-probe-native-auth` capability check (`hum-native-auth-v1`) before the launcher exposes the keyed port. The order for a custom launcher is `--hum-native WORKERS --keys [--sessions TTL] [--rate-limit COUNT]` followed by any storage arguments. Unknown, repeated or out-of-order options are rejected, not ignored.
 
@@ -169,7 +194,7 @@ By default each worker owns one connection for both reads and writes. To use few
 
 A checked response below `400` can commit only if the transaction is active and no SQL call failed. A confirmed serialization, deadlock or lock conflict returns `409`. Loss of synchronization discards the connection and returns `503`. A deferred constraint rejection with a confirmed rollback returns `500` and leaves the session usable. Only a **later request that uses SQL** may reconnect. Routes such as the compiled stylesheet keep working without a connection. A missing reply or connection loss during commit does not tell you whether the write succeeded. Read the current state before acting again; Hum never replays the write.
 
-Hum sends `BEGIN` and the first bound statement together, followed by one `Sync`. A failed `BEGIN` skips that statement. Only fixed, standalone transaction commands such as `COMMIT` use PostgreSQL’s simple query protocol. Hum still waits for the command result and `ReadyForQuery` before releasing a session.
+Hum sends `BEGIN` and the first bound statement together, followed by one `Sync`. A failed `BEGIN` skips that statement. Each session prepares the two transaction starts separately from application SQL. Mutations without a result set skip `Describe`; queries still describe their portal on every execution. Only fixed, standalone transaction commands such as `COMMIT` use PostgreSQL’s simple query protocol. Hum still waits for the command result and `ReadyForQuery` before releasing a session.
 
 Each PostgreSQL session keeps up to 64 named application statements. A plan belongs to one operation, SQL text and parameter type sequence: a 32-bit integer, a larger integer and inferred text do not share a slot. Every execution validates and binds fresh values. Extra shapes and SQL with quoted literals use unnamed statements, so a timestamp literal such as `'now'` is parsed afresh. If PostgreSQL rejects a cached result type after a schema change, that request fails without replay. A later request can prepare the statement again. Reconnecting starts with an empty cache. The cache never stores rows or changes transaction boundaries.
 
@@ -219,6 +244,23 @@ HUM_NATIVE_WORKERS=8 HUM_NATIVE_PG_SOCKET="$socket" HUM_NATIVE_PG_POOL=3 HUM_NAT
 `HUM_NATIVE_PG_READERS` must be a positive single digit smaller than `HUM_NATIVE_PG_POOL`. This runs `--hum-native 8 --postgres 3 --readers 2`. GET and HEAD use two repeatable-read, read-only connections; writes share one serializable connection. OPTIONS and static responses that never use SQL take no lease. Both queues keep the same timeout and reconnect rules. A writer cannot borrow a reader, even if a reader is idle. Leave the setting unset for a single shared queue.
 
 Check `pg_stat_activity.application_name` for `hum-native-reader` and `hum-native-writer` (unsplit sessions remain `hum-native`). Both use the same database, user and migration history. These are not replicas or separate privileges. For a SQL router, idle workers get first choice of new HTTP connections. On return of a pooled session, Hum wakes the first waiting worker rather than every waiter. A slow SQL call still occupies its HTTP worker. Reserving sessions does not reserve HTTP workers or guarantee a latency bound.
+
+## Time a PostgreSQL request {#timing}
+
+On the private [records database](#postgres), start a listener with diagnostics enabled:
+
+```sh
+HUM_NATIVE_TIMING=1 HUM_NATIVE_WORKERS=4 HUM_NATIVE_PG_POOL=2 \
+  HUM_NATIVE_PG_SOCKET="$socket" ./hum native examples/api 4317
+```
+
+In another terminal, use `curl -i http://127.0.0.1:4317/records/first`. Look for `Server-Timing` on responses that used SQL. A missing record can roll back rather than commit. Values are milliseconds, with three fractional digits:
+
+- `pool` measures getting a session, including any reconnect and migration check. An already connected dedicated session reports zero.
+- `sql` sums statement calls, including the initial transaction start, wire time and result decoding. It is not PostgreSQL execution time alone.
+- `commit` or `rollback` measures the final command **attempt**, not proof of success. A checkout timeout has neither. Check the HTTP status and stored state separately.
+
+No SQL text, parameters or keys appear in the header. Every admitted caller can see these times, so leave the setting off unless needed. The launcher accepts only `1` with native PostgreSQL. In a standalone image put `--timing` immediately before the database flag. See the [separate diagnostic runs](benchmark.html#diagnostics) for how to compare distributions.
 
 ## Use an existing router {#router}
 

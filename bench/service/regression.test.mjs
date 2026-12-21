@@ -8,7 +8,7 @@ import {spawnSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
 
 const tool = fileURLToPath(new URL('./regression.mjs', import.meta.url));
-const sha = 'c6fd3e48c1c77be767c29157dfae0e5f18cdc855';
+const sha = 'd1dea3e5424157cb2fd872396eda5816a73d7b74';
 const digest = 'b'.repeat(64);
 const operations = {'postgres-crud': ['create', 'read-created', 'update', 'read-updated', 'delete', 'read-deleted'],
   'postgres-list': ['list'], 'postgres-ssr': ['render'], 'postgres-write': ['update']};
@@ -32,7 +32,8 @@ function evidence(profile = 'measure') {
       const latency = {p50_us: 50, p95_us: 100, p99_us: 500};
       rows.push({type, framework, scenario, round, position, ...extra, ...load, requests, seconds: requests / 100,
         requests_per_second: 100, ...latency, operations: Object.fromEntries(ops.map(k => [k, {requests: load.measured_units, ...latency,
-          ...(framework === 'hum' && scenario === 'postgres-crud' && {server_timing:{queue:{...latency,p50_us:0}, worker:{...latency}}})}])),
+          ...(framework === 'hum' && scenario === 'postgres-crud' && {server_timing:{queue:{...latency,p50_us:0}, worker:{...latency}}}),
+          ...(type === 'timing' && {server_timing:{pool:{...latency,p50_us:0},sql:{...latency},commit:{...latency}}})}])),
         database: {version: '17.12', fsync: 'on', synchronous_commit: 'on'}});
     }
     for (let i = 0; i < 3; i++) {
@@ -42,11 +43,13 @@ function evidence(profile = 'measure') {
         const budget = {...pos, writer_connections: 1, reader_connections: 2, database_transport: 'tcp',
           ...(name === 'hum-tcp' && {locked_reader_role:'hum-native-reader', locked_writer_role:'hum-native-writer'})};
         trial('trial', name, scenario, j + 1, budget);
+        if (name === 'hum-tcp') trial('timing', name, scenario, 'diagnostic', budget);
         trial('authenticated', name, scenario, j + 1, {...budget, authentication: {hba_method:'scram-sha-256',
           system_user:'scram-sha-256:bench', tls_version:'TLSv1.3', verified_sessions:3}});
       }
       trial('native-sql', 'hum-native', scenario, 'after-pool', pos);
       trial('native-split', 'hum-split', scenario, 'after-native', {...pos, writer_connections: 1, reader_connections: 2, database_transport: 'unix'});
+      trial('timing', 'hum-split', scenario, 'diagnostic', {...pos, writer_connections: 1, reader_connections: 2, database_transport: 'unix'});
       if (round <= 3) for (const framework of ['hum', 'hum-native', 'hum-split', 'hum-tcp']) {
         const budget = framework === 'hum-tcp' ? {reader_connections:2, writer_connections:1, database_transport:'tcp',
           locked_reader_role:'hum-native-reader', locked_writer_role:'hum-native-writer'} :
@@ -138,6 +141,27 @@ test('authenticated comparison is complete and matched but never contributes pai
   ]) {
     const e = evidence('smoke'); damage(e, e.rows.find(r => r.type === 'authenticated'));
     assert.equal(run(t, e).status, 2, String(damage));
+  }
+});
+
+test('both diagnostic pools need every phase and cannot change the regression verdict', t => {
+  const complete = evidence();
+  for (const row of complete.rows.filter(r => r.type === 'timing')) rate(row, 1);
+  const result = run(t, complete, '--enforce');
+  assert.equal(result.status, 0, result.log);
+  assert.equal(result.json.metrics.length, 27);
+  assert.match(result.markdown, /hum-tcp.*update.*100/);
+  for (const damage of [
+    (rows,r) => rows.splice(rows.indexOf(r),1), (_,r) => { delete r.operations.update.server_timing.pool; },
+    (_,r) => { r.operations['read-updated'].server_timing.commit.p95_us = -1; },
+    (_,r) => { r.operations.delete.server_timing.sql.p99_us = 0; },
+    (_,r) => { r.operations.create.server_timing.rollback = r.operations.create.server_timing.commit; },
+  ]) {
+    for (const framework of ['hum-split', 'hum-tcp']) {
+      const e = evidence('smoke');
+      damage(e.rows, e.rows.find(r => r.type === 'timing' && r.framework === framework && r.scenario === 'postgres-crud'));
+      assert.equal(run(t,e).status,2);
+    }
   }
 });
 

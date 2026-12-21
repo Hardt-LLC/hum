@@ -268,14 +268,89 @@ ${refs.map(f => `        "${f.name}" => ${desk ? `{ if !req.has_role("${modelRol
 ` : '');
 }
 
-export function querySource(model, models, desk = false) {
+// A relation search projects only the child's columns. Parent text participates in
+// predicates, never in the result size, and no parent IDs are materialized first.
+export function searchableRefs(model, models) {
+  return model.refs.map(f => [f, models.find(m => m.name === f.parent.name)])
+    .filter(([,parent]) => parent.fields.some(f => f.type === 'text'));
+}
+
+function relatedSearch(model, links, desk) {
+  const text = model.fields.filter(f => f.type === 'text');
+  const fields = model.fields.map(f => ({...f,key:'eq_'+f.name}));
+  const reads = fields.filter(f => f.type !== 'text').map(f =>
+    `        if f.has("${f.key}") && !f.string("${f.key}")?.is_empty() { exact.push(${f.col}.eq(${readValue(f,f.key)})); }`);
+  return `
+struct RelatedInput<'a> {
+    parent: &'a str, ${text.length ? "child: &'a str, " : ''}exact: Vec<hum::query::Predicate<'static>>, after: Option<i64>, size: u32,
+${text.map(f => `    eq_${f.name}: Option<std::borrow::CowStr<'a>>,`).join('\n')}
+}
+impl<'a> Bind<'a> for RelatedInput<'a> {
+    fn bind(f: Fields<'a>) -> Result<Self, Invalid> {
+        f.only(&[${names(['parent_q', ...(text.length ? ['q'] : []), ...filterNames(fields),'after_id','size'])}])?;
+        let mut exact = Vec::new();
+${reads.join('\n')}
+        let term = |key| { if f.has(key) && !f.string(key)?.trim().is_empty() { f.text(key, 200) } else { Ok("") } };
+        Ok(Self { parent:term("parent_q")?, ${text.length ? 'child:term("q")?, ' : ''}exact,
+${text.map(f => `            eq_${f.name}: if f.has("hex_${f.name}") || (f.has("eq_${f.name}") && !f.string("eq_${f.name}")?.is_empty()) { text_filter(&f, "eq_${f.name}", "hex_${f.name}")? } else { None },`).join('\n')}
+            after:${optional('after_id','f.i64("after_id", 1, 2147483647)?')}, size:if f.has("size") { f.u32("size", 1, MAX_PAGE)? } else { MAX_PAGE.min(20) } })
+    }
+}
+struct RelatedRows { items: Vec<Json>, next: Option<i64> }
+${[...new Map(links.map(([,p]) => [p.name,p])).values()].map(p => `const SEARCH_TEXT_${p.name.toUpperCase()}: &[Text] = &[${p.fields.filter(t => t.type === 'text').map(t => `super::${p.module}::ROWS.text("${t.sql}")`).join(', ')}];`).join('\n')}
+fn related_rows(db: &Database, req: &hum::Request) -> Result<RelatedRows, Response> {
+    let (foreign, parent, parent_id, columns): (Integer, Table, Integer, &[Text]) = match req.params().single("field") {
+${links.map(([f,p]) => `        Some("${f.name}") => { ${desk ? `if !req.has_role("${modelRole(p)}") { return Err(Response::error(403, "Forbidden")); } ` : ''}(${f.col}, super::${p.module}::ROWS, super::${p.module}::ID, SEARCH_TEXT_${p.name.toUpperCase()}) },`).join('\n')}
+        _ => return Err(Response::error(404, "Unknown searchable relationship")),
+    };
+    let input = req.bind_query::<RelatedInput<'_>>()?;
+    let parent_terms;${text.length ? ' let child_terms;' : ''}
+    let mut query = ROWS.select(Record::COLUMNS).inner_join(parent, foreign.matches(parent_id));
+    for predicate in input.exact { query = query.filter(predicate); }
+${text.map(f => `    if let Some(value) = input.eq_${f.name}.as_deref() { query = query.filter(${f.col}.eq(value)); }`).join('\n')}
+    if !input.parent.is_empty() {
+        parent_terms = columns.iter().map(|c| c.contains(input.parent)).collect::<Vec<_>>();
+        query = query.filter(hum::query::Predicate::any(&parent_terms));
+    }${text.length ? `
+    if !input.child.is_empty() {
+        child_terms = [${text.map(f => `${f.col}.contains(input.child)`).join(', ')}];
+        query = query.filter(hum::query::Predicate::any(&child_terms));
+    }` : ''}
+    let mut items = db.select(query.page(Keyset::Id(ID, input.after), Order::Asc, input.size + 1))?;
+    let next = if items.len() > input.size as usize {
+        items.pop();
+        let id = items.last().and_then(|r| r.get("id")).and_then(Json::as_i64).ok_or_else(|| Response::error(500, "Invalid row ID"))?;
+        if !cursor_fits(req, id, None) { return Err(Response::error(400, "Shorten filters to leave space for the next cursor")); }
+        Some(id)
+    } else { None };
+    for row in &mut items {
+        let Json::Object(cells) = row else { return Err(Response::error(500, "Invalid row")); };
+        for (key, ${fields.some(f => f.type === 'bool') ? 'value' : '_'}) in cells {
+            if key.starts_with("field_") {
+                key.drain(..6);${fields.some(f => f.type === 'bool') ? `
+                if matches!(key.as_str(), ${fields.filter(f => f.type === 'bool').map(f => `"${f.name}"`).join(' | ')}) { *value = Json::Bool(value.as_i64() == Some(1)); }` : ''}
+            }
+        }
+    }
+    Ok(RelatedRows { items, next })
+}
+fn related_json(db: &Database, req: &hum::Request) -> HttpResult {
+    let page = related_rows(db, req)?;
+    let next = page.next.map(|id| Json::object(vec![("after_id", Json::i64(id))])).unwrap_or(Json::Null);
+    Ok(Response::json(200, Json::object(vec![("items", Json::Array(page.items)), ("next", next)])))
+}
+`;
+}
+
+export function querySource(model, models, desk = false, current = false) {
   const {name, refs, pageSize} = model;
   const fields = [...['id','revision'].map(name => ({name, sql:name, col:name.toUpperCase(), type:'key'})), ...model.fields];
   const filters = queryFilters(fields);
   const children = models.flatMap(m => m.refs.filter(f => f.parent.name === name).map(f => [m,f]));
   const rows = `/${name}/_query/rows`, summary = `/${name}/_query/summary`;
   const up = `/${name}/:id/_parent/:field`, down = `/${name}/:id/_children/:child/:field`;
-  return '\n' + filteredQueries(model,fields,filters) + '\n' + sortedRows(fields,filters) + relations(model,children,desk) + `
+  const links = current ? searchableRefs(model,models) : [], search = `/${name}/_query/related/:field`;
+  return '\n' + filteredQueries(model,fields,filters) + '\n' + sortedRows(fields,filters) + relations(model,children,desk) + (links.length ? relatedSearch(model,links,desk) : '') + `
 fn query_filter_docs(mut op: ApiOperation) -> ApiOperation {
     for (name, schema, description) in [
 ${filters.map(f => `        ("${f.key}", ${bounded(f)}, "${f.op === 'eq' ? 'Exact match' : f.op === 'min' ? 'Inclusive lower bound' : 'Inclusive upper bound'} for ${f.name}."),`).join('\n')}
@@ -286,13 +361,22 @@ ${fields.filter(f => f.type === 'text').map(f => `        ("hex_${f.name}", ApiS
 fn register_queries(app: &mut Router<Database>, ops: &mut Vec<ApiOperation>) {
     use ApiMethod::Get;
     app.read("${rows}", typed!(query_rows; query, request));
-    app.read("${summary}", typed!(query_summary; query));${refs.length ? `
+    app.read("${summary}", typed!(query_summary; query));${links.length ? `
+    app.read("${search}", typed!(related_json; request));` : ''}${refs.length ? `
     app.read("${up}", typed!(query_up; path, query${desk ? ', request' : ''}));` : ''}${children.length ? `
     app.read("${down}", typed!(query_down; path, query${desk ? ', request' : ''}));` : ''}
     let record = ApiSchema::object(vec![
 ${fields.map(f => `        ("${f.name}", ${bounded(f)}, true),`).join('\n')}
     ]);
     let cursor = ApiSchema::object(vec![("after_id", ${pos}, true), ("after_value", ApiSchema::String, false)]);
+${links.length ? `    let mut search = ApiOperation::new(Get, "${search}", "Search children by related parent text")
+        .path("field", ApiSchema::String, "Reference to search: ${links.map(([f]) => f.name).join(', ')}.")
+        .query("parent_q", ApiSchema::String, false, "Literal substring in any parent text field.")${model.fields.some(f => f.type === 'text') ? '\n        .query("q", ApiSchema::String, false, "Literal substring in any child text field.")' : ''}
+        .query("after_id", ${pos}, false, "Resume after this child ID.").query("size", ApiSchema::Integer(1, ${pageSize}), false, "Maximum rows.");
+    for (key, schema) in [${model.fields.map(f => `("eq_${f.name}", ${bounded(f)})`).join(', ')}] { search = search.query(key, schema, false, "Exact child field value."); }
+${model.fields.filter(f => f.type === 'text').map(f => `    search = search.query("hex_${f.name}", ApiSchema::String, false, "Exact hexadecimal UTF-8 instead of eq_${f.name}.");`).join('\n')}
+    ops.push(search.json_response(200, ApiSchema::object(vec![("items", ApiSchema::array(record.clone()), true), ("next", ApiSchema::nullable(cursor.clone()), true)]), "Matching children ordered by ID")
+        .response(400, "Invalid filters or page").response(404, "Unknown relationship")${desk ? '.response(403, "Both model roles required")' : ''});\n` : ''}\
     ops.push(query_filter_docs(ApiOperation::new(Get, "${rows}", "Filter and sort records"))
         .query("sort", ApiSchema::String, false, "Sort field (default id): ${fields.map(f => f.name).join(', ')}.")
         .query("dir", ApiSchema::String, false, "asc (default) or desc. ID breaks ties in the same direction.")
@@ -317,6 +401,47 @@ ${fields.map(f => `        ("${f.name}", ${bounded(f)}, true),`).join('\n')}
         .query("after", ${pos}, false, "Previous page's next_after ID.")
         .response(200, "Child collection page: items in ascending ID order and nullable next_after").response(400, "Invalid input").response(404, "Unknown relationship or missing parent"));` : ''}
 }
+`;
+}
+
+// Exercise exclusion, not just a join returning matching data from the only family.
+export function relatedExercise(admin) {
+  return `    for (const [field,parent] of links) {
+      const parentText = Object.keys(models.find(m => m.name === parent).drafts[0]).find(k => typeof families.get(parent)[0][k] === 'string');
+      if (!parentText) continue;
+      const {id,revision,...parentDraft} = families.get(parent)[0];
+      const create = async (name,body) => { const r = await json('POST','/'+name,body); assert.equal(r.status,201,name); return r.json(); };
+      const match = await create(parent,{...parentDraft,[parentText]:"Depot %_! East"});
+      const other = await create(parent,{...parentDraft,[parentText]:"Depot xx! East"});
+      const childText = Object.keys(drafts[0]).find(k => typeof drafts[0][k] === 'string');
+      const exact = Object.keys(bodies[0]).find(k => k !== field && k !== childText && bodies[0][k] !== bodies[1][k]);
+      const body = {...bodies[0],[field]:match.id,...(childText && {[childText]:"Child %_! rack"})};
+      const a = await create(name,body), b = await create(name,body);
+      const children = [a,b,await create(name,{...body,[field]:other.id})];
+      if (childText) children.push(await create(name,{...body,[childText]:"Child xx! rack"}));
+      if (exact) children.push(await create(name,{...body,[exact]:bodies[1][exact]}));
+      const filters = {parent_q:'%_!',...(childText && {q:'%_!'}),...(exact && {['eq_'+exact]:body[exact]}),size:'1'};
+      const path = collection + '/_query/related/' + field;
+      const page = async params => { const r = await request(path + '?' + new URLSearchParams(params)); assert.equal(r.status,200); return r.json(); };
+      const firstPage = await page(filters);
+      assert.deepEqual(firstPage,{items:[a],next:{after_id:a.id}});
+      assert.deepEqual(await page({...filters,...firstPage.next}),{items:[b],next:null});
+      assert.deepEqual(await page({...filters,['eq_'+field]:other.id}),{items:[],next:null});
+      if (childText) {
+        const value = 'A\\nB', hex = 'hex_' + childText, eq = 'eq_' + childText;
+        const line = await create(name,{...body,[childText]:value}); children.push(line);
+        assert.deepEqual(await page({[hex]:'410a42',['eq_'+field]:match.id}),{items:[line],next:null});
+        for (const params of [{[hex]:'410a42',[eq]:'A'},{[hex]:'ff'}]) assert.equal((await request(path+'?'+new URLSearchParams(params))).status,400);
+      }
+      for (const q of ['size=0','parent_q=x&parent_q=y','eq_'+field+'=not-an-id','unknown=x']) assert.equal((await request(path+'?'+q)).status,400,q);${admin ? `
+      const view = screens+'/_related/'+field+'?'+new URLSearchParams(filters);
+      const response = await request(view); assert.equal(response.status,200);
+      const html = await response.text(); assert.ok(html.includes('href="'+screens+'/'+a.id+'"') && !html.includes('href="'+screens+'/'+b.id+'"'));
+      const next = /href="([^"]+)">Next page</.exec(html)?.[1]; assert.ok(next);
+      assert.ok((await (await request(next.replaceAll('&amp;','&'))).text()).includes('href="'+screens+'/'+b.id+'"'));` : ''}
+      for (const r of children) assert.equal((await json('DELETE',collection+'/'+r.id,{revision:1})).status,204);
+      for (const r of [match,other]) assert.equal((await json('DELETE','/'+parent+'/'+r.id,{revision:1})).status,204);
+    }
 `;
 }
 

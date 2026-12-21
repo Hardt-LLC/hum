@@ -150,7 +150,7 @@ impl<S: Snapshot> Stored<S> {
 
 impl<S: Snapshot> Handler for &Stored<S> {
     #[unconfined]
-    fn response(&mut self, head: &Head<'_>, body: &str) -> Response {
+    fn response(&mut self, head: &Head<'_>, body: &str, _timing: &mut Option<super::postgres::Timing>) -> Response {
         if matches!(head.method, "GET" | "HEAD" | "OPTIONS") {
             return checked(self.routes.handle_native(&self.live, head.method, head.target, head.media, body, head.user, head.roles, head.session));
         }

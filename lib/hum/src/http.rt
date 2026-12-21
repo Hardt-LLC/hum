@@ -198,6 +198,25 @@ impl Response {
         Self::new(status, "json", value.encode())
     }
 
+    /// JSON intended to be pasted into a form. JSON already escapes C0;
+    /// escape DEL and C1 too, rather than relaxing the form decoder.
+    pub fn json_for_form(status: u16, value: Json) -> Self {
+        use std::fmt::Write as FmtWrite;
+        let body = value.encode();
+        let mut escaped = String::new();
+        let mut start = 0;
+        for (i, c) in body.char_indices() {
+            if c.is_control() {
+                escaped.push_str(&body[start..i]);
+                write!(escaped, "\\u{:04x}", c as u32).unwrap();
+                start = i + c.len_utf8();
+            }
+        }
+        if start == 0 { return Self::new(status, "json", body); }
+        escaped.push_str(&body[start..]);
+        Self::new(status, "json", escaped)
+    }
+
     pub fn error(status: u16, message: &str) -> Self {
         Self::json(status, crate::ApiValue::to_json(&crate::ApiError { error: message, field: None }))
     }
@@ -274,6 +293,7 @@ type Handler<S> = fn(&mut S, &Request) -> Response;
 type FallibleHandler<S> = fn(&mut S, &Request) -> Result<Response, Response>;
 type Guard<S> = fn(&S, &Request) -> Option<Response>;
 type After<S> = fn(&S, &Request, Response) -> Response;
+type OnError<S> = fn(&S, &Request, &Response) -> Option<Response>;
 
 enum ReadAction<S> {
     Plain(fn(&S, &Request) -> Response),
@@ -316,6 +336,7 @@ type Audit = fn(AuditEvent<'_>);
 
 enum Layer<S> {
     Check(Guard<S>, Option<After<S>>),
+    OnError(OnError<S>),
     Require(Policy),
     Limit(RateLimit),
     Provide(&'static str, Provider<S>),
@@ -325,6 +346,7 @@ impl<S> Clone for Layer<S> {
     fn clone(&self) -> Self {
         match self {
             Self::Check(before, after) => Self::Check(*before, *after),
+            Self::OnError(map) => Self::OnError(*map),
             Self::Require(policy) => Self::Require(*policy),
             Self::Limit(limit) => Self::Limit(limit.clone()),
             Self::Provide(key, derive) => Self::Provide(*key, *derive),
@@ -437,12 +459,17 @@ impl<S> Router<S> {
         self.prefix.truncate(path_len);
     }
 
-    /// Apply the guard before any route or nested group registered in this scope.
-    pub fn guarded_group(&mut self, prefix: &str, guard: Guard<S>, register: impl FnOnce(&mut Self)) {
+    /// Mount a route module with a reusable set of scoped policies and response hooks.
+    pub fn group_with(&mut self, prefix: &str, configure: impl FnOnce(&mut Self), register: impl FnOnce(&mut Self)) {
         self.group(prefix, |group| {
-            group.guard(guard);
+            configure(group);
             register(group);
         });
+    }
+
+    /// Apply the guard before any route or nested group registered in this scope.
+    pub fn guarded_group(&mut self, prefix: &str, guard: Guard<S>, register: impl FnOnce(&mut Self)) {
+        self.group_with(prefix, |group| group.guard(guard), register);
     }
 
     fn layer(&mut self, layer: Layer<S>) {
@@ -478,6 +505,11 @@ impl<S> Router<S> {
 
     /// Enter in registration order. Even on denial, unwind entered layers in reverse.
     pub fn middleware(&mut self, before: Guard<S>, after: After<S>) { self.layer(Layer::Check(before, Some(after))); }
+
+    /// Map a 4xx/5xx response while unwinding entered layers. Return None to keep the
+    /// fault unchanged; this hook cannot turn a failed write into success.
+    /// A replacement below 400 is ignored.
+    pub fn on_error(&mut self, map: OnError<S>) { self.layer(Layer::OnError(map)); }
 
     fn add(&mut self, method: u8, path: &str, action: Action<S>) {
         assert!(path.starts_with('/'), "expected an absolute HTTP path");
@@ -663,6 +695,7 @@ impl<S> Endpoint<S> {
             remaining -= 1;
             denied = match layer {
                 Layer::Check(before, _) => before(call.state(), request),
+                Layer::OnError(_) => None,
                 Layer::Require(policy) => request.authorize(*policy),
                 Layer::Limit(limit) => if limit.admits(request.user()) { None } else { Some(Response::error(429, "Too many requests")) },
                 Layer::Provide(key, derive) => match derive(call.state(), request) {
@@ -675,7 +708,15 @@ impl<S> Endpoint<S> {
         let stopped = denied.is_some();
         let mut response = match denied { Some(response) => response, None => call.handle(request) };
         for layer in layers.rev().skip(remaining) {
-            if let Layer::Check(_, Some(after)) = layer { response = after(call.state(), request, response); }
+            match layer {
+                Layer::Check(_, Some(after)) => response = after(call.state(), request, response),
+                Layer::OnError(map) if response.status() >= 400 => {
+                    if let Some(replacement) = map(call.state(), request, &response) {
+                        if replacement.status() >= 400 { response = replacement; }
+                    }
+                }
+                _ => {}
+            }
         }
         (response, stopped)
     }

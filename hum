@@ -24,7 +24,7 @@ container=(docker run --rm --platform linux/amd64 --cap-drop ALL --security-opt 
 default=app
 if [[ -f host/new.mjs ]]; then default=examples/desk; fi
 usage() {
-    echo 'Usage: ./hum {dev|watch|serve|native} [package] [port] | ./hum {build|export} [package] | ./hum worker [package] [args...] | ./hum test | ./hum release [package] [image:tag]' >&2
+    echo 'Usage: ./hum {dev|watch|serve|native} [package] [port] | ./hum {build|export} [package] | ./hum worker [package] [args...] | ./hum test | ./hum release [--native] [package] [image:tag]' >&2
     if [[ -f host/new.mjs ]]; then
         echo 'Choose a starter: ./hum new --list | ./hum new [--server|--api|--sql|--jobs|--fieldnotes|--relay|--triage|--native] [--postgres] [--ci] [--dry-run] <destination>' >&2
         echo 'Generate a resource API: ./hum generate resource <name> <field>:<text|integer|bool>... [--ci] [--dry-run]' >&2
@@ -97,6 +97,31 @@ build() (
     done
 )
 
+native_release() (
+    # Test the compiled entry point, not its source. Reject hosted workers
+    # before tagging anything; this probe has no network, keys or data mounts.
+    local stage capability
+    if ! capability=$("${container[@]}" --init --network none --read-only --pids-limit 32 --user 65534:65534 \
+            -v "$binary:/app:ro" "$image" timeout -k 1 3 /app --hum-probe-native-auth | head -c 64) ||
+            [[ $capability != hum-native-auth-v1 ]]; then
+        echo 'Native images require a Native::from_args() entry point.' >&2
+        exit 2
+    fi
+    stage=$(mktemp -d)
+    trap 'rm -rf -- "$stage"' EXIT
+    cp "$binary" "$stage/app"
+    cp "$out/rattle-licenses.tar.gz" LICENSE "$stage/"
+    # Missing keys must stop the default invocation, never start an open port.
+    docker build --platform linux/amd64 --tag "$1" --file - "$stage" <<'DOCKER'
+FROM scratch
+COPY --chmod=0555 app /app
+COPY --chmod=0444 LICENSE rattle-licenses.tar.gz /
+USER 65534:65534
+ENTRYPOINT ["/app", "--hum-native"]
+CMD ["1", "--keys"]
+DOCKER
+)
+
 release() (
     # Never send the workspace, secrets or compiler to the image builder.
     local stage
@@ -120,8 +145,13 @@ release() (
 )
 
 command=${1:-dev}
-if [[ -n ${HUM_NATIVE_KEYS+x}${HUM_NATIVE_SESSION_TTL+x}${HUM_NATIVE_RATE_LIMIT+x} && ( $command = dev || $command = watch || $command = serve ) ]]; then
-    echo 'HUM_NATIVE_KEYS, HUM_NATIVE_SESSION_TTL and HUM_NATIVE_RATE_LIMIT require ./hum native. Use HUM_KEYS for hosted access keys.' >&2
+native_image=false
+if [[ $command = release && ${2:-} = --native ]]; then
+    native_image=true
+    set -- release "${@:3}"
+fi
+if [[ -n ${HUM_NATIVE_KEYS+x}${HUM_NATIVE_SESSION_TTL+x}${HUM_NATIVE_RATE_LIMIT+x}${HUM_NATIVE_TIMING+x} && ( $command = dev || $command = watch || $command = serve ) ]]; then
+    echo 'HUM_NATIVE_KEYS, HUM_NATIVE_SESSION_TTL, HUM_NATIVE_RATE_LIMIT and HUM_NATIVE_TIMING require ./hum native. Use HUM_KEYS for hosted access keys.' >&2
     exit 1
 fi
 case "$command" in
@@ -132,7 +162,7 @@ case "$command" in
     deploy) shift; exec bash host/deploy.sh "$@" ;;
 esac
 package=${2:-$default}
-if [[ $command = native && $default != app ]]; then package=${2:-examples/native}; fi
+if [[ ( $command = native || $native_image = true ) && $default != app ]]; then package=${2:-examples/native}; fi
 if [[ $command = openapi || $command = routes ]]; then
     if [[ $default != app ]]; then default=examples/server; fi
     package=${2:-$default}
@@ -195,8 +225,10 @@ case "$command" in
         build build "$package"
         exec node host/export.mjs "$package" ;;
     release)
+        [[ $# -le 3 ]] || usage
         build test "$package"
-        release "${3:-hum-${package##*/}:local}"
+        if [[ $native_image = true ]]; then native_release "${3:-hum-${package##*/}:native}"
+        else release "${3:-hum-${package##*/}:local}"; fi
         exit ;;
     build) build build "$package"; exit ;;
     dev) build build "$package" ;;
@@ -236,6 +268,10 @@ if [[ $command = native ]]; then
             exit 2
         fi
         HUM_NATIVE_PG_SOCKET=$(bash host/pg-tunnel.sh socket "$HUM_NATIVE_PG_TUNNEL") || exit 2
+    fi
+    if [[ -n ${HUM_NATIVE_TIMING+x} && ( $HUM_NATIVE_TIMING != 1 || -z ${HUM_NATIVE_PG_SOCKET:-}${HUM_NATIVE_PG_TCP_CONTAINER:-} ) ]]; then
+        echo 'HUM_NATIVE_TIMING requires the value 1 and native PostgreSQL.' >&2
+        exit 2
     fi
     if [[ -n ${HUM_NATIVE_PG_POOL+x} ]] && [[ -z ${HUM_NATIVE_PG_SOCKET:-}${HUM_NATIVE_PG_TCP_CONTAINER:-} || ! $HUM_NATIVE_PG_POOL =~ ^[1-8]$ || $HUM_NATIVE_PG_POOL -gt $workers ]]; then
         echo 'HUM_NATIVE_PG_POOL requires PostgreSQL and a size from 1 to HUM_NATIVE_WORKERS.' >&2
@@ -281,6 +317,7 @@ if [[ $command = native ]]; then
         fi
         if [[ -n ${HUM_NATIVE_RATE_LIMIT+x} ]]; then native+=(--rate-limit "$HUM_NATIVE_RATE_LIMIT"); fi
     fi
+    if [[ -n ${HUM_NATIVE_TIMING+x} ]]; then native+=(--timing); fi
     if [[ -n ${HUM_NATIVE_PG_TCP_CONTAINER+x} ]]; then
         if [[ -n ${HUM_NATIVE_PG_SOCKET+x}${HUM_NATIVE_STORE+x} || ! $HUM_NATIVE_PG_TCP_CONTAINER =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]]; then
             echo 'HUM_NATIVE_PG_TCP_CONTAINER requires one private database container, without socket or snapshot storage.' >&2

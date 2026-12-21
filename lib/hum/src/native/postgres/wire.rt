@@ -78,6 +78,9 @@ pub(crate) struct Connection {
     input: Input<Socket>,
     output: Vec<u8>,
     plans: Plans,
+    // Separate session-local transaction commands for serializable writes
+    // and read-only snapshots. Application plan names are decimal numbers.
+    starts: [bool; 2],
     metadata: Option<(Vec<u8>, Columns)>,
     // I: idle, T: in transaction, E: aborted transaction, 0: unsynchronized.
     pub(super) state: u8,
@@ -303,7 +306,7 @@ fn prepare(out: &mut Vec<u8>, plans: &Plans, op: &str, sql: &str, params: &[Json
     let types = signature(params, &mut buffer)?;
     for plan in &plans.active {
         if query == plan.query && plan.source == sql && plan.types.as_slice() == types {
-            bind(out, &plan.name, params, true)?;
+            bind(out, &plan.name, params, query)?;
             return Some(Preparation::Reuse);
         }
     }
@@ -311,7 +314,9 @@ fn prepare(out: &mut Vec<u8>, plans: &Plans, op: &str, sql: &str, params: &[Json
     // PostgreSQL can turn a literal such as 'now' into a constant at Parse.
     let name = if plans.next_name < 64 && !sql.contains('\'') { plans.next_name.to_string() } else { String::new() };
     parse(out, &name, &program, types)?;
-    bind(out, &name, params, true)?;
+    // The SQL allowlist rejects RETURNING. A mutation needs only its command
+    // tag; a SELECT must still describe every portal, including cached plans.
+    bind(out, &name, params, query)?;
     if name.is_empty() { return Some(Preparation::Unnamed); }
     Some(Preparation::New(Plan { query, source: sql.to_string(), types: types.to_vec(), name }))
 }
@@ -324,7 +329,7 @@ impl Connection {
         let socket = Socket::connect(endpoint).ok()?;
         let plans = Plans { active: Vec::new(), next_name: 0 };
         let input = Input { socket: BufReader::new(socket), fragment: Vec::new(), consumed: 0 };
-        let mut conn = Self { input, output: Vec::new(), plans, metadata: None, state: 0, conflict: false };
+        let mut conn = Self { input, output: Vec::new(), plans, starts: [false; 2], metadata: None, state: 0, conflict: false };
         let out = &mut conn.output;
         let start = begin(out, 0);
         out.extend_from_slice(&196608u32.to_be_bytes());
@@ -351,20 +356,23 @@ impl Connection {
     pub(super) fn statement(&mut self, read: bool, op: &str, sql: &str, params: &[Json]) -> Option<ResultSet> {
         if !matches!(self.state, b'I' | b'T') { return None; }
         self.output.clear();
-        let opening = self.state == b'I';
-        if opening {
-            let isolation = if read { "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY" } else { "BEGIN ISOLATION LEVEL SERIALIZABLE" };
-            parse(&mut self.output, "", isolation, &[])?;
-            bind(&mut self.output, "", &[], false)?; // BEGIN has no row metadata.
+        let opening = (self.state == b'I').then_some(read as usize);
+        if let Some(index) = opening {
+            let name = if read { "r" } else { "w" };
+            if !self.starts[index] {
+                let isolation = if read { "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY" } else { "BEGIN ISOLATION LEVEL SERIALIZABLE" };
+                parse(&mut self.output, name, isolation, &[])?;
+            }
+            bind(&mut self.output, name, &[], false)?;
         }
         let prepared = prepare(&mut self.output, &self.plans, op, sql, params)?;
-        self.send(opening, prepared)
+        self.send(opening, prepared, op == "query")
     }
 
     pub(super) fn exchange(&mut self, sql: &str, params: &[Json]) -> Option<ResultSet> {
         self.output.clear();
         packet(&mut self.output, sql, params)?;
-        self.send(false, Preparation::Unnamed)
+        self.send(None, Preparation::Unnamed, true)
     }
 
     // Only fixed, standalone transaction commands use simple Query. It
@@ -375,13 +383,13 @@ impl Connection {
         let start = begin(&mut self.output, b'Q');
         string(&mut self.output, sql);
         end(&mut self.output, start);
-        let reply = self.send(false, Preparation::Control)?;
+        let reply = self.send(None, Preparation::Control, false)?;
         if reply.command == expected && self.state == ready { Some(()) } else { None }
     }
 
     // Never Sync between BEGIN and its dependent statement. On error the
     // server skips the remaining messages instead of autocommitting a write.
-    fn send(&mut self, mut opening: bool, prepared: Preparation) -> Option<ResultSet> {
+    fn send(&mut self, mut opening: Option<usize>, prepared: Preparation, describe: bool) -> Option<ResultSet> {
         if !matches!(prepared, Preparation::Control) { self.output.extend_from_slice(b"S\0\0\0\x04"); }
         self.state = 0;
         self.input.socket.get_mut().write_all(&self.output).ok()?;
@@ -392,7 +400,7 @@ impl Connection {
         // saved plan). A simple transaction command starts at its tag.
         let first = match prepared { Preparation::Control => 3, Preparation::Reuse => 1, _ => 0 };
         let mut pending = match prepared { Preparation::New(plan) => Some(plan), _ => None };
-        let mut step = if opening { 0 } else { first };
+        let mut step = match opening { Some(index) => if self.starts[index] { 1 } else { 0 }, None => first };
         for _ in 0..384 {
             let (tag, mut frame) = self.input.receive()?;
             match tag {
@@ -400,18 +408,17 @@ impl Connection {
                 b'1' if step == 0 => {
                     // Only ParseComplete installs a name. Bind or Execute can
                     // still fail, but rolling back does not deallocate a plan.
-                    if !opening {
-                        if let Some(plan) = pending.take() {
-                            self.plans.next_name += 1;
-                            self.plans.active.push(plan);
-                        }
+                    if let Some(index) = opening { self.starts[index] = true; }
+                    else if let Some(plan) = pending.take() {
+                        self.plans.next_name += 1;
+                        self.plans.active.push(plan);
                     }
                     step = 1;
                 },
-                b'2' if step == 1 => step = if opening { 3 } else { 2 },
+                b'2' if step == 1 => step = if opening.is_none() && describe { 2 } else { 3 },
                 b'n' if step == 2 => step = 3,
-                b'T' if step == 2 && !opening => {
-                    // Always Describe application portals. Reuse the decoding, not an
+                b'T' if step == 2 => {
+                    // Always Describe row portals. Reuse the decoding, not an
                     // assumption that a prepared plan's column names or types are stable.
                     let raw = frame.bytes;
                     if self.metadata.as_ref().map(|(bytes, _)| bytes.as_slice()) != Some(raw) {
@@ -427,9 +434,9 @@ impl Connection {
                     result.rows.push(row(frame, &self.metadata.as_ref()?.1, &mut budget)?);
                     if !budget.fits(&result.rows) { return None; }
                 },
-                b'C' if step == 3 && opening => {
+                b'C' if step == 3 && opening.is_some() => {
                     if frame.bytes != b"BEGIN\0" { return None; }
-                    opening = false;
+                    opening = None;
                     step = first;
                 },
                 b'C' if step == 3 => { result.command = frame.string()?.to_string(); step = 4; },
@@ -438,7 +445,8 @@ impl Connection {
                         "40001" | "40P01" | "55P03" => self.conflict = true,
                         // DDL can invalidate multiple projections. Roll back
                         // normally and parse afresh only on a later request.
-                        "0A000" | "26000" if !opening => self.plans.active.clear(),
+                        "0A000" | "26000" if opening.is_none() => self.plans.active.clear(),
+                        "26000" => { if let Some(index) = opening { self.starts[index] = false; } },
                         _ => {},
                     }
                     rejected = true;

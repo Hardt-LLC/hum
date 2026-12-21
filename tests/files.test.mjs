@@ -162,7 +162,7 @@ test('published files survive restart; replacing an object with a symlink does n
 });
 
 test('direct Node host startup does not silently ignore native access settings', () => {
-  for (const name of ['HUM_NATIVE_KEYS', 'HUM_NATIVE_SESSION_TTL', 'HUM_NATIVE_RATE_LIMIT']) {
+  for (const name of ['HUM_NATIVE_KEYS', 'HUM_NATIVE_SESSION_TTL', 'HUM_NATIVE_RATE_LIMIT', 'HUM_NATIVE_TIMING']) {
     const result = spawnSync(process.execPath, ['host/server.mjs', '--', process.execPath, '-e', 'process.exit(0)'],
       {env:{PATH:process.env.PATH, [name]:'private-native-credentials'}, encoding:'utf8', timeout:3000});
     assert.equal(result.status, 1); assert.ok(result.stderr.includes(name));

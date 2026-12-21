@@ -79,7 +79,7 @@ async function availablePort() {
   return port;
 }
 
-async function startNative(t, workers, example = 'native', store, postgres, pool, keys, readers, {ttl, rate} = {}) {
+async function startNative(t, workers, example = 'native', store, postgres, pool, keys, readers, {ttl, rate, timing} = {}) {
   const port = postgres?.port ?? await availablePort();
   // Host service settings must not change this native-only fixture. Preserve Docker's environment.
   const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith('HUM_')));
@@ -92,6 +92,7 @@ async function startNative(t, workers, example = 'native', store, postgres, pool
   if (keys !== undefined) env.HUM_NATIVE_KEYS = keys;
   if (ttl !== undefined) env.HUM_NATIVE_SESSION_TTL = String(ttl);
   if (rate !== undefined) env.HUM_NATIVE_RATE_LIMIT = String(rate);
+  if (timing !== undefined) env.HUM_NATIVE_TIMING = String(timing);
   const child = spawn('./hum', ['native', `examples/${example}`, String(port)], {env, stdio: ['ignore', 'ignore', 'pipe']});
   let log = '';
   child.stderr.setEncoding('utf8').on('data', chunk => { log = (log + chunk).slice(-4096); });
@@ -355,6 +356,28 @@ for (const workers of [1, 4]) test(`native session handles inherit only the issu
   assert.deepEqual(JSON.parse((await access(bot, 'alice')).body), {user:'robot', session:false});
 });
 
+test('a machine key can retire its handles without revoking a second key for the same user', {timeout: 30000}, async t => {
+  const {path, bot, limitedBot} = await nativeKeys(t);
+  const port = await startNative(t, 4, 'native', undefined, undefined, undefined, path, undefined, {ttl: 60, rate: 5});
+  const [a, b, other] = await Promise.all([bot, bot, limitedBot].map(key => issueSession(port, key)));
+  const all = '/_hum/native/sessions';
+  assert.equal((await exchange(port, 'DELETE', bearer(a), '', all)).status, 403);
+  assert.equal((await exchange(port, 'DELETE', bearer(bot), '', all + '?user=robot')).status, 400);
+  assert.equal((await exchange(port, 'GET', bearer(b))).status, 200);
+  assert.equal((await exchange(port, 'GET', bearer(bot))).status, 429);
+  const client = await connect(port);
+  try {
+    client.socket.write(request('DELETE', bearer(bot), all) + request('POST', bearer(a)));
+    assert.equal((await client.response('DELETE')).status, 204);
+    assert.equal((await client.response('POST')).status, 401);
+    await client.eof();
+  } finally { client.socket.destroy(); }
+  assert.equal((await exchange(port, 'GET', bearer(b))).status, 401);
+  assert.equal((await exchange(port, 'DELETE', bearer(bot), '', all)).status, 204);
+  assert.equal((await exchange(port, 'GET', bearer(bot))).status, 429, 'revocation must not reset the quota');
+  assert.equal((await exchange(port, 'GET', bearer(other))).body, '0');
+});
+
 test('native session expiry is checked when a fragmented mutation completes', {timeout: 30000}, async t => {
   const {path, alice} = await nativeKeys(t);
   const port = await startNative(t, 2, 'native', undefined, undefined, undefined, path, undefined, {ttl: 1});
@@ -563,6 +586,7 @@ test('native PostgreSQL requires an explicit loopback binding and reconnects ove
     const write = key => exchange(port, 'POST', `Content-Type: application/json\r\nContent-Length: ${body.length}\r\n`, body, '/records/' + key);
     const writes = await Promise.all(Array.from({length:16}, (_, i) => write('note' + i)));
     assert.ok(writes.every(reply => reply.status === 201));
+    assert.ok(writes.every(reply => !reply.headers.has('server-timing')), 'timing requires explicit opt-in');
     assert.equal(await db(`SELECT pg_terminate_backend(pid,2000) ${activity} AND application_name='hum-native-writer'`), 't');
     assert.equal((await write('unknown')).status, 503);
     assert.equal((await write('later')).status, 201);
@@ -575,7 +599,8 @@ test('native PostgreSQL requires an explicit loopback binding and reconnects ove
 test('the native launcher refuses ambiguous storage and hosted identity modes before publishing', async () => {
   const clean = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('HUM_')));
   for (const settings of [{HUM_AUTH_MODE:'local-oidc'}, {HUM_NATIVE_PG_TCP_CONTAINER:''},
-    {HUM_NATIVE_SESSION_TTL:'30'}, {HUM_NATIVE_RATE_LIMIT:'4'},
+    {HUM_NATIVE_SESSION_TTL:'30'}, {HUM_NATIVE_RATE_LIMIT:'4'}, {HUM_NATIVE_TIMING:'1'},
+    {HUM_NATIVE_TIMING:'yes', HUM_NATIVE_PG_TCP_CONTAINER:'pg'},
     {HUM_NATIVE_PG_TCP_CONTAINER:'pg', HUM_NATIVE_PG_SOCKET:'other'}, {HUM_NATIVE_PG_TCP_CONTAINER:'pg', HUM_NATIVE_STORE:'/data'},
     {HUM_NATIVE_PG_TUNNEL:''}, {HUM_NATIVE_PG_TUNNEL:'one', HUM_NATIVE_PG_SOCKET:'other'},
     {HUM_NATIVE_PG_TUNNEL:'one', HUM_NATIVE_PG_TCP_CONTAINER:'pg'}, {HUM_OTLP_TRACES_URL:'http://127.0.0.1:4318/v1/traces'}]) {
@@ -647,7 +672,13 @@ test('native PostgreSQL binds text, rolls back refused moves and checks history 
   });
   await sql('-c', 'ALTER DATABASE hum RENAME TO records', '-c', 'CREATE DATABASE hum OWNER hum');
   await t.test('Dispatch serves CSS, HTML and a JSON API from the same transaction history', async t => {
-    const port = await startNative(t, 4, 'dispatch', undefined, socket, 1);
+    const port = await startNative(t, 4, 'dispatch', undefined, socket, 1, undefined, undefined, {timing:1});
+    const metric = (reply, stage) => {
+      const fields = reply.headers.get('server-timing').split(', ');
+      const item = fields.find(field => field.startsWith(stage + ';dur='));
+      assert.match(item, /^[a-z]+;dur=\d+\.\d{3}$/);
+      return Number(item.split('=')[1]);
+    };
     assert.equal((await exchange(port, 'GET', '', '', '/app.css')).body, await readFile('examples/dispatch/app.css', 'utf8'));
     const note = 'body=Check+%3Cgate%3E';
     const fields = `Content-Type: application/x-www-form-urlencoded\r\nContent-Length: ${note.length}\r\n`;
@@ -679,9 +710,13 @@ test('native PostgreSQL binds text, rolls back refused moves and checks history 
     // A changed result type invalidates the old plan. Do not replay the failed
     // request, but do not strand this session on the invalid name either.
     await db('ALTER TABLE notes ALTER COLUMN body TYPE varchar(1024)');
-    assert.equal((await exchange(port, 'GET', '', '', '/api/notes')).status, 500);
+    const changed = await exchange(port, 'GET', '', '', '/api/notes');
+    assert.equal(changed.status, 500);
+    metric(changed, 'rollback');
+    assert.doesNotMatch(changed.headers.get('server-timing'), /commit/);
     const refreshed = await exchange(port, 'GET', '', '', '/api/notes');
     assert.equal(refreshed.status, 200);
+    metric(refreshed, 'pool'); metric(refreshed, 'sql'); metric(refreshed, 'commit');
     assert.ok(JSON.parse(refreshed.body).some(n => n.body === 'Check <gate>'));
     assert.equal(await db(session), original);
     // Hold the only lease inside COMMIT. A different worker can still serve a document,
@@ -698,11 +733,19 @@ test('native PostgreSQL binds text, rolls back refused moves and checks history 
       let pid;
       while (!(pid = await db(committing)) && Date.now() < until) await delay(25);
       assert.equal(pid, original, 'expected the deferred trigger in the leased session');
-      assert.equal((await exchange(port, 'GET', '', '', '/app.css')).status, 200);
-      assert.equal((await exchange(port, 'GET', '', '', '/api/notes')).status, 503);
+      const css = await exchange(port, 'GET', '', '', '/app.css');
+      assert.equal(css.status, 200);
+      assert.ok(!css.headers.has('server-timing'));
+      const timeout = await exchange(port, 'GET', '', '', '/api/notes');
+      assert.equal(timeout.status, 503);
+      assert.ok(metric(timeout, 'pool') >= 1900);
+      assert.equal(metric(timeout, 'sql'), 0);
+      assert.doesNotMatch(timeout.headers.get('server-timing'), /commit|rollback/);
       // The configured statement deadline also cancels this test trigger if cleanup is delayed.
       await db(`SELECT pg_cancel_backend(${original})`);
-      assert.equal((await held.response('POST')).status, 500);
+      const rejected = await held.response('POST');
+      assert.equal(rejected.status, 500);
+      assert.ok(metric(rejected, 'commit') >= 1900, 'the deferred trigger blocks COMMIT, not the INSERT');
       assert.equal(await db(session), original);
     } finally {
       held.socket.destroy();

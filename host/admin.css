@@ -84,6 +84,13 @@ h3 { font-size: 1.12rem; line-height: 1.35; }
 .bulk-action .removal { margin-top: .35rem; border-top: 0; }
 .row-check { display: inline-flex; align-items: center; justify-content: center; min-width: 2.75rem; min-height: 2.75rem; cursor: pointer; }
 .bulk-action input[type=checkbox] { margin: 0; width: 1.4rem; height: 1.4rem; accent-color: var(--green); }
+.transfer-links, .related-results li { display: flex; flex-wrap: wrap; align-items: center; gap: .25rem 1rem; }
+.transfer-links a, .related-results a { display: inline-flex; align-items: center; min-height: 2.75rem; }
+.editor + .transfer-form { margin-top: 1.5rem; }
+.editor > .field:last-child { padding-bottom: 1.1rem; }
+.transfer-form textarea { margin-top: .65rem; font-family: var(--mono); }
+.related-results { margin: 0; padding: 0; list-style: none; }
+.related-results li { padding: .35rem 1rem; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
 .table-scroll { overflow-x: auto; }
 table { width: 100%; border-collapse: collapse; text-align: left; font-size: .94rem; }
 /* Preserve word widths when sizing columns; break long tokens only at the cell limit. */

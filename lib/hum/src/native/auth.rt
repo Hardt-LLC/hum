@@ -19,6 +19,7 @@ pub(super) struct Keys { entries: Vec<Entry>, policy: Option<Policy> }
 const MAX_SESSIONS: usize = 128;
 const PER_KEY: usize = 8;
 const SESSION_PATH: &str = "/_hum/native/session";
+const SESSIONS_PATH: &str = "/_hum/native/sessions";
 
 struct Session { handle: [u8; KEY_BYTES], key: usize, issued: Instant }
 struct State { sessions: Vec<Session>, windows: Vec<(u64, usize)>, start: Instant }
@@ -151,10 +152,16 @@ impl Keys {
         // Authenticate fragmented frames immediately, rechecking on completion.
         // Only whole requests spend quota, mint a credential or remove one.
         if !complete { return Ok(self.principal(key, session.is_some())); }
-        // Only revoking a live handle is free, not malformed control requests.
-        if method == "DELETE" && target == SESSION_PATH && length == 0 {
+        // A leaked handle must not be able to exhaust the issuer's quota and
+        // prevent revocation. Key identity is the file entry, not the user ID.
+        if policy.ttl != 0 && method == "DELETE" && length == 0 {
             if let Some(i) = session {
-                state.sessions.swap_remove(i);
+                if target == SESSION_PATH {
+                    state.sessions.swap_remove(i);
+                    return Ok(Admission::Control(Response::empty(204)));
+                }
+            } else if target == SESSIONS_PATH {
+                state.sessions.retain(|s| s.key != key);
                 return Ok(Admission::Control(Response::empty(204)));
             }
         }
@@ -165,6 +172,13 @@ impl Keys {
             // This frame is fully consumed. A pipelined self-revocation may still proceed.
             if entry.1 >= policy.rate { return Ok(Admission::Control(Response::error(429, super::reason(429)))); }
             entry.1 += 1;
+        }
+        if policy.ttl != 0 && target.split('?').next() == Some(SESSIONS_PATH) {
+            if target != SESSIONS_PATH || length != 0 { return Err(400); }
+            if method == "DELETE" { return Err(403); }
+            let mut response = Response::error(405, "Use DELETE to revoke issued sessions");
+            response.allow = "DELETE".to_string();
+            return Ok(Admission::Control(response));
         }
         if policy.ttl != 0 && target.split('?').next() == Some(SESSION_PATH) {
             if target != SESSION_PATH || length != 0 { return Err(400); }

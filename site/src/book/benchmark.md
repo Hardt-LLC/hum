@@ -71,9 +71,19 @@ Before timing and after each measured scenario, the separate audit session check
 jq -r 'select((.type == "native-split" or .type == "trial") and .scenario == "postgres-list") | [.round,.framework,.requests_per_second,.p95_us] | @tsv' .hum/service-bench.jsonl
 ```
 
+## Separate checkout, statement and commit time {#diagnostics}
+
+Each round runs the current split-pool listener again on fresh databases, once over a Unix socket and once over TCP, with [native timing](native.html#timing) enabled. These `timing` rows are **not** part of the four-server rotation or the paired comparison. The driver checks every measured response for acquisition, SQL and commit timings. For example, inspect the update in each CRUD cycle:
+
+```sh
+jq -r 'select(.type == "timing" and .scenario == "postgres-crud") | .operations.update as $u | [.framework,.round,$u.p95_us,$u.server_timing.pool.p95_us,$u.server_timing.sql.p95_us,$u.server_timing.commit.p95_us] | @tsv' .hum/service-bench.jsonl
+```
+
+The columns are deployment, round, client p95, checkout p95, statement p95 and commit p95 in microseconds. A worker holding a connection through a slow commit can make other workers wait. The percentiles can come from different requests: do not sum or subtract them to estimate another phase. Time before dispatch and sending the HTTP reply is outside all three phases.
+
 ## Compare two Hum revisions {#paired}
 
-The benchmark workflow checks out the shipped [alpha.16 revision](https://github.com/Hardt-LLC/hum/tree/c6fd3e48c1c77be767c29157dfae0e5f18cdc855) and builds the same SQL app and codec probe at both revisions. It measures both versions on the same machine and PostgreSQL cluster with fresh databases, switching which revision goes first by round. Each pair uses the same client, workload, installed dependencies, CPU placement and durability checks.
+The benchmark workflow checks out the shipped [alpha.17 revision](https://github.com/Hardt-LLC/hum/tree/d1dea3e5424157cb2fd872396eda5816a73d7b74) and builds the same SQL app and codec probe at both revisions. It measures both versions on the same machine and PostgreSQL cluster with fresh databases, switching which revision goes first by round. Each pair uses the same client, workload, installed dependencies, CPU placement and durability checks.
 
 Compare like deployments: hosted, one-worker single-connection Unix (`hum-native`), eight-worker split Unix (`hum-split`) or eight-worker split TCP (`hum-tcp`). Each split revision starts on a fresh `native` database. The driver checks for exactly two named readers and one named writer on the expected transport. TCP trials also verify those roles under contention.
 

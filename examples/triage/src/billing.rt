@@ -4,6 +4,8 @@
 use super::*;
 use hum::verified::{Payment, Revision};
 
+pub(super) const TEAM_CAPTURE_CENTS: u32 = 2500;
+
 pub(super) fn limit(plan: &str) -> u32 {
     match plan { "starter" => 20, "team" => 200, "legacy" => MAX - 1, _ => 0 }
 }
@@ -92,17 +94,44 @@ fn authorization<'a>(f: &Fields<'a>) -> Result<Authorization<'a>, Invalid> {
 impl<'a> Bind<'a> for Authorization<'a> {
     fn bind(f: Fields<'a>) -> Result<Self, Invalid> { f.only(&["reference", "revision", "cents"])?; authorization(&f) }
 }
-struct Settlement<'a> { entry: Authorization<'a>, payment: &'a str, capture: bool }
+enum Operation { Authorize, Capture, Refund, ActivateTeam }
+struct Settlement<'a> { entry: Authorization<'a>, payment: &'a str, operation: Operation }
 impl<'a> Bind<'a> for Settlement<'a> {
     fn bind(f: Fields<'a>) -> Result<Self, Invalid> {
         f.only(&["reference", "revision", "cents", "payment", "kind"])?;
-        let capture = match f.string("kind")? { "capture" => true, "refund" => false, _ => return Err(Invalid::new("kind", "Choose capture or refund")) };
-        Ok(Self { entry: authorization(&f)?, payment: reference(&f, "payment")?, capture })
+        let operation = match f.string("kind")? { "capture" => Operation::Capture, "refund" => Operation::Refund, _ => return Err(Invalid::new("kind", "Choose capture or refund")) };
+        Ok(Self { entry: authorization(&f)?, payment: reference(&f, "payment")?, operation })
     }
 }
-fn record_payment(db: &mut Database, req: &Request, team: u32, entry: &Authorization, payment: &str, event: &str, sums: Payment) -> Reply {
+struct TeamActivation<'a> { entry: Authorization<'a>, payment: &'a str }
+impl<'a> Bind<'a> for TeamActivation<'a> {
+    fn bind(f: Fields<'a>) -> Result<Self, Invalid> {
+        f.only(&["revision", "payment", "reference"])?;
+        let entry = Authorization { revision: f.u32("revision", 1, MAX - 1)?, reference: reference(&f, "reference")?, cents: TEAM_CAPTURE_CENTS };
+        Ok(Self { entry, payment: reference(&f, "payment")? })
+    }
+}
+fn balance(db: &Database, req: &Request, team: u32, payment: &str) -> Result<Payment, Response> {
+    let row = db.query("SELECT authorized,captured,refunded FROM triage_billing_activity WHERE team_id = ? AND payment = ? ORDER BY revision DESC LIMIT 1", vec![Json::u32(team), Json::string(payment)])?.pop().ok_or_else(|| {
+        let message = "Payment authorization not found in this workspace.";
+        if api(req) { Response::error(404, message) } else { pages::notice(req, 404, message, false) }
+    })?;
+    Payment::new(num(&row, "authorized"), num(&row, "captured"), num(&row, "refunded")).ok_or_else(|| err(req, 500, "Invalid stored payment totals."))
+}
+fn record_payment(db: &mut Database, req: &Request, team: u32, entry: &Authorization, payment: &str, operation: Operation) -> Reply {
     let row = state(db, req, team)?;
-    advance(db, req, team, &row, entry.revision, txt(&row, "plan"), txt(&row, "status"))?;
+    let plan = txt(&row, "plan"); let status = txt(&row, "status");
+    let (plan, status, event, next) = match operation {
+        Operation::Authorize => (plan, status, "Payment authorized", Some(Payment::authorize(entry.cents))),
+        Operation::Capture => (plan, status, "Payment captured", balance(db, req, team, payment)?.capture(entry.cents)),
+        Operation::Refund => (plan, status, "Payment refunded", balance(db, req, team, payment)?.refund(entry.cents)),
+        Operation::ActivateTeam => {
+            if plan != "starter" { return Err(err(req, 409, "Paid Team activation is only available on Starter. No capture was recorded.")); }
+            ("team", "active", "Team activated with capture", balance(db, req, team, payment)?.capture(entry.cents))
+        }
+    };
+    let sums = next.ok_or_else(|| err(req, 409, "The amount exceeds the remaining authorization or refundable balance."))?;
+    advance(db, req, team, &row, entry.revision, plan, status)?;
     // Reference uniqueness covers all operations, even across two authorizations
     // and after the client has fetched a fresh revision. Refunds never free
     // capture capacity: both lifetime counters come from the verified model.
@@ -114,16 +143,17 @@ fn record_payment(db: &mut Database, req: &Request, team: u32, entry: &Authoriza
 pub(super) fn authorize(db: &mut Database, req: &Request) -> Reply {
     let team = owner(db, req)?;
     let input = bind::<Authorization>(req)?;
-    record_payment(db, req, team, &input, input.reference, "Payment authorized", Payment::authorize(input.cents))
+    record_payment(db, req, team, &input, input.reference, Operation::Authorize)
 }
 pub(super) fn settle(db: &mut Database, req: &Request) -> Reply {
     let team = owner(db, req)?;
     let input = bind::<Settlement>(req)?;
-    let row = db.query("SELECT authorized,captured,refunded FROM triage_billing_activity WHERE team_id = ? AND payment = ? ORDER BY revision DESC LIMIT 1", vec![Json::u32(team), Json::string(input.payment)])?.pop().ok_or_else(|| err(req, 404, "Payment authorization not found in this workspace."))?;
-    let old = Payment::new(num(&row, "authorized"), num(&row, "captured"), num(&row, "refunded")).ok_or_else(|| err(req, 500, "Invalid stored payment totals."))?;
-    let (next, event) = if input.capture { (old.capture(input.entry.cents), "Payment captured") } else { (old.refund(input.entry.cents), "Payment refunded") };
-    let sums = next.ok_or_else(|| err(req, 409, "The amount exceeds the remaining authorization or refundable balance."))?;
-    record_payment(db, req, team, &input.entry, input.payment, event, sums)
+    record_payment(db, req, team, &input.entry, input.payment, input.operation)
+}
+pub(super) fn activate_team(db: &mut Database, req: &Request) -> Reply {
+    let team = owner(db, req)?;
+    let input = bind::<TeamActivation>(req)?;
+    record_payment(db, req, team, &input.entry, input.payment, Operation::ActivateTeam)
 }
 macro_rules! history_sql {
     ($filter:literal) => { concat!("SELECT revision,actor,event,plan,status,payment,reference,cents,authorized,captured,refunded,authorized - captured AS uncaptured,captured - refunded AS outstanding,recorded FROM triage_billing_activity WHERE team_id = ? AND revision < ?", $filter, " ORDER BY revision DESC LIMIT 13") };

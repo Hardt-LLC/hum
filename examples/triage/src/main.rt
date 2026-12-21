@@ -47,6 +47,7 @@ fn main() -> std::io::Result<()> {
             r.post("/:team/billing/subscription", |db, req| submitted(req, billing::change_subscription(db, req)));
             r.post("/:team/billing/authorize", |db, req| submitted(req, billing::authorize(db, req)));
             r.post("/:team/billing/settle", |db, req| submitted(req, billing::settle(db, req)));
+            r.post("/:team/billing/activate", |db, req| submitted(req, billing::activate_team(db, req)));
             r.post("/:team/grant", |db, req| submitted(req, delegate(db, req, true)));
             r.post("/:team/revoke", |db, req| submitted(req, delegate(db, req, false)));
             r.post("/:team/issues", |db, req| submitted(req, new_issue(db, req)));
@@ -63,7 +64,7 @@ fn main() -> std::io::Result<()> {
 type Reply = Result<Response, Response>;
 fn api(req: &Request) -> bool { req.path().starts_with("/api/") }
 fn err(req: &Request, code: u16, message: &str) -> Response {
-    if api(req) { Response::error(code, message) } else { pages::notice(req, code, message) }
+    if api(req) { Response::error(code, message) } else { pages::notice(req, code, message, matches!(code, 401 | 403 | 404)) }
 }
 fn account(req: &Request) -> Result<&str, Response> {
     req.user().ok_or_else(|| err(req, 401, "Sign in to use a workspace."))
