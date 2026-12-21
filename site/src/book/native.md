@@ -4,6 +4,8 @@ Run a website and JSON API directly over TCP. The compiled Rattle process accept
 
 ## Start the counter {#start}
 
+With the [installed generator](deployment.html#install), run `hum new --native listener`, then `cd listener && ./hum build && ./hum native`. Or unpack the [native starter](../hum-native.tar.gz) into an empty directory and run `./hum build && ./hum native` there. In a starter, use `app` in place of `examples/native` in the commands below. Node is needed for the generator, not for serving the native counter.
+
 Use a full Hum checkout, Bash, tar, and Docker Engine 28 or newer with a working `linux/amd64` environment, AVX2 support and at least 8 GiB of memory available for the build. Older engines can expose a [loopback-published port](https://docs.docker.com/engine/network/port-publishing/) to other machines on the local network. The first build needs network access to the pinned toolchain image and Bazel dependencies. The container must be allowed to create TCP sockets. The native listener does not run in the browser emulator or inside the usual network-disabled worker container.
 
 ```
@@ -24,7 +26,7 @@ On a fresh process the response bodies are `0`, `1`, and `1`: JSON numbers, not 
 
 ## Require a machine bearer key {#keys}
 
-By default, anyone who can reach this listener can call its routes. Set `HUM_NATIVE_KEYS` to require a key on **every request**, including HTML, `/app.css`, `HEAD`, `OPTIONS` and requests on an already authenticated connection. This works with any worker count, in memory, with snapshots, or with PostgreSQL. It is for trusted local machine clients: it does not add incoming TLS, browser login, sessions or a proxy. Keep the port on loopback.
+By default, anyone who can reach this listener can call its routes. Set `HUM_NATIVE_KEYS` to require a bearer credential on **every request**, including HTML, `/app.css`, `HEAD`, `OPTIONS` and requests on an already authenticated connection. This works with any worker count, in memory, with snapshots, or with PostgreSQL. Keys alone do not enable sessions. For trusted machine clients you can also [issue short-lived handles](#native-sessions) or [limit requests per key](#native-quota). None of these settings adds incoming TLS, browser login or a proxy. Keep the port on loopback.
 
 Build the counter as above and create a fresh private directory outside your project and snapshot store. This example creates a key without printing it or putting it in a command argument or environment variable:
 
@@ -53,6 +55,42 @@ Try the same header with `GET /api/limits` three times in a single minute-long w
 **File format:** one to 64 lines of `USER ROLES KEY`, exactly one ASCII space between fields, each line ending with LF. No blank lines, comments, extra columns or CRLF. A user ID is 1–128 ASCII letters, digits or `_.@+-`. Use `-` for no roles; otherwise list up to 16 distinct comma-separated roles. Each role is 1–48 ASCII letters, digits, `_` or `-`; the single dash is reserved. Each key is exactly 64 lowercase hex digits from 32 random bytes and must be unique in the file. Each line maps only that key. Never substitute a password or paste a digest from a hosted `HUM_KEYS` file: this is a separate format containing **live credentials**, not digests. `./hum key` is for the hosted server only.
 
 Use an absolute path to a regular file owned by the launching user, mode `0400` or `0600`, at most 16,384 bytes. Hum rejects symbolic links, additional hard links and macOS ACLs. Rebuild older applications before enabling this setting. The launcher first runs the executable with `--hum-probe-native-keys` in a network-disabled container without credentials or storage. Call `Native::from_args()` before opening resources or performing startup writes: it answers the probe and exits. A missing or incompatible answer stops the launch. The launcher mounts it read-only at `/run/secrets/hum_native_keys` under the same UID policy as a native snapshot. Do not share the mapping with clients; give each client only its own key through a private channel. Protect logs, shell tracing and backups. The process reads the file once before opening storage or binding the port; invalid configuration stops startup. To revoke or rotate a key, replace the file and restart Hum. Restarting alone does not revoke a key.
+
+## Issue and revoke a native session {#native-sessions}
+
+Keep the long-lived machine key with the issuer. To give a trusted client shorter access, start the counter with a fixed lifetime in seconds:
+
+```sh
+HUM_NATIVE_KEYS="$keys" HUM_NATIVE_SESSION_TTL=120 ./hum native examples/native 4317
+```
+
+Send a **bodyless** `POST /_hum/native/session` with the machine key. `201 Created` returns JSON with `token` and `expires_in` (seconds). Supply the token in `Authorization: Bearer …` on every subsequent request. This example uses `jq`, the private key file from the example above and a private temporary directory; it doesn't print either credential or pass it in a command argument. Run it with shell tracing off.
+
+```sh
+base=http://127.0.0.1:4317
+client=$(mktemp -d)
+(
+  set -e -o pipefail
+  umask 077
+  awk '$1 == "buildbot" {print "Authorization: Bearer " $3; exit}' "$keys" |
+    curl -fsS -H @- -X POST "$base/_hum/native/session" |
+    jq -er '"Authorization: Bearer " + .token' > "$client/header"
+  curl -fsS -H @"$client/header" "$base/api/session"
+  curl -fsS -H @"$client/header" -X DELETE "$base/_hum/native/session"
+  curl -sS -o /dev/null -w '%{http_code}\n' -H @"$client/header" "$base/api/session"
+)
+rm -f "$client/header" && rmdir "$client"
+```
+
+The first GET returns `"buildbot"`; `DELETE` returns `204`, and the final GET returns `401`. The handle inherits **only** its issuing key’s user and roles. It passes `Policy::Session` and `req.has_session()`; a machine key alone does not. A handle cannot issue or renew handles. Deleting a handle revokes only the one presented, never another session or the machine key. POST and DELETE accept no query or body. No cookie is read or set. Use `req.has_browser_session()` to show a hosted sign-out form only for a browser session. Reserve the literal `/_hum/native/session` path for the listener when enabling sessions.
+
+`HUM_NATIVE_SESSION_TTL` accepts `1`–`3600` seconds (decimal, no leading zero). Expiry is measured from issue with a monotonic clock; use does not extend it. Linux `getrandom` supplies 32 random bytes per handle. A short or failed entropy read returns `503` rather than minting a weaker token. There are at most eight live handles per key (`429` when full) and 128 per listener (`503` when full); failed issuance does not evict live handles. Revocation and expiry prevent future admissions across all workers, including on open connections. They do not undo work already admitted. Restarting clears every handle; none are stored in snapshots or PostgreSQL. Like the machine key, a stolen handle authorizes its holder until it expires or is revoked. Protect it in transit, in client storage and in logs.
+
+## Limit requests per machine key {#native-quota}
+
+`HUM_NATIVE_RATE_LIMIT=60` permits up to 60 authenticated requests per key in each fixed 60-second window. The setting accepts integers `1`–`10000` (no leading zero) and requires `HUM_NATIVE_KEYS`, **not** sessions. The bearer key and all its handles share one allowance across connections and workers. Two different keys keep separate allowances even when mapped to the same user. Ordinary reads, writes, static routes, session issuance and rejected session operations spend quota. A valid handle can still revoke itself after exhaustion. A denied request returns `429` without entering an application handler, acquiring a SQL lease or mutating a snapshot. Windows start with the listener, not at wall-clock minute boundaries; counts restart with the process. This is not an IP limiter, a cap on unauthenticated connections or a distributed quota.
+
+Both options are off by default. Either one selects the `--hum-probe-native-auth` capability check (`hum-native-auth-v1`) before the launcher exposes the keyed port. The order for a custom launcher is `--hum-native WORKERS --keys [--sessions TTL] [--rate-limit COUNT]` followed by any storage arguments. Unknown, repeated or out-of-order options are rejected, not ignored.
 
 ## Run the task board {#board}
 
@@ -193,11 +231,11 @@ match Native::from_args()? {
 }
 ```
 
-No arguments selects the hosted branch. For a router without `Snapshot`, use `native.serve(app)` and `app.run()` instead. `--hum-native` selects one native worker; `--hum-native N` accepts a single digit from 1 through 8. `HUM_NATIVE_KEYS` adds `--keys` immediately after the worker count, with no value. Storage flags follow: `HUM_NATIVE_STORE` adds `--store` for `serve_stored`; `HUM_NATIVE_PG_SOCKET` adds `--postgres` for `serve_postgres`. For example, a keyed four-worker listener sharing two PostgreSQL sessions receives `--hum-native 4 --keys --postgres 2`. Without a storage flag the task board stays in memory; the SQL examples require a socket or explicit [loopback TCP](#postgres-tcp). Hosted `HUM_KEYS`, account and identity settings are not native alternatives. Rebuild custom applications and use `Native::from_args()` to honor the launcher configuration.
+No arguments selects the hosted branch. For a router without `Snapshot`, use `native.serve(app)` and `app.run()` instead. `--hum-native` selects one native worker; `--hum-native N` accepts a single digit from 1 through 8. `HUM_NATIVE_KEYS` adds `--keys` immediately after the worker count, with no value. Optional session and quota flags go [after `--keys`](#native-quota), before storage flags. `HUM_NATIVE_STORE` adds `--store` for `serve_stored`; `HUM_NATIVE_PG_SOCKET` adds `--postgres` for `serve_postgres`. For example, a keyed four-worker listener sharing two PostgreSQL sessions receives `--hum-native 4 --keys --postgres 2`. Without a storage flag the task board stays in memory; the SQL examples require a socket or explicit [loopback TCP](#postgres-tcp). Hosted `HUM_KEYS`, account and identity settings are not native alternatives. Rebuild custom applications and use `Native::from_args()` to honor the launcher configuration.
 
 The stylesheet is optional: `native.serve(app)` serves HTML without a style link. Rattle resolves `include_str!` inside the crate root directory. The server starter links `src/app.css` to `../app.css` so both modes use one file. For an existing hosted app, run `ln -s ../app.css src/app.css` from its package directory, then rebuild. Edit the original `app.css` and rebuild to change the compiled style. `stylesheet` registers `GET /app.css`; leave that route free. It uses the router’s normal path validation, `HEAD`, `OPTIONS` and global middleware. The socket writer borrows the static bytes rather than cloning the file for each request. No request path is resolved against a directory. Pages may load a same-origin stylesheet, not inline styles or scripts.
 
-The native entry point consumes the router and returns `std::io::Result<()>`. Routes, guards and middleware use the same dispatch as `Router::handle`. Without keys, `req.user()` is absent. With keys, it is the mapped user; `req.has_session()` is false in both cases. Socket operations are unconfined effects; the program uses the TCP implementation from [pinned Rattle](https://github.com/anthropics/rattle/blob/3237c1496/rattle/library/third_party/rust/std/src/net/tcp.rt), not a new verified HTTP stack.
+The native entry point consumes the router and returns `std::io::Result<()>`. Routes, guards and middleware use the same dispatch as `Router::handle`. Without keys, `req.user()` is absent. With a machine key or its handle, it is the mapped user. Only a live [session handle](#native-sessions) sets `req.has_session()` on the native listener. Socket operations are unconfined effects; the program uses the TCP implementation from [pinned Rattle](https://github.com/anthropics/rattle/blob/3237c1496/rattle/library/third_party/rust/std/src/net/tcp.rt), not a new verified HTTP stack.
 
 ## Use multiple workers {#workers}
 

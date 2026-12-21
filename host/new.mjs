@@ -1,5 +1,5 @@
 import { chmodSync, copyFileSync, lstatSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { writeAdapterPins } from './adapters.mjs';
 
@@ -29,11 +29,12 @@ export const template = [
   ['web', ['hum.js', 'wire.mjs', 'local.js', 'machine.js', 'process.js', 'elf-license.txt']],
 ];
 
-const flags = new Map([['--server', 'server'], ['--api', 'api'], ['--sql', 'dispatch'], ['--jobs', 'jobs'], ['--fieldnotes', 'fieldnotes'], ['--relay', 'relay'], ['--triage', 'triage']]);
+const flags = new Map([['--server', 'server'], ['--api', 'api'], ['--sql', 'dispatch'], ['--jobs', 'jobs'], ['--fieldnotes', 'fieldnotes'], ['--relay', 'relay'], ['--triage', 'triage'], ['--native', 'native']]);
+const sqlApps = new Set(['api', 'dispatch', 'jobs', 'fieldnotes', 'triage']);
 const examples = new Set(['counter', ...flags.values()]);
 function appFiles(example) {
   return [
-    [`examples/${example}`, ['api', 'jobs'].includes(example) ? ['BUILD.bazel'] : ['BUILD.bazel', 'app.css'], 'app'],
+    [`examples/${example}`, ['api', 'jobs', 'native'].includes(example) ? ['BUILD.bazel'] : ['BUILD.bazel', 'app.css'], 'app'],
     [`examples/${example}/src`, example === 'triage' ? ['main.rt', 'pages.rt', 'billing.rt'] : ['main.rt'], 'app/src'],
     ...(example === 'server' ? [['tests', ['board.test.mjs']]] : []),
     ...(example === 'relay' ? [['examples/relay', ['app.js'], 'app'], ['tests', ['relay.test.mjs']]] : []),
@@ -44,9 +45,9 @@ function appFiles(example) {
 // The installed generator reads the same regular files as a checkout. Never package a whole directory.
 export const cliFiles = [...template, ...Array.from(examples).flatMap(appFiles)]
   .flatMap(([dir, files]) => files.map(file => join(dir, file))).concat('host/new.mjs', 'host/generate.mjs',
-    'host/generate-admin.mjs', 'host/admin.css', 'host/generate-query.mjs', 'host/ci.yml', 'package-lock.json');
+    'host/generate-admin.mjs', 'host/generate-desk.mjs', 'host/admin.css', 'host/generate-query.mjs', 'host/ci.yml', 'package-lock.json');
 
-export function createProject(destination, example = 'counter', ci = false, customize) {
+export function createProject(destination, example = 'counter', ci = false, customize, postgres = false) {
   if (!examples.has(example)) throw new Error('Unknown starter.');
   const project = resolve(destination);
   const filesets = [...template, ...appFiles(example)];
@@ -90,6 +91,7 @@ export function createProject(destination, example = 'counter', ci = false, cust
     for (const [key, pkg] of Object.entries(lock.packages)) if (pkg.dev) delete lock.packages[key];
     writeFileSync(join(project, 'host/runtime-lock.json'), JSON.stringify(lock, null, 2) + '\n');
     if (example === 'relay') writeAdapterPins(join(project, 'host'), ['websocket'], lock);
+    if (postgres) writeAdapterPins(join(project, 'host'), ['postgres'], lock);
     customize?.(project);
     chmodSync(project, 0o755 & allowed);
   } catch (error) {
@@ -102,20 +104,31 @@ export function createProject(destination, example = 'counter', ci = false, cust
 // Node resolves symlinks for import.meta.url, but not for argv[1].
 if (process.argv[1] && import.meta.url === import.meta.resolve(pathToFileURL(process.argv[1]).href)) {
   const args = process.argv.slice(2);
+  if (args.length === 1 && args[0] === '--list') {
+    console.log('default      Interactive counter\n--server     HTML and task API\n--api        Versioned records\n--sql        Dispatch handoff log\n--jobs       Report queue\n--fieldnotes Community journal\n--relay      WebSocket room\n--triage     Team inbox\n--native     Rattle HTTP counter');
+    process.exit(0);
+  }
   const destination = args.pop();
-  const ci = args.indexOf('--ci');
-  if (ci >= 0) args.splice(ci, 1);
-  const example = args.length === 0 ? 'counter' : flags.get(args[0]);
-  if (!example || args.length > 1 || !destination || destination.startsWith('-')) {
-    console.error('Usage: hum new [--server|--api|--sql|--jobs|--fieldnotes|--relay|--triage] [--ci] <destination>');
+  const options = new Set(args);
+  const starters = args.filter(arg => !['--ci', '--postgres', '--dry-run'].includes(arg));
+  const example = starters.length === 0 ? 'counter' : flags.get(starters[0]);
+  const postgres = options.has('--postgres'), ci = options.has('--ci');
+  if (!example || starters.length > 1 || options.size !== args.length || !destination || destination.startsWith('-') || (postgres && !sqlApps.has(example))) {
+    console.error(`Usage: hum new --list | hum new [${[...flags.keys()].join('|')}] [--postgres] [--ci] [--dry-run] <destination>`);
     process.exitCode = 1;
   } else {
     try {
-      console.log(`Created Hum project at ${createProject(destination, example, ci >= 0)}`);
+      if (options.has('--dry-run')) {
+        if (lstatSync(destination, {throwIfNoEntry:false})) throw new Error(`Destination already exists: ${destination}`);
+        if (!lstatSync(dirname(resolve(destination))).isDirectory()) throw new Error('Expected a parent directory.');
+        console.log(`Would create ${resolve(destination)} from examples/${example}${ci ? ' with GitHub Actions' : ''}. No files written.`);
+      } else console.log(`Created Hum project at ${createProject(destination, example, ci, undefined, postgres)}`);
       const start = ['fieldnotes', 'triage'].includes(example) ? 'HUM_ACCOUNTS=.hum/data/accounts.sqlite ./hum watch' :
-        example === 'relay' ? './hum add websocket && HUM_PAGE_SCRIPT="$PWD/app/app.js" ./hum watch' : './hum watch';
+        example === 'relay' ? './hum add websocket && HUM_PAGE_SCRIPT="$PWD/app/app.js" ./hum watch' :
+        example === 'native' ? './hum build && ./hum native' : './hum watch';
+      if (postgres) console.log('Pinned PostgreSQL adapter: run npm ci --prefix host --ignore-scripts and set HUM_DATABASE to a PostgreSQL URL before starting.');
       console.log(`Inside that directory, run ./hum doctor, then ${start}. Edit app/src/main.rt to rebuild.`);
-      if (['api', 'dispatch', 'jobs', 'fieldnotes', 'triage'].includes(example)) console.log('For SQLite, use Node 24.16+ LTS or 26.1+.');
+      if (sqlApps.has(example)) console.log('For SQLite, use Node 24.16+ LTS or 26.1+.');
       if (example === 'jobs') console.log('Once running, GET http://127.0.0.1:4317/reports to see completed jobs.');
     } catch (error) {
       console.error(error.code === 'EEXIST' ? `Destination already exists: ${destination}` : `Could not create project: ${error.message}`);

@@ -260,6 +260,33 @@ test('admin mode belongs to a new project; an update cannot silently add it or r
   assert.notEqual(cli(cwd, ...tickets, '--admin').status, 0);
 });
 
+test('custom admin policies cannot be discarded by an update or used on an unprotected project', t => {
+  const cwd = workspace(t), file = join(cwd, 'schema.json'), dir = join(cwd, 'desk');
+  const config = {role:'stock-team', title:'Inventory', labels:{done:'Received'}, columns:['done','title']};
+  const save = admin => writeFileSync(file, JSON.stringify({models:[models.models[0], {...models.models[1], admin}]}));
+  const generate = (...flags) => cli(cwd, 'models', 'desk', file, ...flags);
+  for (const invalid of [null, {}, {role:''}, {role:'x,y'}, {role:[]}, {title:'<b>Title</b>'},
+    {labels:{missing:'Value'}}, {columns:['absent']}, {columns:['title','title']}, {sql:'ORDER BY title'}]) {
+    save(invalid);
+    assert.notEqual(generate('--admin','--dry-run').status, 0, JSON.stringify(invalid));
+  }
+  save(config);
+  assert.notEqual(generate('--dry-run').status, 0);
+  const create = generate('--admin');
+  assert.equal(create.status, 0, create.stderr);
+  const layout = join(dir,'app/src/admin_layout.rt'), original = readFileSync(layout,'utf8');
+  writeFileSync(layout, original + '\n// Local branding.\n');
+  save({...config, role:'admin'});
+  assert.notEqual(generate('--update','--apply').status, 0);
+  save(undefined);
+  assert.notEqual(generate('--update','--apply').status, 0);
+  writeFileSync(file, JSON.stringify({models:[models.models[0], {...models.models[1], admin:{...config, title:'Inbound',columns:['title']}}, {name:'notes', fields:['body:text']}]}));
+  const applied = generate('--update','--apply');
+  assert.equal(applied.status, 0, applied.stderr);
+  assert.equal(readFileSync(layout,'utf8'), original + '\n// Local branding.\n');
+  assert.match(generate('--update').stdout, /No model changes/);
+});
+
 test('model evolution reports incompatible declarations without changing any project files', t => {
   const {dir, file, save, generate} = evolution(t), before = filesIn(dir);
   const [project, task] = models.models;

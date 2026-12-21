@@ -161,11 +161,13 @@ test('published files survive restart; replacing an object with a symlink does n
   assert.equal((await fetch(base + id, {method: 'HEAD'})).status, 404);
 });
 
-test('direct Node host startup does not silently ignore native access keys', () => {
-  const result = spawnSync(process.execPath, ['host/server.mjs', '--', process.execPath, '-e', 'process.exit(0)'],
-    {env:{PATH:process.env.PATH, HUM_NATIVE_KEYS:'private-native-credentials'}, encoding:'utf8', timeout:3000});
-  assert.equal(result.status, 1); assert.match(result.stderr, /HUM_NATIVE_KEYS/);
-  assert.doesNotMatch(result.stderr, /private-native-credentials/);
+test('direct Node host startup does not silently ignore native access settings', () => {
+  for (const name of ['HUM_NATIVE_KEYS', 'HUM_NATIVE_SESSION_TTL', 'HUM_NATIVE_RATE_LIMIT']) {
+    const result = spawnSync(process.execPath, ['host/server.mjs', '--', process.execPath, '-e', 'process.exit(0)'],
+      {env:{PATH:process.env.PATH, [name]:'private-native-credentials'}, encoding:'utf8', timeout:3000});
+    assert.equal(result.status, 1); assert.ok(result.stderr.includes(name));
+    assert.doesNotMatch(result.stderr, /private-native-credentials/);
+  }
 });
 
 test('a failed S3 put rolls back the Fieldnotes illustration and its SQL revision', async t => {

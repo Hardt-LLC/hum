@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-image=hum-service-bench:alpha16
+image=hum-service-bench:alpha17
 postgres=postgres:17.12-alpine@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325
 usage() { echo 'Usage: bench/service/bench.sh {build|run|smoke|clean}' >&2; exit 2; }
 [[ $# == 1 ]] || usage
@@ -16,7 +16,7 @@ if [[ $(uname -s)/$(uname -m) != Linux/x86_64 || $arch != linux/amd64 ]]; then
 fi
 if [[ $1 == build ]]; then
   # Archive just the locked inputs; never send node_modules, local targets, databases or .git.
-  tar -cf - bench/service/{Dockerfile,gin/go.mod,gin/go.sum,gin/main.go,axum/Cargo.toml,axum/Cargo.lock,axum/src,client.mjs,client.test.mjs,rows.mjs} \
+  tar -cf - bench/service/{Dockerfile,gin/go.mod,gin/go.sum,gin/main.go,gin/connector/main.go,gin/connector/main_test.go,axum/Cargo.toml,axum/Cargo.lock,axum/src/main.rs,client.mjs,client.test.mjs,rows.mjs} \
     host/*.mjs web/{wire.mjs,hum.js} package{,-lock}.json | docker build --platform linux/amd64 -f bench/service/Dockerfile -t "$image" -
   exec docker pull --platform linux/amd64 "$postgres"
 fi
@@ -28,9 +28,10 @@ if [[ -n $baseline ]]; then
   # never import another dependency tree or give it the Docker socket.
   prior=$baseline/.hum/bin/bench/service/app/app
   [[ $baseline = /* && -x $prior && -f $baseline/host/server.mjs ]]
+  revision=$(git -C "$baseline" rev-parse HEAD)
+  [[ $revision == c6fd3e48c1c77be767c29157dfae0e5f18cdc855 ]] || { echo 'Expected the pinned alpha.16 checkout.' >&2; exit 1; }
   cmp bench/service/app/src/main.rt "$baseline/bench/service/app/src/main.rt"
-  printf '{"type":"baseline","revision":"%s","app_sha256":"%s"}\n' \
-    "$(git -C "$baseline" rev-parse HEAD)" "$(sha256sum "$prior" | cut -d' ' -f1)"
+  printf '{"type":"baseline","revision":"%s","app_sha256":"%s"}\n' "$revision" "$(sha256sum "$prior" | cut -d' ' -f1)"
 fi
 id=$(docker image inspect --format '{{.Id}}' "$image")
 rounds=4 clients=8 warm=256 units=2048
@@ -38,10 +39,13 @@ if [[ $1 == smoke ]]; then rounds=1 clients=2 warm=2 units=4; fi
 # DB and driver share CPU 1 so this also works on two-vCPU Linux runners.
 common=(--platform linux/amd64 --init --read-only --cap-drop ALL --security-opt no-new-privileges --memory 1g --memory-swap 1g)
 dsn=postgresql://bench:bench@127.0.0.1:5432/service?sslmode=disable
-pg='' server=''
+pg='' server='' connector='' secrets=''
+source bench/service/authenticated.sh
 cleanup() {
   if [[ -n $server ]]; then docker rm -fv "$server" >/dev/null || :; fi
+  if [[ -n $connector ]]; then docker rm -fv "$connector" >/dev/null || :; fi
   if [[ -n $pg ]]; then docker rm -fv "$pg" >/dev/null || :; fi
+  if [[ -n $secrets ]]; then rm -rf -- "$secrets"; fi
 }
 trap cleanup EXIT
 trap 'exit 130' INT; trap 'exit 143' TERM
@@ -58,6 +62,7 @@ console.log(JSON.stringify({type:'environment', utc:new Date().toISOString(), im
   server_memory_mib:1024, database_memory_mib:1024, client_memory_mib:1024, writer_connections:1, reader_connections:2,
   hum_pool_writers:[1,4], hum_native_connections:1, hum_native_transport:'unix',
   hum_tcp_workers:8,
+  authenticated_connector:{sha256:execFileSync('sha256sum',['pg-connector'],{encoding:'utf8'}).split(' ')[0], cpu:0, memory_mib:1024, sslmode:'verify-full'},
   hum_native_split:{workers:8, writer_connections:1, reader_connections:2, database_transport:'unix'},
   sha256:Object.fromEntries(['app','gin','axum'].map(f => [f,execFileSync('sha256sum',[f],{encoding:'utf8'}).split(' ')[0]])),
   client_sha256:createHash('sha256').update(readFileSync('client.mjs')).digest('hex')}));
@@ -69,13 +74,18 @@ if [[ -n $baseline ]]; then
     "$id" node rows.mjs prior
 fi
 names=(hum gin axum hum-tcp)
-for ((r=0; r<rounds; r++)); do
+run_round() {
+  local series=$1 r=$2
   for ((p=0; p<${#names[@]}; p++)); do
     name=${names[(r+p)%${#names[@]}]}
-    echo "Round $((r+1)), position $((p+1)): $name" >&2
+    echo "$series round $((r+1)), position $((p+1)): $name" >&2
     # Fresh anonymous PGDATA on normal Docker storage (fsync and synchronous commits enabled).
-    pg=$(docker run -d --platform linux/amd64 --network none --cpuset-cpus 1 --memory 1g --memory-swap 1g \
-      -v /var/run/postgresql -e POSTGRES_INITDB_ARGS=--auth-host=scram-sha-256 -e POSTGRES_PASSWORD=benchmark "$postgres")
+    if [[ $series == authenticated ]]; then
+      start_auth_db
+    else
+      pg=$(docker run -d --platform linux/amd64 --network none --cpuset-cpus 1 --memory 1g --memory-swap 1g \
+        -v /var/run/postgresql -e POSTGRES_INITDB_ARGS=--auth-host=scram-sha-256 -e POSTGRES_PASSWORD=benchmark "$postgres")
+    fi
     ready=false
     for ((n=0; n<60; n++)); do
       if docker exec "$pg" pg_isready -qh 127.0.0.1; then ready=true; break; fi
@@ -85,7 +95,10 @@ for ((r=0; r<rounds; r++)); do
     if [[ $ready != true ]]; then docker logs "$pg" >&2; exit 1; fi
     sql=(docker exec "$pg" psql -X -q -v ON_ERROR_STOP=1 -U postgres)
     url=$dsn
-    if [[ $name == hum-tcp ]]; then
+    if [[ $series == authenticated ]]; then
+      start_auth_connector
+      url=postgresql://bench@127.0.0.1:6432/native?sslmode=disable
+    elif [[ $name == hum-tcp ]]; then
       # Only this disposable database, role and IPv4 loopback address may use trust.
       docker exec -u postgres "$pg" sh -ec 'sed -i "1i host native bench 127.0.0.1/32 trust" "$PGDATA/pg_hba.conf"; pg_ctl reload -D "$PGDATA"' >&2
       "${sql[@]}" -c 'CREATE ROLE bench LOGIN' -c 'CREATE DATABASE native OWNER bench' >&2
@@ -96,15 +109,23 @@ for ((r=0; r<rounds; r++)); do
     if [[ $name == hum ]]; then
       args=(node host/server.mjs --port 4317 -- /bench/app)
     elif [[ $name == hum-tcp ]]; then
-      args=(/bench/app --hum-native 8 --postgres-tcp 127.0.0.1:5432 3 --readers 2)
+      port=5432; if [[ $series == authenticated ]]; then port=6432; fi
+      args=(/bench/app --hum-native 8 --postgres-tcp "127.0.0.1:$port" 3 --readers 2)
     else
-      docker exec "$pg" psql -X -q -v ON_ERROR_STOP=1 -U bench -d service \
-        -c 'CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT NOT NULL)' >&2
+      database=service; if [[ $series == authenticated ]]; then database=native; fi
+      "${sql[@]}" -d "$database" -c 'SET ROLE bench' -c 'CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT NOT NULL)' >&2
       args=("/bench/$name")
     fi
     measure() {
       local url=$1 writers=$2 position=$3 revision=${4:-} pair=${5:-} worker=$app
       local shared=("${common[@]}" --network "container:$pg")
+      local driver=(-e HUM_DATABASE="$url")
+      if [[ $series == authenticated ]]; then
+        local audit_socket
+        audit_socket=$(docker inspect --format '{{range .Mounts}}{{if eq .Destination "/var/run/postgresql"}}{{.Name}}{{end}}{{end}}' "$pg")
+        driver=(--user "$(id -u):$(id -g)" -e HUM_BENCH_AUTHENTICATED=1 -v "$secrets/receipts:/audit/receipts:ro"
+          --mount "type=volume,src=$audit_socket,dst=/var/run/postgresql,readonly,volume-nocopy")
+      fi
       local runtime=(-e HUM_DATABASE="$url" -e HUM_READERS=2 -e HUM_WRITERS="${writers:-1}") label=$name
       if [[ $name == hum-tcp ]]; then runtime=(); fi
       if [[ $position == native || $position == native-split ]]; then
@@ -119,8 +140,9 @@ for ((r=0; r<rounds; r++)); do
         runtime+=(-v "$baseline/host:/bench/host:ro")
       fi
       server=$(docker run -d "${shared[@]}" --cpuset-cpus 0 -v "$worker:/bench/app:ro" "${runtime[@]}" "$id" "${args[@]}")
-      if ! docker run --rm "${shared[@]}" --cpuset-cpus 1 -e HUM_DATABASE="$url" "$id" node client.mjs \
+      if ! docker run --rm "${shared[@]}" --cpuset-cpus 1 "${driver[@]}" "$id" node client.mjs \
         "$label" "$((r+1))" "$position" "$clients" "$warm" "$units" "$writers" "$revision" "$pair"; then
+        if [[ -n $connector ]]; then docker logs "$connector" >&2; fi
         docker logs "$server" >&2; docker logs "$pg" >&2; exit 1
       fi
       if [[ $(docker inspect --format '{{.State.Running}}' "$server") != true ]]; then
@@ -129,15 +151,17 @@ for ((r=0; r<rounds; r++)); do
       docker rm -fv "$server" >/dev/null; server=''
     }
     measure "$url" '' "$((p+1))"
-    if [[ $name == hum-tcp && -n $baseline && $r -lt 3 ]]; then
+    if [[ $series == authenticated ]]; then
+      [[ $(docker inspect --format '{{.State.Running}}' "$connector") == true ]]
+      docker rm -fv "$connector" >/dev/null; connector=''
+    elif [[ $name == hum-tcp && -n $baseline && $r -lt 3 ]]; then
       # Both binaries support loopback TCP. Reuse the isolated cluster, not its data.
       versions=(baseline candidate)
       for ((j=0; j<2; j++)); do
         "${sql[@]}" -c "ALTER DATABASE native RENAME TO finished_tcp_$j" -c 'CREATE DATABASE native OWNER bench' >&2
         measure "$url" '' tcp "${versions[(j+r)%2]}" "$((j+1))"
       done
-    fi
-    if [[ $name == hum ]]; then
+    elif [[ $name == hum ]]; then
       # The cross-framework trials above always use the same connection budget.
       # Separately vary just Hum's writer count and alternate the order by round.
       counts=(1 4)
@@ -182,4 +206,8 @@ for ((r=0; r<rounds; r++)); do
     fi
     docker rm -fv "$pg" >/dev/null; pg=''
   done
+}
+for series in trial authenticated; do
+  if [[ $series == authenticated ]]; then init_auth_material; fi
+  for ((r=0; r<rounds; r++)); do run_round "$series" "$r"; done
 done

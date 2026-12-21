@@ -182,12 +182,14 @@ let removed = db.delete(NOTES, vec![ID.eq(id)])?;
 ```rt Inside a handler
 use hum::query::Predicate;
 
-let alternatives = [ID.eq(id), BODY.eq(title)];
+let alternatives = [ID.eq(id), BODY.contains(title)];
 let rows = db.select(NOTES.select(FIELDS).filter(Predicate::any(&alternatives)).filter(ID.gt(0))
     .order_by(BODY.column(), Order::Asc).then_by(ID.column(), Order::Desc).limit(40))?;
 ```
 
 `order_by` sets the primary order, replacing prior sort keys; `then_by` appends a distinct key with its own direction. For predictable ties finish with a key unique in the result. Multi-key sorts place nulls first on both engines; text collation still follows your database. `limit` takes 0–256 rows. Writes return the number of changed rows. Both column types support `set`, `eq`, `lt` and `gt`. Integer columns also support `le`, `ge`, and `subtract(n)` as an atomic update assignment. Use `column().clear()` to bind null, and `column().is_null()` or `is_not_null()` to test for null. The database enforces constraints, including non-nullability. For self-joins or conditions beyond the typed queries below, use static SQL.
+
+`BODY.contains(title)` searches for a nonempty literal substring. Pass the text itself: Hum escapes `%`, `_` and `!` and binds a single `LIKE` pattern. Case matching follows the database (normally ASCII case-insensitive on SQLite and case-sensitive on PostgreSQL). Skip the predicate for an empty search. A leading wildcard can require scanning the table.
 
 Names must be unquoted lower-case ASCII identifiers of at most 63 bytes: start with a letter or underscore, then use letters, digits or underscores. Avoid SQL keywords on both engines. The portable builder also excludes system names, `pg_`, `sqlite_` and `regproc` prefixes, and database control words such as `owner`, `schema`, `trigger` and `rule`. Use a name like `owner_id` instead.
 

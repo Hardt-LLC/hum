@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -154,6 +154,27 @@ test('saving a local library rebuilds the app and a terminal hangup reaps both c
   assert.deepEqual(await loop.closed, [129, null]);
   gone(server.pid);
   gone(build.pid);
+});
+
+test('same-size in-place saves with a restored mtime reach the checked application', {timeout: 6000}, async t => {
+  const {root, source, start} = project(t);
+  const file = join(root, 'app/src/main.rt');
+  const timestamp = new Date('2020-01-01T00:00:00Z');
+  utimesSync(file, timestamp, timestamp);
+  const loop = start();
+  await loop.next('build'); loop.verdict('+');
+  const server = await loop.next('serve');
+  await loop.message(/Checked app\./);
+  const latencies = [];
+  for (const version of ['other', 'third', 'final']) {
+    const start = performance.now();
+    source(version); utimesSync(file, timestamp, timestamp);
+    assert.equal((await loop.next('build')).version, version);
+    latencies.push(Math.round(performance.now() - start));
+    loop.verdict('+'); await loop.message(/Checked app\./);
+    assert.equal((await refresh(server)).version, version);
+  }
+  t.diagnostic(`Save to build subprocess, ms: ${latencies.join(', ')}`);
 });
 
 test('removing an empty untracked package directory retries a failed build', {timeout: 6000}, async t => {

@@ -15,7 +15,7 @@ const always = () => true;
 const mediaType = /^[\w!#$%&'*+.^`|~-]+\/[\w!#$%&'*+.^`|~-]+$/;
 const parameter = /;\s*([\w!#$%&'*+.^`|~-]+)\s*=\s*(?:"((?:[^"\\]|\\.)*)"|([\w!#$%&'*+.^`|~-]+))\s*/y;
 const unsupported = () => error(415, 'Unsupported body type or encoding.');
-const escapeField = s => s.replaceAll('%', '%25').replaceAll('\t', '%09').replaceAll('\r', '%0D').replaceAll('\n', '%0A');
+const escapeField = s => /[%\t\r\n]/.test(s) ? s.replaceAll('%', '%25').replaceAll('\t', '%09').replaceAll('\r', '%0D').replaceAll('\n', '%0A') : s;
 
 // Do not parse the target with URL: dot segments, escapes and duplicate query
 // keys are application input. IncomingMessage.url uses the wire's Latin-1 bytes.
@@ -139,7 +139,7 @@ export async function httpApplication(worker, render, pageCsp, options) {
   // The only trusted sources of the principal, session bit and correlation
   // ID are the host's authentication and tracing layers, never HTTP fields.
   function exchange(method, url, user, identity, type, body, trace, res, active, upload) {
-    let line = [method, url, user, type, body].map(escapeField).join('\t');
+    let line = `${method}\t${escapeField(url)}\t${escapeField(user)}\t${escapeField(type)}\t${escapeField(body)}`;
     if (identity?.session && worker.sessionField) line += '\tsession';
     if (identity?.roles?.length && worker.roles) line += `\troles=${identity.roles.join(',')}`;
     if (worker.traced) line += `\ttrace=${trace.requestId}`;

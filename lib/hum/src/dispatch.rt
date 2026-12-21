@@ -195,6 +195,25 @@ pub(crate) fn settle_hold(live: bool, held: u32, destination: u32, units: u32) -
     bounded_transfer(held, destination, units, 4294967295)
 }
 
+/// Remove a positive slice of one backed claim, preserving stock held for other claims.
+#[total]
+pub(crate) fn draw_claim(pending: u32, settled: u32, held: u32, amount: u32) -> Option<(u32, u32)>
+    ensures accepted {
+        (left next : ℕ) → result ≡ Some (left, next) → specs.ClaimDraw pending held amount ×
+        (left < pending) × (left + amount ≡ pending) × (next ≡ settled + amount) ×
+        (next ≤ 4294967295) × (left + next ≡ pending + settled) ×
+        (left + (held - pending) ≡ held - amount)
+    }
+    ensures complete {
+        specs.ClaimDraw pending held amount → settled + amount ≤ 4294967295 →
+        result ≡ Some (pending - amount, settled + amount)
+    }
+{
+    if amount == 0 || amount > pending || pending > held { return None; }
+    if amount > 4294967295 - settled { return None; }
+    Some((pending - amount, settled + amount))
+}
+
 /// Validate cumulative counters without computing their sum in machine arithmetic.
 #[total]
 pub(crate) fn payment_totals(authorized: u32, captured: u32, refunded: u32) -> bool

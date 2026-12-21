@@ -33,6 +33,18 @@ For each of the four TCP servers, the auditor briefly locks `notes` outside the 
 
 Each closed-loop client sends one HTTP/1.1 request at a time over keep-alive. Batches start with fresh sockets. Server order rotates by round, as does scenario order; startup, seeding, correctness probes, warm-up and final database checks are not timed. A service result is not framework-only overhead: it includes network, pooling, serialization, validation, PostgreSQL, storage and the service's runtime. CPU contention between database and client, shared VM hardware, warm caches and durable-write latency can affect the results. A growing production dataset, a remote database and open-loop arrivals are different workloads.
 
+## Compare the same authenticated database path {#authenticated}
+
+The second rotation uses a fresh PostgreSQL cluster per position and the **same benchmark connector** for hosted Hum, native Hum, Gin and Axum. Install OpenSSL 3 on the Linux host for the temporary credentials. The isolated application-to-connector hop is plain loopback TCP on port 6432. The connector verifies the PostgreSQL certificate against the generated root and IP address, requires TLS 1.3 and authenticates `bench` with SCRAM-SHA-256. No credentials or database ports are published. The connector shares CPU 0 with the application; it does not pool sessions or retry queries.
+
+An independent auditor uses a private Unix socket to check the active host rule, TLS sessions and PostgreSQL backend IDs against the connector's `system_user` records. It matches those IDs to the two blocked reads and one blocked write. Each workload reports a fresh audit of all three sessions. A missing session or an extra login invalidates the run. Startup and login are outside the timed batch. The extra hop and encryption of database traffic are inside it. These are **not** direct driver TLS measurements or a timing of the SCRAM handshake. Do not mix `authenticated` and `trial` rows.
+
+```
+jq -r 'select(.type == "authenticated") | [.round,.framework,.scenario,.requests_per_second,.p95_us,.authentication.verified_sessions] | @tsv' .hum/service-bench.jsonl
+```
+
+For hosted CRUD, `operations` includes `server_timing` for each of the six operations, with queue and worker p50, p95 and p99 in microseconds. These come from [Server-Timing](operations.html#timing). Compare the same operation between paired revisions. The worker interval includes database work. The two p95 values are independent percentiles; adding them does not give client p95.
+
 ## Isolate writer concurrency {#writers}
 
 The service script also runs two **Hum-only** trials per round, separate from the four-server comparison. `type: pool` records time `PATCH` requests against distinct, preloaded keys. Each client has its own range of 2,048 seeded rows, with untouched rows separating active keys so writers need not modify the same index leaf. Each trial starts a new host with two readers and either one or four writers on the same CPU budget. The order alternates by round. The client checks the connection count, warms up on separate keys and verifies every changed and unchanged row through a separate database connection. A conflict invalidates the trial; there are no retries.
@@ -61,7 +73,7 @@ jq -r 'select((.type == "native-split" or .type == "trial") and .scenario == "po
 
 ## Compare two Hum revisions {#paired}
 
-The benchmark workflow checks out the shipped [alpha.15 revision](https://github.com/Hardt-LLC/hum/tree/7dd8b184b1989e94207b30420778f66a328db735) and builds the same SQL app and codec probe at both revisions. It measures both versions on the same machine and PostgreSQL cluster with fresh databases, switching which revision goes first by round. Each pair uses the same client, workload, installed dependencies, CPU placement and durability checks.
+The benchmark workflow checks out the shipped [alpha.16 revision](https://github.com/Hardt-LLC/hum/tree/c6fd3e48c1c77be767c29157dfae0e5f18cdc855) and builds the same SQL app and codec probe at both revisions. It measures both versions on the same machine and PostgreSQL cluster with fresh databases, switching which revision goes first by round. Each pair uses the same client, workload, installed dependencies, CPU placement and durability checks.
 
 Compare like deployments: hosted, one-worker single-connection Unix (`hum-native`), eight-worker split Unix (`hum-split`) or eight-worker split TCP (`hum-tcp`). Each split revision starts on a fresh `native` database. The driver checks for exactly two named readers and one named writer on the expected transport. TCP trials also verify those roles under contention.
 

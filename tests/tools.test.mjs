@@ -136,6 +136,43 @@ test('a missing Bazel target points at the package declaration rather than sugge
   assert.match(run.stderr, /rattle_binary/);
 });
 
+test('missing vendored Bazel packages point to offline status, not a hand-written BUILD file', t => {
+  const log = "ERROR: /workspace/app/BUILD.bazel:3:14: no such package 'hum_packages/notices': BUILD file not found\n";
+  const run = diagnostics(project(t), log);
+  assert.equal(run.stdout, log);
+  assert.match(run.stderr, /\.\/hum package status/);
+  assert.match(run.stderr, /restore/);
+});
+
+test('compiler type mismatches point to the annotated type rather than a missing delimiter', t => {
+  // Headers from the pinned Rattle compiler/typeck/src/message.rt renderer.
+  const log = 'error: expected `String`, found `&str`\n --> /workspace/app/src/main.rt:12:9\n' +
+    'error: this needs a type annotation\n --> app/src/main.rt:18:2\n' +
+    'error: this call takes 2 arguments, but has 1\n --> app/src/main.rt:22:5\n';
+  const run = diagnostics(project(t), log);
+  assert.equal(run.stdout, log);
+  assert.match(run.stderr, /app\/src\/main\.rt:12:9:.*type/i);
+  assert.match(run.stderr, /app\/src\/main\.rt:18:2:.*annotate/i);
+  assert.match(run.stderr, /app\/src\/main\.rt:22:5:.*function declaration/i);
+  assert.doesNotMatch(run.stderr, /delimiter|String|&str/);
+});
+
+test('doctor reports a missing locked package and altered vendor input even without Docker', t => {
+  const cwd = project(t);
+  const run = (script, args) => spawnSync(process.execPath, [join(host, script), ...args],
+    {cwd, encoding:'utf8', env:{...process.env, PATH:cwd}});
+  for (const name of ['hum_records', 'hum_csv']) {
+    const r = run('package.mjs', ['install', name, name === 'hum_csv' ? '0.1.0' : '0.1.0-alpha.11']);
+    assert.equal(r.status, 0, r.stderr);
+  }
+  rmSync(join(cwd, 'hum_packages/hum_csv'), {recursive:true});
+  writeFileSync(join(cwd, 'hum_packages/hum_records/BUILD.bazel'), 'changed');
+  const r = run('doctor.mjs', ['unused']);
+  assert.equal(r.status, 1);
+  assert.match(r.stdout, /FAIL[^\n]*hum_csv[^\n]*package restore/);
+  assert.match(r.stdout, /FAIL[^\n]*hum_records[^\n]*outside hum_packages/);
+});
+
 test('formatter refuses a linked package source instead of replacing a file outside the package', t => {
   const cwd = project(t);
   const outside = join(cwd, 'other.rt');

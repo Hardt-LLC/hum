@@ -118,6 +118,25 @@ test('test clients isolate boards, preserve form duplicates and never rewrite a 
   assert.deepEqual(await updated.json(), {id: 3, title, done: true});
 });
 
+test('buffered and streamed bodies apply the byte limit before decoding split UTF-8', async t => {
+  const request = await board(t);
+  const payload = Buffer.from('{"title":"雪%09"}');
+  const limit = Buffer.concat([payload, Buffer.alloc(65536 - payload.length, 32)]);
+  for (const bytes of [limit, Buffer.concat([limit, Buffer.of(32)])]) {
+    const split = bytes.indexOf(0xe9) + 1;
+    const stream = new ReadableStream({start(controller) {
+      controller.enqueue(bytes.subarray(0, split));
+      controller.enqueue(bytes.subarray(split));
+      controller.close();
+    }});
+    for (const body of [bytes, stream]) {
+      const response = await request('/api/tasks', {method:'POST', headers:{'Content-Type':json}, body, duplex:'half'});
+      assert.equal(response.status, bytes === limit ? 201 : 413);
+      if (bytes === limit) assert.equal((await response.json()).title, '雪%09');
+    }
+  }
+});
+
 test('concurrent request bodies stay paired with their own replies', async t => {
   const request = await board(t);
   const titles = Array.from({length: 12}, (_, i) => `Task ${i} %09 \t %0A \n line`);

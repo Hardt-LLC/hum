@@ -1,0 +1,10 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "app",
+    o3 = True,
+    # Keep the fixture's generic table reservation inside its server RSS budget
+    # even on runtimes that fault in the entire mapping on startup.
+    table_space = 32 * 1024 * 1024,
+    deps = ["//lib/hum", "@rattle//library/std"],
+)

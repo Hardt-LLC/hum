@@ -396,7 +396,7 @@ impl Layout for Shell<'_> {
                 ui.el(A).href("/").text("Reading room");
                 ui.el(A).href("/desk").text("Writing desk");
                 if self.req.has_role("moderator") { ui.el(A).href("/admin").text("Moderation"); }
-                if self.req.has_session() {
+                if self.req.has_browser_session() {
                     ui.post("/_hum/session").with(|ui| {
                         ui.el(Button).class("quiet").attr(Attr::Name, "logout").attr(Attr::Value, "1").text("Sign out");
                     });

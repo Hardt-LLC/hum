@@ -11,7 +11,7 @@ import { cliFiles, createProject } from '../host/new.mjs';
 const generator = fileURLToPath(new URL('../host/new.mjs', import.meta.url));
 const installer = fileURLToPath(new URL('../install-hum.py', import.meta.url));
 const root = fileURLToPath(new URL('../', import.meta.url));
-const version = 'v0.1.0-alpha.16';
+const version = 'v0.1.0-alpha.17';
 
 function archive(dir, base, files) {
   const file = join(dir, 'hum-cli.tar.gz');
@@ -46,6 +46,28 @@ test('a verified offline CLI creates a jobs app outside the install prefix', t =
   assert.equal(readFileSync(join(project, 'app/src/main.rt'), 'utf8'), readFileSync(join(root, 'examples/jobs/src/main.rt'), 'utf8'));
   assert.equal(existsSync(join(project, 'app/app.css')), false);
   assert.equal(JSON.parse(readFileSync(join(project, 'host/runtime-lock.json'))).packages[''].devDependencies, undefined);
+});
+
+test('installed starter previews refuse occupied paths and pin only requested database dependencies offline', t => {
+  const home = workspace(t);
+  install(home, archive(home, root, cliFiles));
+  const run = (...args) => execFileSync(join(home, '.local/bin/hum'), ['new', ...args], {cwd:home, encoding:'utf8', stdio:'pipe'});
+  assert.match(run('--list'), /--native/);
+  assert.match(run('--native', '--dry-run', 'listener'), /\.\/hum native/);
+  assert.equal(existsSync(join(home, 'listener')), false);
+  run('--native', 'listener');
+  assert.throws(() => run('--native', '--dry-run', 'listener'), /already exists/i);
+  for (const args of [['--native','--postgres'], ['--api','--postgres','--postgres'], ['--list','--ci']]) {
+    assert.throws(() => run(...args, 'bad'), /usage/i);
+    assert.equal(existsSync(join(home, 'bad')), false);
+  }
+  run('--postgres', '--ci', '--api', 'records');
+  const host = join(home, 'records/host');
+  assert.equal(existsSync(join(host, 'node_modules')), false);
+  const lock = JSON.parse(readFileSync(join(host, 'package-lock.json')));
+  const pinned = JSON.parse(readFileSync(join(root, 'package-lock.json'))).packages['node_modules/pg'];
+  assert.deepEqual(lock.packages[''].dependencies, {pg:pinned.version});
+  assert.equal(lock.packages['node_modules/pg'].integrity, pinned.integrity);
 });
 
 test('installed resource generation keeps the caller directory and never runs its launcher', t => {

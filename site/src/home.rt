@@ -114,8 +114,8 @@ const EXAMPLES: &[Example] = &[
         task: "Upload an attachment with a form and retrieve it by ID. Keep uploaded files separate from public assets.",
         guide: "files.html#send", command: "mkdir -p .hum/uploads && HUM_UPLOAD_DIR=.hum/uploads ./hum dev examples/gateway", archive: None, demo: false },
     Example { app: "native", name: "Native counter", topic: "HTTP · Native listener",
-        task: "Build a counter that serves HTTP directly from Rattle. Follow the guide to run the binary with multiple worker threads.",
-        guide: "native.html", command: "./hum build examples/native", archive: None, demo: false },
+        task: "Serve HTTP directly from Rattle. Try bearer keys, short-lived sessions and per-key limits across worker threads.",
+        guide: "native.html", command: "hum new --native listener", archive: Some("native"), demo: false },
 ];
 
 fn gallery(ui: &mut Ui, site: &Site<'_>) {

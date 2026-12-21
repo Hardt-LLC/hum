@@ -10,7 +10,7 @@ impl Layout for Shell<'_> {
                 ui.el(Span).class("product-label").text("Shared issue inbox");
                 ui.el(Nav).label("Account navigation").with(|ui| {
                     if self.req.user().is_some() { ui.el(A).href("/").text("Workspaces"); }
-                    if self.req.has_session() { ui.post("/_hum/session").with(|ui| {
+                    if self.req.has_browser_session() { ui.post("/_hum/session").with(|ui| {
                         ui.el(Button).class("bar-button").attr(Attr::Name, "logout").attr(Attr::Value, "1").text("Sign out");
                     }); }
                 });

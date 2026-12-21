@@ -19,6 +19,13 @@ quota_split used limit fits = omega
 
 pub ruleset dispatch-quota_remaining-default_tactic = (default_tactic, quota_split)
 
+-- Drawing from a backed claim leaves the aggregate held for all other claims unchanged.
+pub claim_backing : (pending held amount : ℕ) → amount ≤ pending → pending ≤ held →
+    (pending - amount) + (held - pending) ≡ held - amount
+claim_backing pending held amount funded backed = omega
+
+pub ruleset dispatch-draw_claim-default_tactic = (default_tactic, claim_backing, transfer_sum)
+
 -- Two successive exact differences partition the original authorization even at u32::MAX.
 pub payment_partition : (authorized captured refunded : ℕ) → refunded ≤ captured → captured ≤ authorized →
     (authorized - captured) + (captured - refunded) + refunded ≡ authorized

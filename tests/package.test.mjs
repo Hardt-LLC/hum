@@ -16,10 +16,11 @@ function fixture(t, copyCatalog = false) {
   const root = mkdtempSync(join(tmpdir(), 'hum-package-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const path = (...names) => join(root, ...names);
-  const entry = copyCatalog ? path('host/package.mjs') : cli;
+  const entry = copyCatalog ? path('linked-host/package.mjs') : cli;
   if (copyCatalog) {
     mkdirSync(path('host'));
-    copyFileSync(cli, entry);
+    symlinkSync('host', path('linked-host'));
+    copyFileSync(cli, path('host/package.mjs'));
     cpSync(new URL('../lib/hum_records', import.meta.url), path('lib/hum_records'), { recursive: true });
   }
   const run = (...args) => spawnSync(process.execPath, [entry, ...args], { cwd: root, encoding: 'utf8', timeout: 90_000 });
@@ -31,7 +32,7 @@ function fixture(t, copyCatalog = false) {
   writeFileSync(path(src, 'BUILD.bazel'), 'fail("must never be consumed")\n');
   writeFileSync(path(src, 'setup.sh'), 'exit 1\n');
   const install = () => ok('install', 'notices', 'local', src);
-  return { path, ok, fail, install };
+  return { path, run, ok, fail, install };
 }
 
 const records = 'hum_records', old = '0.1.0-alpha.10', current = '0.1.0-alpha.11';
@@ -76,6 +77,49 @@ test('catalog pins install actual releases, update only explicitly, and restore 
   rmSync(path('hum_packages'), { recursive: true });
   ok('restore'); ok('verify');
   assert.equal(hash(), secondHash);
+});
+
+test('offline status distinguishes missing pins from edited inputs and never repairs either', t => {
+  const { path, run, ok, install } = fixture(t);
+  install(); ok('install', records, old); ok('install', 'hum_csv', '0.1.0');
+  const before = readFileSync(path(lock));
+  rmSync(path(src), { recursive: true });
+  assert.ok(JSON.parse(ok('status', '--json')).ok);
+  rmSync(path(pkg), { recursive: true });
+  writeFileSync(path(recordsFile), 'local edits');
+  mkdirSync(path('hum_packages/stray'));
+  const result = run('status', '--json');
+  assert.equal(result.status, 1);
+  const {ok: healthy, entries} = JSON.parse(result.stdout);
+  assert.equal(healthy, false);
+  assert.deepEqual(Object.fromEntries(entries.map(e => [e.name, e.state])),
+    {notices:'missing', hum_records:'altered', hum_csv:'verified', stray:'untracked'});
+  assert.match(entries.find(e => e.name === 'notices').advice, /package restore/);
+  assert.match(entries.find(e => e.name === records).detail, /src\/lib\.rt/);
+  assert.equal(existsSync(path(pkg)), false);
+  assert.deepEqual(readFileSync(path(lock)), before);
+  assert.equal(readFileSync(path(recordsFile), 'utf8'), 'local edits');
+});
+
+test('status refuses a linked vendor root and an invalid or unsettled lock', t => {
+  const { path, run, install } = fixture(t);
+  install(); renameSync(path('hum_packages'), path('elsewhere'));
+  symlinkSync(path('elsewhere'), path('hum_packages'));
+  const invalid = () => {
+    const result = run('status', '--json');
+    assert.equal(result.status, 1);
+    const {ok, entries} = JSON.parse(result.stdout);
+    assert.equal(ok, false);
+    assert.equal(entries.length, 1);
+    return entries[0];
+  };
+  assert.match(invalid().detail, /directory|link/i);
+  rmSync(path('hum_packages')); renameSync(path('elsewhere'), path('hum_packages'));
+  mkdirSync(path('.hum-package-write'));
+  assert.match(invalid().advice, /writer/i);
+  rmSync(path('.hum-package-write'), {recursive:true});
+  writeFileSync(path(lock), '{');
+  assert.match(invalid().advice, /lock/i);
 });
 
 test('offline updates install just the selected pin even in a partial checkout', t => {

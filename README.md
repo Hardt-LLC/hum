@@ -61,6 +61,8 @@ Filter `/docs` by method and path, or bookmark an operation. Browsing a write op
 
 Use `./hum check` for the compiler verdict, source locations and library tests, `./hum fmt` to format the app, and `./hum fmt --check` to check formatting without writing. `./hum watch` keeps serving the last checked app and assets during a broken build.
 
+Use `hum new --list` to see every starter. Preview a project with `hum new --native --dry-run listener` or create it without `--dry-run`. The [native starter](https://hardt-llc.github.io/hum/hum-native.tar.gz) serves HTTP directly from Rattle. For SQL starters, `--postgres` writes pinned adapter manifests without running npm or connecting to a server. Use `./hum package status --json` to [check local dependencies](https://hardt-llc.github.io/hum/docs/packages.html#restore) before building.
+
 ### State, inputs and access
 
 - **Storage.** `run()` keeps state in memory. With [`run_stored()`](https://hardt-llc.github.io/hum/docs/state.html#snapshot), implement `Snapshot` for one small model. The host commits changes before replying. A failed write rolls back the model, not external side effects. The compact JSON snapshot must fit in 64 KiB. This is not a general-purpose SQL API.
@@ -122,7 +124,7 @@ keys=$(mktemp -d)/keys
 HUM_KEYS="$keys" ./hum watch
 ```
 
-Sign in at [the session host](http://hum-4317.localhost:4317/) with the printed key. Both the dashboard and data routes require the `admin` role. Follow references, edit a record, or use [the query API](https://hardt-llc.github.io/hum/docs/sql.html#generated-queries) at `/tasks/_query/rows?eq_done=false&sort=title`. For a compound index, add `"indexes":[["project_id","done","title"]]` to the tasks model.
+Sign in at [the session host](http://hum-4317.localhost:4317/) with the printed key. Dashboard and data routes require `admin` by default. [Choose a role and screen per model](https://hardt-llc.github.io/hum/docs/first-app.html#admin), then customize `app/src/admin_layout.rt` and `app/app.css`. Filter, search and sort the list without JavaScript. Delete up to 16 selected rows in one transaction; a stale revision cancels the entire selection. For JSON, try `/tasks/_query/rows?eq_done=false&sort=title`. For a compound index, add `"indexes":[["project_id","done","title"]]` to the tasks model.
 
 To [add a field or a related table](https://hardt-llc.github.io/hum/docs/first-app.html#update-models), save the complete desired schema as `next.json` alongside `models.json`. Supply a typed default for each new scalar on an existing table. With the watcher stopped, run these from the parent of `tracker/`:
 
@@ -250,6 +252,8 @@ Run `./hum dev examples/jobs` to [queue reports and schedule recurring work](htt
 To sign in on one replica and sign out on another, use `./hum add redis` and configure [shared sessions](https://hardt-llc.github.io/hum/docs/redis.html). A PostgreSQL job app can also use Redis to transfer an attempt between a producer and a consumer. PostgreSQL, not Redis, holds the payload and completion record.
 
 To try the [experimental native listener](https://hardt-llc.github.io/hum/docs/native.html) without Node, run `./hum build examples/native` and `HUM_NATIVE_WORKERS=4 ./hum native` with Docker Engine 28+. Up to eight threads share the counter and a limit of 64 sockets. It is anonymous by default. Set [`HUM_NATIVE_KEYS`](https://hardt-llc.github.io/hum/docs/native.html#keys) to require a bearer key per request. Unlike hosted key files, this private file contains live credentials. Keep the port on loopback: the listener does not terminate TLS. The [benchmarks](https://hardt-llc.github.io/hum/docs/benchmark.html) compare this counter separately from hosted PostgreSQL CRUD, JSON lists and HTML rendering with Gin and Axum.
+
+With keys enabled, set `HUM_NATIVE_SESSION_TTL=120` for [revocable two-minute bearer sessions](https://hardt-llc.github.io/hum/docs/native.html#native-sessions) or `HUM_NATIVE_RATE_LIMIT=60` for a per-minute quota shared by the key and its sessions. The [authenticated PostgreSQL comparison](https://hardt-llc.github.io/hum/docs/benchmark.html#authenticated) uses the same TLS and SCRAM connector for all four deployments.
 
 ## Build an interactive app
 
@@ -417,6 +421,8 @@ The [access and transaction contracts](https://hardt-llc.github.io/hum/docs/disp
 
 `bounded_transfer` checks that a positive amount can move between two bounded balances and that their sum is unchanged, even when the sum would overflow a `u32`. The [ledger](examples/ledger/src/main.rt) uses the checked arithmetic for purchases and refunds. Conditional SQL updates and rollback, not the arithmetic proof, protect against replay of an accepted refund.
 
+[Settle a partial order](https://hardt-llc.github.io/hum/docs/dispatch.html#orders) with `LineOrder::place`, `fulfill`, `cancel` and `refund`. Fulfilling a line captures only the shipped value. Cancelling releases the remaining stock. Ledger writes both stock and order state in the same transaction, rejecting stale revisions.
+
 Use [`hum::verified`](https://hardt-llc.github.io/hum/docs/dispatch.html#verified) in ordinary handlers without writing a proof. Triage uses `Quota::reserve` and `release` to keep invitations and members within a workspace’s seat limit. Fieldnotes uses `Revision::advance` to bind the observed and next revisions in one conditional update. Rattle checks the underlying arithmetic. The application must still check permissions and the number of rows changed.
 
 The same [ledger example](https://hardt-llc.github.io/hum/docs/state.html#stock) uses `Inventory` and `Reservation` to hold, confirm or release stock. `Payment` limits cumulative captures to the original authorization and refunds to captured funds. A refund never reopens capture room. These are [checked accounting operations](https://hardt-llc.github.io/hum/docs/dispatch.html#payments), not a payment processor.
@@ -450,6 +456,8 @@ HUM_BROWSER=chrome npm run test:release
 The release command runs the library tests and requires the app's `.verdict` before packaging it. The image contains the native app, Node host, browser script, CSS and installed runtime adapters. Install required adapters before building an image. Hum rebuilds them with npm from pinned versions without executing install scripts. It needs neither the compiler nor a Docker socket at runtime. The host and app share a container and UID. They aren't sandboxed from each other.
 
 The release tests use the checklist and server images, isolated Compose projects and temporary accounts. They check TLS, authentication and persistence across container replacement. In a starter, run `./hum release app hum-score:v1` and `export HUM_IMAGE=hum-score:v1`. Builds stay local. To deploy elsewhere, use a trusted registry and pin the image by digest.
+
+For managed deployments, [preview a rollback](https://hardt-llc.github.io/hum/docs/operations.html#rollback) with `./hum deploy "$PREVIOUS" --rollback-from "$CURRENT" --keys` using the original overlay and full local image IDs. It replaces only the app, not the proxy or database. The isolated [recovery drill](https://hardt-llc.github.io/hum/docs/operations.html#drill) checks worker loss and unavailable SQLite storage against acknowledged writes.
 
 For the HTTP example, run `./hum release examples/server hum-server:local` and `export HUM_IMAGE=hum-server:local` before starting Compose. A server starter uses `./hum release app hum-server:local` instead.
 

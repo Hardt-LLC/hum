@@ -27,7 +27,7 @@ function archive(chapters, output) {
   const source = [
     ...template.flatMap(([dir, files]) => files.map(file => join(dir, file))),
     'README.md', 'package.json', 'package-lock.json', 'host/new.mjs', 'host/generate.mjs', 'install-hum.py',
-    'host/generate-admin.mjs', 'host/admin.css', 'host/generate-query.mjs', 'host/ci.yml', 'tests/records.test.mjs',
+    'host/generate-admin.mjs', 'host/generate-desk.mjs', 'host/admin.css', 'host/generate-query.mjs', 'host/ci.yml', 'tests/records.test.mjs',
     ...['counter', 'desk', 'server', 'api', 'gateway', 'ledger', 'native', 'jobs', 'dispatch', 'catalog', 'fieldnotes', 'relay', 'triage'].flatMap(app =>
       ['BUILD.bazel', 'src/main.rt'].map(file => `examples/${app}/${file}`)),
     'examples/relay/app.js', 'examples/triage/src/pages.rt', 'examples/triage/src/billing.rt',
@@ -35,10 +35,11 @@ function archive(chapters, output) {
     ...['Dockerfile', '.dockerignore', 'bench.sh', 'client/main.go', 'client/main_test.go', 'gin/go.mod', 'gin/go.sum',
       'gin/main.go', 'axum/Cargo.toml', 'axum/Cargo.lock', 'axum/src/main.rs'].map(file => `bench/http/${file}`),
     ...['Dockerfile', 'bench.sh', 'client.mjs', 'client.test.mjs', 'regression.mjs', 'regression.test.mjs', 'rows.mjs',
-      'app/BUILD.bazel', 'app/src/main.rt', 'gin/go.mod',
+      'app/BUILD.bazel', 'app/src/main.rt', 'authenticated.sh', 'gin/go.mod', 'gin/connector/main.go', 'gin/connector/main_test.go',
       'gin/go.sum', 'gin/main.go', 'axum/Cargo.toml', 'axum/Cargo.lock', 'axum/src/main.rs'].map(file => `bench/service/${file}`),
     'examples/desk/src/screen.rt', 'bench/routes/BUILD.bazel', 'bench/routes/src/main.rt', 'tests/serve.mjs',
     'bench/service/codec/BUILD.bazel', 'bench/service/codec/src/main.rt',
+    ...['app/BUILD.bazel', 'app/src/main.rt', 'run.sh', 'drill.mjs'].map(file => `bench/reliability/${file}`),
     ...['auth', 'board', 'browser', 'catalog', 'export', 'fieldnotes', 'files', 'gateway', 'generate', 'http', 'ledger', 'live', 'new', 'operations', 'policy', 'release', 'security', 'tools',
       'service', 'site', 'sql', 'state', 'store', 'streams', 'watch', 'dispatch', 'identity', 'jobs', 'native', 'postgres', 'redis',
       'package', 'pg-tunnel', 'relay', 'relay-browser', 's3', 'triage', 'triage-browser'].map(name => `tests/${name}.test.mjs`),
@@ -63,7 +64,7 @@ function archive(chapters, output) {
   execFileSync('tar', ['-czf', join(output, 'hum-cli.tar.gz'), '--', ...cliFiles], {cwd: root, env});
   const temp = mkdtempSync(join(tmpdir(), 'hum-download-'));
   try {
-    for (const [name, example] of [['starter', 'counter'], ['server', 'server'], ['api', 'api'], ['sql', 'dispatch'], ['jobs', 'jobs'], ['fieldnotes', 'fieldnotes'], ['relay', 'relay'], ['triage', 'triage']]) {
+    for (const [name, example] of [['starter', 'counter'], ['server', 'server'], ['api', 'api'], ['sql', 'dispatch'], ['jobs', 'jobs'], ['fieldnotes', 'fieldnotes'], ['relay', 'relay'], ['triage', 'triage'], ['native', 'native']]) {
       const cwd = createProject(join(temp, name), example);
       execFileSync('tar', ['-czf', join(output, `hum-${name}.tar.gz`), '.'], {cwd, env});
     }
@@ -112,7 +113,7 @@ function build(bundleDir) {
     return;
   }
   const files = [...assets.map(name => '/assets/' + name), '/hum.tar.gz', '/hum-starter.tar.gz', '/hum-server.tar.gz',
-    '/hum-api.tar.gz', '/hum-sql.tar.gz', '/hum-jobs.tar.gz', '/hum-fieldnotes.tar.gz', '/hum-relay.tar.gz', '/hum-triage.tar.gz', '/hum-cli.tar.gz'];
+    '/hum-api.tar.gz', '/hum-sql.tar.gz', '/hum-jobs.tar.gz', '/hum-fieldnotes.tar.gz', '/hum-relay.tar.gz', '/hum-triage.tar.gz', '/hum-native.tar.gz', '/hum-cli.tar.gz'];
   const manifest = pathToFileURL(join(output, 'routes.json'));
   writeFileSync(manifest, JSON.stringify({pages: [...pages], assets: files.map(path => [path, types[extname(path)]])}));
   return manifest;
@@ -120,7 +121,8 @@ function build(bundleDir) {
 
 export function siteServer() {
   if (['HUM_KEYS', 'HUM_IDENTITY', 'HUM_AUTH_MODE', 'HUM_ACCOUNTS', 'HUM_MAIL_DIR', 'HUM_REDIS', 'HUM_REDIS_NAMESPACE', 'HUM_JOB_ROLE',
-    'HUM_CORS_ORIGINS', 'HUM_STATIC_DIR', 'HUM_UPLOAD_DIR', 'HUM_S3', 'HUM_NATIVE_KEYS', 'HUM_PAGE_SCRIPT', 'HUM_TRUST_TRACEPARENT'].some(k => process.env[k] !== undefined) ||
+    'HUM_CORS_ORIGINS', 'HUM_STATIC_DIR', 'HUM_UPLOAD_DIR', 'HUM_S3', 'HUM_NATIVE_KEYS', 'HUM_NATIVE_SESSION_TTL', 'HUM_NATIVE_RATE_LIMIT',
+    'HUM_PAGE_SCRIPT', 'HUM_TRUST_TRACEPARENT'].some(k => process.env[k] !== undefined) ||
       Number(process.env.HUM_READERS ?? 0) !== 0 || Number(process.env.HUM_WRITERS ?? 1) !== 1 || Number(process.env.HUM_METRICS ?? 0) !== 0) {
     throw new Error('Configured HTTP services require an HTTP router.');
   }

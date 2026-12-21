@@ -1,3 +1,5 @@
+import { modelRole } from './generate-desk.mjs';
+
 // Each input model has already been validated by generate.mjs. Runtime field
 // names select from compiler-emitted columns; none become SQL fragments.
 const pos = 'ApiSchema::Integer(1, 2147483647)';
@@ -121,6 +123,32 @@ ${filters.map(f => `        f.${f.key}.map(${f.type === 'text' ? '|v| Json::Stri
 `;
 }
 
+// Emit both queries at the call site. A Select passed into a helper already
+// has a lifetime, so it cannot borrow that helper's temporary seek predicates.
+export function pageSelect(text, desk = false) {
+  const [select, sort, after] = desk ? ['query', '&sort', 'after'] : ['input.filters.rows()', '&input.sort', 'input.after'];
+  const declare = desk ? '' : 'let ';
+  return `match ${sort} {
+        QuerySort::Id => db.select(${select}.page(Keyset::Id(ID, ${after}), dir, take))?,
+        QuerySort::Number(c, v, _) => db.select(${select}.page(Keyset::Pair(*c, ID, (*v).zip(${after})), dir, take))?,${text ? `
+        QuerySort::TextKey(column, value, _) => {
+            let c = *column;
+            if let Some((v, id)) = value.as_deref().zip(${after}) {
+                use hum::query::Predicate;
+                ${declare}tie = [c.eq(v), match dir { Order::Asc => ID.gt(id), Order::Desc => ID.lt(id) }];
+                ${declare}seek = [match dir { Order::Asc => c.gt(v), Order::Desc => c.lt(v) }, Predicate::all(&tie)];
+                db.select(${select}.filter(Predicate::any(&seek)).order_by(c.column(), dir).then_by(ID.column(), dir).limit(take))?
+            } else {
+                db.select(${select}.order_by(c.column(), dir).then_by(ID.column(), dir).limit(take))?
+            }
+        },` : ''}
+    }`;
+}
+
+export function sortCase(f) {
+  return `"${f.name}" => QuerySort::${f.type === 'text' ? 'TextKey' : 'Number'}(${f.col}, ${optional('after_value',readValue(f,'after_value'))}, |r| ${f.type === 'bool' ? `(r.${f.name} == 1).to_string()` : f.type === 'text' ? `encode_text(&r.${f.name})` : `r.${f.name}.to_string()`}),`;
+}
+
 function sortedRows(fields, filters) {
   const text = fields.some(f => f.type === 'text'), life = text ? "<'a>" : '', anon = text ? "<'_>" : '';
   const namesList = names([...filterNames(filters),'sort','dir','size','after_id','after_value']);
@@ -146,7 +174,7 @@ impl<'a> Bind<'a> for QueryPage${life} {
         let sort = match name {
             "id" => QuerySort::Id,
 ${fields.slice(1).map(f => `            "${f.name}" if filters.eq_${f.name}.is_some() => QuerySort::Id,
-            "${f.name}" => QuerySort::${f.type === 'text' ? 'TextKey' : 'Number'}(${f.col}, ${optional('after_value',readValue(f,'after_value'))}, |r| ${f.type === 'bool' ? `(r.${f.name} == 1).to_string()` : f.type === 'text' ? `encode_text(&r.${f.name})` : `r.${f.name}.to_string()`}),`).join('\n')}
+            ${sortCase(f)}`).join('\n')}
             _ => return Err(Invalid::new("sort", "Unknown sort field")),
         };
         if f.has("after_value") != (after.is_some() && !matches!(&sort, QuerySort::Id)) {
@@ -159,21 +187,7 @@ ${fields.slice(1).map(f => `            "${f.name}" if filters.eq_${f.name}.is_s
 fn query_rows(db: &Database, input: QueryPage${anon}, req: &hum::Request) -> HttpResult {
     let dir = input.dir;
     let take = input.size + 1;
-    let mut rows = match &input.sort {
-        QuerySort::Id => db.select(input.filters.rows().page(Keyset::Id(ID, input.after), dir, take))?,
-        QuerySort::Number(c, v, _) => db.select(input.filters.rows().page(Keyset::Pair(*c, ID, (*v).zip(input.after)), dir, take))?,${text ? `
-        QuerySort::TextKey(column, value, _) => {
-            let c = *column;
-            if let Some((v, id)) = value.as_deref().zip(input.after) {
-                use hum::query::Predicate;
-                let tie = [c.eq(v), match dir { Order::Asc => ID.gt(id), Order::Desc => ID.lt(id) }];
-                let seek = [match dir { Order::Asc => c.gt(v), Order::Desc => c.lt(v) }, Predicate::all(&tie)];
-                db.select(input.filters.rows().filter(Predicate::any(&seek)).order_by(c.column(), dir).then_by(ID.column(), dir).limit(take))?
-            } else {
-                db.select(input.filters.rows().order_by(c.column(), dir).then_by(ID.column(), dir).limit(take))?
-            }
-        },` : ''}
-    };
+    let mut rows = ${pageSelect(text)};
     let next = if rows.len() > input.size as usize {
         rows.pop();
         let last = &rows[input.size as usize - 1];
@@ -195,7 +209,7 @@ fn query_rows(db: &Database, input: QueryPage${anon}, req: &hum::Request) -> Htt
 
 // The number of routes stays constant per collection. Both components of a
 // reverse relationship are matched, including when two fields name one parent.
-function relations(model, children) {
+function relations(model, children, desk) {
   const {refs} = model;
   return (children.length ? `
 // The joined decoder verifies both records in one read transaction. The
@@ -218,9 +232,9 @@ impl<'a> Bind<'a> for QueryChildPage {
         Ok(Self { after: ${optional('after','f.i64("after", 1, 2147483647)?')}, size: ${optional('size','f.u32("size", 1, 64)?')} })
     }
 }
-fn query_down(db: &Database, path: QueryChildPath<'_>, page: QueryChildPage) -> HttpResult {
+fn query_down(db: &Database, path: QueryChildPath<'_>, page: QueryChildPage${desk ? ', req: &hum::Request' : ''}) -> HttpResult {
     let (fetch, column): (fn(&Database, Integer, i64, Option<i64>, Option<u32>) -> HttpResult, Integer) = match (path.child, path.field) {
-${children.map(([child,f]) => `        ("${child.name}", "${f.name}") => (super::${child.module}::query_children, super::${child.module}::${f.col}),`).join('\n')}
+${children.map(([child,f]) => `        ("${child.name}", "${f.name}") => ${desk ? `{ if !req.has_role("${modelRole(child)}") { return Err(Response::error(403, "Forbidden")); } ` : ''}(super::${child.module}::query_children, super::${child.module}::${f.col})${desk ? ' }' : ''},`).join('\n')}
         _ => return Err(Response::error(404, "Unknown child relationship")),
     };
     if !exists(db, ROWS, ID, path.id)? { return Err(missing()); }
@@ -244,24 +258,24 @@ struct NoQuery;
 impl<'a> Bind<'a> for NoQuery {
     fn bind(f: Fields<'a>) -> Result<Self, Invalid> { f.only(&[])?; Ok(Self) }
 }
-fn query_up(db: &Database, path: QueryParentPath<'_>, _: NoQuery) -> HttpResult {
+fn query_up(db: &Database, path: QueryParentPath<'_>, _: NoQuery${desk ? ', req: &hum::Request' : ''}) -> HttpResult {
     match path.field {
-${refs.map(f => `        "${f.name}" => super::${f.parent.module}::query_related::<Record>(db,
-            ROWS.inner_join(super::${f.parent.module}::ROWS, ${f.col}.matches(super::${f.parent.module}::ID)), ID, path.id),`).join('\n')}
+${refs.map(f => `        "${f.name}" => ${desk ? `{ if !req.has_role("${modelRole(f.parent)}") { return Err(Response::error(403, "Forbidden")); } ` : ''}super::${f.parent.module}::query_related::<Record>(db,
+            ROWS.inner_join(super::${f.parent.module}::ROWS, ${f.col}.matches(super::${f.parent.module}::ID)), ID, path.id)${desk ? ' }' : ''},`).join('\n')}
         _ => Err(Response::error(404, "Unknown parent relationship")),
     }
 }
 ` : '');
 }
 
-export function querySource(model, models) {
+export function querySource(model, models, desk = false) {
   const {name, refs, pageSize} = model;
   const fields = [...['id','revision'].map(name => ({name, sql:name, col:name.toUpperCase(), type:'key'})), ...model.fields];
   const filters = queryFilters(fields);
   const children = models.flatMap(m => m.refs.filter(f => f.parent.name === name).map(f => [m,f]));
   const rows = `/${name}/_query/rows`, summary = `/${name}/_query/summary`;
   const up = `/${name}/:id/_parent/:field`, down = `/${name}/:id/_children/:child/:field`;
-  return '\n' + filteredQueries(model,fields,filters) + '\n' + sortedRows(fields,filters) + relations(model,children) + `
+  return '\n' + filteredQueries(model,fields,filters) + '\n' + sortedRows(fields,filters) + relations(model,children,desk) + `
 fn query_filter_docs(mut op: ApiOperation) -> ApiOperation {
     for (name, schema, description) in [
 ${filters.map(f => `        ("${f.key}", ${bounded(f)}, "${f.op === 'eq' ? 'Exact match' : f.op === 'min' ? 'Inclusive lower bound' : 'Inclusive upper bound'} for ${f.name}."),`).join('\n')}
@@ -273,8 +287,8 @@ fn register_queries(app: &mut Router<Database>, ops: &mut Vec<ApiOperation>) {
     use ApiMethod::Get;
     app.read("${rows}", typed!(query_rows; query, request));
     app.read("${summary}", typed!(query_summary; query));${refs.length ? `
-    app.read("${up}", typed!(query_up; path, query));` : ''}${children.length ? `
-    app.read("${down}", typed!(query_down; path, query));` : ''}
+    app.read("${up}", typed!(query_up; path, query${desk ? ', request' : ''}));` : ''}${children.length ? `
+    app.read("${down}", typed!(query_down; path, query${desk ? ', request' : ''}));` : ''}
     let record = ApiSchema::object(vec![
 ${fields.map(f => `        ("${f.name}", ${bounded(f)}, true),`).join('\n')}
     ]);

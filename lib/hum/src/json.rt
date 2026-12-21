@@ -288,23 +288,32 @@ impl<'a> Reader<'a> {
 
     fn string(&mut self) -> Option<String> {
         if !self.take("\"") { return None; }
-        let mut out = String::new();
+        let (prefix, delimiter) = self.string_run()?;
+        if delimiter == b'"' { return Some(prefix.to_string()); }
+        if delimiter != b'\\' { return None; }
+        // Reserve room for the escape and a short suffix. Reserving just the
+        // prefix forces a second allocation at the very first escaped byte.
+        let mut out = String::with_capacity(prefix.len() + self.rest.len().min(16));
+        out.push_str(prefix);
         loop {
-            let end = self.rest.bytes().position(|byte| DELIMITER[byte as usize])?;
-            // The delimiter is ASCII, so the whole run can be copied in one go.
-            let run = &self.rest[..end];
-            let delimiter = self.rest.as_bytes()[end];
-            self.rest = &self.rest[end + 1..];
-            if delimiter == b'"' && out.is_empty() { return Some(run.to_string()); }
-            out.push_str(run);
-            if delimiter == b'"' { return Some(out); }
-            if delimiter != b'\\' { return None; }
             out.push(match self.next_char()? {
                 '"' => '"', '\\' => '\\', '/' => '/', 'b' => '\x08', 'f' => '\x0c',
                 'n' => '\n', 'r' => '\r', 't' => '\t', 'u' => self.unicode()?,
                 _ => return None,
             });
+            let (run, delimiter) = self.string_run()?;
+            out.push_str(run);
+            if delimiter == b'"' { return Some(out); }
+            if delimiter != b'\\' { return None; }
         }
+    }
+
+    fn string_run(&mut self) -> Option<(&'a str, u8)> {
+        // Every delimiter is ASCII, so both cuts are UTF-8 boundaries.
+        let text = self.rest;
+        let end = text.bytes().position(|byte| DELIMITER[byte as usize])?;
+        self.rest = &text[end + 1..];
+        Some((&text[..end], text.as_bytes()[end]))
     }
 
     fn array(&mut self, depth: usize) -> Option<Json> {
@@ -395,6 +404,18 @@ mod tests {
         let value = Json::parse(" \n {\"a\": [null,{},[]], \"b\" : { \"a\" : false } }\r\t").unwrap();
         assert_eq!(value.get("b").unwrap().get("a").unwrap().as_bool(), Some(false));
         assert_eq!(value.encode(), r#"{"a":[null,{},[]],"b":{"a":false}}"#);
+    }
+
+    #[test]
+    fn escape_runs_preserve_long_prefixes_and_require_a_closing_quote() {
+        let prefix = "café".repeat(200);
+        let input = format!("[\"{}\\\"\\\\雪\\n{}\",\"\\u0022\",\"\"]", prefix, prefix);
+        assert_eq!(Json::parse(&input), Some(Json::Array(vec![
+            Json::String(format!("{}\"\\雪\n{}", prefix, prefix)), Json::string("\""), Json::string(""),
+        ])));
+        for invalid in ["\\", "\\n", "\\u0061", "\\\"\x01\""] {
+            assert!(Json::parse(&format!("\"{}{}", prefix, invalid)).is_none());
+        }
     }
 
     #[test]

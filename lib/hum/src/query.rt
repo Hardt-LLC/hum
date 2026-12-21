@@ -143,7 +143,7 @@ impl Column {
 }
 
 #[derive(Clone, Copy)]
-enum Value<'a> { Integer(i64), Text(&'a str), Null }
+enum Value<'a> { Integer(i64), Text(&'a str), Substring(&'a str), Null }
 
 fn safe_integer(n: i64) -> bool { (-9007199254740991..=9007199254740991).contains(&n) }
 
@@ -176,6 +176,17 @@ impl<'a> Value<'a> {
         params.push(match self {
             Self::Integer(n) if safe_integer(n) => Json::i64(n),
             Self::Text(s) if s.len() <= 65536 && !s.contains('\0') => Json::string(s),
+            Self::Substring(s) if !s.is_empty() && s.len() <= 65534 && !s.contains('\0') => {
+                let mut pattern = String::with_capacity(s.len() + 2);
+                pattern.push('%');
+                for ch in s.chars() {
+                    if matches!(ch, '!' | '%' | '_') { pattern.push('!'); }
+                    pattern.push(ch);
+                }
+                pattern.push('%');
+                if pattern.len() > 65536 { return None; }
+                Json::String(pattern)
+            }
             Self::Null => Json::Null,
             _ => return None,
         });
@@ -251,6 +262,10 @@ impl Text {
         Predicate(Condition::Test(self.0, op, Some(Value::Text(s))))
     }
     pub fn eq<'a>(self, s: &'a str) -> Predicate<'a> { self.compare(" = ?", s) }
+    /// A nonempty literal substring. Case folding follows the database's LIKE rules.
+    pub fn contains<'a>(self, s: &'a str) -> Predicate<'a> {
+        Predicate(Condition::Test(self.0, " LIKE ? ESCAPE '!'", Some(Value::Substring(s))))
+    }
     pub fn lt<'a>(self, s: &'a str) -> Predicate<'a> { self.compare(" < ?", s) }
     pub fn gt<'a>(self, s: &'a str) -> Predicate<'a> { self.compare(" > ?", s) }
 }
@@ -582,6 +597,17 @@ mod tests {
             .filter(ID.gt(-2)).order_by(ID.column(), Order::Desc).limit(3).build().unwrap();
         assert_eq!(stmt.sql, "SELECT notes.id,notes.body FROM notes WHERE notes.body = ? AND notes.id > ? ORDER BY notes.id DESC LIMIT ?");
         assert_eq!(Json::Array(stmt.params).encode(), "[\"a'b?\",-2,3]");
+    }
+
+    #[test]
+    fn substring_filters_bind_literal_wildcards_and_reject_unbounded_writes() {
+        let cols = [ID.column()];
+        let stmt = NOTES.select(&cols).filter(BODY.contains("10%_!?'雪")).filter(ID.gt(3)).build().unwrap();
+        assert_eq!(stmt.sql, "SELECT notes.id FROM notes WHERE notes.body LIKE ? ESCAPE '!' AND notes.id > ?");
+        assert_eq!(stmt.params, vec![Json::string("%10!%!_!!?'雪%"), Json::u32(3)]);
+        assert!(NOTES.delete_stmt(vec![BODY.contains("")]).is_none());
+        assert!(NOTES.delete_stmt(vec![BODY.contains("a\0b")]).is_none());
+        assert!(NOTES.delete_stmt(vec![BODY.contains(&"%".repeat(32768))]).is_none());
     }
 
     #[test]
