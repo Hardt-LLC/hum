@@ -82,6 +82,10 @@ A smoke run checks evidence completeness but never gives a performance verdict, 
 
 ## Read service evidence {#service-results}
 
+The [alpha.14 release](https://github.com/Hardt-LLC/hum/releases/tag/v0.1.0-alpha.14) includes raw results, checksums and the comparison with alpha.13. In [that run](https://github.com/Hardt-LLC/hum/actions/runs/50724462774), hosted Hum served 1,919 CRUD requests per second over TCP, compared with 2,228 for Gin and 2,367 for Axum. These are medians of three rounds, not complete CRUD cycles per second.
+
+The [native deployments](#native-sql) show why throughput alone can mislead. Moving from one worker and one session to eight workers with two readers and one writer raised median CRUD throughput from 2,270 to 2,510 requests per second, but increased p95 latency from 5.19 to 6.24 ms. Both used Unix sockets outside the TCP rotation. The result does not isolate the effect of reserving readers.
+
 Filter by `type`: `trial` for hosted Hum, Gin and Axum; `pool` for writer scaling; `native-sql` for single-connection native; `native-split` for the native one-writer/two-reader deployment; and `paired` for the two matched Hum revisions. The counter baseline is a different workload. Different runner hardware can change the numbers even when the code is unchanged.
 
 With a baseline, the `adapter` rows isolate the SQLite query and JSON result path. Both versions read the same 16 rows from an in-memory database in one Node process. The harness alternates the order of execution, discards four warm-up batches and reports nanoseconds per query for ten batches of 100. It checks the exact JSON result outside each timed batch. These times exclude HTTP, process communication, disk and transaction setup.
@@ -147,7 +151,7 @@ jq -r 'select(.framework) | [.framework,.round,.requests_per_second,.p50_us,.p95
 
 Compare medians across rounds for the same framework and workload, keeping the individual rows. The median of the per-round p99s is **not** the p99 of all pooled requests. Save the raw JSON lines and note the machine, physical CPU, Docker configuration, source revision and whether execution was emulated. The `platform` field reports the guest binary target; an Arm Docker engine runs **all** the amd64 binaries under emulation. Those numbers are not native x86-64 results. Never mix rows across architectures or compare an emulated Hum result with a host-native Go or Rust result.
 
-The [GitHub Actions benchmark](https://github.com/Hardt-LLC/hum/actions/workflows/benchmark.yml) runs on an x86-64 Ubuntu VM. It uses `bench/http/bench.sh run -warmup 4096 -requests 32768` for three rotating rounds. Download the `http-benchmark` artifact for the trial data and runner details. VM results can vary between runs. The [alpha.6 release](https://github.com/Hardt-LLC/hum/releases/tag/v0.1.0-alpha.6) includes the raw JSON lines, machine details and the median and range of the measurements.
+The [GitHub Actions benchmark](https://github.com/Hardt-LLC/hum/actions/workflows/benchmark.yml) runs on an x86-64 Ubuntu VM. It uses `bench/http/bench.sh run -warmup 4096 -requests 32768` for three rotating rounds. Download the `http-benchmark` artifact for the trial data and runner details. VM results can vary between runs. The [alpha.14 release](https://github.com/Hardt-LLC/hum/releases/tag/v0.1.0-alpha.14) includes the raw JSON lines, machine details and the median and range of the measurements.
 
 ## Limits of the native baseline {#limits}
 
