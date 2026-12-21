@@ -167,6 +167,164 @@ export const bulkHandler = `fn admin_bulk(db: &mut Database, req: &HtmlRequest) 
 }
 `;
 
+// Allow even a worst-case exported batch to fit back into the URL-encoded form.
+// Each insert consumes one parent check per reference plus three SQL calls.
+export function transferSize(model) {
+  const bytes = model.fields.reduce((n,f) => n + f.name.length + 6 + (f.type === 'text' ? 1200 : 16), 4);
+  return Math.min(16, model.pageSize, Math.floor(128 / (3 + model.refs.length)), Math.floor(21840 / bytes));
+}
+
+export function transferSource(model) {
+  const base = '/admin/'+model.name, limit = transferSize(model);
+  return `const TRANSFER_LIMIT: u32 = ${limit};
+struct TransferPage { after: Option<i64>, size: u32 }
+impl<'a> Bind<'a> for TransferPage {
+    fn bind(f: Fields<'a>) -> Result<Self, Invalid> {
+        f.only(&["after", "size"])?;
+        Ok(Self { after:if f.has("after") { Some(f.i64("after", 1, 2147483647)?) } else { None },
+            size:if f.has("size") { f.u32("size", 1, TRANSFER_LIMIT)? } else { TRANSFER_LIMIT } })
+    }
+}
+fn transfer(db: &Database, req: &HtmlRequest, raw: bool) -> HttpResult {
+    use HtmlTag::*;
+    let page = req.bind_query::<TransferPage>()?;
+    let keys = Keyset::Id(ID, page.after);
+    if raw {
+        let rows = db.select(Record::select().page(keys, Order::Asc, page.size))?;
+        return Ok(Response::json_for_form(200, Json::Array(rows.into_iter().map(Record::draft_json).collect())));
+    }
+    let mut ids = db.select(ROWS.select(&[ID.column()]).page(keys, Order::Asc, page.size + 1))?;
+    let more = ids.len() > page.size as usize;
+    if more { ids.pop(); }
+    let range = if let (Some(first),Some(last)) = (ids.first(),ids.last()) {
+        let id = |row: &Json| row.get("id").and_then(Json::as_i64).ok_or_else(|| Response::error(500, "Invalid row ID"));
+        Some((id(first)?, id(last)?))
+    } else { None };
+    Ok(desk::page(req, 200, "Transfer records", |ui| {
+        desk::trail(ui, ADMIN_MODEL, ADMIN_PATH, Some("Transfer"));
+        desk::heading(ui, "Collection transfer", ADMIN_MODEL, "Export a batch of field values, or import a JSON array as new records.");
+        ui.el(Section).class("editor").with(|ui| {
+            ui.el(H2).class("section-label").text("Export records");
+            ui.el(Div).class("field").with(|ui| {
+                if let Some((first,last)) = range {
+                    ui.el(P).text(&format!("{} in this batch · #{} through #{}. IDs and revisions are not exported.", ids.len(), first, last));
+                    let mut url = format!("${base}/_export?size={}", page.size);
+                    if let Some(after) = page.after { url.push_str(&format!("&after={}", after)); }
+                    ui.el(Div).class("transfer-links").with(|ui| {
+                        ui.el(A).href(&url).text("Open batch as JSON");
+                        if more { ui.el(A).href(&format!("${base}/_transfer?size={}&after={}", page.size, last)).text("Next export batch"); }
+                    });
+                } else { ui.el(P).text("No records in this batch."); }
+            });
+        });
+        import_form(ui, None, "");
+    }))
+}
+fn import_form(ui: &mut hum::Page, error: Option<&Response>, value: &str) {
+    use HtmlTag::*;
+    ui.post("${base}/_import").class("editor transfer-form").with(|ui| {
+        ui.el(H2).class("section-label").text("Import records");
+        ui.el(Div).class("field").with(|ui| {
+            ui.el(Label).attr(HtmlAttr::For, "batch").text("JSON array");
+            ui.el(P).class("hint").attr(HtmlAttr::Id, "batch-hint").text("Paste 1–${limit} objects with all declared fields, without IDs or revisions. Each receives a new ID. Referenced IDs must already exist. If any row fails, nothing is imported.");
+            if let Some(e) = error { let info = Json::parse(e.body()); desk::issue(ui, e.status(), info.as_ref()); }
+            let input = ui.el(Textarea).attr(HtmlAttr::Name, "batch").attr(HtmlAttr::Id, "batch").attr(HtmlAttr::Rows, "8").attr(HtmlAttr::Required, "").attr(HtmlAttr::AriaDescribedBy, "batch-hint");
+            if error.is_some() { input.attr(HtmlAttr::AriaInvalid, "true").text(value); } else { input.text(value); }
+        });
+        ui.el(Div).class("form-actions").with(|ui| { ui.el(Button).class("action").text("Import as new records"); });
+    });
+}
+fn admin_import(db: &mut Database, req: &HtmlRequest) -> Response {
+    let value = req.form().and_then(|f| f.single("batch")).unwrap_or("");
+    let result = (|| -> HttpResult {
+        let parsed;
+        let batch = if let Some(body) = req.json() { body } else {
+            let form = req.form().ok_or_else(|| Response::error(415, "Expected a form or JSON array"))?;
+            if form.fields().len() != 1 { return Err(Response::error(422, "Submit one batch field")); }
+            parsed = Json::parse(value).ok_or_else(|| Response::error(422, "Enter a valid JSON array"))?; &parsed
+        };
+        let Json::Array(items) = batch else { return Err(Response::error(422, "Expected a JSON array")); };
+        if items.is_empty() || items.len() > TRANSFER_LIMIT as usize { return Err(Response::error(422, "Import 1–${limit} records at a time")); }
+        for (index,item) in items.iter().enumerate() {
+            let result = item.bind::<Draft>().and_then(|draft| insert_record(db, draft));
+            if let Err(err) = result {
+                if err.status() >= 500 { return Err(err); }
+                let info = Json::parse(err.body());
+                let message = info.as_ref().and_then(|j| j.get("error")).and_then(Json::as_str).unwrap_or("Invalid record");
+                let field = info.as_ref().and_then(|j| j.get("field")).and_then(Json::as_str).unwrap_or("");
+                return Err(Response::error(err.status(), &format!("Row {} {}: {}", index + 1, field, message)));
+            }
+        }
+        Ok(Response::redirect(ADMIN_PATH))
+    })();
+    let response = result.unwrap_or_else(|err| desk::page(req, err.status(), "Import not saved", |ui| {
+        desk::trail(ui, ADMIN_MODEL, ADMIN_PATH, Some("Transfer"));
+        desk::heading(ui, "Collection transfer", "Import not saved", "No records were created. Correct the batch and try again.");
+        import_form(ui, Some(&err), value);
+    }));
+    desk::conflict(req, response, ADMIN_PATH)
+}
+`;
+}
+
+export const transferExercise = `    {
+      const batchSize = models.find(m => m.name === name).transfer;
+      const textField = Object.keys(drafts[0]).find(k => typeof drafts[0][k] === 'string');
+      const draft = {...bodies[0], ...(textField && {[textField]:"First & <second>\\r\\nEditor's copy %_!\\u007f\\u0085end"})};
+      const saved = await json('POST',collection,draft);
+      assert.equal(saved.status,201);
+      const source = await saved.json();
+      const pane = await request(screens + '/_transfer?size=1');
+      assert.equal(pane.status,200);
+      assert.ok((await pane.text()).includes(screens + '/_import'));
+      const raw = await request(screens + '/_export?after=' + rows[1].id + '&size=1');
+      assert.equal(raw.status,200);
+      const transfer = await raw.text();
+      const data = JSON.parse(transfer);
+      assert.deepEqual(data,[draft]);
+      const target = screens + '/_import';
+      assert.equal((await form(target,{batch:'['})).status,422);
+      assert.equal((await form(target,{batch:JSON.stringify(Array(batchSize+1).fill(bodies[0]))})).status,422);
+      assert.equal((await form(target,[['batch','[]'],['batch','[]']])).status,422);
+      if (batchSize >= 2) {
+        assert.equal((await form(target,{batch:JSON.stringify([bodies[0],{...bodies[0],id:123}])})).status,422);
+        if (links.length) assert.equal((await json('POST',target,[draft,{...draft,[links[0][0]]:2147483647}])).status,409);
+      }
+      const added = async () => (await (await request(collection + '?after=' + source.id)).json()).items;
+      assert.deepEqual(await added(),[]);
+      assert.equal((await form(target,{batch:transfer})).status,303);
+      const copy = {...draft,id:source.id+1,revision:1};
+      assert.deepEqual(await added(),[copy]);
+      assert.deepEqual(await (await request(screens+'/_export?after='+source.id)).json(),data);
+      for (const r of [copy,source]) assert.equal((await json('DELETE',collection+'/'+r.id,{revision:1})).status,204);
+    }
+`;
+
+export const transferPolicies = `  const importPath = '/admin' + collection + '/_import';
+  for (const extra of [{},{Origin:'https://untrusted.example'}]) {
+    assert.equal((await post(importPath,{Cookie:cookie,'Content-Type':'application/x-www-form-urlencoded',...extra},'batch=%5B%5D')).statusCode,403);
+  }
+  assert.equal((await post(importPath,{Cookie:cookie,Origin:origin,'Content-Type':'application/x-www-form-urlencoded'},'batch=%5B%5D')).statusCode,422);
+  for (const m of models) {
+    const screen = '/admin/'+m.name;
+    for (const key of [viewer,...[...roleKeys].filter(([role]) => role !== m.role).map(([,key]) => key)]) {
+      for (const path of [screen+'/_transfer', screen+'/_export']) assert.equal((await client.request(path,key)).status,403);
+      assert.equal((await client.form(screen+'/_import',{batch:'[]'},key)).status,403);
+    }
+    for (const [field,parent] of Object.entries(m.parents)) {
+      const p = models.find(x => x.name === parent);
+      if (!Object.values(p.drafts[0]).some(v => typeof v === 'string')) continue;
+      for (const [role,key] of roleKeys) {
+        const html = await (await client.request(screen,key)).text();
+        assert.equal(html.includes('href="'+screen+'/_related/'+field+'"'),role === m.role && role === p.role);
+        if (role !== m.role || role !== p.role) {
+          for (const path of [screen+'/_related/'+field, '/'+m.name+'/_query/related/'+field]) assert.equal((await client.request(path,key)).status,403,path);
+        }
+      }
+    }
+  }
+`;
+
 // Emitted inside the generated HTTP exercise, against each model and each database.
 export const deskExercise = `    {
       const {role,screen} = models.find(m => m.name === name);

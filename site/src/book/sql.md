@@ -226,6 +226,30 @@ curl "$base/projects/7/_children/tasks/project_id?size=2" # tasks pointing to pr
 
 A parent lookup returns one record. The reverse lookup returns the child collection's usual `{items,next_after}` page in ascending ID order; pass `after` to continue. The field in the URL distinguishes, for example, a task's source project from its destination project. An existing parent with no matching children returns an empty page. A missing record or unknown relationship returns `404`.
 
+## Search children by parent text {#related-search}
+
+In new model projects, `GET /tasks/_query/related/project_id` joins tasks to projects through that specific reference. It returns **child records** in ascending ID order. `parent_q` matches a literal substring in any text field on the parent; `q` does the same on the child when it has text fields. Add `eq_FIELD` for an exact match on any declared child field. For multiline text use `hex_FIELD` instead, with the same UTF-8 encoding as the rows endpoint. For example:
+
+```sh
+curl -G "$base/tasks/_query/related/project_id" \
+  --data-urlencode 'parent_q=Warehouse' --data-urlencode 'q=stock' \
+  --data-urlencode 'eq_done=false' --data-urlencode 'size=10'
+```
+
+Nonempty conditions combine with AND. Empty form inputs are skipped. Terms use the database’s `LIKE` case rules, but `%`, `_` and `!` are literal. The server binds values, caps text at 200 characters and rejects unknown parameters. A response contains `items` and `next`: pass `next.after_id` as `after_id` with the same filters, stopping at `next:null`. The page limits are those of the child model; the join does not return the parent’s columns. An unknown reference, or one without any searchable parent text, returns `404`. On a generated admin project both model roles are required, including for searches without `parent_q`.
+
+## Transfer generated admin records {#admin-transfer}
+
+The [dashboard transfer screen](first-app.html#admin) exports JSON that can be submitted unchanged to the same model’s importer. To script a single batch with an authorized operator key:
+
+```sh
+curl --fail -H "Authorization: Bearer $KEY" "$base/admin/tasks/_export?size=1" > tasks.json
+curl -i -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
+  --data-binary @tasks.json "$base/admin/tasks/_import"
+```
+
+`_export` accepts an optional exclusive `after` ID and `size`; the dashboard’s **Next export batch** link manages this cursor. An empty export means there are no further records; importing an empty array is rejected. The maximum batch size is shown at `/admin/tasks/_transfer`. The limit accounts for field width, reference checks, form encoding and per-request SQL calls. A successful import returns `303` to the collection; a malformed row returns `422`, and a missing parent returns `409`. Neither error commits a prefix of the batch. Exported objects contain foreign keys but no record IDs or revisions. Do not use these endpoints to restore a database or assume IDs match across projects.
+
 ## Read a relation and page through ties {#relations}
 
 Suppose `catalog_items.brand_id` references `catalog_brands.id`. Use `inner_join` for items with a matching brand. Use `left_join` to keep unbranded items, with JSON `null` in the selected brand fields. Build the join key with `left_column.matches(right_column)`: both must be `Integer`, or both `Text`. Each must belong to its declared side. The tables must be distinct.

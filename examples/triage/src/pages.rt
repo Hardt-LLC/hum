@@ -116,14 +116,13 @@ fn back(ui: &mut Page, req: &Request) {
         else { ui.el(A).class("button").href(&workspace_path(team)).text("Open workspace"); }
     } else { ui.el(A).class("button").href("/").text("Open workspaces"); }
 }
-pub(super) fn notice(req: &Request, code: u16, message: &str) -> Response {
+pub(super) fn notice(req: &Request, code: u16, message: &str, directory: bool) -> Response {
     page(req, code, "Workspace notice", |ui| {
         kicker(ui, &format!("Workspace / {}", code));
         ui.el(H1).text(if code == 404 { "Not found" } else if code == 401 { "Sign-in required" } else { "Request not completed" });
         ui.el(P).class("lede").attr(Attr::Role, "alert").text(message);
         if code == 422 || code == 409 { recovery(ui, req); }
-        if code == 404 && req.path().ends_with("/billing/settle") { back(ui, req); }
-        else if matches!(code, 401 | 403 | 404) { ui.el(A).class("button").href("/").text("Open workspaces"); } else { back(ui, req); }
+        if directory { ui.el(A).class("button").href("/").text("Open workspaces"); } else { back(ui, req); }
     })
 }
 fn conflict(ui: &mut Page, req: &Request) {
@@ -378,7 +377,10 @@ pub(super) fn billing_page(req: &Request, space: &Json, meter: &Json, log: &[Jso
         });
         ui.el(Nav).class("section-links").label("Billing sections").with(|ui| {
             ui.el(A).href("#billing-log").text("Billing history");
-            if owner { ui.el(A).href("#subscription").text("Subscription"); ui.el(A).href("#payments").text("Record payments"); }
+            if owner {
+                ui.el(A).href("#subscription").text("Subscription"); ui.el(A).href("#payments").text("Record payments");
+                if plan == "starter" { ui.el(A).href("#activate-team").text("Paid Team activation"); }
+            }
         });
         ui.el(Div).class("split").with(|ui| {
             ui.el(Section).class("history").attr(Attr::Id, "billing-log").with(|ui| {
@@ -429,6 +431,14 @@ pub(super) fn billing_page(req: &Request, space: &Json, meter: &Json, log: &[Jso
                             ledger_input(ui,"auth-cents","cents","Authorized amount in USD cents",true); ui.el(Button).text("Record authorization");
                         });
                     });
+                    if plan == "starter" { ui.el(Section).class("station").attr(Attr::Id,"activate-team").with(|ui| {
+                        kicker(ui,"Starter to Team"); ui.el(H2).text("Paid Team activation");
+                        ui.el(P).text(&format!("Already captured {} USD cents externally for Team? Record that capture here instead of under Settlement. This activates intake at {} issues per month and keeps this month’s usage.", billing::TEAM_CAPTURE_CENTS, billing::limit("team")));
+                        ui.post(&format!("{}/activate",path)).class("fields").with(|ui| {
+                            hidden(ui,"revision",&rev); ledger_input(ui,"team-payment","payment","Team authorization reference",false);
+                            ledger_input(ui,"team-capture","reference","Team capture reference",false); ui.el(Button).text("Record capture and activate Team");
+                        });
+                    }); }
                     ui.el(Section).class("panel").with(|ui| {
                         kicker(ui,"Payment records / Settlement"); ui.el(H2).text("Record a capture or refund");
                         ui.el(P).class("section-note").text("Record a completed external transaction against its original authorization. Give each capture or refund its own unused reference.");

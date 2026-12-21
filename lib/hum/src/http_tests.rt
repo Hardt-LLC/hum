@@ -57,6 +57,22 @@ fn binding_keeps_sources_distinct_and_rejects_ambiguous_or_coerced_input() {
     assert!(!response.body().contains("private"));
 }
 
+#[test]
+fn nested_json_binds_only_the_selected_object() {
+    // Parse once. A parent field cannot fill a hole in a batch item.
+    let raw = r#"{"page":9,"rows":[{"name":" 雪 ","page":2},{"name":"a"},false,{"name":"b","page":"3"}]}"#;
+    let document = crate::Json::parse(raw).unwrap();
+    let Some(crate::Json::Array(rows)) = document.get("rows") else { panic!("expected rows") };
+    let report: Report<'_> = rows[0].bind().ok().unwrap();
+    assert_eq!((report.name, report.page), ("雪", 2));
+    for (index, field) in [(1, "page"), (2, ""), (3, "page")] {
+        let fault = rows[index].bind::<Report<'_>>().err().unwrap();
+        assert_eq!(fault.status(), 422);
+        let error = crate::Json::parse(fault.body()).unwrap();
+        assert_eq!(error.get("field").and_then(crate::Json::as_str), Some(field));
+    }
+}
+
 fn submit_report(total: &mut u32, req: &Request) -> Result<Response, Response> {
     let report: Report<'_> = req.bind_body()?;
     *total += report.page;
@@ -138,6 +154,58 @@ fn typed_handlers_validate_in_order_after_guards_and_preserve_read_dispatch() {
     assert_eq!(app.handle("HEAD", path, "", "").body(), "inner(HEAD:2:3)");
     assert_eq!(app.handle("OPTIONS", path, "", "").allow(), "GET, HEAD, POST, OPTIONS");
     assert!(app.reads_only());
+}
+
+#[test]
+fn grouped_faults_skip_unentered_layers_and_cannot_turn_a_failed_write_into_success() {
+    fn editors(routes: &mut Router<u32>) {
+        routes.on_error(|_, _, fault| match fault.status() {
+            401 | 403 => Some(Response::text(fault.status(), "sign in as an editor")),
+            _ => None,
+        });
+        routes.require(Policy::AnyRole(&["editor"]));
+        routes.middleware(ok, inner);
+        routes.on_error(|_, _, fault| match fault.status() {
+            409 => Some(Response::text(409, "choose a larger slot")),
+            422 => Some(Response::empty(204)), // Must keep the original binding fault.
+            status if status < 400 => panic!("success reached an error hook"),
+            _ => None,
+        });
+    }
+    fn exercise(mut send: impl FnMut(&str, &str, &str, &str, &str) -> Response) {
+        let target = "/slots/1";
+        let invalid = r#"{"name":"a","page":0}"#;
+        for (user, roles, status) in [("", "", 401), ("lee", "reader", 403)] {
+            let denied = send("POST", target, invalid, user, roles);
+            assert_eq!(denied.status(), status);
+            assert_eq!(denied.body(), "outer(sign in as an editor)");
+        }
+        let bad = send("POST", target, invalid, "lee", "editor");
+        assert_eq!(bad.status(), 422);
+        assert!(bad.body().starts_with("outer(inner({"));
+        assert!(bad.body().contains("\"field\":\"page\""));
+        let conflict = send("POST", target, r#"{"name":"a","page":2}"#, "lee", "editor");
+        assert_eq!(conflict.status(), 409);
+        assert_eq!(conflict.body(), "outer(inner(choose a larger slot))");
+        assert_eq!(send("HEAD", "/total", "", "", "").body(), "outer(0)");
+        let created = send("POST", target, r#"{"name":"ok","page":1}"#, "lee", "editor");
+        assert_eq!(created.status(), 201);
+        assert_eq!(created.body(), "outer(inner(ok))");
+        assert_eq!(send("GET", "/total", "", "", "").body(), "outer(1)");
+        let sibling = send("GET", "/private", "", "", "");
+        assert_eq!(sibling.status(), 403);
+        assert_eq!(sibling.body(), "outer(private)");
+    }
+    let mut app = Router::new(0u32);
+    app.middleware(ok, outer);
+    app.group_with("/slots", editors, |slots| slots.post("/:slot", crate::typed!(save_at; path, body)));
+    app.read("/total", count);
+    app.try_read("/private", |_, _| Err(Response::text(403, "private")));
+    assert!(app.reads_only());
+    let (mut state, routes) = app.into_parts();
+    exercise(|method, path, body, user, roles| routes.handle_local(&mut state, method, path, "application/json", body, user, roles, false));
+    let shared = std::sync::RwLock::new(0u32);
+    exercise(|method, path, body, user, roles| routes.handle_native(&shared, method, path, "application/json", body, user, roles, false));
 }
 
 fn save_form(total: &mut u32, slot: Slot, report: Report<'_>) -> Response {

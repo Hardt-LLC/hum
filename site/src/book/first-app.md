@@ -149,6 +149,20 @@ Use **Filter and sort** to combine exact field filters. **Search all text fields
 
 To remove several records, select their checkboxes, open **Delete selected records**, then **Confirm selected deletions**. A request accepts 1–16 distinct records and their displayed revisions. If any record has changed, disappeared, or is still referenced, none are deleted. Refresh the list and review the selection before trying again. Browser-session writes require the session’s own origin; a cross-site or origin-less form cannot submit the action.
 
+**Search by Projects · Project id** on the Tasks page opens a relationship search. Enter `Warehouse` under **Parent text contains**, `stock` under **Child text contains**, and `No` under **Done equals**. A task must match all three conditions. Search examines all text fields on the relevant side; it does not expand a list of matching parent IDs in the browser. Follow **Next page** for more matches in task ID order. A reference is offered only when the parent has text to search and you hold both model roles. The [JSON route](sql.html#related-search) uses the same filters.
+
+### Copy a batch of records
+
+On a collection page, select **Import / export**. **Open batch as JSON** returns an array of field objects in ascending ID order. Use **Next export batch** for subsequent IDs. The export reads the collection, not the filters on the list you came from. Each batch is a separate read; pause writers if you need a stable copy. Exporting does not change the collection.
+
+Paste the array into **JSON array**, then select **Import as new records**. For example, to create two tasks referencing project `1`:
+
+```json
+[{"title":"Count stock","done":false,"project_id":1},{"title":"Send report","done":false,"project_id":1}]
+```
+
+The form shows the model’s batch limit (at most 16). Every object needs all declared fields and must omit `id` and `revision`. Imports allocate fresh IDs and start at revision 1; submitting the same batch again creates another copy. Foreign-key values are copied literally, never remapped: check the destination parent IDs before importing across databases. If any row is invalid or references a missing parent, the whole request rolls back, including ID allocation. This is a way to copy field values, not a database backup. Both operations require the collection’s role, and browser writes require the session’s own origin.
+
 ### Give one collection its own role and screen
 
 Each model defaults to the exact `admin` role. For an independently managed task queue, replace just the tasks declaration with:
@@ -196,6 +210,8 @@ The plan lists the schema differences, column defaults and files it would change
 
 Every added scalar on an **existing** model needs a `defaults` entry, even if the database happens to be empty. Use a JSON `true` or `false`, a signed 32-bit integer, or 1–200 Unicode characters of text without surrounding whitespace or NUL. The generator quotes text as a SQL literal; expressions and references are not backfills. Defaults on **new models** are optional. Future declarations may omit recorded defaults or repeat them unchanged.
 
+On an alpha.18 project you can initialize a new scalar from a different value on **each existing row**. For example, add `caption:text` to the existing projects model, set `"defaults":{"caption":"Untitled"}`, and set `"backfill":{"caption":"title"}` on that model. The column addition and copy run in the same migration transaction. Existing captions take their own project title; changing a title later does not change its caption. The default remains a literal for inserts that omit the SQL column; API callers must still supply it. The source must already exist on that model, have the same scalar type and not be a reference. A later declaration may omit the recorded copy instruction, but cannot change it.
+
 When the plan looks right, commit or back up the project. Stop the development watcher and pause editors, formatters and other writers until the update finishes:
 
 ```
@@ -211,7 +227,7 @@ cd tracker
 
 Updates may add models (including references to earlier models), scalar fields and indexes. Keep existing index definitions in the desired schema. An added index can include a field backfilled in the same update. Dropping or replacing an index, omitting or renaming a model or field, changing its type, default or reference target, and adding a required reference to an existing table are not supported. Reordering definitions does not reorder migration history.
 
-`--admin` is a creation option. Repeat each existing model’s configured role in the desired declaration: an update cannot change or silently drop it. New admin projects can update screen titles, labels and column order without a database migration. Updates to older projects keep the renderer compatible with their embedded framework: alpha.16 projects keep their original admin screens or JSON-only interface, and alpha.14/15 projects keep their original CRUD interface. An additive migration does not install a newer dashboard or framework.
+`--admin` is a creation option. Repeat each existing model’s configured role in the desired declaration: an update cannot change or silently drop it. New admin projects can update screen titles, labels and column order without a database migration. Updates replay the renderer compatible with the embedded framework: alpha.17 retains its original search and bulk-delete screens, alpha.16 retains its original admin screens or JSON-only interface, and alpha.14/15 retains its original CRUD interface. An additive migration does not install relationship search, import/export or a newer framework into an older project.
 
 Commit `.hum-models.json` with the generated sources. It records the declarations in migration order, not database contents. Hum compares the previous generated build file, main module, model modules, SQL and HTTP tests byte for byte; it refuses edits, missing files, symlinks, unexpected numbered SQL migrations and occupied new paths. Unrelated files, styles, workflows and installed adapters are left alone. If you customize generator-owned files, maintain those changes yourself rather than dropping the manifest to force an update.
 

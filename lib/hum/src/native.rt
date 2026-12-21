@@ -35,6 +35,7 @@ pub struct Native {
     postgres: Option<postgres::Endpoint>,
     pg_pool: Option<usize>,
     pg_readers: usize,
+    timing: bool,
     stylesheet: Option<&'static str>,
 }
 
@@ -43,7 +44,7 @@ impl Native {
         if !(1..=MAX_WORKERS).contains(&workers) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "Expected 1 to 8 native workers"));
         }
-        Ok(Self { workers, keys: None, store: false, postgres: None, pg_pool: None, pg_readers: 0, stylesheet: None })
+        Ok(Self { workers, keys: None, store: false, postgres: None, pg_pool: None, pg_readers: 0, timing: false, stylesheet: None })
     }
 
     /// No arguments selects the hosted worker. Native keys and storage require an explicit worker count.
@@ -62,7 +63,7 @@ impl Native {
             out.flush()?;
             std::process::exit(0);
         }
-        let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "Expected --hum-native [WORKERS [--keys [--sessions TTL] [--rate-limit REQUESTS]] [--store|(--postgres|--postgres-tcp 127.0.0.1:PORT) [POOL [--readers COUNT]]]] (1 <= COUNT < POOL <= WORKERS <= 8; TTL 1..3600; REQUESTS 1..10000)");
+        let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "Expected --hum-native [WORKERS [--keys [--sessions TTL] [--rate-limit REQUESTS]] [--store|[--timing] (--postgres|--postgres-tcp 127.0.0.1:PORT) [POOL [--readers COUNT]]]] (1 <= COUNT < POOL <= WORKERS <= 8; TTL 1..3600; REQUESTS 1..10000)");
         let count = |s: &[u8]| -> io::Result<usize> {
             if s.len() == 1 && matches!(s[0], b'1'..=b'8') { Ok((s[0] - b'0') as usize) }
             else { Err(invalid()) }
@@ -87,6 +88,10 @@ impl Native {
             if storage == Some(b"--sessions".as_slice()) { ttl = bounded(next(), 3600)?; storage = next(); }
             if storage == Some(b"--rate-limit".as_slice()) { rate = bounded(next(), 10000)?; storage = next(); }
         }
+        if storage == Some(b"--timing".as_slice()) {
+            native.timing = true;
+            storage = next();
+        }
         if let Some(flag) = storage {
             if flag == b"--store" { native.store = true; }
             else if flag == b"--postgres" || flag == b"--postgres-tcp" {
@@ -110,6 +115,7 @@ impl Native {
             } else { return Err(invalid()); }
             if next().is_some() { return Err(invalid()); }
         }
+        if native.timing && native.postgres.is_none() { return Err(invalid()); }
         // Authenticate the configuration before opening a store or migrating a database.
         if keyed { native.keys = Some(Keys::load(ttl, rate)?); }
         Ok(Some(native))
@@ -243,12 +249,13 @@ fn checked(response: Response) -> Response {
 }
 
 impl Reply {
-    fn new(head: &mut String, head_only: bool, response: Response, close: bool, styled: bool, keyed: bool) -> Self {
+    fn new(head: &mut String, head_only: bool, response: Response, close: bool, styled: bool, keyed: bool, timing: Option<postgres::Timing>) -> Self {
         head.clear();
         let status = response.status();
         let connection = if close { "close" } else { "keep-alive" };
         let style_policy = if styled { " style-src 'self';" } else { "" };
         write!(head, "HTTP/1.1 {} {}\r\nConnection: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: same-origin\r\nContent-Security-Policy: default-src 'none';{} form-action 'self'; frame-ancestors 'none'; base-uri 'none'\r\n", status, reason(status), connection, style_policy).unwrap();
+        if let Some(timing) = timing { timing.write(head); }
         if keyed && status == 401 { head.push_str("WWW-Authenticate: Bearer realm=\"Hum\"\r\n"); }
         for (name, value) in [("Allow", response.allow()), ("Location", response.location())] {
             if !value.is_empty() { head.push_str(name); head.push_str(": "); head.push_str(value); head.push_str("\r\n"); }
@@ -322,17 +329,17 @@ fn head_end(bytes: &[u8], previous: usize) -> Option<usize> {
 trait Handler {
     /// Return a checked native response; any successful durable write is already on disk.
     #[unconfined]
-    fn response(&mut self, head: &Head<'_>, body: &str) -> Response;
+    fn response(&mut self, head: &Head<'_>, body: &str, timing: &mut Option<postgres::Timing>) -> Response;
 }
 
 impl<S> Handler for &mut Router<S> {
-    fn response(&mut self, head: &Head<'_>, body: &str) -> Response {
+    fn response(&mut self, head: &Head<'_>, body: &str, _timing: &mut Option<postgres::Timing>) -> Response {
         checked(self.dispatch(head.method, head.target, head.user, head.session.then_some(crate::http::SessionKind::Native), head.roles, "", head.media, body))
     }
 }
 
 impl<S> Handler for (&Routes<S>, &RwLock<S>) {
-    fn response(&mut self, head: &Head<'_>, body: &str) -> Response {
+    fn response(&mut self, head: &Head<'_>, body: &str, _timing: &mut Option<postgres::Timing>) -> Response {
         checked(self.0.handle_native(self.1, head.method, head.target, head.media, body, head.user, head.roles, head.session))
     }
 }
@@ -426,9 +433,10 @@ impl Client {
         }
         let body = std::str::from_utf8(&bytes[end..frame_len]).map_err(|_| 400u16)?;
         self.requests += 1;
-        let response = match control { Some(response) => response, None => site.app.response(&head, body) };
+        let mut timing = None;
+        let response = match control { Some(response) => response, None => site.app.response(&head, body, &mut timing) };
         self.phase = Phase::Writing(Reply::new(&mut self.output, head.method == "HEAD", response,
-            head.close || self.requests == MAX_REQUESTS, site.styled, site.keys.is_some()));
+            head.close || self.requests == MAX_REQUESTS, site.styled, site.keys.is_some(), timing));
         self.since = Instant::now();
         self.start += frame_len;
         self.scanned = 0;
@@ -449,7 +457,7 @@ impl Client {
                 Ok(turn) => return turn,
                 Err(status) => {
                     let head_only = self.input[self.start..].starts_with(b"HEAD ");
-                    self.phase = Phase::Writing(Reply::new(&mut self.output, head_only, Response::error(status, reason(status)), true, site.styled, site.keys.is_some()));
+                    self.phase = Phase::Writing(Reply::new(&mut self.output, head_only, Response::error(status, reason(status)), true, site.styled, site.keys.is_some(), None));
                     self.since = now;
                 },
             }
@@ -696,6 +704,11 @@ mod tests {
         let tcp = parse(&["--hum-native", "8", "--postgres-tcp", "127.0.0.1:5432", "3", "--readers", "2"]).unwrap().unwrap();
         assert!(matches!(tcp.postgres, Some(postgres::Endpoint::Loopback(5432))));
         assert_eq!((tcp.pg_pool, tcp.pg_readers), (Some(3), 2));
+        assert!(!tcp.timing);
+        assert!(parse(&["--hum-native", "2", "--timing", "--postgres", "1"]).unwrap().unwrap().timing);
+        assert!(parse(&["--hum-native", "2", "--timing"]).is_err());
+        assert!(parse(&["--hum-native", "2", "--timing", "--store"]).is_err());
+        assert!(parse(&["--hum-native", "2", "--timing", "--timing", "--postgres"]).is_err());
         assert!(parse(&["--hum-native", "1", "--postgres-tcp"]).is_err());
         for addr in ["", "127.0.0.1", "127.0.0.1:", "127.0.0.1:0", "127.0.0.1:05432", "127.0.0.1:+1", "127.0.0.1:65536",
                      "localhost:5432", "192.168.1.5:5432", "127.0.0.1:5432/db", "user@127.0.0.1:5432", "--postgres"] {

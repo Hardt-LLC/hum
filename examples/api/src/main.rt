@@ -1,13 +1,21 @@
 //! One records API, hosted on SQLite or PostgreSQL or served directly by Rattle.
 #![dialect(Rust)]
 
-use hum::{Database, Native, Response, Router};
+use hum::{Database, Native, Request, Response, Router};
 use hum_records::{MIGRATIONS, routes};
+
+// This hook runs before transaction finalization, not at HTTP completion.
+fn record_fault(_: &Database, req: &Request, fault: &Response) -> Option<Response> {
+    if fault.status() >= 500 {
+        eprintln!("records {} handler_status={} request={}", req.method(), fault.status(), req.request_id().unwrap_or("-"));
+    }
+    None
+}
 
 fn main() -> std::io::Result<()> {
     let mut app = Router::new(Database::new());
     app.read("/", |_, _| Response::text(200, "POST JSON {\"body\":\"Hello\"} to /records/first, then GET /records/first.\n"));
-    app.group("/records", routes);
+    app.group_with("/records", |records| records.on_error(record_fault), routes);
     match Native::from_args()? {
         Some(native) => native.serve_postgres(app, "hum", "hum", MIGRATIONS),
         None => app.run_sql(MIGRATIONS),

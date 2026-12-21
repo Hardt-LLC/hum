@@ -89,7 +89,12 @@ jobs:
         run: |
           ./hum release examples/server hum-server:local
           bash bench/reliability/run.sh smoke
+          bash bench/reliability/postgres.sh smoke
           node --test --test-name-pattern='guarded rollback' tests/release.test.mjs
+      - name: Run the key-protected native image without Node or the toolchain
+        run: |
+          ./hum release --native examples/native hum-counter:native
+          HUM_TEST_NATIVE_IMAGE=hum-counter:native node --test --test-name-pattern='standalone native release' tests/release.test.mjs
       - name: Serve the Rattle counter without the Node host
         run: |
           HUM_NATIVE_WORKERS=2 ./hum native examples/native 4322 &
@@ -188,7 +193,7 @@ jobs:
           ./hum add postgres
           docker exec ${{ job.services.postgres.id }} createdb -U postgres hum_office
           HUM_TEST_MODELS=postgres://postgres:hum-ci-only@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/hum_office ./hum test
-          ./hum openapi | jq -e '.paths["/tasks/_query/rows"].get and .paths["/tasks/_query/summary"].get and (.paths | has("/admin/tasks") | not)'
+          ./hum openapi | jq -e '.paths["/tasks/_query/rows"].get and .paths["/tasks/_query/summary"].get and .paths["/tasks/_query/related/{field}"].get and (.paths | has("/admin/tasks") | not)'
       - name: Evolve the generated API with existing SQLite and PostgreSQL data
         env:
           UPGRADE_DB: postgres://postgres:hum-ci-only@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/hum_upgrade
@@ -204,11 +209,12 @@ jobs:
             const row = await json('POST','/projects',{title:'Original'});
             assert.equal(row.status,201);
             assert.deepEqual(await row.json(),{id:1,revision:1,title:'Original'});
+            assert.equal((await json('POST','/projects',{title:'Different'})).status,201);
           });
           NODE
           cd ..
           cli="$RUNNER_TEMP/installer/.local/bin/hum"
-          jq '.models[0] += {fields:["title:text","priority:integer"],defaults:{priority:0}} | .models += [{name:"notes",fields:["task_id:ref:tasks","body:text"]}]' models.json > next.json
+          jq '.models[0] += {fields:["title:text","priority:integer","caption:text"],defaults:{priority:0,caption:"Untitled"},backfill:{caption:"title"}} | .models += [{name:"notes",fields:["task_id:ref:tasks","body:text"]}]' models.json > next.json
           "$cli" generate models tracker next.json --update
           "$cli" generate models tracker next.json --update --apply
           cd tracker
@@ -225,8 +231,9 @@ jobs:
           import {testClient} from './host/testing.mjs';
           for (const database of ['.hum/data/app.sqlite',process.env.UPGRADE_DB]) test('preserve the row, backfill and use the new relationship', async t => {
             const {request,json} = await testClient(t,{database});
-            assert.deepEqual(await (await request('/projects/1')).json(),{id:1,revision:1,title:'Original',priority:0});
-            assert.equal((await json('PUT','/projects/1',{title:'Updated',priority:7,revision:1})).status,200);
+            assert.deepEqual(await (await request('/projects/1')).json(),{id:1,revision:1,title:'Original',priority:0,caption:'Original'});
+            assert.deepEqual(await (await request('/projects/2')).json(),{id:2,revision:1,title:'Different',priority:0,caption:'Different'});
+            assert.equal((await json('PUT','/projects/1',{title:'Updated',priority:7,caption:'Original',revision:1})).status,200);
             const task = await json('POST','/tasks',{title:'Verify',done:false,project_id:1});
             assert.equal(task.status,201);
             assert.equal((await json('POST','/notes',{task_id:(await task.json()).id,body:'OK'})).status,201);

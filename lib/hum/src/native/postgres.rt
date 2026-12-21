@@ -8,10 +8,11 @@ use crate::http::Routes;
 use crate::query::Migration;
 use std::cell::Cell;
 use std::collections::VecDeque;
+use std::fmt::Write;
 use std::io;
 use std::rc::Rc;
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use wire::Connection;
 
 fn allowed(op: &str, tokens: &str) -> bool {
@@ -101,7 +102,7 @@ fn fits(op: &str, sql: &str, params: &[Json]) -> bool {
 
 impl Connection {
 
-    pub(crate) fn request(&mut self, read: bool, op: &str, sql: &str, params: &[Json]) -> Option<Json> {
+    fn request(&mut self, read: bool, op: &str, sql: &str, params: &[Json]) -> Option<Json> {
         if !fits(op, sql, params) { return None; }
         let reply = self.statement(read, op, sql, params)?;
         if self.state != b'T' { return None; }
@@ -114,11 +115,16 @@ impl Connection {
         Some(Json::u32(count.parse::<u32>().ok()?))
     }
 
-    fn finish(&mut self, response: Response, failed: bool, read: bool) -> Response {
+    fn finish(&mut self, response: Response, failed: bool, read: bool, timing: &mut Option<Timing>) -> Response {
         let commit = dispatch::commit_sql(response.status(), failed, self.state == b'T');
         if self.state == b'T' || self.state == b'E' {
             let action = if commit { "COMMIT" } else { "ROLLBACK" };
-            if self.control(action, action, b'I').is_none() {
+            let start = timing.as_ref().map(|_| Instant::now());
+            let result = self.control(action, action, b'I');
+            if let (Some(t), Some(at)) = (timing.as_mut(), start) {
+                t.end = Some((if commit { "commit" } else { "rollback" }, micros(at)));
+            }
+            if result.is_none() {
                 // A deferred constraint can reject COMMIT, then confirm an idle
                 // session. A missing ReadyForQuery is an unknown outcome instead.
                 if !commit || self.state != b'I' { self.state = 0; }
@@ -189,31 +195,50 @@ fn migrate(conn: &mut Connection, steps: &[(&str, &str)]) -> Option<()> {
 pub(super) enum Endpoint { Unix, Loopback(u16) }
 
 #[derive(Clone, Copy)]
-pub(crate) struct Config {
+struct Config {
     endpoint: Endpoint,
     user: &'static str, database: &'static str, steps: &'static [(&'static str, &'static str)], application: &'static str,
 }
 
 impl Config {
-    fn connect(&self) -> Option<Connection> {
+    // Only a pointer travels through the FIFO and request cell. The protocol
+    // buffers, metadata and prepared statements stay on the same allocation.
+    fn connect(&self) -> Option<Box<Connection>> {
         let mut conn = Connection::open(self.endpoint, self.user, self.database, self.application)?;
         migrate(&mut conn, self.steps)?;
-        Some(conn)
+        Some(Box::new(conn))
     }
 
-    fn startup(&self) -> io::Result<Connection> {
+    fn startup(&self) -> io::Result<Box<Connection>> {
         self.connect().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "PostgreSQL connection or migration failed"))
     }
 }
 
-// Each entry is one permit. None is a vacant slot: its next owner may reconnect,
-// but it still counts against the limit while the handshake or migration is running.
+// A reconnect still owns one permit while the handshake and migration run.
+enum Slot { Idle(Box<Connection>), Vacant }
+
 struct Available {
-    slots: VecDeque<Option<Connection>>,
+    slots: VecDeque<Slot>,
     waiters: Vec<usize>, // FIFO worker IDs; at most one pending request per worker
+    grants: Vec<Option<Slot>>,
 }
 
-pub(crate) struct Pool {
+impl Available {
+    // Assign the permit before waking the worker. Two returns can now wake
+    // two readers even if the first has not yet been scheduled.
+    fn give(&mut self, slot: Slot) -> Option<usize> {
+        if self.waiters.is_empty() {
+            self.slots.push_back(slot);
+            None
+        } else {
+            let worker = self.waiters.remove(0);
+            self.grants[worker] = Some(slot);
+            Some(worker)
+        }
+    }
+}
+
+struct Pool {
     config: Config,
     available: Mutex<Available>,
     // A worker can have at most one outstanding checkout. Wake only the
@@ -224,50 +249,42 @@ pub(crate) struct Pool {
 impl Pool {
     fn open(config: Config, size: usize, workers: usize) -> io::Result<Arc<Self>> {
         let mut slots = VecDeque::with_capacity(size);
-        for _ in 0..size { slots.push_back(Some(config.startup()?)); }
+        for _ in 0..size { slots.push_back(Slot::Idle(config.startup()?)); }
         let changed = (0..workers).map(|_| Condvar::new()).collect();
+        let grants = (0..workers).map(|_| None).collect();
         Ok(Arc::new(Self { config, changed,
-            available: Mutex::new(Available { slots, waiters: Vec::with_capacity(workers) }) }))
+            available: Mutex::new(Available { slots, grants, waiters: Vec::with_capacity(workers) }) }))
     }
 
-    fn take(&self, worker: usize, wait: Duration) -> Option<Option<Connection>> {
+    fn take(&self, worker: usize, wait: Duration) -> Option<Slot> {
         let mut state = self.available.lock().unwrap();
-        if state.waiters.is_empty() && !state.slots.is_empty() { return state.slots.pop_front(); }
+        if let Some(slot) = state.slots.pop_front() { return Some(slot); }
         state.waiters.push(worker);
-        let (mut state, timeout) = self.changed[worker].wait_timeout_while(state, wait, |s| {
-            s.waiters[0] != worker || s.slots.is_empty()
-        }).unwrap();
-        let slot = if timeout.timed_out() {
-            let index = state.waiters.iter().position(|id| *id == worker).unwrap();
-            state.waiters.remove(index);
-            None
-        } else {
-            state.waiters.remove(0);
-            state.slots.pop_front()
-        };
-        // A second lease may have returned before the first waiter woke.
-        if !state.slots.is_empty() && !state.waiters.is_empty() { self.changed[state.waiters[0]].notify_one(); }
-        slot
+        let (mut state, _) = self.changed[worker].wait_timeout_while(state, wait, |s| s.grants[worker].is_none()).unwrap();
+        // The lock decides a timeout racing a return. Never abandon a grant.
+        if let Some(slot) = state.grants[worker].take() { return Some(slot); }
+        let index = state.waiters.iter().position(|id| *id == worker).unwrap();
+        state.waiters.remove(index);
+        None
     }
 
-    fn release(&self, idle: Option<Connection>) {
-        let mut state = self.available.lock().unwrap();
-        state.slots.push_back(idle);
-        if state.slots.len() == 1 && !state.waiters.is_empty() { self.changed[state.waiters[0]].notify_one(); }
+    fn release(&self, slot: Slot) {
+        let wake = self.available.lock().unwrap().give(slot);
+        if let Some(worker) = wake { self.changed[worker].notify_one(); }
     }
 
-    fn checkout(&self, worker: usize) -> Option<Connection> {
-        if let Some(conn) = self.take(worker, Duration::from_secs(2))? { return Some(conn); }
+    fn checkout(&self, worker: usize) -> Option<Box<Connection>> {
+        if let Slot::Idle(conn) = self.take(worker, Duration::from_secs(2))? { return Some(conn); }
         let fresh = self.config.connect(); // No pool lock across any socket operation.
-        if fresh.is_none() { self.release(None); }
+        if fresh.is_none() { self.release(Slot::Vacant); }
         fresh
     }
 }
 
-pub(crate) enum Session { Ready(Connection), Reconnect(Config), Checkout(Arc<Pool>, usize) }
+enum Session { Ready(Box<Connection>), Reconnect(Config), Checkout(Arc<Pool>, usize) }
 
 impl Session {
-    pub(crate) fn connection(self) -> Option<Connection> {
+    fn connection(self) -> Option<Box<Connection>> {
         match self {
             Self::Ready(conn) => Some(conn),
             Self::Reconnect(config) => config.connect(),
@@ -276,7 +293,51 @@ impl Session {
     }
 }
 
-enum Supply { Dedicated(Config, Option<Connection>), Shared(Arc<Pool>, usize) }
+fn micros(start: Instant) -> u64 { (start.elapsed().as_nanos() / 1000) as u64 }
+
+#[derive(Clone, Copy)]
+pub(super) struct Timing {
+    pool: u64,
+    sql: u64,
+    end: Option<(&'static str, u64)>,
+}
+
+impl Timing {
+    pub(super) fn write(&self, out: &mut String) {
+        write!(out, "Server-Timing: pool;dur={}.{:03}, sql;dur={}.{:03}",
+            self.pool / 1000, self.pool % 1000, self.sql / 1000, self.sql % 1000).unwrap();
+        if let Some((action, us)) = self.end { write!(out, ", {};dur={}.{:03}", action, us / 1000, us % 1000).unwrap(); }
+        out.push_str("\r\n");
+    }
+}
+
+pub(crate) struct Lease {
+    session: Cell<Option<Session>>,
+    timed: bool,
+    timing: Cell<Option<Timing>>,
+}
+
+impl Lease {
+    pub(crate) fn request(&self, read: bool, op: &str, sql: &str, params: &[Json]) -> Option<Json> {
+        let session = self.session.take()?;
+        let start = if self.timed && !matches!(session, Session::Ready(_)) { Some(Instant::now()) } else { None };
+        let connection = session.connection();
+        if self.timed && self.timing.get().is_none() {
+            self.timing.set(Some(Timing { pool: start.map(micros).unwrap_or(0), sql: 0, end: None }));
+        }
+        let mut connection = connection?;
+        let start = if self.timed { Some(Instant::now()) } else { None };
+        let result = connection.request(read, op, sql, params);
+        if let (Some(at), Some(mut t)) = (start, self.timing.get()) {
+            t.sql += micros(at);
+            self.timing.set(Some(t));
+        }
+        self.session.set(Some(Session::Ready(connection)));
+        result
+    }
+}
+
+enum Supply { Dedicated(Config, Option<Box<Connection>>), Shared(Arc<Pool>, usize) }
 
 impl Supply {
     fn session(&mut self) -> Session {
@@ -286,11 +347,11 @@ impl Supply {
         }
     }
 
-    fn release(&mut self, conn: Connection) {
+    fn release(&mut self, conn: Box<Connection>) {
         let idle = if conn.state == b'I' { Some(conn) } else { drop(conn); None };
         match self {
             Self::Dedicated(_, slot) => *slot = idle,
-            Self::Shared(pool, _) => pool.release(idle),
+            Self::Shared(pool, _) => pool.release(idle.map(Slot::Idle).unwrap_or(Slot::Vacant)),
         }
     }
 }
@@ -299,29 +360,31 @@ struct Lane<'a> {
     routes: &'a Routes<Database>,
     supply: Supply,
     readers: Option<Supply>,
+    timed: bool,
 }
 
 impl Handler for Lane<'_> {
-    fn response(&mut self, head: &Head<'_>, body: &str) -> Response {
+    fn response(&mut self, head: &Head<'_>, body: &str, timing: &mut Option<Timing>) -> Response {
         // A new request may reconnect on its first SQL call. Static routes do
         // not depend on recovery and an ambiguous write is never replayed.
         let read = matches!(head.method, "GET" | "HEAD" | "OPTIONS");
         // Select once: a lease must go back to its own queue, even after a failed commit.
         let supply = if read { self.readers.as_mut().unwrap_or(&mut self.supply) } else { &mut self.supply };
-        let session = Rc::new(Cell::new(Some(supply.session())));
+        let lease = Rc::new(Lease { session: Cell::new(Some(supply.session())), timed: self.timed, timing: Cell::new(None) });
         let guard = Rc::new(Cell::new(false));
-        let mut db = Database { blocked: guard.clone(), read_only: read, calls: Cell::new(0), postgres: Some(session.clone()) };
+        let mut db = Database { blocked: guard.clone(), read_only: read, calls: Cell::new(0), postgres: Some(lease.clone()) };
         let response = checked(self.routes.handle_local(&mut db, head.method, head.target, head.media, body, head.user, head.roles, head.session));
         let failed = guard.get() || db.blocked.get();
         guard.set(true);
-        match session.take() {
+        *timing = lease.timing.get();
+        match lease.session.take() {
             None => Response::error(503, "PostgreSQL unavailable"),
             Some(Session::Reconnect(_) | Session::Checkout(_, _)) => {
                 if dispatch::sql_status(response.status(), failed) != response.status() { Response::error(500, "Database operation failed") }
                 else { response }
             },
             Some(Session::Ready(mut connection)) => {
-                let reply = connection.finish(response, failed, read);
+                let reply = connection.finish(response, failed, read, timing);
                 supply.release(connection);
                 reply
             },
@@ -348,16 +411,31 @@ impl Native {
                 Some(Pool::open(Config { application: "hum-native-reader", ..config }, self.pg_readers, self.workers)?)
             };
             for worker in 0..self.workers {
-                lanes.push(Lane { routes: &routes, supply: Supply::Shared(pool.clone(), worker),
+                lanes.push(Lane { routes: &routes, timed: self.timing, supply: Supply::Shared(pool.clone(), worker),
                     readers: reserved.as_ref().map(|pool| Supply::Shared(pool.clone(), worker)) });
             }
         } else {
-            for _ in 0..self.workers { lanes.push(Lane { routes: &routes, supply: Supply::Dedicated(config, Some(config.startup()?)), readers: None }); }
+            for _ in 0..self.workers { lanes.push(Lane { routes: &routes, timed: self.timing, supply: Supply::Dedicated(config, Some(config.startup()?)), readers: None }); }
         }
         self.workers(lanes)
     }
 }
 
+#[cfg(test)]
+#[test]
+fn two_returns_grant_two_fifo_waiters_before_either_resumes() {
+    let mut state = Available { slots: VecDeque::new(), waiters: vec![2, 0, 1], grants: vec![None, None, None] };
+    assert_eq!(state.give(Slot::Vacant), Some(2));
+    assert_eq!(state.give(Slot::Vacant), Some(0));
+    assert!(state.slots.is_empty());
+    assert!(state.grants[1].is_none());
+    assert!(matches!(state.grants[0].take(), Some(Slot::Vacant)));
+    assert_eq!(state.give(Slot::Vacant), Some(1));
+    assert!(matches!(state.grants[2].take(), Some(Slot::Vacant)));
+    assert!(matches!(state.grants[1].take(), Some(Slot::Vacant)));
+    assert_eq!(state.give(Slot::Vacant), None);
+    assert!(matches!(state.slots.pop_front(), Some(Slot::Vacant)));
+}
 #[cfg(test)]
 #[test]
 fn request_budget_includes_actual_utf8_and_escape_bytes() {

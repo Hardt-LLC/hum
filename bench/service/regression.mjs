@@ -4,7 +4,8 @@ import {mkdirSync, readFileSync, writeFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {createHash} from 'node:crypto';
 
-const BASELINE = 'c6fd3e48c1c77be767c29157dfae0e5f18cdc855';
+const BASELINE = 'd1dea3e5424157cb2fd872396eda5816a73d7b74';
+const diagnostics = new Map();
 const THRESHOLD = 10; // percent in the worse direction, inclusive
 const [profile, directory, ...flags] = process.argv.slice(2);
 if (!['measure','smoke'].includes(profile) || !directory || flags.some(f => f !== '--enforce')) {
@@ -38,7 +39,7 @@ function indexRows(text) {
   for (const [i,line] of text.trimEnd().split('\n').entries()) {
     let r;
     try { r = JSON.parse(line); } catch { throw new Error(`Invalid JSON on service-bench.jsonl line ${i+1}.`); }
-    check(r && ['environment','baseline','adapter','trial','authenticated','pool','native-sql','native-split','paired'].includes(r.type), `Unexpected record on line ${i+1}.`);
+    check(r && ['environment','baseline','adapter','trial','authenticated','pool','native-sql','native-split','paired','timing'].includes(r.type), `Unexpected record on line ${i+1}.`);
     const key = JSON.stringify([r.type, r.framework, r.scenario, r.round,
       r.type === 'baseline' ? null : r.revision, r.type === 'pool' ? r.writer_connections : null]);
     check(!rows.has(key), `Duplicate service-bench.jsonl record on line ${i+1}.`);
@@ -63,7 +64,7 @@ const positionOf = (index, round, count) => (index + count - (round - 1) % count
 function service(text) {
   const data = indexRows(text);
   const base = data.take('baseline'), env = data.take('environment'), smoke = profile === 'smoke';
-  check(base.revision === BASELINE && digest(base.app_sha256), 'Missing or incorrect alpha.16 baseline identity.');
+  check(base.revision === BASELINE && digest(base.app_sha256), 'Missing or incorrect alpha.17 baseline identity.');
   const [rounds,clients,warm,units] = smoke ? [1,2,2,4] : [4,8,256,2048];
   check(env.profile === (smoke ? 'smoke' : 'run') && env.platform === 'linux/x64' && env.rounds === rounds &&
     env.clients === clients && env.warmup_units === warm && env.measured_units === units, `Incorrect environment or workload for ${profile}.`);
@@ -100,6 +101,16 @@ function service(text) {
       r.operations[op]?.requests === units && latency(r.operations[op])), `Invalid operation evidence for ${context}.`);
     if (framework === 'hum' && scenario === 'postgres-crud') check(ops.every(op =>
       ['queue','worker'].every(stage => duration(r.operations[op].server_timing?.[stage]))), `Missing or invalid Server-Timing for ${context}.`);
+    if (type === 'timing') for (const op of ops) {
+      const t = r.operations[op].server_timing;
+      check(t && Object.keys(t).length === 3 && ['pool','sql','commit'].every(stage => duration(t[stage])),
+        `Missing or invalid native timing for ${context} ${op}.`);
+      const key = `${framework} | ${op}`;
+      if (!diagnostics.has(key)) diagnostics.set(key, []);
+      diagnostics.get(key).push(t);
+    }
+    if (type === 'paired' && framework !== 'hum') check(ops.every(op => r.operations[op].server_timing === undefined),
+      `Unexpected instrumentation for ${context}.`);
     if (type === 'authenticated') {
       const a = r.authentication;
       check(a?.hba_method === 'scram-sha-256' && a.system_user === 'scram-sha-256:bench' && a.tls_version === 'TLSv1.3' &&
@@ -129,6 +140,7 @@ function service(text) {
     for (let r = 1; r <= rounds; r++) {
       trial('native-sql', 'hum-native', scenario, r, 'after-pool');
       trial('native-split', 'hum-split', scenario, r, 'after-native');
+      for (const name of ['hum-split', 'hum-tcp']) trial('timing', name, scenario, r, 'diagnostic');
       for (const [i,framework] of ['hum','gin','axum','hum-tcp'].entries()) {
         trial('trial', framework, scenario, r, positionOf(i, r, 4));
         trial('authenticated', framework, scenario, r, positionOf(i, r, 4));
@@ -162,7 +174,7 @@ function codec(text) {
 const pct = n => `${n > 0 ? '+' : ''}${n.toFixed(2)}%`;
 function markdown() {
   const out = ['## Hum paired service benchmark', '', `Profile: **${profile}** · Result: **${report.status}** · Policy: ${report.enforce ? 'enforce' : 'warn'}`,
-    '', `Baseline: \`${BASELINE}\` (alpha.16) · Candidate: \`${report.candidate ?? 'unavailable'}\``, ''];
+    '', `Baseline: \`${BASELINE}\` (alpha.17) · Candidate: \`${report.candidate ?? 'unavailable'}\``, ''];
   if (report.errors.length) out.push(...report.errors.map(e => `- ${e}`), '', 'Do not use timings from this run.');
   else if (profile === 'smoke') out.push('Correctness only. No performance verdict or publishable timings.');
   else {
@@ -170,6 +182,12 @@ function markdown() {
       '| Workload | Metric | Baseline median | Candidate median | Median paired Δ | Pairs at or beyond limit | Result |', '|---|---|---:|---:|---:|---:|---|');
     for (const m of report.metrics) out.push(`| ${m.workload} | ${m.metric} | ${median(m.baseline).toFixed(2)} | ${median(m.candidate).toFixed(2)} | ${pct(m.median_delta_pct)} | ${m.breaches}/${m.baseline.length} | ${m.regression ? '**regression**' : '—'} |`);
     out.push('', 'See `regression.json` for individual paired deltas; raw timings and runner details are in `service-benchmark`.');
+    out.push('', '### Native PostgreSQL diagnostics', '', 'Separate instrumented runs. Median of four p95s (µs) per phase. Do not add percentiles.', '',
+      '| Pool | Operation | Acquire | SQL | Commit |', '|---|---|---:|---:|---:|');
+    for (const [key, samples] of diagnostics) {
+      const phases = ['pool','sql','commit'].map(stage => median(samples.map(s => s[stage].p95_us)));
+      out.push(`| ${key} | ${phases.join(' | ')} |`);
+    }
   }
   return out.join('\n') + '\n';
 }

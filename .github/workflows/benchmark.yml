@@ -84,6 +84,12 @@ jobs:
   recovery:
     runs-on: ubuntu-24.04
     timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {database: sqlite, script: run, output: recovery, artifact: recovery-drill}
+          - {database: postgres, script: postgres, output: postgres-recovery, artifact: postgres-recovery-drill}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -92,20 +98,31 @@ jobs:
         with:
           node-version: 24
           package-manager-cache: false
-      - name: Measure bounded load, worker loss and storage recovery
+      - name: Measure bounded load and recovery on ${{ matrix.database }}
+        shell: bash
         env:
           PROFILE: ${{ inputs.profile || 'measure' }}
+          DRILL: ${{ matrix.script }}
+          OUTPUT: ${{ matrix.output }}.jsonl
         run: |
           npm ci --ignore-scripts --omit=dev
           ./hum build bench/reliability/app
           ./hum release examples/server hum-server:local
           seconds=900; if [[ $PROFILE == smoke ]]; then seconds=smoke; fi
-          bash bench/reliability/run.sh "$seconds" 8 | tee recovery.jsonl
-          jq -es '.[-1].type == "pass" and .[-1].interruptDispatches == 2' recovery.jsonl
+          bash "bench/reliability/$DRILL.sh" "$seconds" 8 | tee "$OUTPUT"
+          if [[ $DRILL == postgres ]]; then
+            jq -es '([.[] | select(.type == "audit") | .stage] == ["after-database-restart", "after-both-hosts-exited"]) and
+              (.[-1] | .type == "pass" and .interruptDispatches == 1 and .interruptedReceiptAbsent == true and
+                .cleanHostExits == 2 and .acknowledgedWrites > 0 and .acknowledgedWrites == .verifiedReceipts and
+                .fsync == "on" and .synchronous_commit == "on")' "$OUTPUT"
+          else
+            jq -es '.[-1].type == "pass" and .[-1].interruptDispatches == 2' "$OUTPUT"
+          fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
         with:
-          name: recovery-drill
-          path: recovery.jsonl
+          name: ${{ matrix.artifact }}
+          path: ${{ matrix.output }}.jsonl
           if-no-files-found: error
 
   service:
@@ -119,7 +136,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: c6fd3e48c1c77be767c29157dfae0e5f18cdc855 # v0.1.0-alpha.16
+          ref: d1dea3e5424157cb2fd872396eda5816a73d7b74 # v0.1.0-alpha.17
           path: prior
           persist-credentials: false
       - name: Test service evidence checks and the paired regression detector

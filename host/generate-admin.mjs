@@ -1,5 +1,5 @@
-import { modelRole, deskBindings, deskShared, deskControls, deskFetch, deskPager, bulkHandler } from './generate-desk.mjs';
-import { pageSelect, sortCase } from './generate-query.mjs';
+import { modelRole, deskBindings, deskShared, deskControls, deskFetch, deskPager, bulkHandler, transferSource } from './generate-desk.mjs';
+import { pageSelect, sortCase, searchableRefs } from './generate-query.mjs';
 
 // Schema identifiers have already been validated by the model generator. Defaults
 // are data: quote them for Rattle here and let the typed view escape them for HTML.
@@ -191,9 +191,66 @@ fn register_overview(app: &mut Router<Database>) {
 const wireValue = (f, row) => f.type === 'bool' ? `if ${row}.${f.name} == 1 { "true" } else { "false" }`
   : f.type === 'text' ? `&${row}.${f.name}` : `&${row}.${f.name}.to_string()`;
 
-export function adminSource(model, models, modern) {
+function relatedScreen(model, links) {
+  const text = model.fields.find(f => f.type === 'text');
+  return `fn admin_related(db: &Database, req: &HtmlRequest) -> HttpResult {
+    use HtmlTag::*;
+    let page = related_rows(db, req)?;
+    let label = match req.params().single("field") {
+${links.map(([f,p]) => `        Some("${f.name}") => ${literal((p.admin?.title ?? title(p.name)) + ' · ' + (model.admin?.labels?.[f.name] ?? title(f.name)))},`).join('\n')}
+        _ => return Err(missing()),
+    };
+    let next = if let Some(id) = page.next {
+        let mut url = format!("{}?after_id={}", req.path(), id);
+        for (key,value) in req.query().fields() { if key != "after_id" && !value.is_empty() { desk::parameter(&mut url,key,value); } }
+        if url.len() > 4096 { return Err(Response::error(400, "Shorten filters to leave space for the next cursor")); }
+        Some(url)
+    } else { None };
+    Ok(desk::page(req, 200, "Related record search", |ui| {
+        desk::trail(ui, ADMIN_MODEL, ADMIN_PATH, Some("Related search"));
+        desk::heading(ui, ADMIN_MODEL, "Search related records", "Match text in the parent and narrow the child records. Results are in record ID order.");
+        ui.el(Form).class("list-tools").with(|ui| { ui.el(Fieldset).with(|ui| {
+            ui.el(Legend).text(label);
+            ui.el(Label).with(|ui| { ui.text("Parent text contains"); ui.el(Input).attr(HtmlAttr::Name,"parent_q").attr(HtmlAttr::Type,"search").attr(HtmlAttr::MaxLength,"400").attr(HtmlAttr::Value,req.query().get("parent_q").unwrap_or("")).empty(); });${text ? `
+            ui.el(Label).with(|ui| { ui.text("Child text contains"); ui.el(Input).attr(HtmlAttr::Name,"q").attr(HtmlAttr::Type,"search").attr(HtmlAttr::MaxLength,"400").attr(HtmlAttr::Value,req.query().get("q").unwrap_or("")).empty(); });` : ''}
+            for field in ADMIN_FIELDS {
+                let key = format!("eq_{}",field.key); let value = req.query().get(&key).unwrap_or("");
+                ui.el(Label).with(|ui| {
+                    ui.text(&format!("{} equals",field.label));
+                    match field.kind {
+                        desk::Kind::Bool => ui.el(Select).attr(HtmlAttr::Name,&key).with(|ui| { for (k,v) in [("","Any"),("true","Yes"),("false","No")] { desk::choice(ui,k,v,value); } }),
+                        desk::Kind::Text => {
+                            let hex = format!("hex_{}",field.key);
+                            if let Some(encoded) = req.query().get(&hex) {
+                                ui.text(" (hex UTF-8)");
+                                ui.el(Input).attr(HtmlAttr::Type,"text").attr(HtmlAttr::MaxLength,"1600").attr(HtmlAttr::Name,&hex).attr(HtmlAttr::Value,encoded).empty();
+                            } else {
+                                ui.el(Input).attr(HtmlAttr::Type,"text").attr(HtmlAttr::MaxLength,"400").attr(HtmlAttr::Name,&key).attr(HtmlAttr::Value,value).empty();
+                            }
+                        },
+                        _ => ui.el(Input).attr(HtmlAttr::Type,"number").attr(HtmlAttr::Step,"1").attr(HtmlAttr::Name,&key).attr(HtmlAttr::Value,value).empty(),
+                    }
+                });
+            }
+            ui.el(Div).class("filter-actions").with(|ui| { ui.el(Button).class("action").text("Find matching records"); ui.el(A).href(req.path()).text("Clear filters"); });
+        }); });
+        if page.items.is_empty() { ui.el(P).class("empty").text("No matching records on this page."); }
+        else { ui.el(Ul).class("related-results").with(|ui| { for row in &page.items {
+            if let Some(id) = row.get("id").and_then(Json::as_i64) {
+                ui.el(Li).with(|ui| { ui.el(A).href(&admin_path(id)).text(&format!("Record #{}",id));${text ? `
+                    if let Some(text) = row.get("${text.name}").and_then(Json::as_str) { ui.el(Span).text(text); }` : ''} });
+            }
+        } }); }
+        if let Some(url) = &next { ui.el(Nav).class("pager").label("Matching records").with(|ui| { ui.el(A).href(url).text("Next page"); }); }
+    }))
+}
+`;
+}
+
+export function adminSource(model, models, modern, current = false) {
   const {fields, refs, name} = model, base = path(model), label = model.admin?.title ?? title(name);
   const req = modern ? ', req' : '';
+  const links = current ? searchableRefs(model, models) : [];
   const children = models.flatMap(m => m.refs.filter(f => f.parent.name === name).map(f => [m, f]));
   const previews = model.admin?.columns ? model.admin.columns.map(k => fields.find(f => f.name === k)) : fields.slice(0, 2);
   const text = fields.filter(f => f.type === 'text');
@@ -223,7 +280,7 @@ fn admin_row(db: &Database, req: &HtmlRequest) -> Result<Record, Response> {
     let key = req.bind_params::<Key>()?;
     db.select(Record::select().filter(ID.eq(key.0)))?.pop().ok_or_else(missing)
 }
-${modern ? deskBindings(model,sortCase) + bulkHandler : ''}\
+${modern ? deskBindings(model,sortCase) + bulkHandler : ''}${current ? transferSource(model) : ''}${links.length ? relatedScreen(model,links) : ''}\
 fn admin_list(db: &Database, req: &HtmlRequest) -> HttpResult {
     use HtmlTag::{A, Div, H2, Nav, P, Tbody, Td, Th, Thead, Tr};
 ${modern ? deskFetch(model, pageSelect) : `    let page = req.bind_query::<Page>()?;
@@ -237,7 +294,11 @@ ${refs.map(f => `    if let Some(id) = page.${f.name} { query = query.filter(${f
         desk::trail(ui, ADMIN_MODEL, ADMIN_PATH, None);
         desk::heading(ui, "Collection", ADMIN_MODEL, "${modern ? 'Filter and sort the collection, or open a record to see all fields and its current revision.' : 'Browse records by ID. Open a record to see all fields and its current revision.'}");
         ui.el(Div).class("toolbar").with(|ui| {
-            ui.el(H2).text("Records"); desk::action(ui, "${base}/new", "Create record");
+            ui.el(H2).text("Records"); ${current ? `ui.el(Div).class("transfer-links").with(|ui| {
+                ui.el(A).href("${base}/_transfer").text("Import / export");
+${links.map(([f,p]) => `                if req.has_role("${modelRole(p)}") { ui.el(A).href("${base}/_related/${f.name}").text(${literal('Search by ' + (p.admin?.title ?? title(p.name)) + ' · ' + (model.admin?.labels?.[f.name] ?? title(f.name)))}); }`).join('\n')}
+                desk::action(ui, "${base}/new", "Create record");
+            });` : `desk::action(ui, "${base}/new", "Create record");`}
         });
 ${modern ? deskControls(model) : refs.map(f => `        if let Some(id) = page.${f.name} { ui.el(P).class("filter").with(|ui| {
             ui.text("${title(f.name)}: "); ui.el(A).href(&format!("${path(f.parent)}/{}", id)).text(&format!("${title(f.parent.name)} #{}", id));
@@ -380,6 +441,10 @@ fn admin_delete(db: &mut Database, req: &HtmlRequest) -> Response {
 pub(super) fn register_admin(app: &mut Router<Database>) {
     app.read(ADMIN_PATH, |db, req| admin_list(db, req).unwrap_or_else(|e| admin_error(req, e)));
     app.read("${base}/new", |_, req| admin_form(req, None, None, None));
+${current ? `    app.read("${base}/_transfer", |db, req| transfer(db,req,false).unwrap_or_else(|e| admin_error(req,e)));
+    app.read("${base}/_export", |db, req| transfer(db,req,true).unwrap_or_else(|e| admin_error(req,e)));
+    app.post("${base}/_import", admin_import);
+${links.length ? `    app.read("${base}/_related/:field", |db, req| admin_related(db,req).unwrap_or_else(|e| admin_error(req,e)));\n` : ''}` : ''}\
     app.read("${base}/:id", |db, req| match admin_row(db, req) {
         Ok(row) => admin_detail(req, &row), Err(e) => admin_error(req, e),
     });

@@ -1,10 +1,11 @@
 import { chmodSync, closeSync, constants, fstatSync, linkSync, lstatSync, mkdirSync, opendirSync, openSync, readFileSync, readSync, renameSync, rmdirSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { migrationsValid, staticStatement } from './database.mjs';
 import { createProject } from './new.mjs';
 import { adminRoot, adminSource, adminLayout } from './generate-admin.mjs';
-import { deskConfig, modelRole, deskExercise, deskPolicyTests } from './generate-desk.mjs';
-import { querySource, querySupport, queryTests } from './generate-query.mjs';
+import { deskConfig, modelRole, deskExercise, deskPolicyTests, transferSize, transferExercise, transferPolicies } from './generate-desk.mjs';
+import { querySource, querySupport, queryTests, relatedExercise } from './generate-query.mjs';
 
 const usage = `Usage: hum generate resource <name> <field>:<type>... [--ci] [--dry-run]
        hum generate models <name> <schema.json> [--admin] [--ci] [--dry-run]
@@ -20,6 +21,7 @@ Hum supplies id and revision. --ci adds a test workflow; --dry-run writes nothin
 Add model indexes as lists of 1–3 field names, e.g. "indexes":[["project_id","done"]].
 --update previews additive model changes. --apply edits generated files, never the database.
 New scalar fields on existing models need typed backfills, e.g. "defaults":{"priority":0}.
+To copy live values on alpha.18, add a literal default and "backfill":{"caption":"title"}.
 --previous identifies an unmodified alpha.14 project without a model manifest.`;
 
 // Table and column names are additionally namespaced in SQL. Input cannot become
@@ -47,7 +49,7 @@ function safeDefault(model, {name, type}, value) {
   if (!valid) throw new Error(`Invalid ${type} default for ${model}.${name}; supply a valid typed scalar literal.`);
 }
 
-function model(name, declarations, previous, defaults = {}, indexes = [], admin) {
+function model(name, declarations, previous, defaults = {}, indexes = [], admin, backfill = {}) {
   identifier(name, true);
   if (!Array.isArray(declarations) || declarations.length < 1 || declarations.length > 12) throw new Error('Supply between 1 and 12 field definitions per model.');
   if (defaults === null || typeof defaults !== 'object' || Array.isArray(defaults)) throw new Error(`Expected a defaults object for ${name}.`);
@@ -75,6 +77,14 @@ function model(name, declarations, previous, defaults = {}, indexes = [], admin)
     return f;
   });
   for (const key of Object.keys(defaults)) if (!names.has(key)) throw new Error(`No declared field for default ${name}.${key}.`);
+  if (backfill === null || typeof backfill !== 'object' || Array.isArray(backfill)) throw new Error(`Expected a backfill object for ${name}.`);
+  for (const [target, source] of Object.entries(backfill)) {
+    const field = fields.find(f => f.name === target), from = fields.find(f => f.name === source);
+    if (!field || !from || field === from || field.parent || field.type !== from.type) {
+      throw new Error(`Backfill ${name}.${target} requires a distinct source field of the same scalar type.`);
+    }
+    field.from = source;
+  }
   if (!Array.isArray(indexes) || indexes.length > 8) throw new Error(`Expected at most eight indexes on ${name}.`);
   const seen = new Set(fields.filter(f => f.parent).map(f => f.name));
   for (const keys of indexes) {
@@ -136,7 +146,8 @@ function parseJson(bytes) {
 
 function creation(entry) {
   return exactKeys(entry, ['name','fields', ...(Object.hasOwn(entry ?? {}, 'defaults') ? ['defaults'] : []),
-    ...(Object.hasOwn(entry ?? {}, 'indexes') ? ['indexes'] : []), ...(Object.hasOwn(entry ?? {}, 'admin') ? ['admin'] : [])]);
+    ...(Object.hasOwn(entry ?? {}, 'indexes') ? ['indexes'] : []), ...(Object.hasOwn(entry ?? {}, 'admin') ? ['admin'] : []),
+    ...(Object.hasOwn(entry ?? {}, 'backfill') ? ['backfill'] : [])]);
 }
 
 function readModels(path) {
@@ -146,9 +157,9 @@ function readModels(path) {
   }
   const previous = new Map();
   return doc.models.map(entry => {
-    if (!creation(entry)) throw new Error('Every model needs name, fields and optionally defaults, indexes and admin settings.');
+    if (!creation(entry)) throw new Error('Every model needs name, fields and optionally defaults, backfill, indexes and admin settings.');
     if (previous.has(entry.name)) throw new Error(`Duplicate model '${entry.name}'.`);
-    const spec = model(entry.name, entry.fields, previous, entry.defaults, entry.indexes, entry.admin);
+    const spec = model(entry.name, entry.fields, previous, entry.defaults, entry.indexes, entry.admin, entry.backfill);
     previous.set(spec.name, spec);
     return spec;
   });
@@ -178,7 +189,8 @@ function parse([command, name, ...args]) {
   const models = command === 'models' ? readModels(values[0]) : [model(name, values)];
   if (!update && !flags.has('--admin') && models.some(m => m.admin)) throw new Error('Model admin settings require --admin.');
   // undefined = alpha.14/15; false/true = alpha.16 APIs/admin; 2 = new dashboard.
-  return {name, command, models, ci:flags.has('--ci'), admin:flags.has('--admin') ? 2 : false,
+  if (!update && models.some(m => m.fields.some(f => f.from))) throw new Error('A copy backfill is only for adding a scalar to an existing table.');
+  return {name, command, models, version:4, ci:flags.has('--ci'), admin:flags.has('--admin') ? 2 : false,
     dryRun:flags.has('--dry-run'), update, apply, previous};
 }
 
@@ -287,13 +299,15 @@ ${models.map(m => `    ${multi ? m.module+'::' : ''}register(&mut app, &mut ops)
 `;
 }
 
-function modelSource({name, fields, table, sequence, refs, pageSize}, models, multi, queries, admin) {
+function modelSource({name, fields, table, sequence, refs, pageSize}, models, multi, queries, admin, current = false) {
   const children = models.flatMap(m => m.refs.filter(f => f.parent.name === name).map(f => [m, f]));
   const vis = multi ? 'pub(super) ' : '';
   const lines = fn => fields.map(fn).join('\n');
   const hasText = fields.some(f => f.type === 'text');
   const fieldNames = fields.map(f => JSON.stringify(f.name)).join(', ');
   const formText = admin && hasText;
+  const transfer = admin && current;
+  const jsonFields = lines(f => `            ("${f.name}", ${f.type === 'text' ? `Json::String(self.${f.name})` : f.type === 'bool' ? `Json::Bool(self.${f.name} == 1)` : `Json::i64(self.${f.name})`}),`);
   const readField = f => f.type === 'text' ? (formText ? `desk::text(f, "${f.name}", form)?` : `f.text("${f.name}", 200)?.to_string()`) :
     f.type === 'bool' ? `f.boolean("${f.name}")?` : `f.i64("${f.name}", ${f.parent ? 1 : -2147483648}, 2147483647)?`;
   return `${multi ? `//! /${name} records, input validation, persistence and API contract.\nuse super::*;\n\n` : ''}const MAX_PAGE: u32 = ${pageSize};
@@ -312,9 +326,14 @@ impl Record {
     fn json(self) -> Json {
         Json::object(vec![
             ("id", Json::i64(self.id)), ("revision", Json::i64(self.revision)),
-${lines(f => `            ("${f.name}", ${f.type === 'text' ? `Json::String(self.${f.name})` : f.type === 'bool' ? `Json::Bool(self.${f.name} == 1)` : `Json::i64(self.${f.name})`}),`)}
+${jsonFields}
         ])
-    }
+    }${transfer ? `
+    fn draft_json(self) -> Json {
+        Json::object(vec![
+${jsonFields}
+        ])
+    }` : ''}
 }
 
 struct Draft {
@@ -395,7 +414,10 @@ fn read(db: &Database, key: Key) -> HttpResult {
     Ok(Response::json(200, row.json()))
 }
 
-fn create(db: &mut Database, draft: Draft) -> HttpResult {
+${transfer ? `fn create(db: &mut Database, draft: Draft) -> HttpResult {
+    Ok(Response::json(201, insert_record(db, draft)?.json()))
+}
+fn insert_record(db: &mut Database, draft: Draft) -> Result<Record, Response> {` : 'fn create(db: &mut Database, draft: Draft) -> HttpResult {'}
 ${refs.length ? '    draft.check_parents(db)?;\n' : ''}\
     // Allocate and insert in the same write transaction. Deleted IDs are never reused.
     if db.execute("UPDATE ${sequence} SET last_id = last_id + 1 WHERE slot = 1 AND last_id < 2147483647", vec![])? != 1 {
@@ -406,7 +428,7 @@ ${refs.length ? '    draft.check_parents(db)?;\n' : ''}\
         .ok_or_else(|| Response::error(500, "Invalid ID sequence"))?;
     let row = draft.record(id, 1);
     db.insert_model(&row)?;
-    Ok(Response::json(201, row.json()))
+    ${transfer ? 'Ok(row)' : 'Ok(Response::json(201, row.json()))'}
 }
 
 fn precondition_failed(db: &Database, id: i64) -> HttpResult {
@@ -569,7 +591,7 @@ test('invalid JSON fields cannot create a row or be supplied from a query string
 `;
 }
 
-const adminFixture = modern => `import {execFileSync} from 'node:child_process';
+const adminFixture = (modern,current) => `import {execFileSync} from 'node:child_process';
 import {mkdtempSync, rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
@@ -593,7 +615,7 @@ async function adminClient(t, options) {
   assert.equal((await client.json('POST', collection, models[0].drafts[0], viewer)).status, 403);
   assert.equal((await client.form('/admin' + collection, models[0].drafts[0], viewer)).status, 403);
   assert.equal((await client.request('/', admin)).status, 200);
-${modern ? deskPolicyTests : ''}  return {
+${modern ? deskPolicyTests : ''}${current ? transferPolicies : ''}  return {
     request: target => client.request(target, admin),
     json: (method, target, body) => client.json(method, target, body, admin),
     form: (target, body) => client.form(target, body, admin),${modern ? `
@@ -644,14 +666,14 @@ const adminExercise = `    // HTML and JSON share the same record, revision and 
     }
 `;
 
-function modelTests(models, admin) {
+function modelTests(models, admin, current) {
   const fixtures = models.map(m => ({name:m.name,
-    ...(admin === 2 ? {role:modelRole(m), ...(m.admin ? {screen:m.admin} : {})} : {}),
+    ...(admin === 2 ? {role:modelRole(m), ...(m.admin ? {screen:m.admin} : {}), ...(current ? {transfer:transferSize(m)} : {})} : {}),
     drafts:[sample(m.fields, false),sample(m.fields, true)], parents:Object.fromEntries(m.refs.map(f => [f.name,f.parent.name]))}));
   return `import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { testClient } from '../host/testing.mjs';
-${admin ? adminFixture(admin === 2) : ''}
+${admin ? adminFixture(admin === 2,current) : ''}
 // Two independent families let a filtered list prove it excluded another parent's rows.
 const models = ${JSON.stringify(fixtures, null, 2)};
 
@@ -749,7 +771,7 @@ ${models.some(m => m.fields.some(f => Object.hasOwn(f,'default'))) ? `    // A d
         assert.equal((await json('DELETE', collection + '/' + item.id, {revision:item.revision})).status, 204);
       }
     }
-${admin ? adminExercise : ''}${admin === 2 ? deskExercise : ''}  }
+${admin ? adminExercise : ''}${admin === 2 ? deskExercise : ''}${current && admin ? transferExercise : ''}${current ? relatedExercise(Boolean(admin)) : ''}  }
 ${admin !== undefined ? queryTests(models) + '\n' : ''}  // Remove children first: restrictions must not outlive the referencing rows.
   for (const {name} of models.toReversed()) {
     for (const {id, revision} of families.get(name)) {
@@ -784,12 +806,12 @@ function createEvent(m) {
 
 // This is an instruction history, not a list of writable paths or executable SQL.
 // Replay derives all owned paths and every byte of the prior output independently.
-function replay(name, events, admin) {
+function replay(name, events, admin, version) {
   if (!Array.isArray(events) || !events.length || events.length > 128) throw new Error('Invalid model manifest history.');
   const byName = new Map(), steps = [];
   for (const event of events) {
     if (creation(event)) {
-      if (byName.size >= 8 || byName.has(event.name)) throw new Error('Invalid model creation in manifest.');
+      if (byName.size >= 8 || byName.has(event.name) || Object.hasOwn(event,'backfill')) throw new Error('Invalid model creation in manifest.');
       if (event.admin !== undefined && admin !== 2) throw new Error('This project cannot apply model admin settings.');
       const m = model(event.name, event.fields, byName, event.defaults, event.indexes, event.admin);
       byName.set(m.name, m);
@@ -804,21 +826,27 @@ function replay(name, events, admin) {
       const prior = byName.get(event.name);
       if (!prior) throw new Error('Index on unknown model in manifest.');
       const shape = createEvent(prior);
-      const m = model(prior.name, shape.fields, byName, shape.defaults, [...prior.indexes, event.index], prior.admin);
+      const m = model(prior.name, shape.fields, byName, shape.defaults, [...prior.indexes, event.index], prior.admin, copySources(prior));
       searchIndex(m, event.index, prior.indexes.length, steps);
       byName.set(m.name, m);
-    } else if (exactKeys(event, ['name','add','default'])) {
+    } else if (exactKeys(event, ['name','add','default']) || (version === 4 && exactKeys(event, ['name','add','default','from']))) {
       const prior = byName.get(event.name);
       if (!prior || typeof event.add !== 'string') throw new Error('Invalid field addition in manifest.');
       const key = event.add.split(':')[0], shape = createEvent(prior);
-      const m = model(prior.name, [...shape.fields,event.add], byName, {...shape.defaults, [key]:event.default}, prior.indexes, prior.admin);
+      const sources = copySources(prior);
+      if (Object.hasOwn(event, 'from')) sources[key] = event.from;
+      const m = model(prior.name, [...shape.fields,event.add], byName, {...shape.defaults, [key]:event.default}, prior.indexes, prior.admin, sources);
       const f = m.fields.at(-1), number = steps.length + 1, id = `add-${number}-${f.name}`;
       byName.set(m.name, m);
       steps.push({id, file:`migrations/${String(number).padStart(3,'0')}-${id}.sql`, sql:`ALTER TABLE ${m.table} ADD COLUMN ${column(f)}`});
+      if (f.from) {
+        const id = `copy-${number + 1}-${f.name}`;
+        steps.push({id, file:`migrations/${String(number + 1).padStart(3,'0')}-${id}.sql`, sql:`UPDATE ${m.table} SET ${f.sql} = field_${f.from}`});
+      }
     } else throw new Error('Invalid entry in model manifest.');
   }
   validateSteps(steps);
-  return {name, command:'models', models:[...byName.values()], steps, admin};
+  return {name, command:'models', models:[...byName.values()], steps, admin, version};
 }
 
 function validateSteps(steps) {
@@ -830,24 +858,32 @@ function validateSteps(steps) {
 
 // v1 projects carry their own older runtime, without typed text cursors or role keys.
 // Preserve their CRUD templates when appending migrations, never silently swap libraries.
-function manifest(name, events, admin) {
-  const doc = admin === undefined ? {version:1, name, events} : {version:admin === 2 ? 3 : 2, name, admin:Boolean(admin), events};
+function manifest(name, events, admin, version) {
+  const doc = admin === undefined ? {version:1, name, events} : {version, name, admin:Boolean(admin), events};
   const text = JSON.stringify(doc, null, 2) + '\n';
   if (Buffer.byteLength(text) > manifestLimit) throw new Error('Model history exceeds the 128 KiB manifest limit.');
   return text;
 }
 
 function modelFiles(spec) {
-  const {models, steps, admin} = spec, queries = admin !== undefined;
+  const {models, steps, admin, version} = spec, queries = admin !== undefined, current = version === 4;
   return new Map([
     ['app/BUILD.bazel', build], ...steps.map(s => ['app/src/' + s.file, s.sql]),
-    ...models.map(m => [`app/src/${m.module}.rt`, modelSource(m, models, true, queries, admin) +
-      (queries ? querySource(m, models, admin === 2) : '') + (admin ? adminSource(m, models, admin === 2) : '')]),
-    ['app/src/main.rt', application(spec, steps)], ['tests/models.test.mjs', modelTests(models, admin)],
+    ...models.map(m => [`app/src/${m.module}.rt`, modelSource(m, models, true, queries, admin, current) +
+      (queries ? querySource(m, models, admin === 2, current) : '') + (admin ? adminSource(m, models, admin === 2, current) : '')]),
+    ['app/src/main.rt', application(spec, steps)], ['tests/models.test.mjs', modelTests(models, admin, current)],
   ]);
 }
 
-function additions(oldModels, newModels) {
+export function renderModelHistory(name, events, admin, version) {
+  return modelFiles(replay(name, events, admin, version));
+}
+
+function copySources(model) {
+  return Object.fromEntries(model.fields.filter(f => f.from).map(f => [f.name,f.from]));
+}
+
+function additions(oldModels, newModels, version) {
   const changes = [], diff = [], errors = [];
   for (const old of oldModels) {
     const next = newModels.find(m => m.name === old.name);
@@ -858,14 +894,16 @@ function additions(oldModels, newModels) {
       if (!replacement) errors.push(`- ${label} (removal or rename)`);
       else if (declaration(f) !== declaration(replacement)) errors.push(`~ ${label}: ${declaration(f)} -> ${declaration(replacement)}`);
       else if (Object.hasOwn(replacement, 'default') && replacement.default !== f.default) errors.push(`~ ${label}: cannot change an existing column default`);
+      else if (replacement.from && replacement.from !== f.from) errors.push(`~ ${label}: cannot change an applied backfill`);
     }
     for (const f of next.fields.filter(f => !old.fields.some(r => r.name === f.name))) {
       const label = `${old.name}.${declaration(f)}`;
       if (f.parent) errors.push(`+ ${label}: cannot backfill a new required relationship on an existing model`);
       else if (!Object.hasOwn(f,'default')) errors.push(`+ ${label}: missing typed default for existing rows`);
+      else if (f.from && (version !== 4 || !old.fields.some(source => source.name === f.from))) errors.push(`+ ${label}: copy from an existing field on an alpha.18 project`);
       else {
-        diff.push(`+ ${old.name}.${describeField(f)}`);
-        changes.push({name:old.name, add:declaration(f), default:f.default});
+        diff.push(`+ ${old.name}.${describeField(f)}${f.from ? `; copy existing rows from ${old.name}.${f.from}` : ''}`);
+        changes.push({name:old.name, add:declaration(f), default:f.default, ...(f.from ? {from:f.from} : {})});
       }
     }
     const current = new Set(old.indexes.map(k => k.join(',')));
@@ -885,6 +923,7 @@ function additions(oldModels, newModels) {
     if (next.pageSize < old.pageSize) diff.push(`~ GET /${old.name}: maximum page size ${old.pageSize} -> ${next.pageSize}`);
   }
   for (const m of newModels.filter(m => !oldModels.some(old => old.name === m.name))) {
+    if (m.fields.some(f => f.from)) errors.push(`+ ${m.name}: a new table has no rows to backfill`);
     diff.push(`+ model ${m.name} (${m.fields.map(describeField).join(', ')})`);
     changes.push(createEvent(m));
   }
@@ -921,13 +960,15 @@ function matches(path, expected) {
 function updateProject(spec, root) {
   const lock = checkedPath(root, transactionPath), file = join(root, manifestPath);
   if (stat(lock)) throw new Error(`An update is running or was interrupted. Inspect ${lock} and restore the last consistent project before retrying.`);
-  let events, priorManifest, admin;
+  let events, priorManifest, admin, version = 1;
   const state = stat(file);
   if (state) {
     if (spec.previous) throw new Error('--previous is only for projects without a model manifest.');
     if (!state.isFile() || state.nlink !== 1) throw new Error(`Expected a regular model manifest, not a link: ${file}`);
     const bytes = boundedRead(file, manifestLimit, 'model manifest'), doc = parseJson(bytes);
-    if (exactKeys(doc, ['version','name','admin','events']) && doc.version === 2 && typeof doc.admin === 'boolean') admin = doc.admin;
+    version = doc.version;
+    if (exactKeys(doc, ['version','name','admin','events']) && version === 4 && typeof doc.admin === 'boolean') admin = doc.admin ? 2 : false;
+    else if (exactKeys(doc, ['version','name','admin','events']) && doc.version === 2 && typeof doc.admin === 'boolean') admin = doc.admin;
     else if (exactKeys(doc, ['version','name','admin','events']) && doc.version === 3 && doc.admin === true) admin = 2;
     else if (!exactKeys(doc, ['version','name','events']) || doc.version !== 1) throw new Error('Invalid model manifest version or settings.');
     if (doc.name !== spec.name) throw new Error('Model manifest project name does not match.');
@@ -936,19 +977,21 @@ function updateProject(spec, root) {
     priorManifest = bytes.toString('utf8');
   } else {
     if (!spec.previous) throw new Error('No model manifest. For an unmodified alpha.14 models project, supply --previous old.json.');
-    events = readModels(spec.previous).map(createEvent);
+    const previous = readModels(spec.previous);
+    if (previous.some(m => m.fields.some(f => f.from))) throw new Error('An alpha.14 declaration cannot contain copy backfills.');
+    events = previous.map(createEvent);
     if (events.some(e => e.defaults || e.indexes)) throw new Error('An alpha.14 declaration cannot contain defaults or indexes.');
   }
   if (admin !== 2 && spec.models.some(m => m.admin)) throw new Error('This project cannot apply model admin settings.');
-  const old = replay(spec.name, events, admin), before = modelFiles(old);
+  const old = replay(spec.name, events, admin, version), before = modelFiles(old);
   if (priorManifest !== undefined) {
-    if (manifest(spec.name, events, admin) !== priorManifest) throw new Error('Model manifest was modified; restore the generated version.');
+    if (manifest(spec.name, events, admin, version) !== priorManifest) throw new Error('Model manifest was modified; restore the generated version.');
     before.set(manifestPath, priorManifest);
   }
-  const {changes, diff} = additions(old.models, spec.models);
+  const {changes, diff} = additions(old.models, spec.models, version);
   const history = events.concat(changes);
-  const after = changes.length ? modelFiles(replay(spec.name, history, admin)) : new Map(before);
-  after.set(manifestPath, manifest(spec.name, history, admin));
+  const after = changes.length ? renderModelHistory(spec.name, history, admin, version) : new Map(before);
+  after.set(manifestPath, manifest(spec.name, history, admin, version));
   const check = () => {
     for (const [rel] of after) matches(checkedPath(root, rel), before.get(rel));
     // A leftover numbered SQL step may belong to an interrupted or hand-edited
@@ -1050,12 +1093,13 @@ function run(args) {
   if (lstatSync(dest, {throwIfNoEntry:false})) throw new Error(`Destination already exists: ${dest}`);
   const multi = spec.command === 'models', steps = migrations(spec), testFile = `tests/${spec.command}.test.mjs`;
   if (multi) validateSteps(steps);
-  const state = multi ? manifest(spec.name, spec.models.map(createEvent), spec.admin) : undefined;
+  const state = multi ? manifest(spec.name, spec.models.map(createEvent), spec.admin, spec.version) : undefined;
   if (spec.dryRun) {
     const summary = spec.models.map(({name, fields, pageSize}) => `GET, POST /${name}; GET, PUT, DELETE /${name}/:id\nFields: ${fields.map(describeField).join(', ')}\nPage size: 1–${pageSize}`);
     if (multi) for (const m of spec.models) {
       summary.push(`GET /${m.name}/_query/rows, /${m.name}/_query/summary`);
-      if (spec.admin) summary.push(`Role ${modelRole(m)}: /admin/${m.name} (search, filter, sort, create, edit, delete, bulk delete)`);
+      if (m.refs.some(f => f.parent.fields.some(k => k.type === 'text'))) summary.push(`GET /${m.name}/_query/related/:field (parent text and child filters)`);
+      if (spec.admin) summary.push(`Role ${modelRole(m)}: /admin/${m.name} (search, filter, sort, create, edit, delete, bulk delete, import/export up to ${transferSize(m)} records)`);
       for (const keys of m.indexes) summary.push(`Index: ${m.name} (${keys.join(', ')}, id)`);
     }
     console.log([`Would create ${dest}.`, ...summary, 'app/BUILD.bazel', 'app/app.css', 'app/src/main.rt',
@@ -1086,7 +1130,7 @@ function run(args) {
   console.log(`Created ${dest}\nRun: cd ${spec.name} && ./hum doctor && ./hum test\n${start} SQLite needs Node 24.16+ LTS or 26.1+.`);
 }
 
-try { run(process.argv.slice(2)); }
+if (process.argv[1] && import.meta.url === import.meta.resolve(pathToFileURL(process.argv[1]).href)) try { run(process.argv.slice(2)); }
 catch (error) {
   console.error(error.code === 'EEXIST' ? 'Destination already exists.' : error.message);
   if (!error.code) console.error(usage);

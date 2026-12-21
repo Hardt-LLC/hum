@@ -111,6 +111,26 @@ The benchmark workflow runs the 900-second, eight-client drill independently of 
 
 After the load, the drill waits for a real increment to execute **inside an uncommitted transaction** before killing the Rattle worker. It repeats the interruption with the SQLite subprocess, temporarily taking the database directory and its journal offline. While storage is missing, the host must stay live, refuse writes, remain unready through a recovery attempt and not create replacement data. The drill restores the original directory, checks the recovery counters, and issues a fresh write. A zero exit and final `type: pass` require SQLite's integrity check, exactly two fault-handler dispatches and an exact match between acknowledged counts and the database after host shutdown. This tests process loss and missing storage, not power loss, backup restoration or PostgreSQL failover.
 
+## Rehearse a PostgreSQL crash and host drain {#postgres-drill}
+
+Use the same Linux runner and checked app as above. Run `npm ci` from the checkout **before** building the release image so it includes the pinned PostgreSQL adapter. The drill does not install packages. Docker fetches the pinned PostgreSQL 17 image if missing. The two containers share only a private loopback network; no ports are published. They use a fresh database and anonymous volumes removed on exit, including on a failed assertion.
+
+```sh
+npm ci
+./hum build bench/reliability/app
+./hum release examples/server hum-server:local
+bash bench/reliability/postgres.sh smoke       # two seconds of load, then crash and drain
+bash bench/reliability/postgres.sh 900 8       # fifteen minutes, eight clients
+```
+
+The duration and client limits match the SQLite drill. Each client posts uniquely numbered receipts and checks each one through HTTP. Disk usage grows with the number of receipts; the client keeps only its last acknowledged sequence. After load, the driver waits for the worker to insert a distinct receipt **before commit**, then kills PostgreSQL with `SIGKILL`. It requires a failed response, live but unready host, rejected new write and a retry after a failed replacement while the database is down. The same database restarts on its original volume. A fresh request must commit, the interrupted receipt must be absent and its handler must have been entered exactly once.
+
+For changeover, a second host starts with the same binary and database. The old worker signals that its insert has completed and waits before returning to the host. The driver sends that host `SIGTERM`, checks that its listener has closed, writes a different receipt through the replacement and verifies that the original insert is still uncommitted. It then releases the worker. The old request must still receive `204`, both hosts must exit cleanly, and the replacement must be able to read the drained write.
+
+Look for JSON `audit` records after the database restart and after both hosts exit. An independent SQL connection checks the unique receipt IDs against each client's acknowledged sequence, detecting gaps, extras or an unexpected client. A zero exit and a final `type: pass` require both audits, not just matching row totals or a green readiness probe. This is a single-node PostgreSQL crash/restart with ordinary durable settings and a driver-directed handoff between two processes. It does not test a proxy rollout, replicated failover, power loss, recovery from backup or the fate of arbitrary writes whose replies are lost.
+
+The benchmark workflow runs both drills independently. Download `postgres-recovery-drill` for `postgres-recovery.jsonl` and `recovery-drill` for the SQLite results.
+
 ## Roll back the app image only {#rollback}
 
 For an experimental [private Compose deployment](deployment.html#deploy), keep the full **local image IDs** printed by the rollout preview and retain both images. Use the same Docker daemon, project name, checkout, exported settings, secret files and authentication overlay. Do not use a tag, shortened ID or registry manifest digest. Stop competing deploys, secret rotations and manual Compose changes during preflight and apply.

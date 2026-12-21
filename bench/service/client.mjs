@@ -28,7 +28,7 @@ const empty = text => assert.equal(text, '');
 const page = expectPage(fixture);
 
 // One outstanding request per agent. No fetch redirects, decompression or automatic retries.
-export function exchange(agent, method, path, status, {draft, check = empty, type} = {}) {
+export function exchange(agent, method, path, status, {draft, check = empty, type} = {}, untimed = false) {
   const payload = draft === undefined ? undefined : JSON.stringify(draft);
   return new Promise((resolve, reject) => {
     const req = http.request(new URL(path, origin), {agent, method, signal: AbortSignal.timeout(10000),
@@ -42,6 +42,7 @@ export function exchange(agent, method, path, status, {draft, check = empty, typ
         assert.equal(res.httpVersion, '1.1');
         assert.equal(res.statusCode, status, `${method} ${path}: expected ${status}, got ${res.statusCode}`);
         if (type) assert.equal(res.headers['content-type']?.split(';')[0], type);
+        if (untimed) assert.equal(res.headers['server-timing'], undefined, 'Unexpected native Server-Timing in a comparison');
         check(Buffer.concat(chunks, size).toString('utf8'));
         resolve(res);
       } catch (err) { reject(err); }
@@ -103,10 +104,25 @@ export function serverTiming(headers) {
   }
   return {queue:distribution(queue), worker:distribution(worker)};
 }
-async function batch(scenario, units, clients, measure, offset = 0, captureTiming = false) {
+export function nativeTiming(headers) {
+  const samples = {pool:[], sql:[], commit:[]};
+  for (const header of headers) {
+    const match = /^pool;dur=(\d+\.\d{3}), sql;dur=(\d+\.\d{3}), commit;dur=(\d+\.\d{3})$/.exec(header);
+    assert.ok(match, 'Expected acquisition, statements and commit in native Server-Timing');
+    let i = 1;
+    for (const values of Object.values(samples)) {
+      const us = Math.round(Number(match[i++]) * 1000);
+      assert.ok(Number.isSafeInteger(us), 'Invalid native timing duration');
+      values.push(us);
+    }
+  }
+  return {pool:distribution(samples.pool), sql:distribution(samples.sql), commit:distribution(samples.commit)};
+}
+async function batch(scenario, units, clients, measure, offset = 0, captureTiming = false, untimed = false) {
   const agents = Array.from({length: clients}, agent), byOperation = new Map();
-  // Collect the same header on every CRUD lane. Only hosted Hum promises its format.
-  const headers = measure && scenario === 'postgres-crud' && new Map();
+  // Keep identical collection overhead across CRUD lanes. Extra diagnostic
+  // runs also capture timing on list and HTML responses, never the pairs.
+  const headers = measure && (scenario === 'postgres-crud' || captureTiming) && new Map();
   let stopped = false;
   const started = measure && performance.now();
   try {
@@ -114,7 +130,7 @@ async function batch(scenario, units, clients, measure, offset = 0, captureTimin
       async function issue(op, method, path, status, opts) {
         if (stopped) throw new Error('Trial aborted');
         const start = measure && performance.now();
-        const response = await exchange(a, method, path, status, opts);
+        const response = await exchange(a, method, path, status, opts, untimed);
         if (!measure) return;
         const us = (performance.now() - start) * 1000;
         if (!byOperation.has(op)) byOperation.set(op, []);
@@ -146,7 +162,7 @@ async function batch(scenario, units, clients, measure, offset = 0, captureTimin
     const seconds = (performance.now() - started) / 1000;
     const operations = Object.fromEntries([...byOperation].map(([op, us]) => [op, {requests: us.length, ...distribution(us)}]));
     // Header parsing and percentile sorting are outside the measured batch.
-    if (captureTiming) for (const [op, values] of headers) operations[op].server_timing = serverTiming(values);
+    if (captureTiming) for (const [op, values] of headers) operations[op].server_timing = captureTiming(values);
     if (byOperation.size === 1) {
       const [one] = Object.values(operations);
       return {...one, seconds, requests_per_second: one.requests / seconds, operations};
@@ -237,7 +253,8 @@ async function trial() {
   const [framework, roundText, positionText, clientsText, warmText, unitsText, writerText, revision, pair] = process.argv.slice(2);
   const [round, clients, warm, units] = [roundText, clientsText, warmText, unitsText].map(Number);
   const native = framework === 'hum-native', split = framework === 'hum-split';
-  const position = revision ? Number(pair) : split ? 'after-native' : native ? 'after-pool' : Number(positionText);
+  const diagnostic = positionText === 'timing' || positionText === 'timing-split';
+  const position = diagnostic ? 'diagnostic' : revision ? Number(pair) : split ? 'after-native' : native ? 'after-pool' : Number(positionText);
   const authenticated = process.env.HUM_BENCH_AUTHENTICATED === '1';
   const db = new Client(authenticated ? {host:'/var/run/postgresql', database:'native', user:'postgres'} : {connectionString: process.env.HUM_DATABASE});
   await db.connect();
@@ -294,8 +311,10 @@ async function trial() {
     const scenarios = ['postgres-crud', 'postgres-list', 'postgres-ssr'];
     for (let i = 0; i < scenarios.length; i++) {
       const scenario = scenarios[(round - 1 + i) % scenarios.length];
-      await batch(scenario, warm, clients, false); await verify();
-      const m = await batch(scenario, units, clients, true, 0, framework === 'hum' && scenario === 'postgres-crud'); await verify();
+      const untimed = !diagnostic && (native || split || nativeTcp);
+      await batch(scenario, warm, clients, false, 0, false, untimed); await verify();
+      const capture = diagnostic ? nativeTiming : framework === 'hum' && scenario === 'postgres-crud' && serverTiming;
+      const m = await batch(scenario, units, clients, true, 0, capture, untimed); await verify();
       const budget = split ? splitBudget(await sessions()) : audit ? {...tcp, authentication:await audit()} : tcp;
       if (tcp) {
         const open = await sessions();
@@ -303,7 +322,8 @@ async function trial() {
         assert.ok(open.length > 0 && open.length <= tcp.reader_connections + tcp.writer_connections && open.every(s => !s.local),
           'Unexpected session count or transport in TCP comparison');
       }
-      console.log(JSON.stringify({type: authenticated ? 'authenticated' : revision ? 'paired' : split ? 'native-split' : native ? 'native-sql' : 'trial', revision: revision || undefined,
+      const type = diagnostic ? 'timing' : authenticated ? 'authenticated' : revision ? 'paired' : split ? 'native-split' : native ? 'native-sql' : 'trial';
+      console.log(JSON.stringify({type, revision: revision || undefined,
         framework, scenario, round, position, scenario_position: i + 1, ...budget,
         database, clients, warmup_units: warm, measured_units: units, ...m}));
     }

@@ -105,6 +105,33 @@ async function release(t, image, useKeys = false) {
   return {login, alice, bob, compose, origin, key, deploy, dir};
 }
 
+test('standalone native release requires keys by default and serves without a host runtime', {skip:!process.env.HUM_TEST_NATIVE_IMAGE}, async t => {
+  const image = process.env.HUM_TEST_NATIVE_IMAGE;
+  const docker = (...args) => execFileSync('docker', args, {encoding:'utf8', stdio:'pipe'}).trim();
+  const run = ['run', '--platform', 'linux/amd64', '--init', '--read-only', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges'];
+  const refused = spawnSync('docker', [...run, '--rm', '--network', 'none', image], {encoding:'utf8', timeout:8000});
+  assert.notEqual(refused.status, 0);
+  assert.match(refused.stderr, /Invalid native key file/);
+  const dir = await mkdtemp(join(tmpdir(), 'hum-native-image-'));
+  t.after(() => rm(dir, {recursive:true, force:true}));
+  const path = join(dir, 'keys'), token = randomBytes(32).toString('hex');
+  await writeFile(path, `operator - ${token}\n`, {mode:0o600});
+  const user = docker('info', '--format', '{{json .SecurityOptions}}').includes('name=rootless') ? '0:0' : `${process.getuid()}:${process.getgid()}`;
+  const id = docker(...run, '-d', '--user', user, '-p', '127.0.0.1::4318', '-v', `${path}:/run/secrets/hum_native_keys:ro`, image);
+  t.after(() => docker('rm', '-fv', id));
+  const origin = 'http://' + docker('port', id, '4318/tcp');
+  // curl retries connection refusal only, never a POST or a failed authentication.
+  assert.equal(execFileSync('curl', ['-sS', '--retry', '5', '--retry-connrefused', '--retry-delay', '1', '-o', '/dev/null', '-w', '%{http_code}', origin + '/api/count'], {encoding:'utf8'}), '401');
+  const headers = {Authorization:`Bearer ${token}`};
+  const reply = await fetch(origin + '/api/count', {method:'POST', headers});
+  assert.equal(reply.status, 200);
+  assert.equal(await reply.json(), 1);
+  assert.equal(await (await fetch(origin + '/api/count', {headers})).json(), 1);
+  const files = execFileSync('tar', ['-tf', '-'], {input:execFileSync('docker', ['export', id], {maxBuffer:64*1024*1024}), encoding:'utf8'}).split('\n');
+  for (const file of ['app', 'LICENSE', 'rattle-licenses.tar.gz']) assert.ok(files.includes(file));
+  assert.ok(!files.some(path => /^(?:opt|usr|bin|host|web|workspace)\//.test(path)));
+});
+
 test('preview protects a stopped local login and rejects liveness-only images', async t => {
   const image = process.env.HUM_SERVER_IMAGE || 'hum-server:local';
   const dir = await mkdtemp(join(tmpdir(), 'hum-preview-'));

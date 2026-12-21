@@ -2,13 +2,14 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import {once} from 'node:events';
-import {authenticationEvidence, exchange, expectRows, expectPage, fixture, serverTiming, splitBudget, summary} from './client.mjs';
+import {authenticationEvidence, exchange, expectRows, expectPage, fixture, nativeTiming, serverTiming, splitBudget, summary} from './client.mjs';
 
 // Exercise the real HTTP reader, not just assertions on decoded values.
 // A partial successful reply or redirect must never become a latency sample.
 test('HTTP failures abort rather than accepting truncated or redirected responses', async () => {
   const server = http.createServer((req, res) => {
     if (req.url === '/redirect') { res.writeHead(302, {location: '/valid'}).end(); return; }
+    if (req.url === '/timed') res.setHeader('Server-Timing', 'pool;dur=0.000, sql;dur=1.245, commit;dur=3.004');
     res.writeHead(200, {'content-type': 'application/json', 'content-length': req.url === '/short' ? '8' : '2', connection: 'close'}).end('[]');
   });
   server.listen(0, '127.0.0.1');
@@ -17,7 +18,8 @@ test('HTTP failures abort rather than accepting truncated or redirected response
   const a = new http.Agent({keepAlive: true});
   const opts = {type: 'application/json', check: text => expectRows(text, [])};
   try {
-    await exchange(a, 'GET', `${url}/valid`, 200, opts);
+    await exchange(a, 'GET', `${url}/valid`, 200, opts, true);
+    await assert.rejects(exchange(a, 'GET', `${url}/timed`, 200, opts, true), /Unexpected native Server-Timing/);
     await assert.rejects(exchange(a, 'GET', `${url}/short`, 200, opts));
     await assert.rejects(exchange(a, 'GET', `${url}/redirect`, 200, opts), /expected 200, got 302/);
   } finally { a.destroy(); await new Promise(resolve => server.close(resolve)); }
@@ -75,6 +77,18 @@ test('measured hosted timing preserves zero and converts fractional milliseconds
     assert.throws(() => serverTiming([...headers, value]));
   }
 });
+test('native operation timing separates queueing, statements and confirmed commits', () => {
+  const valid = 'pool;dur=0.000, sql;dur=1.245, commit;dur=3.004';
+  assert.deepEqual(nativeTiming([valid, 'pool;dur=3.021, sql;dur=0.304, commit;dur=0.125']), {
+    pool:{p50_us:0,p95_us:3021,p99_us:3021}, sql:{p50_us:304,p95_us:1245,p99_us:1245},
+    commit:{p50_us:125,p95_us:3004,p99_us:3004},
+  });
+  for (const value of [undefined, valid.replace('commit', 'rollback'), valid.replace('1.245', '-1.245'),
+    valid.replace('0.000', '0.0001'), valid.replace('sql', 'pool'), valid + ', commit;dur=1.999']) {
+    assert.throws(() => nativeTiming([valid, value]));
+  }
+});
+
 test('throughput counts HTTP requests; percentiles use nearest rank', () => {
   assert.deepEqual(summary([50, 5, 20, 10], 0.5), {
     requests: 4, seconds: 0.5, requests_per_second: 8, p50_us: 10, p95_us: 50, p99_us: 50,

@@ -368,7 +368,7 @@ export function createServer({ command, args = [], css, title = 'Hum', lang = 'e
 }
 
 async function main(argv) {
-  for (const name of ['HUM_NATIVE_KEYS', 'HUM_NATIVE_SESSION_TTL', 'HUM_NATIVE_RATE_LIMIT']) {
+  for (const name of ['HUM_NATIVE_KEYS', 'HUM_NATIVE_SESSION_TTL', 'HUM_NATIVE_RATE_LIMIT', 'HUM_NATIVE_TIMING']) {
     if (process.env[name] !== undefined) throw error(400, `${name} is for the native server, not the Node host.`);
   }
   const sep = argv.indexOf('--');

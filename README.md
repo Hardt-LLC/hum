@@ -126,6 +126,8 @@ HUM_KEYS="$keys" ./hum watch
 
 Sign in at [the session host](http://hum-4317.localhost:4317/) with the printed key. Dashboard and data routes require `admin` by default. [Choose a role and screen per model](https://hardt-llc.github.io/hum/docs/first-app.html#admin), then customize `app/src/admin_layout.rt` and `app/app.css`. Filter, search and sort the list without JavaScript. Delete up to 16 selected rows in one transaction; a stale revision cancels the entire selection. For JSON, try `/tasks/_query/rows?eq_done=false&sort=title`. For a compound index, add `"indexes":[["project_id","done","title"]]` to the tasks model.
 
+Use [relationship search](https://hardt-llc.github.io/hum/docs/sql.html#related-search) to combine a parent’s title, child text and exact fields in one query. For example, `GET /tasks/_query/related/project_id?parent_q=Warehouse&q=stock&eq_done=false` lists unfinished stock tasks for matching projects. An operator needs both model roles. **Import / export** copies field values in bounded JSON batches. A missing parent or invalid value cancels the entire import.
+
 To [add a field or a related table](https://hardt-llc.github.io/hum/docs/first-app.html#update-models), save the complete desired schema as `next.json` alongside `models.json`. Supply a typed default for each new scalar on an existing table. With the watcher stopped, run these from the parent of `tracker/`:
 
 ```sh
@@ -136,6 +138,8 @@ cd tracker
 ```
 
 Hum compares the generated files, not a live database. It refuses destructive changes and edited generated files. Back up the database and review the pending SQL before running `./hum migrate`.
+
+To initialize a new `caption:text` field from the title on each existing project, include both `"defaults":{"caption":"Untitled"}` and `"backfill":{"caption":"title"}` on that model. The migration copies each value once; it does not keep the two fields in sync.
 
 ### Build a versioned JSON API
 
@@ -164,6 +168,8 @@ Run `./hum package search` in any starter to find the bundled records, CSV and p
 Records, Dispatch and generated APIs can [serve PostgreSQL directly from Rattle](https://hardt-llc.github.io/hum/docs/native.html#postgres). Use a private Unix socket or [loopback TCP in a disposable database container](https://hardt-llc.github.io/hum/docs/native.html#postgres-tcp). Each worker has its own session by default. Set `HUM_NATIVE_WORKERS=8 HUM_NATIVE_PG_POOL=3 HUM_NATIVE_PG_READERS=2` to [reserve two sessions for reads and one for writes](https://hardt-llc.github.io/hum/docs/native.html#readers). Compare [throughput and latency](https://hardt-llc.github.io/hum/docs/benchmark.html#native-sql) with the same database connection budget as Gin and Axum. For remote databases, the optional [TLS connector](https://hardt-llc.github.io/hum/docs/postgres.html#native-tls) uses verified TLS and channel-bound SCRAM outside the Rattle process. This does not add HTTP authentication. Choose the Node host for sign-in, uploads and jobs.
 
 [Route middleware](https://hardt-llc.github.io/hum/docs/http.html#service-layers) can combine a role policy, per-user limits and a redacted audit callback. Only opt public, path-only representations into `cached_read`. Authorization and quotas still run on hits. Native threads share a limiter; separate hosted workers and replicas do not.
+
+Use `group_with(prefix, configure, register)` to mount a reusable route module with its own policy and error handling. The records example registers an `on_error` hook that logs a request ID and status on server errors, without logging SQL or submitted data. `Json::bind` reuses the same validators for nested objects.
 
 ### Build a SQL app
 
@@ -199,6 +205,8 @@ HUM_ACCOUNTS=.hum/data/accounts.sqlite ./hum dev
 
 Open [the session host](http://hum-4317.localhost:4317/), create a workspace and invite a second account. Sign in separately to accept the invitation. On the [workspace admin page](https://hardt-llc.github.io/hum/docs/triage.html#admin), grant or revoke admin access, check reserved seats and see who changed a role. Only the owner can delegate. [Triage](https://hardt-llc.github.io/hum/docs/triage.html) uses the same membership and revision checks for HTML forms and JSON requests. Changes and their history entries commit together. [Download the starter](https://hardt-llc.github.io/hum/hum-triage.tar.gz) or [read the source](examples/triage/src/main.rt).
 
+In [Workspace billing](https://hardt-llc.github.io/hum/docs/triage.html#billing), record a payment authorization, then use **Paid Team activation** to record an external 2,500-cent capture and move from Starter to Team in one revision. Monthly usage carries over. Owners can still change plans manually. Hum checks amounts and records external references; it does not charge a card or contact a payment processor.
+
 ### Publish a journal
 
 ```sh
@@ -222,8 +230,6 @@ HUM_PAGE_SCRIPT="$PWD/app/app.js" ./hum dev
 ```
 
 Open [the room](http://127.0.0.1:4317/) in two tabs. Post a decision, pause one tab and reconnect. [Relay](https://hardt-llc.github.io/hum/docs/streams.html#relay) recovers the newest 24 messages without resending an uncertain write. With scripts disabled you can still read the server-rendered history.
-
-In Triage, open [Workspace billing](https://hardt-llc.github.io/hum/docs/triage.html#billing) to change a subscription, review monthly issue usage and record authorizations, captures and refunds. Hum checks payment amounts and records external references; it does not charge a card or contact a payment processor.
 
 ### Choose a service example
 
@@ -254,6 +260,8 @@ To sign in on one replica and sign out on another, use `./hum add redis` and con
 To try the [experimental native listener](https://hardt-llc.github.io/hum/docs/native.html) without Node, run `./hum build examples/native` and `HUM_NATIVE_WORKERS=4 ./hum native` with Docker Engine 28+. Up to eight threads share the counter and a limit of 64 sockets. It is anonymous by default. Set [`HUM_NATIVE_KEYS`](https://hardt-llc.github.io/hum/docs/native.html#keys) to require a bearer key per request. Unlike hosted key files, this private file contains live credentials. Keep the port on loopback: the listener does not terminate TLS. The [benchmarks](https://hardt-llc.github.io/hum/docs/benchmark.html) compare this counter separately from hosted PostgreSQL CRUD, JSON lists and HTML rendering with Gin and Axum.
 
 With keys enabled, set `HUM_NATIVE_SESSION_TTL=120` for [revocable two-minute bearer sessions](https://hardt-llc.github.io/hum/docs/native.html#native-sessions) or `HUM_NATIVE_RATE_LIMIT=60` for a per-minute quota shared by the key and its sessions. The [authenticated PostgreSQL comparison](https://hardt-llc.github.io/hum/docs/benchmark.html#authenticated) uses the same TLS and SCRAM connector for all four deployments.
+
+Package just the Rattle server and notices with `./hum release --native examples/native hum-counter:native`. The [standalone image](https://hardt-llc.github.io/hum/docs/native.html#image) requires keys by default. Use the issuing key to revoke its handles with `DELETE /_hum/native/sessions`. On a private PostgreSQL listener, [opt into request timings](https://hardt-llc.github.io/hum/docs/native.html#timing) to distinguish acquiring a session from executing statements and committing. For the hosted path, [rehearse a database crash and a change of hosts](https://hardt-llc.github.io/hum/docs/operations.html#postgres-drill) with disposable data.
 
 ## Build an interactive app
 
