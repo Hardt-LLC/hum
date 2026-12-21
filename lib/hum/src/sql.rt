@@ -347,7 +347,9 @@ fn partial_indexes_reject_foreign_guards_and_conflicting_column_types() {
     let keys: Vec<_> = names.iter().map(|name| notes.integer(name).column()).collect();
     assert!(index(&keys[..32], parent).is_ok());
     assert!(index(&keys, parent).is_err());
-    assert!(migration_steps(&[Migration::Index("v2", "notes_all", notes, &keys)], false).is_err());
+    // Already-applied full indexes must still match the exact SQLite ledger entry.
+    let steps = migration_steps(&[Migration::Index("v2", "notes_all", notes, &keys)], false).unwrap();
+    assert_eq!(steps, r#"[{"id":"v2","sql":"CREATE INDEX notes_all ON notes(a,b,c,d,e,f,g,h,i,j,k,l,m,n,o,p,q,r,s,t,u,v,w,x,y,z,aa,ab,ac,ad,ae,af,ag)"}]"#);
 }
 
 #[cfg(test)]

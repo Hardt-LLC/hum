@@ -3,6 +3,7 @@ const namePattern = /^[A-Za-z0-9_-]+$/;
 const accountPath = /\/(?:_hum|accounts?|auth|session|log[-_]?out|sign[-_]?out|log[-_]?in|sign[-_]?in)(?:\/|$)/i;
 const privateName = /password|passwd|passphrase|credential|secret|token|csrf|otp|^(?:pass|pin|key|authorization|session(?:[_-]?id)?)$|(?:api|access|private)[_-]?key|log[-_]?out|sign[-_]?out/i;
 const logout = /^(?:log[-_]?out|sign[-_]?out)$/i;
+const accountAction = (key, value) => /^(?:action|intent|op|operation)$/i.test(key) && logout.test(value);
 // A document rendered by a native POST has no safe GET history entry.
 const actor = document.querySelector('#hum-root[data-hum-get]')?.dataset.humActor;
 const status = document.createElement('p');
@@ -20,7 +21,7 @@ function httpURL(value, base = document.baseURI) {
 function publicURL(url) {
   if (!url || url.href.includes('#')) return false;
   try { if (accountPath.test(decodeURIComponent(url.pathname))) return false; } catch { return false; }
-  for (const [key, value] of url.searchParams) if (privateName.test(key) || logout.test(value)) return false;
+  for (const [key, value] of url.searchParams) if (privateName.test(key) || accountAction(key, value)) return false;
   return true;
 }
 
@@ -49,6 +50,8 @@ function prepare(root, base) {
     for (const key of element.getAttributeNames.call(node)) {
       if (key === 'action' || key === 'formaction' || key === 'href' || key === 'src') {
         const value = attr(node, key);
+        // Validation can render at a POST-only URL. Its field links belong to this document.
+        if (key === 'href' && value.trimStart().startsWith('#')) continue;
         let url;
         try { url = new URL(value, base); } catch { /* Remove an invalid target. */ }
         if (url && (localHTTP(url) || (key === 'href' && url.protocol === 'https:' && !url.username && !url.password))) {
@@ -145,7 +148,7 @@ function start(request) {
       if (id !== generation) return;
       if (!body || destination) {
         // A document navigation is always GET, including after a POST/Redirect/GET.
-        if (traversing && (!destination || destination.href === url.href)) location.reload();
+        if (destination?.href === location.href || (traversing && (!destination || destination.href === url.href))) location.reload();
         else if (traversing) location.replace(destination.href);
         else location.assign(destination?.href ?? url.href);
       } else {
@@ -153,6 +156,12 @@ function start(request) {
         const link = document.createElement('a');
         link.href = location.href;
         link.textContent = 'Check current page';
+        // Following a link to the current fragment alone would not contact the server.
+        link.addEventListener('click', event => {
+          if (!plainClick(event)) return;
+          event.preventDefault();
+          location.reload();
+        });
         status.append(link);
         link.focus();
       }
@@ -166,15 +175,16 @@ function start(request) {
     // A filter must not hide a rejected draft or a lost-response warning.
     if (!next || id !== generation) return;
     if (accepted) {
-      if (next.traversing) location.reload();
+      if (next.traversing) restore(next.entry);
       else start(next);
     } else if (next.traversing) history.pushState({humVisit: scope}, '', shown);
   });
 }
 
 const targetOK = value => !value || value.toLowerCase() === '_self';
+const plainClick = event => !event.defaultPrevented && event.button === 0 && !event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey;
 document.addEventListener('click', event => {
-  if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
+  if (!plainClick(event)) return;
   const link = event.target.closest?.('a[href][data-hum-visit]');
   if (!link || link.hasAttribute('download') || link.hasAttribute('ping') || link.hasAttribute('referrerpolicy') ||
       /\b(?:external|noreferrer)\b/i.test(link.rel) || !targetOK(link.target || document.querySelector('base[target]')?.target)) return;
@@ -196,16 +206,17 @@ document.addEventListener('submit', event => {
   const action = attr(submitter, 'formaction') ?? attr(form, 'action');
   const url = httpURL(action || location.href);
   if (!['get', 'post'].includes(method) || enctype !== 'application/x-www-form-urlencoded' || !targetOK(target) ||
-      !publicURL(url) || submitter?.type === 'image' || /\b(?:external|noreferrer)\b/i.test(attr(form, 'rel')) ||
+      !publicURL(url) || submitter?.type === 'image' || logout.test(submitter?.value) || /\b(?:external|noreferrer)\b/i.test(attr(form, 'rel')) ||
       !/^(?:utf-8)?$/i.test(attr(form, 'accept-charset') || '')) return;
   const controls = Reflect.get(HTMLFormElement.prototype, 'elements', form);
   for (const control of controls) {
     if (['file', 'password'].includes(control.type) || privateName.test(control.name) ||
+        (control.type === 'hidden' && accountAction(control.name, control.value)) ||
         /password|one-time-code|cc-/i.test(control.autocomplete)) return;
   }
   const fields = new URLSearchParams();
   for (const [key, value] of new FormData(form, submitter)) {
-    if (typeof value !== 'string' || privateName.test(key) || logout.test(value)) return;
+    if (typeof value !== 'string' || privateName.test(key)) return;
     fields.append(key.replace(/\r\n|[\r\n]/g, '\r\n'), value.replace(/\r\n|[\r\n]/g, '\r\n'));
   }
   event.preventDefault();
@@ -213,19 +224,38 @@ document.addEventListener('submit', event => {
   start({name, url, body: method === 'post' ? fields : undefined, trigger: submitter || form});
 });
 
-addEventListener('popstate', event => {
-  if (!actor) return;
-  const entry = event.state?.humVisit;
-  if (shown !== location.href && shown.split('#')[0] === location.href.split('#')[0]) { shown = location.href; return; }
-  if (!scope && !entry) return;
-  if (writing) { queued = {traversing:true}; return; }
-  ++generation;
-  reading?.abort();
+function restore(entry) {
   const url = httpURL(location.href);
   // A native hash entry can also be reached from a different partial page. Restore its
   // content by GET first; never fetch or put a fragment into the request target.
   url.hash = '';
-  if (!entry || entry.group !== scope?.group || !publicURL(url) || !region(document, entry.name)) location.reload();
-  else start({name: entry.name, url, traversing: true});
+  if (entry && entry.group === scope?.group && publicURL(url) && region(document, entry.name)) {
+    start({name: entry.name, url, traversing: true});
+  } else {
+    cancelRead();
+    location.reload();
+  }
+}
+
+function cancelRead() {
+  ++generation;
+  reading?.abort();
+}
+
+function fragmentChanged() {
+  if (shown === location.href || shown.split('#')[0] !== location.href.split('#')[0]) return false;
+  shown = location.href;
+  if (writing) queued = null;
+  else cancelRead();
+  return true;
+}
+
+addEventListener('popstate', event => {
+  if (!actor || fragmentChanged()) return;
+  const entry = event.state?.humVisit;
+  if (!scope && !entry) return;
+  if (writing) queued = {traversing:true, entry};
+  else restore(entry);
 });
-addEventListener('pagehide', () => { ++generation; reading?.abort(); });
+addEventListener('hashchange', fragmentChanged);
+addEventListener('pagehide', cancelRead);

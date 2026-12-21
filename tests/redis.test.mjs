@@ -206,6 +206,13 @@ test('two schedulers hand committed jobs through Redis without duplicate SQL eff
     await t.test('reserve on one process and perform on a peer', async t => {
       const redisNamespace = namespace();
       const options = {redis, redisNamespace, database};
+      const {Redis} = await import('ioredis');
+      const owner = new Redis(redis, {retryStrategy:null});
+      t.after(() => owner.disconnect());
+      // Don't cut an empty producer tick between acquisition and release: a real
+      // abandoned lease outlives the test's deadline for the first report.
+      const lease = `hum:${redisNamespace}:jobs:lease`;
+      assert.equal(await owner.set(lease, 'startup', 'EX', 90, 'NX'), 'OK');
       const relay = await redisRelay(t);
       const a = await serve(t, 'jobs', undefined, {...options, redis:relay.url, jobRole:'producer', metrics:true});
       const consumer = await redisRelay(t);
@@ -215,15 +222,13 @@ test('two schedulers hand committed jobs through Redis without duplicate SQL eff
       assert.match(await (await fetch(a + '/_hum/metrics')).text(), /^hum_dependency_up\{dependency="redis"\} 0$/m);
       relay.restore();
       await until(async () => (await fetch(a + '/readyz')).status === 200);
+      assert.equal(await owner.del(lease), 1);
       async function submit(id) {
         const res = await fetch(a + '/reports', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({id, source:'sales'})});
         assert.equal(res.status, 202);
       }
       // Lose just this consumer's transient lease while PERFORM is in SQL.
       // Redis is already healthy again when the worker finishes that attempt.
-      const {Redis} = await import('ioredis');
-      const owner = new Redis(redis, {retryStrategy:null});
-      t.after(() => owner.disconnect());
       await admin.query('BEGIN');
       try {
         await admin.query('LOCK TABLE reports IN SHARE MODE');
@@ -231,7 +236,7 @@ test('two schedulers hand committed jobs through Redis without duplicate SQL eff
         await until(async () => (await admin.query("SELECT 1 FROM pg_locks WHERE relation='reports'::regclass AND mode='RowExclusiveLock' AND NOT granted")).rowCount === 1);
         consumer.cut();
         await until(async () => (await fetch(b + '/readyz')).status === 503);
-        assert.equal(await owner.del(`hum:${redisNamespace}:jobs:lease`), 1);
+        assert.equal(await owner.del(lease), 1);
         consumer.restore();
         await until(async () => (await fetch(b + '/readyz')).status === 200);
       } finally { await admin.query('ROLLBACK'); }

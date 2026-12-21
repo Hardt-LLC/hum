@@ -90,8 +90,46 @@ test('row POST sends its submitter, preserves the draft and follows the filtered
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
 });
 
+test('Back during a row update restores the previous filter without losing the composer', async t => {
+  const {page, origin, field, link} = await board(t);
+  await link('Open').click();
+  await page.waitForURL(`${origin}/?state=open`);
+  await link('Done').click();
+  await page.waitForURL(`${origin}/?state=done`);
+  await field.fill('Keep this draft');
+  const gate = Promise.withResolvers();
+  const action = `${origin}/tasks/2?state=done`;
+  await page.route(action, async route => { await gate.promise; await route.continue(); });
+  const sent = page.waitForRequest(action);
+  try {
+    await page.getByRole('button', {name:'Reopen Run the library tests'}).click();
+    await sent;
+    await page.goBack();
+    await page.waitForURL(`${origin}/?state=open`);
+  } finally { gate.resolve(); }
+  await page.getByRole('button', {name:'Complete Run the library tests'}).waitFor();
+  assert.equal(await field.inputValue(), 'Keep this draft');
+  assert.deepEqual(await page.locator('li span').allTextContents(), ['Check the release notes', 'Run the library tests']);
+});
+
+test('a validation link targets the field in the visible bookmark, not a POST endpoint', async t => {
+  const {page, origin, field, link} = await board(t);
+  await page.route(`${origin}/tasks`, async route => {
+    const response = await route.fetch();
+    const body = (await response.text()).replace('<label', '<a href="#new-task">Correct the title</a><label');
+    await route.fulfill({response, body});
+  });
+  await field.fill('   ');
+  await field.press('Enter');
+  await link('Correct the title').click();
+  await page.waitForURL(`${origin}/#new-task`);
+  assert.equal(await field.inputValue(), '   ');
+  assert.equal(await field.getAttribute('aria-invalid'), 'true');
+});
+
 test('a lost POST response and a second activation cannot duplicate a committed task', async t => {
-  const {page, origin, field} = await board(t);
+  const {page, origin, field, link} = await board(t);
+  await page.goto(`${origin}/#new-task`);
   await field.fill('Only once');
   const writes = [];
   await page.route(`${origin}/tasks`, async route => {
@@ -106,6 +144,10 @@ test('a lost POST response and a second activation cannot duplicate a committed 
   assert.deepEqual(writes, ['title=Only+once']);
   const tasks = await (await page.request.get(`${origin}/api/tasks`)).json();
   assert.equal(tasks.filter(task => task.title === 'Only once').length, 1);
+  await link('Check current page').click();
+  await page.getByText('Only once', {exact:true}).waitFor();
+  assert.equal(page.url(), `${origin}/#new-task`);
+  assert.equal(writes.length, 1);
 });
 
 for (const outcome of ['accepted', 'invalid', 'lost']) {
@@ -193,8 +235,7 @@ test('a GET form includes repeated fields and the chosen button in its bookmark'
   assert.equal(await field.inputValue(), 'Keep me');
 });
 
-test('a late HTML body cannot replace the newer filter or steal its focus', async t => {
-  const {page, origin, link} = await board(t);
+async function holdOpenFilter(page, link) {
   await page.evaluate(() => {
     const fetchPage = window.fetch;
     window.fetch = async (...args) => {
@@ -212,9 +253,25 @@ test('a late HTML body cannot replace the newer filter or steal its focus', asyn
   });
   await link('Open').click();
   await page.waitForFunction(() => typeof window.releaseFirstBody === 'function');
+  return () => page.evaluate(async () => { window.releaseFirstBody(); await new Promise(requestAnimationFrame); });
+}
+
+test('a fragment visit supersedes a slow filter even before the first region update', async t => {
+  const {page, origin, link} = await board(t);
+  const release = await holdOpenFilter(page, link);
+  await page.evaluate(() => { location.hash = 'new-task'; });
+  await page.waitForURL(`${origin}/#new-task`);
+  await release();
+  assert.equal(page.url(), `${origin}/#new-task`);
+  assert.deepEqual(await page.locator('li span').allTextContents(), ['Check the release notes', 'Run the library tests']);
+});
+
+test('a late HTML body cannot replace the newer filter or steal its focus', async t => {
+  const {page, origin, link} = await board(t);
+  const release = await holdOpenFilter(page, link);
   await link('Done').click();
   await page.waitForURL(`${origin}/?state=done`);
-  await page.evaluate(async () => { window.releaseFirstBody(); await new Promise(requestAnimationFrame); });
+  await release();
   assert.deepEqual(await page.locator('li span').allTextContents(), ['Run the library tests']);
   assert.match(await page.title(), /Done/);
   assert.equal(await page.evaluate(() => document.activeElement.getAttribute('aria-label')), 'Task list');
@@ -275,19 +332,21 @@ test('changing accounts in another tab refreshes the whole shell and cannot subm
   await signIn(other, bob, 'bob');
   await link('Open').click();
   await page.getByText('Signed in as bob').waitFor();
-  await field.fill('Private draft');
+  await page.goto(`${page.url()}#new-task`);
+  await field.fill('Logout'); // Ordinary content, not an account action.
   await other.getByRole('button', {name:'Sign out'}).click();
   await signIn(other, alice, 'alice');
   await field.press('Enter');
   await page.getByText('Signed in as alice').waitFor();
   assert.equal(new URL(page.url()).search, '?state=open');
   const tasks = await (await page.request.get(new URL('/api/tasks', page.url()).href)).json();
-  assert.ok(!tasks.some(task => task.title === 'Private draft'));
+  assert.equal(new URL(page.url()).hash, '#new-task');
+  assert.ok(!tasks.some(task => task.title === 'Logout'));
 });
 
 test('multipart, credentials outside the form and sign-out actions remain native', async t => {
   const {page, origin, field} = await board(t);
-  for (const kind of ['multipart', 'password', 'sign-out']) {
+  for (const kind of ['multipart', 'password', 'sign-out', 'sign-out button']) {
     await field.fill('Native form');
     await page.locator('#add-task').evaluate((form, kind) => {
       if (kind === 'multipart') form.enctype = 'multipart/form-data';
@@ -297,6 +356,10 @@ test('multipart, credentials outside the form and sign-out actions remain native
         document.querySelector('footer').append(input);
       }
       if (kind === 'sign-out') form.action = '/_hum/session';
+      if (kind === 'sign-out button') {
+        const button = document.querySelector('button[form="add-task"]');
+        button.name = 'action'; button.value = 'sign-out';
+      }
     }, kind);
     const outgoing = page.waitForRequest(req => req.method() === 'POST');
     await page.getByRole('button', {name: 'Add task'}).click();

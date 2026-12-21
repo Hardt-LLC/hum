@@ -413,6 +413,15 @@ mod tests {
     }
 
     #[test]
+    fn text_correlations_preserve_the_parent_collation() {
+        use crate::query::Predicate;
+        let publisher = A.text("publisher");
+        let key = publisher.matches(NAME);
+        let stmt = A.select(&[publisher.column()]).filter(Predicate::not_exists::<Brand>(key, &[])).build().unwrap();
+        assert_eq!(stmt.sql, "SELECT articles.publisher FROM articles WHERE NOT EXISTS (SELECT 1 FROM brands WHERE articles.publisher = brands.name)");
+    }
+
+    #[test]
     fn existence_checks_both_models_and_shares_the_outer_filter_budget() {
         use crate::query::Predicate;
         let key = ID.matches(FK);

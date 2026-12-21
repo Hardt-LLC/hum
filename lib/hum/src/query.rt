@@ -75,8 +75,7 @@ impl Table {
     fn valid(self) -> bool { identifier(self.name) }
 
     pub(crate) fn index_sql(self, name: &str, columns: &[Column]) -> Option<String> {
-        // PostgreSQL's standard INDEX_MAX_KEYS is smaller than the table limit.
-        if columns.len() > 32 || !identifier(name) || !self.columns(columns, |c| *c) { return None; }
+        if !identifier(name) || !self.columns(columns, |c| *c) { return None; }
         let mut sql = format!("CREATE INDEX {} ON {}(", name, self.name);
         for (i, c) in columns.iter().enumerate() {
             if i != 0 { sql.push(','); }
@@ -87,8 +86,9 @@ impl Table {
     }
 
     pub(crate) fn index_not_null_sql(self, name: &str, columns: &[Column], guard: Column) -> Option<String> {
+        // Apply PostgreSQL's standard key limit without invalidating older SQLite full indexes.
+        if columns.len() > 32 || !guard.belongs(self) || columns.iter().any(|c| c.name == guard.name && c.integer != guard.integer) { return None; }
         let mut sql = self.index_sql(name, columns)?;
-        if !guard.belongs(self) || columns.iter().any(|c| c.name == guard.name && c.integer != guard.integer) { return None; }
         sql.push_str(" WHERE "); sql.push_str(guard.name); sql.push_str(" IS NOT NULL");
         Some(sql)
     }
@@ -237,15 +237,16 @@ impl<'a> Predicate<'a> {
                 stmt.sql.push_str(op);
                 if let Some(v) = value { v.bind(&mut stmt.params)?; }
             }
-            Condition::Exists(JoinKey(parent, child), table, columns, filters, absent) => {
+            Condition::Exists(key, table, columns, filters, absent) => {
+                let JoinKey(parent, child) = *key;
                 // The correlation itself is a leaf. Share both budgets with the outer query;
                 // only the names in scope change while rendering the child predicates.
-                if *leaves == 64 || depth == 16 || filters.len() > 63 || !owns(*parent) || parent.table.name == table.name ||
-                    !table.columns(columns, |c| *c) || !model::declared(columns, *child) { return None; }
+                if *leaves == 64 || depth == 16 || filters.len() > 63 || !owns(parent) || parent.table.name == table.name ||
+                    !table.columns(columns, |c| *c) || !model::declared(columns, child) { return None; }
                 *leaves += 1;
                 stmt.sql.push_str(if *absent { "NOT EXISTS (SELECT 1 FROM " } else { "EXISTS (SELECT 1 FROM " });
                 stmt.sql.push_str(table.name); stmt.sql.push_str(" WHERE ");
-                child.qualified(&mut stmt.sql); stmt.sql.push_str(" = "); parent.qualified(&mut stmt.sql);
+                key.write(&mut stmt.sql);
                 let child_owns = |c| model::declared(columns, c);
                 for filter in filters.iter() {
                     stmt.sql.push_str(" AND ");
@@ -322,6 +323,13 @@ impl Statement {
     }
 }
 
+impl JoinKey {
+    fn write(self, sql: &mut String) {
+        // SQLite gives the left column's collation precedence in both joins and subqueries.
+        self.0.qualified(sql); sql.push_str(" = "); self.1.qualified(sql);
+    }
+}
+
 impl Relation {
     fn valid(self) -> bool {
         self.left.valid() && self.right.valid() && self.left.name != self.right.name &&
@@ -336,10 +344,9 @@ impl Relation {
     }
 
     fn write_join(self, sql: &mut String) {
-        let JoinKey(left, right) = self.keys;
         sql.push_str(if self.outer { " LEFT JOIN " } else { " INNER JOIN " });
         sql.push_str(self.right.name); sql.push_str(" ON ");
-        left.qualified(sql); sql.push_str(" = "); right.qualified(sql);
+        self.keys.write(sql);
     }
 
     /// Each selected column gets an explicit, unique JSON field name.

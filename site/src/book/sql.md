@@ -172,7 +172,7 @@ Migration::IndexNotNull("published-name-index", "catalog_published_name", ITEMS,
     &[ITEM_BRAND.column(), NAME.column()], ITEM_BRAND.column()),
 ```
 
-Both kinds of index accept 1–32 distinct columns from one table. The final argument names a column on that same table: only rows where it `IS NOT NULL` enter the index. This does not change which values an application can insert. Use a fresh migration ID; never replace a previously applied full index step with a partial one.
+For portability, use 1–32 distinct columns from one table. `Migration::Index` still accepts up to 64 for existing SQLite projects. `Migration::IndexNotNull` accepts at most 32. Its final argument names a column on the same table: only rows where it `IS NOT NULL` enter the index. This does not change which values an application can insert. Use a fresh migration ID; never replace a previously applied full index step with a partial one.
 
 ## Query with typed columns {#queries}
 
