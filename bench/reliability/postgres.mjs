@@ -110,7 +110,13 @@ function listenerClosed(port) {
   return new Promise((resolve, reject) => {
     const socket = connect({host:'127.0.0.1', port});
     socket.once('connect', () => { socket.destroy(); resolve(false); });
-    socket.once('error', err => err.code === 'ECONNREFUSED' ? resolve(true) : reject(err));
+    socket.once('error', err => {
+      // SIGTERM can reset a connection already in the accept queue. Only a
+      // fresh refusal proves that the listener has stopped accepting traffic.
+      if (err.code === 'ECONNRESET') return resolve(false);
+      if (err.code === 'ECONNREFUSED') return resolve(true);
+      reject(err);
+    });
     socket.setTimeout(1000, () => socket.destroy(new Error('Listener probe timed out')));
   });
 }
