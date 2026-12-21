@@ -19,7 +19,7 @@ function lane(worker) {
   return {worker, tail: Promise.resolve(), pending: 0, snapshot: undefined};
 }
 
-export async function startEngine(worker, decodeReply, {database, expectedFiles, readers = 0, writers = 1, startPeer, startWorker, observeDependencies}) {
+export async function startEngine(worker, decodeReply, {database, expectedFiles, readers = 0, writers = 1, startPeer, startWorker, shared, observeDependencies}) {
   const writer = lane(worker), all = [writer], writePool = [writer], readPool = [];
   const postgres = /^postgres(?:ql)?:\/\//i.test(database);
   let store, committed, retired = false;
@@ -114,12 +114,13 @@ export async function startEngine(worker, decodeReply, {database, expectedFiles,
   }
 
   const healthy = slot => !slot.worker.stopped && !slot.sql?.stopped;
-  const available = () => !retired && all.every(healthy);
+  const available = () => !retired && (!shared || shared.available) && all.every(healthy);
   async function run(slot, line, read, res, trace, active, prepare) {
     if (res?.destroyed) return;
     if (!available()) throw unavailable();
     if (trace) trace.queueMs = performance.now() - trace.queued;
     if (!await active()) throw error(401, 'Session expired.');
+    if (shared && !shared.available) throw unavailable();
     const {sql, pg} = slot;
     const start = trace ? performance.now() : 0;
     let reply, next, refused, deliver, transaction = false;
@@ -240,17 +241,22 @@ export async function startEngine(worker, decodeReply, {database, expectedFiles,
     if (!ended) throw unavailable();
   }
   observeDependencies?.({
-    snapshot: () => ({worker:all.every(slot => !slot.worker.stopped),
+    snapshot: () => ({worker:all.every(slot => !slot.worker.stopped), redis:shared?.available,
       sql:worker.migrations ? !retired && all.every(slot => slot.pg || (slot.sql && !slot.sql.stopped)) : undefined}),
     async ready() {
-      if (!available() || !worker.migrations) return available();
+      if (!available() || (!worker.migrations && !shared)) return available();
       if (!check && performance.now() >= nextCheck) {
         nextCheck = performance.now() + 1000;
-        check = Promise.all(all.filter(slot => !slot.pending).map(slot => enqueue(slot, () => checkSql(slot))))
-          .catch(retire).finally(() => { check = undefined; });
+        const probes = [];
+        if (worker.migrations) for (const slot of all) {
+          if (!slot.pending) probes.push(enqueue(slot, () => checkSql(slot)).catch(retire));
+        }
+        // Session/queue health is independent of SQL. Never take a busy lane
+        // or retire its worker just because the Redis socket stopped answering.
+        if (shared) probes.push(shared.check());
+        check = Promise.all(probes).then(results => !results.includes(false)).finally(() => { check = undefined; });
       }
-      await check;
-      return available();
+      return await check !== false && available();
     },
   });
 

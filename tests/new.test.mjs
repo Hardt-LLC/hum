@@ -11,7 +11,7 @@ import { cliFiles, createProject } from '../host/new.mjs';
 const generator = fileURLToPath(new URL('../host/new.mjs', import.meta.url));
 const installer = fileURLToPath(new URL('../install-hum.py', import.meta.url));
 const root = fileURLToPath(new URL('../', import.meta.url));
-const version = 'v0.1.0-alpha.18';
+const version = 'v0.1.0-alpha.19';
 
 function archive(dir, base, files) {
   const file = join(dir, 'hum-cli.tar.gz');
@@ -87,6 +87,19 @@ test('installed resource generation keeps the caller directory and never runs it
   accessSync(join(project, 'tests/resource.test.mjs'));
   assert.equal(existsSync(join(project, 'tests/records.test.mjs')), false);
   assert.throws(() => execFileSync(cli, args, {cwd, stdio:'pipe'}), /already exists/i);
+});
+
+test('installed On-call starter rejects ambiguous or unsupported script configuration before launch', t => {
+  const home = workspace(t);
+  install(home, archive(home, root, cliFiles));
+  const cwd = join(home, 'oncall');
+  execFileSync(join(home, '.local/bin/hum'), ['new', '--oncall', '--postgres', cwd]);
+  rmSync(join(home, '.local'), {recursive:true});
+  const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('HUM_')));
+  for (const settings of [{HUM_VISITS:'yes'}, {HUM_VISITS:'1', HUM_PAGE_SCRIPT:join(cwd,'app/app.js')}]) {
+    assert.throws(() => execFileSync('./hum', ['serve'], {cwd, env:{...env, ...settings}, stdio:'pipe'}), /HUM_VISITS/);
+  }
+  assert.throws(() => execFileSync('./hum', ['release','--native'], {cwd, env:{...env, HUM_VISITS:'1'}, stdio:'pipe'}), /HUM_VISITS/);
 });
 
 test('a Triage starter restores pinned libraries after the installed generator is gone', t => {

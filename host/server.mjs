@@ -30,7 +30,7 @@ function send(res, status, type, body) {
 
 // Only the shell is host-owned. Both static output and live responses use the
 // fragment from the app's Session, without interpreting it as a template.
-export function renderDocument({title = 'Hum', lang = 'en', description, icon, stylesheet, script, nonce, browser, canonical, preview}, html, token) {
+export function renderDocument({title = 'Hum', lang = 'en', description, icon, stylesheet, script, nonce, browser, canonical, preview, actor, get}, html, token) {
   let meta = description ? `<meta name="description" content="${htmlEscape(description)}">` : '';
   if (canonical) {
     meta += `<link rel="canonical" href="${htmlEscape(canonical)}">`;
@@ -40,9 +40,10 @@ export function renderDocument({title = 'Hum', lang = 'en', description, icon, s
   }
   const style = stylesheet ? `<link rel="stylesheet" href="${htmlEscape(stylesheet)}">` : '';
   const session = token ? ` data-hum-session="${token}" data-hum-revision="0"` : '';
+  const visit = actor ? ` data-hum-actor="${htmlEscape(actor)}"${get ? ' data-hum-get' : ''}` : '';
   const runtime = token || browser ? `<p id="hum-error" role="alert" hidden></p><script type="module" src="${browser ? './local.js' : '/hum.js'}"></script>` : '';
   const client = script ? `<script type="module" src="${htmlEscape(script)}"${nonce ? ` nonce="${nonce}"` : ''}></script>` : '';
-  return `<!doctype html><html lang="${htmlEscape(lang)}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${htmlEscape(title)}</title>${meta}<link rel="icon" href="${htmlEscape(icon ?? 'data:,')}">${style}</head><body><div id="hum-root"${session}>${html}</div>${runtime}${client}</body></html>`;
+  return `<!doctype html><html lang="${htmlEscape(lang)}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${htmlEscape(title)}</title>${meta}<link rel="icon" href="${htmlEscape(icon ?? 'data:,')}">${style}</head><body><div id="hum-root"${session}${visit}>${html}</div>${runtime}${client}</body></html>`;
 }
 
 export function createServer({ command, args = [], css, title = 'Hum', lang = 'en', proxy, log,
@@ -78,6 +79,7 @@ export function createServer({ command, args = [], css, title = 'Hum', lang = 'e
     return {access, shared};
   }
   const initial = services();
+  const pageKey = pageScript && (proxy?.secret ?? randomBytes(32));
   let streams = createStreams();
   // The build supplies exact routes and worker arguments. A request path is
   // only ever a lookup key, never a filename or a command-line argument.
@@ -103,9 +105,9 @@ export function createServer({ command, args = [], css, title = 'Hum', lang = 'e
     } finally { await file.close(); }
   }
   const sessions = new Map();
-  let health, storage, attempts = 0, recoveries = 0;
+  let health, storage, attempts = 0, failures = 0, recoveries = 0, lastHealthy = 0;
   const operations = createOperations({metrics, log, sessions, otlpTracesUrl, saturation: () => app.saturation(),
-    dependencies: () => ({...health.snapshot(), attempts, recoveries})});
+    dependencies: () => ({...health.snapshot(), attempts, failures, recoveries, lastHealthy})});
   const security = createSecurity({policy, access:initial.access, corsOrigins, requestsPerMinute, pageScript,
     onAuthenticated: trustTraceparent ? operations.continueTrace : undefined});
   const counts = new Map();
@@ -166,6 +168,7 @@ export function createServer({ command, args = [], css, title = 'Hum', lang = 'e
     if (check) {
       if (app) requestType(req);
       const ok = path === '/healthz' || (ready && (!app || !draining && await health.ready()) && !draining);
+      if (ok && path === '/readyz') lastHealthy = Date.now() / 1000;
       return send(res, ok ? 200 : 503, 'text/plain', ok ? 'ok' : 'unavailable');
     }
     if (draining) throw error(503, 'Service is shutting down.');
@@ -269,13 +272,23 @@ export function createServer({ command, args = [], css, title = 'Hum', lang = 'e
   server.maxConnections = 128;
   server.once('close', () => { closed = true; clearTimeout(retry); storage?.close(); if (!draining) stopAll(); });
 
-  // A dead generation never accepts another exchange. Re-probe the worker and
-  // reopen its dependencies in isolation; do not hand queued writes to its successor.
-  function recover(previous, delay = 250) {
-    if (draining || closed) return;
+  // Only preflight dependencies, never application exchanges. A dead pool's
+  // replacement takes precedence over reconnecting its Redis socket.
+  function recover(restore, current, delay = 250) {
+    if (draining || closed || !current()) return;
+    clearTimeout(retry);
     retry = setTimeout(() => {
+      if (draining || closed || !current()) return;
       attempts++;
-      recovery = detect(previous).then(() => { recoveries++; }, () => recover(previous, Math.min(10_000, delay * 2)));
+      recovery = restore().then(() => {
+        if (draining || closed || !app.available) return;
+        recoveries++;
+        lastHealthy = Date.now() / 1000;
+      }, () => {
+        if (draining || closed || !current()) return;
+        failures++;
+        recover(restore, current, Math.min(10_000, delay * 2));
+      });
     }, delay).unref();
   }
 
@@ -304,14 +317,19 @@ export function createServer({ command, args = [], css, title = 'Hum', lang = 'e
           if (worker.jobs === 'local') throw error(503, 'Rebuild the job application before enabling Redis dispatch.');
           if (worker.jobs && !/^postgres(?:ql)?:\/\//i.test(database)) throw error(503, 'Shared jobs require PostgreSQL.');
           worker.closed.then(shared.close);
-          await shared.connect(() => worker.stop(error(503, 'Redis connection lost.')));
+          // Redis holds no worker or SQL state. Replace just its connection,
+          // including for volatile applications whose worker must not restart.
+          const reconnect = () => shared.connect(() => {
+            if (installed) recover(reconnect, () => !worker.stopped);
+          });
+          await reconnect();
           if (worker.stopped) { shared.close(); throw error(503, 'Application unavailable.'); }
         }
         let dependencies;
-        const candidate = await httpApplication(worker, (reply, nonce) => renderDocument({title: reply.title || title, lang,
-          stylesheet: css ? '/app.css' : undefined, script: nonce ? '/app.js' : undefined, nonce}, reply.body), pageCsp,
+        const candidate = await httpApplication(worker, (reply, nonce, actor, get) => renderDocument({title: reply.title || title, lang,
+          stylesheet: css ? '/app.css' : undefined, script: nonce ? '/app.js' : undefined, nonce, actor, get}, reply.body), pageCsp,
           {database, expectedFiles:storage?.files, readers, writers, startPeer:launch, startWorker:spawn, access, shared, jobRole, staticDir, uploadDir, s3, mailDir, keys, identity, accounts,
-            streams:streamSet, operations, admit, css, pageScript, observeDependencies: value => { dependencies = value; }});
+            streams:streamSet, operations, admit, css, pageScript, pageKey, observeDependencies: value => { dependencies = value; }});
         const durable = (worker.migrations || worker.stored) && database && database !== ':memory:';
         const local = candidate.files.database || candidate.files.accounts;
         const pin = durable && !previous && local
@@ -325,13 +343,14 @@ export function createServer({ command, args = [], css, title = 'Hum', lang = 'e
           // A disconnect can precede the end of sibling workers or SQL sessions.
           // An unsuccessful finalization is not a commit receipt or a retry signal.
           await Promise.allSettled([candidate.settled(), ...group.map(w => w.closed)]);
-          recover(worker);
+          recover(() => detect(worker), () => app === candidate);
         });
         app = candidate; health = dependencies; streams = streamSet; installed = true;
       } else if (requiresHttp) {
         throw error(503, 'Configured HTTP services require an HTTP router.');
       }
       ready = true;
+      lastHealthy = Date.now() / 1000;
       return mode;
     } finally {
       if (!installed) {

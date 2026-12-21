@@ -30,6 +30,17 @@ pub enum Json {
 impl Json {
     pub fn i64(value: i64) -> Self { Self::Number(JsonNumber(value.to_string())) }
 
+    // PostgreSQL integer output is already decimal. Validate the spelling and
+    // exact JavaScript range before retaining it; never reformat every row.
+    pub(crate) fn safe_decimal(text: &str) -> Option<Self> {
+        let digits = text.strip_prefix('-').unwrap_or(text);
+        if digits.is_empty() || digits.len() > 16 || (digits.starts_with('0') && text != "0") ||
+           (digits.len() == 16 && digits > "9007199254740991") || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        Some(Self::Number(JsonNumber(text.to_string())))
+    }
+
     /// Read a signed integer literal without rounding fractions or exponents.
     pub fn as_i64(&self) -> Option<i64> {
         match self { Self::Number(number) => number.0.parse::<i64>().ok(), _ => None }
@@ -67,7 +78,9 @@ impl Json {
                                 _ => 4,
                             };
                         }
-                        bytes
+                        // Allow for escaping and wider numbers later in the list
+                        // without an extra pass over the sample or the full array.
+                        bytes + bytes / 8
                     },
                     Some(Self::String(text)) => text.len() + 2,
                     _ => 4,

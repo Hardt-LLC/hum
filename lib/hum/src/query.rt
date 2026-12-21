@@ -47,6 +47,8 @@ pub enum Migration<'a> {
     Create(&'static str, Table, &'a [Definition]),
     AddColumn(&'static str, Table, AddedColumn<'a>),
     Index(&'static str, &'static str, Table, &'a [Column]),
+    /// A non-unique index covering only rows whose guard column is non-null.
+    IndexNotNull(&'static str, &'static str, Table, &'a [Column], Column),
 }
 
 // PostgreSQL folds unquoted names and truncates them after 63 bytes. Admit
@@ -80,6 +82,14 @@ impl Table {
             sql.push_str(c.name);
         }
         sql.push(')');
+        Some(sql)
+    }
+
+    pub(crate) fn index_not_null_sql(self, name: &str, columns: &[Column], guard: Column) -> Option<String> {
+        // Apply PostgreSQL's standard key limit without invalidating older SQLite full indexes.
+        if columns.len() > 32 || !guard.belongs(self) || columns.iter().any(|c| c.name == guard.name && c.integer != guard.integer) { return None; }
+        let mut sql = self.index_sql(name, columns)?;
+        sql.push_str(" WHERE "); sql.push_str(guard.name); sql.push_str(" IS NOT NULL");
         Some(sql)
     }
 
@@ -200,6 +210,7 @@ pub struct Predicate<'a>(Condition<'a>);
 enum Condition<'a> {
     Test(Column, &'static str, Option<Value<'a>>),
     Group(&'a [Predicate<'a>], &'static str),
+    Exists(JoinKey, Table, &'static [Column], &'a [Predicate<'a>], bool),
 }
 
 impl<'a> Predicate<'a> {
@@ -207,7 +218,17 @@ impl<'a> Predicate<'a> {
     pub fn any(terms: &'a [Self]) -> Self { Self(Condition::Group(terms, " OR ")) }
     pub fn all(terms: &'a [Self]) -> Self { Self(Condition::Group(terms, " AND ")) }
 
-    fn write(&self, stmt: &mut Statement, owns: &impl Fn(Column) -> bool, leaves: &mut usize, depth: u8) -> Option<()> {
+    /// Test for a child whose key equals the parent's key and satisfies every filter.
+    /// With no child filters, any matching child suffices.
+    pub fn exists<C: Model>(key: JoinKey, filters: &'a [Self]) -> Self {
+        Self(Condition::Exists(key, C::TABLE, C::COLUMNS, filters, false))
+    }
+    /// The complement of `exists`, including parents without children.
+    pub fn not_exists<C: Model>(key: JoinKey, filters: &'a [Self]) -> Self {
+        Self(Condition::Exists(key, C::TABLE, C::COLUMNS, filters, true))
+    }
+
+    fn write(&self, stmt: &mut Statement, owns: &dyn Fn(Column) -> bool, leaves: &mut usize, depth: u8) -> Option<()> {
         match &self.0 {
             Condition::Test(c, op, value) => {
                 if *leaves == 64 || !owns(*c) { return None; }
@@ -215,6 +236,23 @@ impl<'a> Predicate<'a> {
                 c.qualified(&mut stmt.sql);
                 stmt.sql.push_str(op);
                 if let Some(v) = value { v.bind(&mut stmt.params)?; }
+            }
+            Condition::Exists(key, table, columns, filters, absent) => {
+                let JoinKey(parent, child) = *key;
+                // The correlation itself is a leaf. Share both budgets with the outer query;
+                // only the names in scope change while rendering the child predicates.
+                if *leaves == 64 || depth == 16 || filters.len() > 63 || !owns(parent) || parent.table.name == table.name ||
+                    !table.columns(columns, |c| *c) || !model::declared(columns, child) { return None; }
+                *leaves += 1;
+                stmt.sql.push_str(if *absent { "NOT EXISTS (SELECT 1 FROM " } else { "EXISTS (SELECT 1 FROM " });
+                stmt.sql.push_str(table.name); stmt.sql.push_str(" WHERE ");
+                key.write(&mut stmt.sql);
+                let child_owns = |c| model::declared(columns, c);
+                for filter in filters.iter() {
+                    stmt.sql.push_str(" AND ");
+                    filter.write(stmt, &child_owns, leaves, depth + 1)?;
+                }
+                stmt.sql.push(')');
             }
             Condition::Group(terms, separator) => {
                 if terms.is_empty() || terms.len() > 64 || depth == 16 { return None; }
@@ -285,6 +323,13 @@ impl Statement {
     }
 }
 
+impl JoinKey {
+    fn write(self, sql: &mut String) {
+        // SQLite gives the left column's collation precedence in both joins and subqueries.
+        self.0.qualified(sql); sql.push_str(" = "); self.1.qualified(sql);
+    }
+}
+
 impl Relation {
     fn valid(self) -> bool {
         self.left.valid() && self.right.valid() && self.left.name != self.right.name &&
@@ -299,10 +344,9 @@ impl Relation {
     }
 
     fn write_join(self, sql: &mut String) {
-        let JoinKey(left, right) = self.keys;
         sql.push_str(if self.outer { " LEFT JOIN " } else { " INNER JOIN " });
         sql.push_str(self.right.name); sql.push_str(" ON ");
-        left.qualified(sql); sql.push_str(" = "); right.qualified(sql);
+        self.keys.write(sql);
     }
 
     /// Each selected column gets an explicit, unique JSON field name.

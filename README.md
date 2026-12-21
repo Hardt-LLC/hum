@@ -2,7 +2,7 @@
 
 **Hum for Rattle** is an experimental web framework for [Rattle](https://github.com/anthropics/rattle). Serve HTML pages and JSON APIs from one `.rt` program. Or build a message-driven interface that runs on the server or in a browser tab.
 
-[Try Dispatch](https://hardt-llc.github.io/hum/try/dispatch/) · [Build a server](https://hardt-llc.github.io/hum/docs/http.html) · [Explore 13 examples](https://hardt-llc.github.io/hum/#examples) · [Download the server starter](https://hardt-llc.github.io/hum/hum-server.tar.gz) · [Read the guide](https://hardt-llc.github.io/hum/docs/)
+[Try Dispatch](https://hardt-llc.github.io/hum/try/dispatch/) · [Build a server](https://hardt-llc.github.io/hum/docs/http.html) · [From Gin to Hum](https://hardt-llc.github.io/hum/docs/gin.html) · [Explore 14 examples](https://hardt-llc.github.io/hum/#examples) · [Read the guide](https://hardt-llc.github.io/hum/docs/)
 
 ```rust
 let native = Native::from_args()?;
@@ -41,6 +41,8 @@ cd board
 ```
 
 Prefer not to clone the repository? [Install the project generator](https://hardt-llc.github.io/hum/docs/deployment.html#install) and run `hum new --server board`. Use `--api` for versioned records, `--sql` for a SQL-backed team board, `--triage` for a private issue inbox, `--fieldnotes` for a community journal, `--jobs` for a report queue, `--relay` for WebSocket updates, or omit the flag for an interactive counter. Each project includes its own `./hum`. Add `--ci` before the destination to run the project’s checks in GitHub Actions on pushes to `main`.
+
+For a [shared incident desk](https://hardt-llc.github.io/hum/docs/gin.html#start), run `hum new --oncall incidents` or [download the starter](https://hardt-llc.github.io/hum/hum-oncall.tar.gz). The browser and API share a transaction that changes the report and appends a timeline entry. Try acknowledging the same revision in two tabs. A stale action gets `409`. Both this example and the [task server](https://hardt-llc.github.io/hum/hum-server.tar.gz) support optional [region visits](https://hardt-llc.github.io/hum/docs/views.html#visits) with `HUM_VISITS=1 ./hum dev`.
 
 Open [127.0.0.1:4317](http://127.0.0.1:4317/). In a second terminal, add a task and mark it complete on a fresh server:
 
@@ -345,7 +347,7 @@ HUM_BROWSER=chrome npm run test:export
 
 If you don't have Chrome, run `npx playwright install chromium` and omit `HUM_BROWSER=chrome`.
 
-Set `HUM_BROWSER=chrome` on `./hum test` for browser-based OIDC. For the full integration run, use **seven separate empty disposable PostgreSQL databases** (`HUM_TEST_POSTGRES`, `HUM_TEST_RECOVERY_POSTGRES`, `HUM_TEST_DISPATCH`, `HUM_TEST_CATALOG`, `HUM_TEST_FIELDNOTES`, `HUM_TEST_TRIAGE`, `HUM_TEST_JOBS`) and a disposable Redis server (`HUM_TEST_REDIS`). Supply connection URLs, never application databases: the tests create and drop tables and write expiring Redis keys. Set `HUM_TEST_NATIVE_PG=1` and `HUM_TEST_NATIVE_TLS=1` for isolated local and TLS Docker clusters. Set `HUM_TEST_OTLP_TLS=1` to test collector certificate checks with OpenSSL. For S3, set `HUM_TEST_S3_GATEWAY` to the full path of [VersityGW v1.12.0](https://github.com/versity/versitygw/releases/tag/v1.12.0). Tests run a private instance on loopback. CI includes these services and Chrome. Set `HUM_TEST_PACKAGE_GITHUB=1` to also check a pinned public GitHub dependency.
+Set `HUM_BROWSER=chrome` on `./hum test` for browser-based OIDC. For the full integration run, use **eight separate empty disposable PostgreSQL databases** (`HUM_TEST_POSTGRES`, `HUM_TEST_RECOVERY_POSTGRES`, `HUM_TEST_DISPATCH`, `HUM_TEST_CATALOG`, `HUM_TEST_FIELDNOTES`, `HUM_TEST_TRIAGE`, `HUM_TEST_ONCALL`, `HUM_TEST_JOBS`) and a disposable Redis server (`HUM_TEST_REDIS`). Supply connection URLs, never application databases: the tests create and drop tables and write expiring Redis keys. Set `HUM_TEST_NATIVE_PG=1` and `HUM_TEST_NATIVE_TLS=1` for isolated local and TLS Docker clusters. Set `HUM_TEST_OTLP_TLS=1` to test collector certificate checks with OpenSSL. For S3, set `HUM_TEST_S3_GATEWAY` to the full path of [VersityGW v1.12.0](https://github.com/versity/versitygw/releases/tag/v1.12.0). Tests run a private instance on loopback. CI includes these services and Chrome. Set `HUM_TEST_PACKAGE_GITHUB=1` to also check a pinned public GitHub dependency.
 
 After `./hum test`, run `./hum worker bench/routes` for a [routing microbenchmark](bench/routes/src/main.rt). It times `Router::handle` over five batches of 500 GETs after warmup, with one or 64 literal paths and one overlapping capture. The median includes target parsing and an empty response, not sockets, worker startup, authentication or SQLite. It does not measure HTTP throughput.
 
@@ -538,7 +540,8 @@ Methods other than `GET`, `HEAD` and `OPTIONS` require an `Origin` matching `HUM
 | `HUM_ACCOUNTS` | unset | Enable local password registration on one host with a separate private SQLite path. Do not combine with keys or Redis. |
 | `HUM_AUTH_MODE` | unset | Defaults to a single credential source. `local-oidc` requires local accounts and an OIDC browser provider. It never links accounts by name. |
 | `HUM_MAIL_DIR` | unset | Require verified email and enable password reset for local accounts. Mount an existing private, writable outbox and configure a relay. |
-| `HUM_REDIS`, `HUM_REDIS_NAMESPACE` | unset | Configure both for shared HTTP sessions or PostgreSQL job dispatch. Connection loss withdraws readiness. |
+| `HUM_VISITS` | unset | Set to `1` to enhance marked links and forms on hosted HTTP pages. Mutually exclusive with `HUM_PAGE_SCRIPT`. |
+| `HUM_REDIS`, `HUM_REDIS_NAMESPACE` | unset | Configure both for shared HTTP sessions or PostgreSQL job dispatch. Connection loss withdraws readiness until [Redis recovers](https://hardt-llc.github.io/hum/docs/redis.html#recovery). |
 | `HUM_JOB_ROLE` | both | With Redis jobs, use `producer` to reserve work or `consumer` to execute it. |
 | `HUM_OTLP_TRACES_URL` | unset | Send [completed spans](https://hardt-llc.github.io/hum/docs/operations.html#otlp) to a trusted collector reachable from the host. Export failure does not fail requests. |
 | `HUM_REQUESTS_PER_MINUTE` | 240 | App requests share a 60-second window starting at the user's first request. Excess requests get `429` with `Retry-After`. |

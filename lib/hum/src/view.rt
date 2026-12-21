@@ -30,7 +30,7 @@ names!(Tag {
 
 names!(Attr {
     Id => "id", Class => "class", Title => "title", Role => "role", Lang => "lang",
-    For => "for", Type => "type", Name => "name", Value => "value", Placeholder => "placeholder",
+    For => "for", Form => "form", Type => "type", Name => "name", Value => "value", Placeholder => "placeholder",
     MaxLength => "maxlength", Min => "min", Max => "max", Step => "step", Rows => "rows",
     Autocomplete => "autocomplete", Disabled => "disabled", Readonly => "readonly",
     Checked => "checked", Selected => "selected", Multiple => "multiple", Required => "required",
@@ -48,6 +48,10 @@ fn relative(url: &str) -> bool {
 
 pub(crate) fn local(url: &str) -> bool {
     url.starts_with('/') && !url.starts_with("//") && !url.contains('\\') && !url.chars().any(char::is_control)
+}
+
+fn region_name(value: &str) -> bool {
+    !value.is_empty() && value.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 fn void(tag: Tag) -> bool {
@@ -147,12 +151,31 @@ impl<M: Copy> View<M> {
         self.post(action).attribute("enctype", "multipart/form-data")
     }
 
+    fn native_form(&mut self, method: &str, action: &str) -> Element<'_, M> {
+        if !local(action) { return self.el(Tag::Fieldset).attr(Attr::Disabled, ""); }
+        self.el(Tag::Form).attribute("method", method).attribute("action", action)
+    }
+
     /// A native form, not a live event. A nonlocal target disables submission.
     pub fn post(&mut self, action: &str) -> Element<'_, M> {
-        if !local(action) {
-            return self.el(Tag::Fieldset).attr(Attr::Disabled, "");
+        self.native_form("post", action)
+    }
+
+    pub fn get(&mut self, action: &str) -> Element<'_, M> {
+        self.native_form("get", action)
+    }
+
+    /// Render a visible label and a caller-configured input, linking an optional inline error.
+    pub fn input_field(&mut self, id: &str, label: &str, error: Option<&str>, input: impl FnOnce(Element<'_, M>)) {
+        self.el(Tag::Label).attr(Attr::For, id).text(label);
+        let field = self.el(Tag::Input).attr(Attr::Id, id);
+        if let Some(message) = error {
+            let description = format!("{}-error", id);
+            input(field.attr(Attr::AriaInvalid, "true").attr(Attr::AriaDescribedBy, &description));
+            self.el(Tag::P).attr(Attr::Id, &description).attr(Attr::Role, "alert").text(message);
+        } else {
+            input(field);
         }
-        self.el(Tag::Form).attribute("method", "post").attribute("action", action)
     }
 }
 
@@ -198,6 +221,17 @@ impl<'a, M: Copy> Element<'a, M> {
         self.attribute("data-hum-key", key)
     }
 
+    /// Mark an independently replaceable part of a server-rendered page.
+    pub fn region(self, name: &str) -> Self {
+        if region_name(name) { self.attribute("data-hum-region", name) } else { self }
+    }
+
+    /// Enhance only this link or native form, and only when the visits module is enabled.
+    pub fn visit(self, name: &str) -> Self {
+        if matches!(self.tag, Tag::A | Tag::Form) && region_name(name) {
+            self.attribute("data-hum-visit", name)
+        } else { self }
+    }
     /// Explicit relative paths cannot be mistaken for schemes or network-path URLs.
     pub fn href(self, url: &str) -> Self {
         if relative(url) || local(url) || url.starts_with("https://") || url.starts_with('#') {

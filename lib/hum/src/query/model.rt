@@ -413,6 +413,38 @@ mod tests {
     }
 
     #[test]
+    fn text_correlations_preserve_the_parent_collation() {
+        use crate::query::Predicate;
+        let publisher = A.text("publisher");
+        let key = publisher.matches(NAME);
+        let stmt = A.select(&[publisher.column()]).filter(Predicate::not_exists::<Brand>(key, &[])).build().unwrap();
+        assert_eq!(stmt.sql, "SELECT articles.publisher FROM articles WHERE NOT EXISTS (SELECT 1 FROM brands WHERE articles.publisher = brands.name)");
+    }
+
+    #[test]
+    fn existence_checks_both_models_and_shares_the_outer_filter_budget() {
+        use crate::query::Predicate;
+        let key = ID.matches(FK);
+        let child = [FK.ge(3)];
+        let choices = [Predicate::exists::<Article>(key, &child), NAME.eq("other?")];
+        let stmt = Brand::select().filter(Predicate::any(&choices)).filter(Predicate::not_exists::<Article>(key, &[FK.lt(0)]))
+            .page(Keyset::Id(ID, Some(8)), Order::Asc, 1).build().unwrap();
+        assert_eq!(stmt.params, vec![Json::i64(3), Json::string("other?"), Json::i64(0), Json::i64(8), Json::i64(1)]);
+        assert!(Brand::select().filter(Predicate::exists::<Brand>(key, &[])).build().is_none());
+        assert!(Brand::select().filter(Predicate::exists::<Article>(FK.matches(ID), &[])).build().is_none());
+        assert!(Brand::select().filter(Predicate::exists::<Article>(B.integer("missing").matches(FK), &[])).build().is_none());
+        assert!(Brand::select().filter(Predicate::exists::<Brand>(ID.matches(ID), &[])).build().is_none());
+        for invalid in [NAME.eq("parent"), A.text("brand_id").eq("wrong kind"), A.integer("missing").eq(1), Predicate::all(&[])] {
+            assert!(Brand::select().filter(Predicate::not_exists::<Article>(key, &[invalid])).build().is_none());
+        }
+        let leaves: Vec<_> = (0..63).map(|_| FK.ge(0)).collect();
+        let query = || Brand::select().filter(Predicate::exists::<Article>(key, &leaves));
+        assert!(query().limit(2).build().is_some());
+        assert!(query().page(Keyset::Id(ID, Some(1)), Order::Asc, 2).build().is_none());
+        assert!(query().filter(ID.column().is_null()).build().is_none());
+    }
+
+    #[test]
     fn a_join_uses_the_non_null_matched_key_not_a_nullable_attribute() {
         let left = A.left_join(B, FK.matches(ID));
         let joined = |json: &str| left.models::<Article, Brand>().run(|_| Some(vec![Json::parse(json).unwrap()]));

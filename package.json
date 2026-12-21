@@ -15,7 +15,7 @@
     "test:export": "node --test tests/export.test.mjs",
     "test:site": "node --test tests/site.test.mjs",
     "test": "./hum test",
-    "test:browser": "node --test tests/browser.test.mjs tests/relay-browser.test.mjs tests/triage-browser.test.mjs",
+    "test:browser": "node --test tests/browser.test.mjs tests/relay-browser.test.mjs tests/triage-browser.test.mjs tests/visits.test.mjs tests/oncall-browser.test.mjs",
     "test:release": "node --test tests/release.test.mjs"
   },
   "devDependencies": {

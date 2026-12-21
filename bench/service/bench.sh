@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-image=hum-service-bench:alpha18
+image=hum-service-bench:alpha19
 postgres=postgres:17.12-alpine@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325
 usage() { echo 'Usage: bench/service/bench.sh {build|run|smoke|clean}' >&2; exit 2; }
 [[ $# == 1 ]] || usage
@@ -29,7 +29,7 @@ if [[ -n $baseline ]]; then
   prior=$baseline/.hum/bin/bench/service/app/app
   [[ $baseline = /* && -x $prior && -f $baseline/host/server.mjs ]]
   revision=$(git -C "$baseline" rev-parse HEAD)
-  [[ $revision == d1dea3e5424157cb2fd872396eda5816a73d7b74 ]] || { echo 'Expected the pinned alpha.17 checkout.' >&2; exit 1; }
+  [[ $revision == 9ff22a8787ee5c11e50c1520f76353d58dcbe700 ]] || { echo 'Expected the pinned alpha.18 checkout.' >&2; exit 1; }
   cmp bench/service/app/src/main.rt "$baseline/bench/service/app/src/main.rt"
   printf '{"type":"baseline","revision":"%s","app_sha256":"%s"}\n' "$revision" "$(sha256sum "$prior" | cut -d' ' -f1)"
 fi
@@ -128,12 +128,12 @@ run_round() {
       fi
       local runtime=(-e HUM_DATABASE="$url" -e HUM_READERS=2 -e HUM_WRITERS="${writers:-1}") label=$name
       if [[ $name == hum-tcp ]]; then runtime=(); fi
-      if [[ $position == native || $position == native-split || $position == timing-split ]]; then
+      if [[ $position == native || $position == native-split || $position == timing-split || $position == timing-single ]]; then
         local socket
         socket=$(docker inspect --format '{{range .Mounts}}{{if eq .Destination "/var/run/postgresql"}}{{.Name}}{{end}}{{end}}' "$pg")
         runtime=(--mount "type=volume,src=$socket,dst=/pg,readonly,volume-nocopy")
         label=hum-native
-        if [[ $position != native ]]; then label=hum-split; fi
+        if [[ $position == *-split ]]; then label=hum-split; fi
       fi
       if [[ $revision = baseline ]]; then
         worker=$prior
@@ -214,6 +214,16 @@ run_round() {
       else
         args=(/bench/app --hum-native 8 --timing --postgres 3 --readers 2)
         measure "${dsn/service/native}" '' timing-split
+        if [[ -n $baseline ]]; then
+          # The one-session listener has no pool. Compare statement and COMMIT
+          # latency there directly, balancing first position over four rounds.
+          versions=(baseline candidate)
+          args=(/bench/app --hum-native 1 --timing --postgres)
+          for ((j=0; j<2; j++)); do
+            "${sql[@]}" -c "ALTER DATABASE native RENAME TO before_single_$j" -c 'CREATE DATABASE native OWNER bench' >&2
+            measure "${dsn/service/native}" '' timing-single "${versions[(j+r)%2]}" "$((j+1))"
+          done
+        fi
       fi
     fi
     docker rm -fv "$pg" >/dev/null; pg=''

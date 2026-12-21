@@ -1,14 +1,67 @@
 import assert from 'node:assert/strict';
-import { randomBytes } from 'node:crypto';
-import { resolve } from 'node:path';
+import { createHash, randomBytes } from 'node:crypto';
+import { once } from 'node:events';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { request } from 'node:http';
+import { connect, createServer as tcpServer, isIP } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { connect as tlsConnect } from 'node:tls';
 import { test } from 'node:test';
 import { startEngine } from '../host/engine.mjs';
 import { Worker } from '../host/worker.mjs';
 import { createRedis } from '../host/redis.mjs';
+import { createServer } from '../host/server.mjs';
 import { serve } from './serve.mjs';
 
 const redis = process.env.HUM_TEST_REDIS, database = process.env.HUM_TEST_JOBS;
 const namespace = () => randomBytes(12).toString('hex');
+
+// Only interrupt sockets owned by this test; no server-wide pause, shutdown or CLIENT KILL.
+async function redisRelay(t) {
+  const url = new URL(redis), host = url.hostname.replace(/^\[(.*)\]$/, '$1'), port = Number(url.port || 6379);
+  const secure = url.protocol === 'rediss:', peers = new Map();
+  if (!secure && !(url.protocol === 'redis:' && (host === 'localhost' || host === '::1' || isIP(host) === 4 && host.startsWith('127.'))))
+    throw new Error('Redis test relay requires loopback or verified TLS.');
+  let blocked = false, holdHandshake = false, stalledBytes = 0;
+  const server = tcpServer(front => {
+    if (blocked && !holdHandshake) return front.destroy();
+    const back = secure ? tlsConnect({host, port, servername:isIP(host) ? undefined : host}) : connect({host, port});
+    peers.set(front, back);
+    const drop = () => { peers.delete(front); front.destroy(); back.destroy(); };
+    front.on('error', drop).on('close', drop); back.on('error', drop).on('close', drop);
+    front.on('data', bytes => { if (blocked) stalledBytes += bytes.length; });
+    front.pipe(back);
+    if (!holdHandshake) back.pipe(front);
+  });
+  server.listen(0, '127.0.0.1'); await once(server, 'listening');
+  t.after(() => new Promise(done => { for (const socket of peers.keys()) socket.destroy(); server.close(done); }));
+  url.protocol = 'redis:'; url.hostname = '127.0.0.1'; url.port = server.address().port;
+  return {url:url.href, get stalledBytes() { return stalledBytes; },
+    stall() { blocked = true; for (const [front, back] of peers) back.unpipe(front).pause(); },
+    cut() { blocked = true; for (const socket of peers.keys()) socket.destroy(); },
+    restore() { blocked = false; for (const [front, back] of peers) back.pipe(front); },
+    stallReconnect() {
+      holdHandshake = true; this.cut();
+      return once(server, 'connection', {signal:AbortSignal.timeout(5000)});
+    }};
+}
+
+async function until(check) {
+  const end = Date.now() + 8000;
+  do { if (await check()) return; await delay(25); } while (Date.now() < end);
+  assert.fail('Timed out waiting for the Redis dependency transition');
+}
+
+async function sessionRequest(base, method, path, headers) {
+  const port = new URL(base).port, host = `hum-${port}.localhost:${port}`;
+  const req = request(base + path, {method, headers:{Host:host, Origin:`http://${host}`, ...headers}});
+  const response = once(req, 'response'); req.end();
+  const [res] = await response;
+  res.resume(); await once(res, 'end');
+  return {status:res.statusCode, cookie:res.headers['set-cookie']?.[0].split(';')[0]};
+}
 
 test('Redis requires a namespace and verified TLS away from loopback, without reflecting credentials', () => {
   for (const [url, name] of [['redis://user:secret@db.test', 'reports'], ['redis://localhost?host=db.test', 'reports'],
@@ -36,6 +89,74 @@ test('rotation across replicas revokes the old ID, preserves quotas and never re
   assert.equal(await b.remove('new'), true);
   hosts[0].close();
   await assert.rejects(a.get('new'), {status: 503});
+});
+
+test('stalled session Redis withdraws readiness; recovery respects revocation and keeps application state', {skip: !redis}, async t => {
+  const relay = await redisRelay(t), dir = mkdtempSync(join(tmpdir(), 'hum-redis-ready-'));
+  t.after(() => rmSync(dir, {recursive:true, force:true}));
+  const key = randomBytes(32).toString('base64url'), keys = join(dir, 'access');
+  writeFileSync(keys, `operator ${createHash('sha256').update(key).digest('hex')}\n`, {mode:0o600});
+  const options = {keys, redisNamespace:namespace(), metrics:true};
+  const base = await serve(t, 'server', undefined, {...options, database:join(dir, 'app.sqlite'), redis:relay.url});
+  const peer = await serve(t, 'server', undefined, {...options, redis});
+  const headers = {Authorization:`Bearer ${key}`}, endpoint = '/_hum/metrics';
+  const status = async (path, init) => (await fetch(base + path, init)).status;
+  const metrics = async () => (await fetch(base + endpoint, {headers})).text();
+  const signIn = () => sessionRequest(base, 'POST', '/_hum/session', headers);
+  const revoked = await signIn(), retained = await signIn();
+  assert.equal(revoked.status, 204); assert.equal(retained.status, 204);
+  const post = {method:'POST', headers:{...headers, 'Content-Type':'application/json'}, body:'{"title":"Before Redis stalled"}'};
+  assert.equal(await status('/api/tasks', post), 201);
+  relay.stall();
+  const checks = Array.from({length:8}, () => status('/readyz', {signal:AbortSignal.timeout(6000)}));
+  await until(() => relay.stalledBytes > 0);
+  assert.equal(await status('/healthz'), 200);
+  assert.equal((await sessionRequest(peer, 'DELETE', '/_hum/session', {Cookie:revoked.cookie})).status, 204);
+  assert.deepEqual(await Promise.all(checks), Array(8).fill(503));
+  assert.equal(relay.stalledBytes, Buffer.byteLength('*1\r\n$4\r\nping\r\n'), 'overlapping probes send only one PING');
+  await until(async () => /^hum_recovery_failures_total [1-9]/m.test(await metrics()));
+  const down = await metrics();
+  assert.match(down, /^hum_dependency_up\{dependency="redis"\} 0$/m);
+  const timestamp = snapshot => Number(snapshot.match(/^hum_last_healthy_timestamp_seconds (\S+)$/m)[1]);
+  assert.ok(timestamp(down) > 0);
+  assert.equal(await status(endpoint), 401);
+  assert.equal((await sessionRequest(base, 'GET', endpoint, {Cookie:retained.cookie})).status, 503);
+  assert.equal(await status('/api/tasks', post), 503);
+  relay.restore();
+  await until(async () => await status('/readyz') === 200);
+  const up = await metrics();
+  assert.match(up, /^hum_dependency_up\{dependency="redis"\} 1$/m);
+  assert.match(up, /^hum_recoveries_total 1$/m);
+  assert.ok(timestamp(up) > timestamp(down));
+  assert.ok(!up.includes(key) && !up.includes(options.redisNamespace) && !up.includes(revoked.cookie));
+  assert.equal((await sessionRequest(base, 'GET', endpoint, {Cookie:revoked.cookie})).status, 401);
+  assert.equal((await sessionRequest(base, 'GET', endpoint, {Cookie:retained.cookie})).status, 200);
+  assert.equal((await (await fetch(base + '/api/tasks/3', {headers})).json()).title, 'Before Redis stalled');
+  assert.equal(await status('/api/tasks/4', {headers}), 404);
+});
+
+test('a Redis disconnect does not reset an in-memory application', {skip: !redis}, async t => {
+  const relay = await redisRelay(t), dir = mkdtempSync(join(tmpdir(), 'hum-redis-memory-'));
+  t.after(() => rmSync(dir, {recursive:true, force:true}));
+  const key = randomBytes(32).toString('base64url'), keys = join(dir, 'keys');
+  writeFileSync(keys, `reader ${createHash('sha256').update(key).digest('hex')}\n`);
+  const host = createServer({command:resolve('hum'), args:['worker', 'examples/server'], keys,
+    database:':memory:', redis:relay.url, redisNamespace:namespace()});
+  t.after(() => host.drain());
+  await host.probe();
+  host.listen(0, '127.0.0.1'); await once(host, 'listening');
+  const base = `http://127.0.0.1:${host.address().port}`;
+  const headers = {Authorization:`Bearer ${key}`, 'Content-Type':'application/json'};
+  assert.equal((await fetch(base + '/api/tasks', {method:'POST', headers, body:'{"title":"Keep me"}'})).status, 201);
+  relay.cut();
+  await until(async () => (await fetch(base + '/readyz')).status === 503);
+  relay.restore();
+  await until(async () => (await fetch(base + '/readyz')).status === 200);
+  assert.equal((await (await fetch(base + '/api/tasks/3', {headers})).json()).title, 'Keep me');
+  const [handshake] = await relay.stallReconnect();
+  const closed = once(handshake, 'close', {signal:AbortSignal.timeout(5000)});
+  await Promise.all([host.drain(), closed]);
+  assert.equal(host.listening, false);
 });
 
 test('a reservation or running consumer excludes other producers until SQL finishes', {skip: !redis}, async t => {
@@ -85,12 +206,44 @@ test('two schedulers hand committed jobs through Redis without duplicate SQL eff
     await t.test('reserve on one process and perform on a peer', async t => {
       const redisNamespace = namespace();
       const options = {redis, redisNamespace, database};
-      const a = await serve(t, 'jobs', undefined, {...options, jobRole: 'producer'});
-      const b = await serve(t, 'jobs', undefined, {...options, jobRole: 'consumer'});
-      for (const id of ['one', 'two']) {
+      const {Redis} = await import('ioredis');
+      const owner = new Redis(redis, {retryStrategy:null});
+      t.after(() => owner.disconnect());
+      // Don't cut an empty producer tick between acquisition and release: a real
+      // abandoned lease outlives the test's deadline for the first report.
+      const lease = `hum:${redisNamespace}:jobs:lease`;
+      assert.equal(await owner.set(lease, 'startup', 'EX', 90, 'NX'), 'OK');
+      const relay = await redisRelay(t);
+      const a = await serve(t, 'jobs', undefined, {...options, redis:relay.url, jobRole:'producer', metrics:true});
+      const consumer = await redisRelay(t);
+      const b = await serve(t, 'jobs', undefined, {...options, redis:consumer.url, jobRole:'consumer', metrics:true});
+      relay.cut();
+      await until(async () => (await fetch(a + '/readyz')).status === 503);
+      assert.match(await (await fetch(a + '/_hum/metrics')).text(), /^hum_dependency_up\{dependency="redis"\} 0$/m);
+      relay.restore();
+      await until(async () => (await fetch(a + '/readyz')).status === 200);
+      assert.equal(await owner.del(lease), 1);
+      async function submit(id) {
         const res = await fetch(a + '/reports', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({id, source:'sales'})});
         assert.equal(res.status, 202);
       }
+      // Lose just this consumer's transient lease while PERFORM is in SQL.
+      // Redis is already healthy again when the worker finishes that attempt.
+      await admin.query('BEGIN');
+      try {
+        await admin.query('LOCK TABLE reports IN SHARE MODE');
+        await submit('one');
+        await until(async () => (await admin.query("SELECT 1 FROM pg_locks WHERE relation='reports'::regclass AND mode='RowExclusiveLock' AND NOT granted")).rowCount === 1);
+        consumer.cut();
+        await until(async () => (await fetch(b + '/readyz')).status === 503);
+        assert.equal(await owner.del(lease), 1);
+        consumer.restore();
+        await until(async () => (await fetch(b + '/readyz')).status === 200);
+      } finally { await admin.query('ROLLBACK'); }
+      // Submission and completion both update the sales row. Observe the first
+      // commit before the next SERIALIZABLE write; never retry a failed POST.
+      await until(async () => (await admin.query("SELECT state FROM hum_jobs WHERE id='one'")).rows[0]?.state === 'done');
+      await submit('two');
       const deadline = Date.now() + 9000;
       do {
         const result = await fetch(b + '/reports');
@@ -101,6 +254,7 @@ test('two schedulers hand committed jobs through Redis without duplicate SQL eff
       const {rows} = await admin.query('SELECT id,state,attempt FROM hum_jobs ORDER BY id');
       assert.deepEqual(rows, ['one','two'].map(id => ({id, state:'done', attempt:1})));
       assert.equal((await admin.query("SELECT completed FROM report_sources WHERE name='sales'")).rows[0].completed, 2);
+      assert.match(await (await fetch(b + '/_hum/metrics')).text(), /^hum_recoveries_total 1$/m);
       assert.equal((await fetch(a + '/readyz')).status, 200);
     });
   } finally { await admin.query('DROP TABLE IF EXISTS reports, report_sources, hum_schedules, hum_jobs, hum_migrations'); }

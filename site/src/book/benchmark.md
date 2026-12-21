@@ -81,9 +81,11 @@ jq -r 'select(.type == "timing" and .scenario == "postgres-crud") | .operations.
 
 The columns are deployment, round, client p95, checkout p95, statement p95 and commit p95 in microseconds. A worker holding a connection through a slow commit can make other workers wait. The percentiles can come from different requests: do not sum or subtract them to estimate another phase. Time before dispatch and sending the HTTP reply is outside all three phases.
 
+When a baseline is supplied, both versions of the **single-session** Unix listener also run with timing enabled. They alternate first position over four rounds, using a fresh database for each run. Filter `timing` rows by `framework == "hum-native"` and `revision` (`baseline` or `candidate`). Check `operations.list.server_timing` for the list query. These extra 24 rows in a measurement (six in smoke) help distinguish statement time from commit time. They are excluded from the performance verdict. Earlier release artifacts do not include this breakdown.
+
 ## Compare two Hum revisions {#paired}
 
-The benchmark workflow checks out the shipped [alpha.17 revision](https://github.com/Hardt-LLC/hum/tree/d1dea3e5424157cb2fd872396eda5816a73d7b74) and builds the same SQL app and codec probe at both revisions. It measures both versions on the same machine and PostgreSQL cluster with fresh databases, switching which revision goes first by round. Each pair uses the same client, workload, installed dependencies, CPU placement and durability checks.
+The benchmark workflow checks out the shipped [alpha.18 revision](https://github.com/Hardt-LLC/hum/tree/9ff22a8787ee5c11e50c1520f76353d58dcbe700) and builds the same SQL app and codec probe at both revisions. It measures both versions on the same machine and PostgreSQL cluster with fresh databases, switching which revision goes first by round. Each pair uses the same client, workload, installed dependencies, CPU placement and durability checks.
 
 Compare like deployments: hosted, one-worker single-connection Unix (`hum-native`), eight-worker split Unix (`hum-split`) or eight-worker split TCP (`hum-tcp`). Each split revision starts on a fresh `native` database. The driver checks for exactly two named readers and one named writer on the expected transport. TCP trials also verify those roles under contention.
 

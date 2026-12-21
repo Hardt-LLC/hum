@@ -1,4 +1,4 @@
-import { randomBytes } from 'node:crypto';
+import { createHmac, randomBytes } from 'node:crypto';
 import { error, readBody } from './worker.mjs';
 import { startEngine } from './engine.mjs';
 import { createFiles } from './files.mjs';
@@ -100,6 +100,13 @@ async function schedule(send, shared, role, frameTimeoutMs) {
   await claim.finish();
 }
 
+// A shell stamp detects stale tabs. It grants no access and carries neither
+// session credentials nor a readable username or list of roles.
+function pageActor(key, principal, identity) {
+  if (!principal) return 'public';
+  return createHmac('sha256', key).update(JSON.stringify(['hum-visit', principal, identity?.roles, identity?.session])).digest('base64url');
+}
+
 // Admission includes bodies still arriving and requests waiting for a worker.
 export async function httpApplication(worker, render, pageCsp, options) {
   const {access, streams, operations, admit} = options;
@@ -117,9 +124,10 @@ export async function httpApplication(worker, render, pageCsp, options) {
       ticking = true;
       try {
         await engine.schedule(send => schedule(send, options.shared, options.jobRole, worker.frameTimeoutMs), prepareJob);
-      } catch {
-        // A transport failure retires the entire engine. A handler failure is
-        // a normal error response; its transaction has already rolled back.
+      } catch (cause) {
+        // Redis can reconnect before the SQL commit finishes. Losing the old
+        // lease abandons this tick, not the worker or its other SQL lanes.
+        if (options.shared && (cause.code === 'HUM_REDIS_UNAVAILABLE' || !options.shared.available)) return;
         stopScheduling();
         worker.stop(error(503, 'Job scheduler unavailable.'));
       } finally { ticking = false; }
@@ -187,6 +195,14 @@ export async function httpApplication(worker, render, pageCsp, options) {
           try { await task; } finally { accountTasks.delete(task); }
           return;
         }
+        let actor;
+        if (req.method === 'POST' && req.headers['x-hum-visit'] !== undefined) {
+          actor = options.pageKey && pageActor(options.pageKey, principal, identity);
+          if (req.headers['x-hum-visit'] !== actor) {
+            res.setHeader('X-Hum-Visit', 'reload');
+            throw error(409, 'The page identity changed. Reload before submitting.');
+          }
+        }
         const upgrade = streams.isUpgrade(res);
         if (!upgrade && await files.serve(req, res, path)) return;
         const upload = !['GET', 'HEAD', 'OPTIONS'].includes(req.method) && files.handles(type)
@@ -230,13 +246,16 @@ export async function httpApplication(worker, render, pageCsp, options) {
         // error pages retain script-src 'none', even when the app has a module.
         let nonce;
         if (reply.kind === 'html') {
-          if (options.pageScript) nonce = randomBytes(18).toString('base64');
+          if (options.pageScript) {
+            nonce = randomBytes(18).toString('base64');
+            actor ??= pageActor(options.pageKey, principal, identity);
+          }
           res.setHeader('Content-Security-Policy', nonce ? pageCsp.replace("script-src 'none'", `script-src 'nonce-${nonce}'`) : pageCsp);
           res.setHeader('Referrer-Policy', 'same-origin'); // Native same-origin POSTs must retain their Origin.
         }
         res.writeHead(reply.status);
         if (!mime || req.method === 'HEAD' || [204, 205, 304].includes(reply.status)) res.end();
-        else res.end(reply.kind === 'html' ? render(reply, nonce) : reply.body);
+        else res.end(reply.kind === 'html' ? render(reply, nonce, actor, req.method === 'GET') : reply.body);
       } catch (cause) {
         // Browser-native file forms can fail in the parser or the pre-commit
         // save, before a Rattle page can be returned. Keep API errors as JSON.

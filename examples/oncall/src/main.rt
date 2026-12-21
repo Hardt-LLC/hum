@@ -1,0 +1,340 @@
+//! A shared incident queue. Each request uses one SQL transaction, including its audit event.
+#![dialect(Rust)]
+
+use hum::{api_route, ApiError, ApiInput, ApiMethod, ApiObject, ApiOperation, ApiSchema, ApiValue};
+use hum::{Attr, Component, Database, Json, Layout, Page, Request, Response, Router, Tag::*, View};
+
+const MAX: u32 = 2147483647;
+const MIGRATIONS: &[(&str, &str)] = &[
+    ("sequence", "CREATE TABLE oncall_sequence(last_id INTEGER NOT NULL CHECK(last_id BETWEEN 0 AND 2147483646))"),
+    ("first-number", "INSERT INTO oncall_sequence VALUES(0)"),
+    ("incidents", "CREATE TABLE oncall_incidents(id INTEGER PRIMARY KEY, title TEXT NOT NULL, service TEXT NOT NULL, status TEXT NOT NULL, revision INTEGER NOT NULL, CHECK((status = 'open' AND revision = 1) OR (status = 'acknowledged' AND revision = 2) OR (status = 'resolved' AND revision = 3)))"),
+    ("queue-by-status", "CREATE INDEX oncall_queue ON oncall_incidents(status,id)"),
+    ("events", "CREATE TABLE oncall_events(incident_id INTEGER NOT NULL REFERENCES oncall_incidents(id), revision INTEGER NOT NULL, status TEXT NOT NULL, actor TEXT, recorded TEXT NOT NULL, PRIMARY KEY(incident_id,revision))"),
+];
+
+#[derive(ApiInput)]
+struct Open<'a> {
+    #[max_chars(100)] title: &'a str,
+    #[max_chars(48)] service: &'a str,
+}
+#[derive(ApiInput)]
+struct Change<'a> { #[max_chars(12)] action: &'a str, revision: u32 }
+#[derive(ApiInput)]
+struct Filter<'a> { #[max_chars(12)] status: Option<&'a str>, before: Option<u32> }
+#[derive(ApiObject)]
+struct Incident { id: u32, title: String, service: String, status: String, revision: u32 }
+
+type Reply = Result<Response, Response>;
+fn main() -> std::io::Result<()> {
+    let mut app = Router::new(Database::new());
+    app.try_read("/", queue);
+    app.try_read("/incidents/:id", detail);
+    app.post("/incidents", |db, req| form_receipt(req, open_form(db, req)));
+    app.post("/incidents/:id/transition", |db, req| form_receipt(req, transition(db, req)));
+    app.try_read("/api/incidents", queue);
+    app.try_read("/api/incidents/:id", detail);
+    app.try_post("/api/incidents/:id/transition", transition);
+    let open = api_route!(app, post, "/api/incidents", "Open an incident", request, json: Open<'_> => 201, Incident, create);
+    app.openapi("On-call", "1.0", operations(open));
+    app.run_sql(MIGRATIONS)
+}
+
+fn operations(open: ApiOperation) -> Vec<ApiOperation> {
+    use ApiSchema::{String as Text, U32};
+    let required = true;
+    let summary = ApiSchema::object(vec![("open", U32, required), ("acknowledged", U32, required), ("resolved", U32, required)]);
+    let list = ApiSchema::object(vec![("incidents", Vec::<Incident>::api_schema(), required), ("summary", summary, required),
+        ("next_before", ApiSchema::nullable(U32), required)]);
+    let event = ApiSchema::object(vec![("revision", U32, required), ("status", Text, required), ("recorded", Text, required),
+        ("actor", ApiSchema::nullable(Text), required)]);
+    let detail = ApiSchema::object(vec![("incident", Incident::api_schema(), required), ("timeline", ApiSchema::array(event), required)]);
+    let id = "Positive incident number.";
+    let error = ApiError::api_schema();
+    vec![open.json_response(409, error.clone(), "Conflicting opening or exhausted incident numbers"),
+        ApiOperation::new(ApiMethod::Get, "/api/incidents", "Read the incident queue")
+            .query("status", Text, false, "all, open, acknowledged or resolved. Defaults to all.")
+            .query("before", U32, false, "Exclusive incident number from next_before.")
+            .json_response(200, list, "Newest first, up to 12 incidents. Counts cover all statuses and pages.")
+            .json_response(400, error.clone(), "Invalid filter or page cursor"),
+        ApiOperation::new(ApiMethod::Get, "/api/incidents/:id", "Read an incident and its timeline")
+            .path("id", U32, id).json_response(200, detail, "Current incident and most recent events first")
+            .json_response(400, error.clone(), "Invalid incident number").json_response(404, error.clone(), "Incident not found"),
+        ApiOperation::new(ApiMethod::Post, "/api/incidents/:id/transition", "Advance the incident")
+            .path("id", U32, id).json_body(Change::api_schema(), "acknowledge an open incident or resolve an acknowledged one; send the revision you saw.")
+            .json_response(200, Incident::api_schema(), "Updated incident").json_response(400, error.clone(), "Invalid number or malformed JSON")
+            .json_response(404, error.clone(), "Incident not found").json_response(409, error.clone(), "Stale revision or unavailable action")
+            .json_response(415, error.clone(), "Expected JSON").json_response(422, error, "Invalid transition input"),
+    ]
+}
+
+fn api(req: &Request) -> bool { req.path().starts_with("/api/") }
+fn path(id: u32) -> String { format!("/incidents/{}", id) }
+fn number(row: &Json, key: &str) -> u32 { row.get(key).unwrap().as_u32().unwrap() }
+fn text<'a>(row: &'a Json, key: &str) -> &'a str { row.get(key).unwrap().as_str().unwrap() }
+fn id(req: &Request) -> Result<u32, Response> {
+    req.params().u32("id").filter(|n| *n > 0 && *n < MAX).ok_or_else(|| problem(req, 400, "Use a positive incident number."))
+}
+fn incident(db: &Database, req: &Request, id: u32) -> Result<Json, Response> {
+    db.query("SELECT id,title,service,status,revision FROM oncall_incidents WHERE id = ?", vec![Json::u32(id)])?.pop()
+        .ok_or_else(|| problem(req, 404, "Incident not found."))
+}
+fn record(db: &mut Database, req: &Request, id: u32) -> Result<(), Response> {
+    // Copy the new state inside the same transaction; never trust a client-supplied actor.
+    let actor = req.user().map(Json::string).unwrap_or(Json::Null);
+    if db.execute("INSERT INTO oncall_events(incident_id,revision,status,actor,recorded) SELECT id,revision,status,?,CAST(CURRENT_TIMESTAMP AS TEXT) FROM oncall_incidents WHERE id = ?", vec![actor, Json::u32(id)])? != 1 {
+        return Err(Response::error(500, "Could not record the incident event."));
+    }
+    Ok(())
+}
+fn create(db: &mut Database, req: &Request, input: Open<'_>) -> Result<Incident, Response> {
+    for (field, value) in [("title", input.title), ("service", input.service)] {
+        if value.chars().any(char::is_control) {
+            return Err(Response::json(422, ApiError { error: "Use one line of plain text.", field: Some(field) }.to_json()));
+        }
+    }
+    // The update locks the sequence before we read it. A rolled-back opening consumes no number.
+    if db.execute("UPDATE oncall_sequence SET last_id = last_id + 1 WHERE last_id < 2147483646", vec![])? != 1 {
+        return Err(Response::error(409, "No incident numbers remain."));
+    }
+    let seq = db.query("SELECT last_id FROM oncall_sequence", vec![])?;
+    let id = number(&seq[0], "last_id");
+    if db.execute("INSERT INTO oncall_incidents(id,title,service,status,revision) VALUES(?,?,?,'open',1)", vec![Json::u32(id), Json::string(input.title), Json::string(input.service)])? != 1 {
+        return Err(Response::error(500, "Could not open the incident."));
+    }
+    record(db, req, id)?;
+    Ok(Incident { id, title: input.title.to_string(), service: input.service.to_string(), status: "open".to_string(), revision: 1 })
+}
+fn open_form(db: &mut Database, req: &Request) -> Reply {
+    let result = req.bind_form::<Open>().and_then(|input| create(db, req, input));
+    match result {
+        Ok(row) => Ok(Response::redirect(&path(row.id))),
+        Err(err) if err.status() == 422 => {
+            let info = Json::parse(err.body());
+            let field = info.as_ref().and_then(|j| j.get("field")).and_then(Json::as_str).unwrap_or("");
+            let message = match field {
+                "title" => "Use a single-line title of 1 to 100 characters.",
+                "service" => "Use a single-line service name of 1 to 48 characters.",
+                _ => "Unexpected fields. Review the form and submit again.",
+            };
+            Err(page(422, "Review incident", |ui| draft_page(ui, req, field, message)))
+        }
+        Err(err) => Err(err),
+    }
+}
+fn transition(db: &mut Database, req: &Request) -> Reply {
+    let id = id(req)?;
+    let input = if api(req) { req.bind_json::<Change>()? } else { req.bind_form::<Change>().map_err(|e| problem(req, e.status(), "Review the latest incident before submitting an action."))? };
+    let (from, to) = match input.action {
+        "acknowledge" => ("open", "acknowledged"), "resolve" => ("acknowledged", "resolved"),
+        _ => return Err(problem(req, 422, "Use acknowledge or resolve.")),
+    };
+    if !(1..=3).contains(&input.revision) { return Err(problem(req, 422, "Use an incident revision between 1 and 3.")); }
+    let changed = db.execute("UPDATE oncall_incidents SET status = ?, revision = revision + 1 WHERE id = ? AND status = ? AND revision = ?",
+        vec![Json::string(to), Json::u32(id), Json::string(from), Json::u32(input.revision)])?;
+    if changed == 0 {
+        incident(db, req, id)?;
+        return Err(problem(req, 409, "This action no longer matches the incident. Review its latest status before trying again."));
+    }
+    record(db, req, id)?;
+    if api(req) { Ok(Response::json(200, incident(db, req, id)?)) } else { Ok(Response::redirect(&path(id))) }
+}
+fn queue(db: &Database, req: &Request) -> Reply {
+    let input = req.bind_query::<Filter>().map_err(|_| problem(req, 400, "Use one status and one positive page cursor."))?;
+    let status = input.status.unwrap_or("all");
+    let before = input.before.unwrap_or(MAX);
+    if !matches!(status, "all" | "open" | "acknowledged" | "resolved") || before == 0 || before > MAX {
+        return Err(problem(req, 400, "Unknown status or page cursor."));
+    }
+    let mut rows = if status == "all" {
+        db.query("SELECT id,title,service,status,revision FROM oncall_incidents WHERE id < ? ORDER BY id DESC LIMIT 13", vec![Json::u32(before)])?
+    } else {
+        db.query("SELECT id,title,service,status,revision FROM oncall_incidents WHERE status = ? AND id < ? ORDER BY id DESC LIMIT 13", vec![Json::string(status), Json::u32(before)])?
+    };
+    let next = if rows.len() > 12 { rows.pop(); Some(number(rows.last().unwrap(), "id")) } else { None };
+    let summary = db.query("SELECT COUNT(CASE WHEN status = 'open' THEN 1 END) AS open, COUNT(CASE WHEN status = 'acknowledged' THEN 1 END) AS acknowledged, COUNT(CASE WHEN status = 'resolved' THEN 1 END) AS resolved FROM oncall_incidents", vec![])?.pop().unwrap();
+    if api(req) { Ok(Response::json(200, Json::object(vec![("incidents", Json::Array(rows)), ("summary", summary), ("next_before", next.map(Json::u32).unwrap_or(Json::Null))]))) }
+    else { Ok(page(200, "Incident queue", |ui| board(ui, req, &rows, &summary, status, next))) }
+}
+fn detail(db: &Database, req: &Request) -> Reply {
+    let id = id(req)?;
+    let row = incident(db, req, id)?;
+    let events = db.query("SELECT revision,status,actor,recorded FROM oncall_events WHERE incident_id = ? ORDER BY revision DESC", vec![Json::u32(id)])?;
+    if api(req) { Ok(Response::json(200, Json::object(vec![("incident", row), ("timeline", Json::Array(events))]))) }
+    else { Ok(page(200, text(&row, "title"), |ui| detail_page(ui, req, &row, &events))) }
+}
+
+struct Shell;
+impl Layout for Shell {
+    fn render<C: FnOnce(&mut Page)>(&self, ui: &mut Page, _: &str, content: C) {
+        ui.el(A).class("skip").href("#main").text("Skip to content");
+        ui.el(Header).class("mast").with(|ui| {
+            ui.el(Div).class("mast-inner").with(|ui| {
+                ui.el(A).class("wordmark").href("/").visit("feed").text("On-call");
+                ui.el(Span).class("edition").text("Incident desk");
+                ui.el(Nav).label("Desk navigation").with(|ui| { ui.el(A).href("/docs").text("API reference"); });
+            });
+        });
+        ui.el(Main).attr(Attr::Id, "main").attr(Attr::TabIndex, "-1").with(|ui| {
+            ui.el(Section).region("feed").label("Incident desk").attr(Attr::TabIndex, "-1").with(content);
+        });
+        ui.el(Footer).class("foot").text("On-call / Shared operations");
+    }
+}
+fn page(code: u16, title: &str, render: impl FnOnce(&mut Page)) -> Response {
+    Response::page(code, &format!("{} · On-call", title), &Shell, render)
+}
+fn operator(ui: &mut Page, req: &Request) {
+    ui.el(P).class("meta operator").text(&format!("Acting as {}", req.user().unwrap_or("Local operator")));
+}
+fn notice(ui: &mut Page, latest: Option<u32>, message: &str) {
+    ui.el(P).class("eyebrow").text("Desk notice"); ui.el(H1).text("Request not completed");
+    ui.el(P).class("alert").attr(Attr::Role, "alert").text(message);
+    if let Some(id) = latest { ui.el(A).class("back").href(&path(id)).visit("feed").text("Review latest incident"); }
+    back(ui);
+}
+fn problem(req: &Request, status: u16, message: &str) -> Response {
+    if api(req) { return Response::error(status, message); }
+    let latest = if status == 409 { req.params().u32("id") } else { None };
+    page(status, "Desk notice", |ui| notice(ui, latest, message))
+}
+fn form_receipt(req: &Request, result: Reply) -> Response {
+    let response = Response::from(result);
+    if !matches!(response.status(), 303 | 500) { return response; }
+    response.on_conflict(|ui| Shell.render(ui, "Write conflict", |ui| {
+        if let Some(id) = req.params().u32("id") { notice(ui, Some(id), "Another operator changed the incident. Your action was not applied."); }
+        else { draft_page(ui, req, "", "Another opening took priority. Your draft was not submitted; review and try again."); }
+    }))
+}
+fn label(status: &str) -> &'static str {
+    match status { "open" => "Open", "acknowledged" => "Acknowledged", "resolved" => "Resolved", _ => "All statuses" }
+}
+struct Badge<'a>(&'a str);
+impl<M: Copy> Component<M> for Badge<'_> {
+    fn render(&self, ui: &mut View<M>) { ui.el(Span).class(&format!("badge {}", self.0)).text(label(self.0)); }
+}
+fn back(ui: &mut Page) { ui.el(A).class("back").href("/").visit("feed").text("Back to queue"); }
+fn input(ui: &mut Page, key: &str, name: &str, draft: &str, max: &str, hint: &str, error: Option<&str>) {
+    ui.el(Div).class("field").with(|ui| {
+        ui.input_field(key, name, error, |input| input.attr(Attr::Name, key).attr(Attr::Value, draft)
+            .attr(Attr::MaxLength, max).attr(Attr::Placeholder, hint).attr(Attr::Required, "").empty());
+    });
+}
+fn intake(ui: &mut Page, title: &str, service: &str, field: &str, message: &str) {
+    ui.el(Aside).class("intake").with(|ui| {
+        ui.el(P).class("eyebrow").text("01 / Intake"); ui.el(H2).text("Report an incident");
+        ui.el(P).class("muted").text("Name the affected service and describe the signal.");
+        ui.post("/incidents").visit("feed").with(|ui| {
+            if !message.is_empty() && field != "service" && field != "title" { ui.el(P).class("alert").attr(Attr::Role, "alert").text(message); }
+            input(ui, "service", "Service", service, "96", "e.g. Checkout API", if field == "service" { Some(message) } else { None });
+            input(ui, "title", "Incident title", title, "200", "What is happening?", if field == "title" { Some(message) } else { None });
+            ui.el(Button).class("primary").text("Open incident");
+        });
+    });
+}
+fn draft_page(ui: &mut Page, req: &Request, field: &str, message: &str) {
+    back(ui); ui.el(H1).text("Review your report");
+    operator(ui, req);
+    let value = |key| req.form().and_then(|f| f.single(key)).unwrap_or("");
+    intake(ui, value("title"), value("service"), field, message);
+}
+fn totals(ui: &mut Page, summary: &Json, status: &str) {
+    ui.el(Nav).class("counts").label("Incident totals by status").with(|ui| {
+        for key in ["open", "acknowledged", "resolved"] {
+            let link = ui.el(A).class(key).href(&format!("/?status={}", key)).visit("register");
+            let link = if status == key { link.attr(Attr::AriaCurrent, "page") } else { link };
+            link.with(|ui| { ui.el(Span).text(label(key)); ui.el(Strong).text(&number(summary, key).to_string()); });
+        }
+    });
+}
+fn board(ui: &mut Page, req: &Request, rows: &[Json], summary: &Json, status: &str, next: Option<u32>) {
+    ui.el(Header).class("hero").with(|ui| {
+        ui.el(P).class("eyebrow").text("Operations / Overview"); ui.el(H1).text("Incident queue");
+        ui.el(P).class("lede").text("Track incoming reports from first signal to resolution.");
+    });
+    ui.el(Div).class("split").with(|ui| {
+        ui.el(Section).class("queue").region("register").label("Incident register").with(|ui| {
+            totals(ui, summary, status);
+            ui.el(Div).class("queue-head").with(|ui| {
+                ui.el(Div).with(|ui| { ui.el(P).class("eyebrow").text("02 / Register"); ui.el(H2).text("Incident register"); });
+                ui.get("/").visit("register").class("filters").with(|ui| {
+                    ui.el(Label).class("sr-only").attr(Attr::For, "status").text("Filter by status");
+                    ui.el(Select).attr(Attr::Name, "status").attr(Attr::Id, "status").with(|ui| {
+                        for key in ["all", "open", "acknowledged", "resolved"] {
+                            let option = ui.el(Choice).attr(Attr::Value, key);
+                            if key == status { option.attr(Attr::Selected, "").text(label(key)); } else { option.text(label(key)); }
+                        }
+                    });
+                    ui.el(Button).class("secondary").text("Apply filter");
+                });
+            });
+            if rows.is_empty() {
+                ui.el(Div).class("empty").with(|ui| {
+                    if status == "all" { ui.el(H3).text("No incidents here."); } else { ui.el(H3).text(&format!("No {} incidents.", status)); }
+                    if status == "all" { ui.el(P).text("New reports will appear in this register."); }
+                    else { ui.el(A).href("/").visit("register").text("View all incidents"); }
+                });
+            } else {
+                ui.el(Ol).class("register").with(|ui| {
+                    for row in rows {
+                        let id = number(row, "id");
+                        ui.el(Li).with(|ui| {
+                            ui.el(Div).with(|ui| {
+                                ui.el(Small).class("meta").text(&format!("INC-{:04} / {}", id, text(row, "service")));
+                                ui.el(A).class("subject").href(&path(id)).visit("feed").text(text(row, "title"));
+                            });
+                            ui.component(&Badge(text(row, "status")));
+                        });
+                    }
+                });
+                if let Some(cursor) = next { ui.el(A).class("back").href(&format!("/?status={}&before={}", status, cursor)).visit("register").text("Older incidents"); }
+            }
+            operator(ui, req);
+        });
+        intake(ui, "", "", "", "");
+    });
+}
+fn detail_page(ui: &mut Page, req: &Request, row: &Json, events: &[Json]) {
+    let id = number(row, "id"); let revision = number(row, "revision"); let status = text(row, "status");
+    back(ui);
+    ui.el(Header).class("hero detail").with(|ui| {
+        ui.el(P).class("eyebrow").text(&format!("Incident / INC-{:04}", id)); ui.el(H1).text(text(row, "title"));
+        ui.el(Div).class("context").with(|ui| { ui.component(&Badge(status)); ui.el(Span).text(text(row, "service")); });
+    });
+    ui.el(Div).class("split").with(|ui| {
+        ui.el(Section).class("queue").with(|ui| {
+            ui.el(P).class("eyebrow").text("Activity / Newest first"); ui.el(H2).text("Timeline");
+            ui.el(Ol).class("timeline").label("Incident timeline").with(|ui| {
+                for event in events {
+                    ui.el(Li).with(|ui| {
+                        ui.el(Span).class("rev").text(&format!("R{:02}", number(event,"revision")));
+                        ui.el(Div).with(|ui| {
+                            let status = text(event, "status");
+                            ui.el(H3).text(if status == "open" { "Opened" } else { label(status) });
+                            ui.el(P).text(event.get("actor").and_then(Json::as_str).unwrap_or("Local operator"));
+                            ui.el(Time).text(text(event, "recorded"));
+                        });
+                    });
+                }
+            });
+        });
+        ui.el(Aside).class("intake").with(|ui| {
+            ui.el(P).class("eyebrow").text(&format!("Workflow / Revision {:02}", revision));
+            ui.el(H2).text(if status == "resolved" { "Incident closed" } else { "Next action" });
+            let (action, button, message) = match status {
+                "open" => ("acknowledge", "Acknowledge incident", "Confirm that an operator is investigating this report."),
+                "acknowledged" => ("resolve", "Resolve incident", "Mark the service as recovered and close this report."),
+                _ => ("", "", "The service has recovered. Its incident history remains in the register."),
+            };
+            ui.el(P).class("muted").text(message);
+            operator(ui, req);
+            if !action.is_empty() {
+                ui.post(&format!("{}/transition", path(id))).visit("feed").with(|ui| {
+                    ui.el(Input).attr(Attr::Type, "hidden").attr(Attr::Name, "action").attr(Attr::Value, action).empty();
+                    ui.el(Input).attr(Attr::Type, "hidden").attr(Attr::Name, "revision").attr(Attr::Value, &revision.to_string()).empty();
+                    ui.el(Button).class("primary").text(button);
+                });
+            }
+        });
+    });
+}

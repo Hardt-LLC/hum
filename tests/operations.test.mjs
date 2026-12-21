@@ -1,20 +1,22 @@
 import assert from 'node:assert/strict';
 import { execFile, execFileSync } from 'node:child_process';
+import { channel } from 'node:diagnostics_channel';
 import { once } from 'node:events';
 import { createServer as httpServer, request } from 'node:http';
 import { createServer as httpsServer } from 'node:https';
 import { connect } from 'node:net';
 import { promisify } from 'node:util';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { setTimeout as delay } from 'node:timers/promises';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { basename, join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { serve } from './serve.mjs';
 import { testClient } from '../host/testing.mjs';
 import { createServer } from '../host/server.mjs';
 import { startEngine } from '../host/engine.mjs';
 import { Worker } from '../host/worker.mjs';
+import { createRedis } from '../host/redis.mjs';
 
 const endpoint = '/_hum/metrics';
 const upstream = '00-0123456789abcdef0123456789abcdef-fedcba9876543210-01';
@@ -161,12 +163,19 @@ const sqlRouter = `
   const [journal, gate] = process.argv.slice(1);
   if (gate && fs.existsSync(gate)) process.exit();
   console.log('http\\t3\\t' + JSON.stringify([{id:'notes', sql:'CREATE TABLE notes(value INTEGER NOT NULL)'}]));
-  let awaitingSql = false;
+  let awaitingSql = false, held = false;
   const reply = body => console.log(JSON.stringify({status:200, kind:'text', body, title:'', allow:'', location:''}));
   require('node:readline').createInterface({input:process.stdin}).on('line', line => {
-    if (awaitingSql) { awaitingSql = false; reply(line); return; }
+    if (awaitingSql) {
+      awaitingSql = false;
+      if (!held) return reply(line);
+      fs.writeFileSync(journal, 'uncommitted');
+      const timer = setInterval(() => { if (fs.existsSync(gate)) { clearInterval(timer); reply(line); } }, 10);
+      return;
+    }
     const [method, path] = line.split('\\t');
-    if (path === '/stored') {
+    held = path === '/held';
+    if (held || path === '/stored') {
       awaitingSql = true;
       console.log('SQL\\t' + JSON.stringify(method === 'PUT' ? ['execute','INSERT INTO notes VALUES (?)',[71]] : ['query','SELECT value FROM notes',[]]));
       return;
@@ -281,6 +290,37 @@ test('readiness withdraws a live worker whose idle SQLite connection stops answe
   assert.equal(health.snapshot().sql, false);
 });
 
+for (const enabled of [false, true]) {
+  test(`readiness leaves a busy SQL transaction intact with Redis ${enabled ? 'enabled' : 'disabled'}`,
+    {skip:enabled && !process.env.HUM_TEST_REDIS, timeout:8000}, async t => {
+    const dir = mkdtempSync(join(tmpdir(), 'hum-healthy-transaction-'));
+    t.after(() => rmSync(dir, {recursive:true, force:true}));
+    const journal = join(dir, 'uncommitted'), gate = join(dir, 'release');
+    const shared = enabled ? createRedis(process.env.HUM_TEST_REDIS, basename(dir)) : null; // PING only; no keys.
+    t.after(() => shared?.close());
+    await shared?.connect();
+    let health, opened = 0;
+    const sockets = channel('net.client.socket'), observe = () => { opened++; };
+    sockets.subscribe(observe); t.after(() => sockets.unsubscribe(observe));
+    const children = [], spawn = options => { const w = new Worker(options); children.push(w); return w; };
+    t.after(async () => { for (const w of children) w.stop(); await Promise.all(children.map(w => w.closed)); });
+    const worker = spawn({command:process.execPath, args:['-e', sqlRouter, journal, gate], frameTimeoutMs:3000});
+    await worker.probe();
+    const engine = await startEngine(worker, JSON.parse, {database:':memory:', startWorker:spawn, shared,
+      observeDependencies:value => { health = value; }});
+    const send = (method, path) => engine.exchange(method, `${method}\t${path}\t\t\t\n`, null, null, () => true, () => {});
+    const pending = send('PUT', '/held');
+    try {
+      await until(() => existsSync(journal));
+      assert.equal(await health.ready(), true);
+      assert.equal(health.snapshot().redis, enabled ? true : undefined);
+      assert.equal(opened, 0, 'readiness must not open a network connection');
+    } finally { writeFileSync(gate, 'release'); }
+    assert.equal((await pending).body, '1');
+    assert.deepEqual(JSON.parse((await send('GET', '/stored')).body), [{value:71}]);
+  });
+}
+
 test('readiness stays closed before a required preflight and after a failed first probe', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'hum-first-probe-'));
   t.after(() => rmSync(dir, {recursive:true, force:true}));
@@ -312,6 +352,8 @@ test('a durable router recovers after failed re-probes without replaying an inte
   assert.equal((await fetch(base + '/readyz')).status, 503);
   await until(async () => /^hum_recovery_attempts_total [2-9]/m.test(await (await fetch(base + endpoint)).text()));
   const down = await (await fetch(base + endpoint)).text();
+  assert.match(down, /^hum_recovery_failures_total [1-9]/m);
+  assert.match(down, /^hum_last_healthy_timestamp_seconds [1-9]/m);
   assert.match(down, /^hum_dependency_up\{dependency="worker"\} 0$/m);
   assert.match(down, /^hum_dependency_up\{dependency="sql"\} 0$/m);
   assert.equal((await fetch(base + '/write', {method:'POST'})).status, 503);

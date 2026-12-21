@@ -13,7 +13,7 @@ use std::io;
 use std::rc::Rc;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
-use wire::Connection;
+use wire::{Command, Connection};
 
 fn allowed(op: &str, tokens: &str) -> bool {
     let mut words = tokens.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').filter(|s| !s.is_empty()).peekable();
@@ -106,21 +106,19 @@ impl Connection {
         if !fits(op, sql, params) { return None; }
         let reply = self.statement(read, op, sql, params)?;
         if self.state != b'T' { return None; }
-        if op == "query" && reply.columns && reply.command.starts_with("SELECT ") {
-            return Some(Json::Array(reply.rows));
+        match reply.command {
+            Command::Selected(n) if op == "query" && reply.columns && n as usize == reply.rows.len() => Some(Json::Array(reply.rows)),
+            Command::Changed(n) if op == "execute" && !reply.columns => Some(Json::u32(n)),
+            _ => None,
         }
-        if op != "execute" || reply.columns { return None; }
-        let count = reply.command.strip_prefix("INSERT 0 ").or_else(|| reply.command.strip_prefix("UPDATE "))
-            .or_else(|| reply.command.strip_prefix("DELETE "))?;
-        Some(Json::u32(count.parse::<u32>().ok()?))
     }
 
     fn finish(&mut self, response: Response, failed: bool, read: bool, timing: &mut Option<Timing>) -> Response {
         let commit = dispatch::commit_sql(response.status(), failed, self.state == b'T');
         if self.state == b'T' || self.state == b'E' {
-            let action = if commit { "COMMIT" } else { "ROLLBACK" };
             let start = timing.as_ref().map(|_| Instant::now());
-            let result = self.control(action, action, b'I');
+            let result = if commit { self.control("COMMIT", Command::Commit, b'I') }
+                else { self.control("ROLLBACK", Command::Rollback, b'I') };
             if let (Some(t), Some(at)) = (timing.as_mut(), start) {
                 t.end = Some((if commit { "commit" } else { "rollback" }, micros(at)));
             }
@@ -155,7 +153,7 @@ impl Connection {
 // Use the hosted adapter's advisory lock and append-only history. Never adopt
 // an unrelated database, even if it happens to contain a table of that name.
 fn migrate(conn: &mut Connection, steps: &[(&str, &str)]) -> Option<()> {
-    conn.control("BEGIN ISOLATION LEVEL READ COMMITTED", "BEGIN", b'T')?;
+    conn.control("BEGIN ISOLATION LEVEL READ COMMITTED", Command::Begin, b'T')?;
     conn.exchange("SELECT 1 AS locked FROM pg_advisory_xact_lock(1215655219, 1)", &[])?;
     let catalog = conn.exchange("SELECT 1 AS valid FROM pg_class WHERE relnamespace='public'::regnamespace AND relname='hum_migrations'
         AND relkind='r' AND relpersistence='p' AND NOT (relispartition OR relhassubclass OR relhasrules OR relhastriggers OR relrowsecurity)
@@ -188,7 +186,7 @@ fn migrate(conn: &mut Connection, steps: &[(&str, &str)]) -> Option<()> {
             conn.exchange("INSERT INTO public.hum_migrations(step,id,sql) VALUES ($1,$2,$3)", &values)?;
         }
     }
-    conn.control("COMMIT", "COMMIT", b'I')
+    conn.control("COMMIT", Command::Commit, b'I')
 }
 
 #[derive(Clone, Copy)]

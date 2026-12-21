@@ -128,14 +128,46 @@ struct BrandPage { after: Option<i64>, size: u32 }
 impl<'a> Bind<'a> for BrandPage {
     fn bind(f: Fields<'a>) -> Result<Self, Invalid> {
         f.only(&["after_id", "size"])?;
-        Ok(Self { after: if f.has("after_id") { Some(cursor(&f, "after_id")?) } else { None },
+        Self::parse(&f)
+    }
+}
+
+impl BrandPage {
+    fn parse(f: &Fields<'_>) -> Result<Self, Invalid> {
+        Ok(Self { after: if f.has("after_id") { Some(cursor(f, "after_id")?) } else { None },
             size: if f.has("size") { f.u32("size", 1, 64)? } else { 32 } })
     }
 }
 
+struct MatchingItems<'a> { without: bool, name: Option<&'a str>, min: Option<i64>, page: BrandPage }
+impl<'a> Bind<'a> for MatchingItems<'a> {
+    fn bind(f: Fields<'a>) -> Result<Self, Invalid> {
+        f.only(&["mode", "name", "min_rank", "after_id", "size"])?;
+        let without = if f.has("mode") { match f.text("mode", 7)? {
+            "with" => false, "without" => true, _ => return Err(Invalid::new("mode", "Use with or without")),
+        } } else { false };
+        Ok(Self { without, name: if f.has("name") { Some(f.text("name", 120)?) } else { None },
+            min: if f.has("min_rank") { Some(cursor(&f, "min_rank")?) } else { None }, page: BrandPage::parse(&f)? })
+    }
+}
+
+fn matching_items(db: &Database, req: &Request) -> Response {
+    let args = match req.bind_query::<MatchingItems>() { Ok(v) => v, Err(e) => return e };
+    let key = BRAND_ID.matches(ITEM_BRAND);
+    let mut filters = Vec::new();
+    if let Some(name) = args.name { filters.push(NAME.eq(name)); }
+    if let Some(min) = args.min { filters.push(RANK.ge(min)); }
+    let predicate = if args.without { Predicate::not_exists::<Item>(key, &filters) } else { Predicate::exists::<Item>(key, &filters) };
+    brand_page(db, Brand::select().filter(predicate), args.page)
+}
+
 fn brands(db: &Database, req: &Request) -> Response {
     let args = match req.bind_query::<BrandPage>() { Ok(v) => v, Err(e) => return e };
-    match db.select(Brand::select().page(Keyset::Id(BRAND_ID, args.after), Order::Asc, args.size)) {
+    brand_page(db, Brand::select(), args)
+}
+
+fn brand_page(db: &Database, select: Select<'_, Brand>, args: BrandPage) -> Response {
+    match db.select(select.page(Keyset::Id(BRAND_ID, args.after), Order::Asc, args.size)) {
         Ok(rows) => Response::json(200, Json::Array(rows.into_iter().map(Brand::json).collect())), Err(e) => e,
     }
 }
@@ -175,10 +207,10 @@ fn feature(db: &mut Database, req: &Request) -> Response {
     Response::from(db.transaction(|tx| {
         let inserted = tx.execute("INSERT INTO catalog_features(brand_id,item_id) SELECT catalog_brands.id,catalog_items.id FROM catalog_brands INNER JOIN catalog_items ON catalog_items.id = ? WHERE catalog_brands.id = ? ON CONFLICT (brand_id,item_id) DO NOTHING",
             vec![Json::i64(input.item), Json::i64(input.brand)])?;
-        if inserted != 1 { return Err(Response::error(409, "Cannot feature this item for this brand")); }
+        tx.expect_one(inserted, "Cannot feature this item for this brand")?;
         if let Some(old) = input.replaces {
             let removed = tx.delete(FEATURES, vec![FEATURE_BRAND.eq(input.brand), FEATURE_ITEM.eq(old)])?;
-            if removed != 1 { return Err(Response::error(409, "The item to replace is not featured by this brand")); }
+            tx.expect_one(removed, "The item to replace is not featured by this brand")?;
         }
         Ok(Response::empty(201))
     }))
@@ -267,6 +299,7 @@ fn main() -> std::io::Result<()> {
     app.read("/items/stats", stats);
     app.read("/brands", brands);
     app.read("/brands/items", brand_items);
+    app.read("/brands/matching-items", matching_items);
     app.read("/brands/featured", brand_items);
     app.read("/brands/feature-board", feature_board);
     app.read("/brands/feature-stats", stats);
@@ -282,5 +315,6 @@ fn main() -> std::io::Result<()> {
         Migration::Index("brand-rank-index", "catalog_brand_rank", ITEMS, &[ITEM_BRAND.column(), RANK.column()]),
         Migration::Index("brand-item-index", "catalog_brand_item", ITEMS, &[ITEM_BRAND.column(), ID.column()]),
         Migration::Sql("featured-items", "CREATE TABLE catalog_features(brand_id BIGINT NOT NULL REFERENCES catalog_brands(id),item_id BIGINT NOT NULL REFERENCES catalog_items(id),PRIMARY KEY (brand_id,item_id))"),
+        Migration::IndexNotNull("published-name-index", "catalog_published_name", ITEMS, &[ITEM_BRAND.column(), NAME.column()], ITEM_BRAND.column()),
     ])
 }

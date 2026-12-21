@@ -181,11 +181,14 @@ function registry() {
       duration.render(lines, name);
       lines.push(`# TYPE ${stageName} histogram`);
       for (const [stage, hist] of Object.entries(stages)) hist.render(lines, stageName, `stage="${stage}"`);
-      const {worker, sql, attempts, recoveries} = dependencies();
+      const {worker, sql, redis, attempts, failures, recoveries, lastHealthy} = dependencies();
       lines.push('# TYPE hum_dependency_up gauge', `hum_dependency_up{dependency="worker"} ${Number(worker)}`);
       if (sql !== undefined) lines.push(`hum_dependency_up{dependency="sql"} ${Number(sql)}`);
+      if (redis !== undefined) lines.push(`hum_dependency_up{dependency="redis"} ${Number(redis)}`);
       lines.push('# TYPE hum_recovery_attempts_total counter', `hum_recovery_attempts_total ${attempts}`,
-        '# TYPE hum_recoveries_total counter', `hum_recoveries_total ${recoveries}`);
+        '# TYPE hum_recovery_failures_total counter', `hum_recovery_failures_total ${failures}`,
+        '# TYPE hum_recoveries_total counter', `hum_recoveries_total ${recoveries}`,
+        '# TYPE hum_last_healthy_timestamp_seconds gauge', `hum_last_healthy_timestamp_seconds ${lastHealthy}`);
       traces?.metrics(lines);
       return lines.join('\n') + '\n';
     },

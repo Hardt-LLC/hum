@@ -26,7 +26,7 @@ if [[ -f host/new.mjs ]]; then default=examples/desk; fi
 usage() {
     echo 'Usage: ./hum {dev|watch|serve|native} [package] [port] | ./hum {build|export} [package] | ./hum worker [package] [args...] | ./hum test | ./hum release [--native] [package] [image:tag]' >&2
     if [[ -f host/new.mjs ]]; then
-        echo 'Choose a starter: ./hum new --list | ./hum new [--server|--api|--sql|--jobs|--fieldnotes|--relay|--triage|--native] [--postgres] [--ci] [--dry-run] <destination>' >&2
+        echo 'Choose a starter: ./hum new --list | ./hum new [--server|--api|--sql|--jobs|--fieldnotes|--relay|--triage|--oncall|--native] [--postgres] [--ci] [--dry-run] <destination>' >&2
         echo 'Generate a resource API: ./hum generate resource <name> <field>:<text|integer|bool>... [--ci] [--dry-run]' >&2
         echo 'Generate related APIs: ./hum generate models <name> <schema.json> [--admin] [--ci] [--dry-run]' >&2
         echo 'Plan model changes: ./hum generate models <name> <schema.json> --update [--previous old.json] [--apply]' >&2
@@ -124,6 +124,10 @@ DOCKER
 
 release() (
     # Never send the workspace, secrets or compiler to the image builder.
+    if [[ -n ${HUM_VISITS+x} && $(node host/inspect.mjs "$package" "$binary") != http ]]; then
+        echo 'HUM_VISITS requires a hosted HTTP router.' >&2
+        exit 2
+    fi
     local stage
     stage=$(mktemp -d)
     trap 'rm -rf -- "$stage"' EXIT
@@ -131,7 +135,10 @@ release() (
     cp host/{server,worker,policy,security,http,engine,store,sql,sql-worker,sqlite-file,database,postgres,redis,auth,accounts,identity,files,s3,streams,operations}.mjs "$stage/host/"
     node host/adapters.mjs release "$stage/host"
     cp web/{hum.js,wire.mjs} "$out/rattle-licenses.tar.gz" LICENSE "$stage/web/"
-    if [[ -n ${HUM_PAGE_SCRIPT+x} ]]; then
+    if [[ -n ${HUM_VISITS+x} ]]; then
+        [[ -f web/visit.js && ! -L web/visit.js ]] || { echo 'Expected a regular web/visit.js.' >&2; exit 2; }
+        cp web/visit.js "$stage/web/app.js"
+    elif [[ -n ${HUM_PAGE_SCRIPT+x} ]]; then
         if [[ $HUM_PAGE_SCRIPT != "$PWD/$package/app.js" || ! -f $HUM_PAGE_SCRIPT || -L $HUM_PAGE_SCRIPT ]]; then
             echo 'Release modules must be the absolute path to a regular app.js in the selected package.' >&2
             exit 2
@@ -149,6 +156,23 @@ native_image=false
 if [[ $command = release && ${2:-} = --native ]]; then
     native_image=true
     set -- release "${@:3}"
+fi
+# Visits use the same single, nonce-protected module slot as a custom client.
+# Let watch snapshot it once and hand serve the checked copy, not the live file.
+if [[ -n ${HUM_VISITS+x} ]]; then
+    case "$command" in
+        dev|watch|serve|release|native)
+            if [[ $native_image = true || $command = native ]]; then
+                echo 'HUM_VISITS requires a hosted HTTP router.' >&2; exit 2
+            fi
+            if [[ $HUM_VISITS != 1 || -n ${HUM_PAGE_SCRIPT+x} || ( ${2:-} = site && -f site/build.mjs ) ]]; then
+                echo 'HUM_VISITS requires 1, a hosted HTTP router and no HUM_PAGE_SCRIPT.' >&2; exit 1
+            fi
+            if [[ $command != release ]]; then
+                export HUM_PAGE_SCRIPT="$PWD/web/visit.js"
+                unset HUM_VISITS
+            fi ;;
+    esac
 fi
 if [[ -n ${HUM_NATIVE_KEYS+x}${HUM_NATIVE_SESSION_TTL+x}${HUM_NATIVE_RATE_LIMIT+x}${HUM_NATIVE_TIMING+x} && ( $command = dev || $command = watch || $command = serve ) ]]; then
     echo 'HUM_NATIVE_KEYS, HUM_NATIVE_SESSION_TTL, HUM_NATIVE_RATE_LIMIT and HUM_NATIVE_TIMING require ./hum native. Use HUM_KEYS for hosted access keys.' >&2
@@ -211,8 +235,8 @@ case "$command" in
             if (( ${#tests[@]} )); then exec node --test "${tests[@]}"; fi
             exit 0
         fi
-        build test examples/desk examples/counter examples/server examples/api examples/ledger examples/gateway examples/native examples/dispatch examples/jobs examples/catalog examples/fieldnotes examples/relay examples/triage site bench/routes bench/service/app bench/service/codec bench/reliability/app
-        exec node --test bench/service/{client,regression}.test.mjs tests/{auth,board,catalog,dispatch,fieldnotes,files,gateway,generate,http,identity,jobs,ledger,live,native,new,operations,package,pg-tunnel,policy,postgres,records,redis,relay,s3,security,service,sql,state,store,streams,tools,triage,watch}.test.mjs ;;
+        build test examples/desk examples/counter examples/server examples/api examples/ledger examples/gateway examples/native examples/dispatch examples/jobs examples/catalog examples/fieldnotes examples/relay examples/triage examples/oncall site bench/routes bench/service/app bench/service/codec bench/reliability/app
+        exec node --test bench/service/{client,regression}.test.mjs tests/{auth,board,catalog,dispatch,fieldnotes,files,gateway,generate,http,identity,jobs,ledger,live,native,new,oncall,operations,package,pg-tunnel,policy,postgres,records,redis,relay,s3,security,service,sql,state,store,streams,tools,triage,watch}.test.mjs ;;
     watch)
         [[ $# -le 3 ]] || usage
         exec node host/watch.mjs "$package" "${@:3}" ;;
