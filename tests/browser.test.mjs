@@ -42,8 +42,8 @@ test('native HTML forms edit the JSON API without JavaScript or a live document'
   const tasks = await (await page.request.get(`${base}/api/tasks?state=done`)).json();
   assert.deepEqual(tasks.at(-1), {id: 3, title, done: true});
   await page.getByRole('link', {name: 'API reference'}).click();
-  await page.getByRole('heading', {name: '/api/tasks/{id}', exact: true}).waitFor();
-  const list = page.getByRole('article').filter({has: page.getByRole('heading', {name: 'GET · List tasks', exact: true})});
+  await page.getByRole('link', {name: 'GET /api/tasks', exact: true}).click();
+  const list = page.getByRole('article');
   const schema = list.getByText('application/json schema', {exact: true}).first();
   await schema.focus();
   await page.keyboard.press('Enter');
@@ -54,6 +54,45 @@ test('native HTML forms edit the JSON API without JavaScript or a live document'
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
   await page.getByRole('link', {name: 'OpenAPI JSON'}).click();
   assert.ok(JSON.parse(await page.locator('body').innerText()).paths['/api/tasks/{id}'].patch);
+});
+
+test('API filters and bookmarked write operations are read-only with scripts off', async t => {
+  const base = await serve(t, 'server');
+  const browser = await chromium.launch({channel: process.env.HUM_BROWSER});
+  t.after(() => browser.close());
+  const page = await browser.newPage({javaScriptEnabled: false, viewport: {width: 320, height: 640}});
+  page.setDefaultTimeout(6000);
+  const unexpected = [];
+  page.on('request', req => {
+    const {pathname} = new URL(req.url());
+    if (req.method() !== 'GET' || (req.isNavigationRequest() && pathname !== '/docs')) {
+      unexpected.push(`${req.method()} ${pathname}`);
+    }
+  });
+  await page.goto(base + '/docs');
+  await page.getByLabel('Method', {exact: true}).selectOption('PATCH');
+  await page.getByRole('button', {name: 'Browse'}).click();
+  const operations = page.getByRole('navigation', {name: 'Operations'});
+  assert.deepEqual(await operations.getByRole('link').allTextContents(), ['PATCH /api/tasks/{id}']);
+  await operations.getByRole('link').click();
+  const bookmark = new URL(page.url());
+  assert.equal(bookmark.searchParams.get('method'), 'PATCH');
+  assert.equal(bookmark.searchParams.get('path'), '/api/tasks/{id}');
+  await page.reload();
+  await page.getByRole('heading', {name: 'PATCH /api/tasks/{id}', exact: true}).waitFor();
+  const article = await page.getByRole('article').innerText();
+  assert.match(article, /id · path \(required\)[\s\S]*integer 0 to 4294967295/);
+  assert.match(article, /done\s+required\s+boolean/);
+  assert.doesNotMatch(article, /Create a task/);
+  await page.getByRole('link', {name: 'All operations'}).click();
+  await page.getByLabel('Path', {exact: true}).selectOption('/api/tasks');
+  await page.getByLabel('Method', {exact: true}).selectOption('PATCH');
+  await page.getByRole('button', {name: 'Browse'}).click();
+  await page.getByText('No matching operations.', {exact: true}).waitFor();
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  await page.goto(base + '/docs?path=private-marker');
+  assert.doesNotMatch(await page.content(), /private-marker/);
+  assert.deepEqual(unexpected, []);
 });
 
 test('Dispatch works without client JavaScript and keeps a rejected handoff editable', async t => {

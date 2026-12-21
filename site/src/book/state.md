@@ -89,6 +89,42 @@ Both full and partial refunds are supported. Zero, negative, non-integer or out-
 
 **Persistence boundary.** A debit transfers from the budget into a new expense. A refund transfers in the opposite direction. The handler compares the quoted outstanding amount in the expense `UPDATE` and compares the quoted remaining budget in a second `UPDATE`. Both must change exactly one row in the same [transaction](sql.html#transactions); no preliminary read is needed for a refund. This is what connects the arithmetic to real balances, not the proof alone. The 10,000-cent total across the budget and all outstanding expenses assumes the original opening balance, these writers, correct SQL execution and a durable commit. The proof does not verify the database, disk, host, HTTP delivery or authorization. This example is a shared ledger; restrict access before entering real data.
 
+## Hold the last units of stock {#stock}
+
+The same [Ledger example](sql.html#ledger) has a separate ten-unit stock pool. `GET /inventory` returns `capacity`, `available`, `held` and `confirmed`. Choose a positive integer reservation ID that has never been used. With a fresh Ledger running:
+
+```sh
+base=http://127.0.0.1:4317
+curl -i --json '{"units":10}' "$base/reservations/7"
+# 201: {"id":7,"units":10,"state":"held"}
+curl -sS "$base/inventory"
+# {"capacity":10,"available":0,"held":10,"confirmed":0}
+curl -i -X POST "$base/reservations/7/confirm"
+# 200: {"id":7,"units":10,"state":"confirmed"}
+```
+
+To give the units back instead, use `POST /reservations/7/release` **while the reservation is held**. Confirmation and release take their quantity from the stored reservation, not the request body. Either operation closes the entire hold. `GET /reservations/7` shows the current state. A missing reservation reads or settles as `404`. A duplicate ID, insufficient stock, or settling an already confirmed or released ID returns `409` without changing the stock. A zero or non-`u32` hold size returns `422`.
+
+The [checked transitions](dispatch.html#reservations) calculate replacement balances. A unique insert prevents reusing a reservation ID; a conditional update matches that ID, its units and its held state. The same transaction must also replace the stock counts it observed. Starting with ten, available plus held plus confirmed stays ten across these writes. Retrying a successful hold with the same ID or retrying settlement cannot allocate stock again, even after another reservation takes the same number of units. Keep terminal rows: deleting them would allow old IDs to name new holds.
+
+## Capture against a payment authorization {#payments}
+
+Ledger also has independent payment records. They neither charge the shared expense budget nor confirm stock. Each authorization fixes a ceiling in cents. Choose a new positive integer ID. `GET /payments/:id` returns the current quote, or `404` for a missing record.
+
+```sh
+base=http://127.0.0.1:4317
+curl -i --json '{"authorized":1000}' "$base/payments/9"
+# 201: {"id":9,"authorized":1000,"captured":0,"refunded":0,"uncaptured":1000,"outstanding":0}
+curl -i --json '{"authorized":1000,"captured":0,"refunded":0,"cents":750}' "$base/payments/9/captures"
+# 200: {"id":9,"authorized":1000,"captured":750,"refunded":0,"uncaptured":250,"outstanding":750}
+curl -i --json '{"authorized":1000,"captured":750,"refunded":0,"cents":300}' "$base/payments/9/refunds"
+# 200: {"id":9,"authorized":1000,"captured":750,"refunded":300,"uncaptured":250,"outstanding":450}
+```
+
+Only 250 cents can still be captured, not 550. A refund changes the outstanding charge, not the original authorization or the lifetime captured total. Send exactly the three quoted counters plus a positive `cents` amount. A malformed field, a zero amount or a value outside `u32` returns `422`; the HTTP endpoint also requires a positive authorization. A duplicate ID, a stale or inconsistent quote, a missing payment on change, an overcapture or an overrefund returns `409`.
+
+The [payment API](dispatch.html#payments) checks the arithmetic. One SQL update matches the ID, fixed authorization and **both** old lifetime totals before replacing them. At least one counter strictly increases on every success, so its quote cannot succeed again even if the net charge returns to its old value. A conflict or lost reply is a reason to read the record, not to blindly retry a fresh quote. These are shared local accounting records: the example does not authenticate payers, contact a payment processor, send money, or guarantee that a client received a committed result.
+
 ## Parallel reads {#readers}
 
 Register GET handlers on a stored router with `read`, not `get`. A read receives `&State` instead of `&mut State`. Keep reads, guards and middleware free of side effects, including mutation through shared references. A stored router rejects mutable GET handlers at startup.

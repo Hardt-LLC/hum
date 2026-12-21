@@ -18,3 +18,10 @@ pub quota_split : (used limit : ℕ) → used ≤ limit → used + (limit - used
 quota_split used limit fits = omega
 
 pub ruleset dispatch-quota_remaining-default_tactic = (default_tactic, quota_split)
+
+-- Two successive exact differences partition the original authorization even at u32::MAX.
+pub payment_partition : (authorized captured refunded : ℕ) → refunded ≤ captured → captured ≤ authorized →
+    (authorized - captured) + (captured - refunded) + refunded ≡ authorized
+payment_partition authorized captured refunded backed covered = omega
+
+pub ruleset dispatch-payment_totals-default_tactic = (default_tactic, payment_partition)

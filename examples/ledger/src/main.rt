@@ -1,8 +1,9 @@
-//! A shared expense ledger with a 10,000-cent opening balance.
+//! A shared expense budget, stock reservations and authorized payment ledgers.
 #![dialect(Rust)]
 
 use hum::{bounded_transfer, Bind, Database, Fields, Invalid, Json, Request, Response, Router};
 use hum::query::{Column, Integer, Migration, Order, Table, Text};
+use hum::verified::{Inventory, Payment, Reservation, ReservationStatus};
 
 const OPENING: u32 = 10000;
 const ENTRIES: Table = Table::new("entries");
@@ -19,6 +20,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
     ("budget", "CREATE TABLE budget(id INTEGER PRIMARY KEY CHECK(id = 1), remaining INTEGER NOT NULL CHECK(remaining >= 0)) STRICT"),
     ("opening-balance", "INSERT INTO budget(id,remaining) VALUES (1,10000)"),
     ("refunded-cents", "ALTER TABLE entries ADD COLUMN refunded INTEGER NOT NULL DEFAULT 0 CHECK(refunded >= 0 AND refunded <= cents)"),
+    ("inventory", "CREATE TABLE inventory(id INTEGER PRIMARY KEY CHECK(id = 1), capacity INTEGER NOT NULL CHECK(capacity BETWEEN 0 AND 4294967295), held INTEGER NOT NULL CHECK(held BETWEEN 0 AND capacity), confirmed INTEGER NOT NULL CHECK(confirmed BETWEEN 0 AND capacity - held)) STRICT"),
+    ("opening-stock", "INSERT INTO inventory(id,capacity,held,confirmed) VALUES (1,10,0,0)"),
+    ("reservations", "CREATE TABLE reservations(id INTEGER PRIMARY KEY, units INTEGER NOT NULL CHECK(units BETWEEN 1 AND 4294967295), state TEXT NOT NULL CHECK(state IN ('held','confirmed','released'))) STRICT"),
+    ("payments", "CREATE TABLE payments(id INTEGER PRIMARY KEY, authorized INTEGER NOT NULL CHECK(authorized BETWEEN 1 AND 4294967295), captured INTEGER NOT NULL DEFAULT 0 CHECK(captured BETWEEN 0 AND authorized), refunded INTEGER NOT NULL DEFAULT 0 CHECK(refunded BETWEEN 0 AND captured)) STRICT"),
 ];
 
 struct Expense<'a> { memo: &'a str, cents: u32 }
@@ -37,9 +42,9 @@ fn list(db: &Database, _: &Request) -> Response {
     }
 }
 
-struct EntryId(i64);
+struct LedgerId(i64);
 
-impl<'a> Bind<'a> for EntryId {
+impl<'a> Bind<'a> for LedgerId {
     fn bind(fields: Fields<'a>) -> Result<Self, Invalid> {
         Ok(Self(fields.i64("id", 1, 9007199254740991)?))
     }
@@ -56,7 +61,7 @@ impl<'a> Bind<'a> for Refund {
 }
 
 fn quote(db: &Database, req: &Request) -> Result<Response, Response> {
-    let id = req.bind_params::<EntryId>()?.0;
+    let id = req.bind_params::<LedgerId>()?.0;
     let row = db.query("SELECT entries.id,memo,cents,cents - refunded AS outstanding,remaining FROM entries CROSS JOIN budget WHERE entries.id = ? AND budget.id = 1", vec![Json::i64(id)])?
         .pop().ok_or_else(|| Response::error(404, "Expense not found"))?;
     Ok(Response::json(200, row))
@@ -86,7 +91,7 @@ fn debit(db: &mut Database, req: &Request) -> Result<Response, Response> {
 }
 
 fn refund(db: &mut Database, req: &Request) -> Result<Response, Response> {
-    let id = req.bind_params::<EntryId>()?.0;
+    let id = req.bind_params::<LedgerId>()?.0;
     let change = req.bind_json::<Refund>()?;
     let (outstanding, remaining) = bounded_transfer(change.outstanding, change.remaining, change.cents, OPENING)
         .ok_or_else(|| Response::error(409, "Refund exceeds the expense or budget limit"))?;
@@ -101,6 +106,149 @@ fn refund(db: &mut Database, req: &Request) -> Result<Response, Response> {
     })
 }
 
+fn stored_count(row: &Json, key: &str) -> Result<u32, Response> {
+    row.get(key).and_then(Json::as_u32).ok_or_else(|| Response::error(500, "Invalid stored counter"))
+}
+
+fn inventory(db: &Database) -> Result<Inventory, Response> {
+    let row = db.query("SELECT capacity,held,confirmed FROM inventory WHERE id = 1", vec![])?
+        .pop().ok_or_else(|| Response::error(500, "Missing inventory"))?;
+    Inventory::new(stored_count(&row, "capacity")?, stored_count(&row, "held")?, stored_count(&row, "confirmed")?)
+        .ok_or_else(|| Response::error(500, "Invalid stored inventory"))
+}
+
+fn show_inventory(db: &Database, _: &Request) -> Result<Response, Response> {
+    let stock = inventory(db)?;
+    Ok(Response::json(200, Json::object(vec![("capacity", Json::u32(stock.capacity())), ("available", Json::u32(stock.available())),
+        ("held", Json::u32(stock.held())), ("confirmed", Json::u32(stock.confirmed()))])))
+}
+
+fn replace_stock(db: &mut Database, old: Inventory, next: Inventory) -> Result<(), Response> {
+    if db.execute("UPDATE inventory SET held = ?,confirmed = ? WHERE id = 1 AND capacity = ? AND held = ? AND confirmed = ?",
+            vec![Json::u32(next.held()), Json::u32(next.confirmed()), Json::u32(old.capacity()), Json::u32(old.held()), Json::u32(old.confirmed())])? != 1 {
+        return Err(Response::error(409, "Inventory changed"));
+    }
+    Ok(())
+}
+
+struct Hold { units: u32 }
+
+impl<'a> Bind<'a> for Hold {
+    fn bind(fields: Fields<'a>) -> Result<Self, Invalid> {
+        fields.only(&["units"])?;
+        Ok(Self { units: fields.u32("units", 1, u32::MAX)? })
+    }
+}
+
+fn reservation_state(status: ReservationStatus) -> &'static str {
+    match status {
+        ReservationStatus::Held => "held", ReservationStatus::Confirmed => "confirmed", ReservationStatus::Released => "released",
+    }
+}
+
+fn reservation_reply(status: u16, id: i64, claim: Reservation) -> Response {
+    Response::json(status, Json::object(vec![("id", Json::i64(id)), ("units", Json::u32(claim.units())), ("state", Json::string(reservation_state(claim.status())))]))
+}
+
+fn reservation(db: &Database, id: i64) -> Result<Reservation, Response> {
+    let row = db.query("SELECT units,state FROM reservations WHERE id = ?", vec![Json::i64(id)])?
+        .pop().ok_or_else(|| Response::error(404, "Reservation not found"))?;
+    let state = match row.get("state").and_then(Json::as_str) {
+        Some("held") => ReservationStatus::Held, Some("confirmed") => ReservationStatus::Confirmed, Some("released") => ReservationStatus::Released,
+        _ => return Err(Response::error(500, "Invalid stored reservation state")),
+    };
+    Reservation::restore(stored_count(&row, "units")?, state).ok_or_else(|| Response::error(500, "Invalid stored reservation size"))
+}
+
+fn show_reservation(db: &Database, req: &Request) -> Result<Response, Response> {
+    let id = req.bind_params::<LedgerId>()?.0;
+    Ok(reservation_reply(200, id, reservation(db, id)?))
+}
+
+fn hold(db: &mut Database, req: &Request) -> Result<Response, Response> {
+    let id = req.bind_params::<LedgerId>()?.0;
+    let units = req.bind_json::<Hold>()?.units;
+    db.transaction(|tx| {
+        let old = inventory(tx)?;
+        let (next, claim) = old.hold(units).ok_or_else(|| Response::error(409, "Not enough available stock"))?;
+        if tx.execute("INSERT INTO reservations(id,units,state) VALUES (?,?,'held') ON CONFLICT(id) DO NOTHING", vec![Json::i64(id), Json::u32(claim.units())])? != 1 {
+            return Err(Response::error(409, "Reservation ID already used"));
+        }
+        replace_stock(tx, old, next)?;
+        Ok(reservation_reply(201, id, claim))
+    })
+}
+
+fn settle(db: &mut Database, req: &Request, close: fn(Reservation, Inventory) -> Option<(Inventory, Reservation)>) -> Result<Response, Response> {
+    let id = req.bind_params::<LedgerId>()?.0;
+    db.transaction(|tx| {
+        let claim = reservation(tx, id)?;
+        let old = inventory(tx)?;
+        let (next, closed) = close(claim, old).ok_or_else(|| Response::error(409, "Cannot settle this reservation"))?;
+        if tx.execute("UPDATE reservations SET state = ? WHERE id = ? AND state = 'held' AND units = ?",
+                vec![Json::string(reservation_state(closed.status())), Json::i64(id), Json::u32(closed.units())])? != 1 {
+            return Err(Response::error(409, "Reservation changed"));
+        }
+        replace_stock(tx, old, next)?;
+        Ok(reservation_reply(200, id, closed))
+    })
+}
+
+struct Authorization { authorized: u32 }
+
+impl<'a> Bind<'a> for Authorization {
+    fn bind(fields: Fields<'a>) -> Result<Self, Invalid> {
+        fields.only(&["authorized"])?;
+        Ok(Self { authorized: fields.u32("authorized", 1, u32::MAX)? })
+    }
+}
+
+struct PaymentChange { authorized: u32, captured: u32, refunded: u32, cents: u32 }
+
+impl<'a> Bind<'a> for PaymentChange {
+    fn bind(fields: Fields<'a>) -> Result<Self, Invalid> {
+        fields.only(&["authorized", "captured", "refunded", "cents"])?;
+        Ok(Self { authorized: fields.u32("authorized", 1, u32::MAX)?, captured: fields.u32("captured", 0, u32::MAX)?,
+            refunded: fields.u32("refunded", 0, u32::MAX)?, cents: fields.u32("cents", 1, u32::MAX)? })
+    }
+}
+
+fn payment_reply(status: u16, id: i64, p: Payment) -> Response {
+    Response::json(status, Json::object(vec![("id", Json::i64(id)), ("authorized", Json::u32(p.authorized())), ("captured", Json::u32(p.captured())),
+        ("refunded", Json::u32(p.refunded())), ("uncaptured", Json::u32(p.uncaptured())), ("outstanding", Json::u32(p.outstanding()))]))
+}
+
+fn authorize_payment(db: &mut Database, req: &Request) -> Result<Response, Response> {
+    let id = req.bind_params::<LedgerId>()?.0;
+    let p = Payment::authorize(req.bind_json::<Authorization>()?.authorized);
+    if db.execute("INSERT INTO payments(id,authorized) VALUES (?,?) ON CONFLICT(id) DO NOTHING", vec![Json::i64(id), Json::u32(p.authorized())])? != 1 {
+        return Err(Response::error(409, "Payment ID already used"));
+    }
+    Ok(payment_reply(201, id, p))
+}
+
+fn show_payment(db: &Database, req: &Request) -> Result<Response, Response> {
+    let id = req.bind_params::<LedgerId>()?.0;
+    let row = db.query("SELECT authorized,captured,refunded FROM payments WHERE id = ?", vec![Json::i64(id)])?
+        .pop().ok_or_else(|| Response::error(404, "Payment not found"))?;
+    let p = Payment::new(stored_count(&row, "authorized")?, stored_count(&row, "captured")?, stored_count(&row, "refunded")?)
+        .ok_or_else(|| Response::error(500, "Invalid stored payment totals"))?;
+    Ok(payment_reply(200, id, p))
+}
+
+fn change_payment(db: &mut Database, req: &Request, apply: fn(Payment, u32) -> Option<Payment>) -> Result<Response, Response> {
+    let id = req.bind_params::<LedgerId>()?.0;
+    let change = req.bind_json::<PaymentChange>()?;
+    let p = Payment::new(change.authorized, change.captured, change.refunded).and_then(|old| apply(old, change.cents))
+        .ok_or_else(|| Response::error(409, "Payment exceeds its authorization or outstanding charge"))?;
+    // Either operation strictly increases one of the two quoted lifetime totals. The pair never cycles.
+    if db.execute("UPDATE payments SET captured = ?,refunded = ? WHERE id = ? AND authorized = ? AND captured = ? AND refunded = ?",
+            vec![Json::u32(p.captured()), Json::u32(p.refunded()), Json::i64(id), Json::u32(change.authorized), Json::u32(change.captured), Json::u32(change.refunded)])? != 1 {
+        return Err(Response::error(409, "Payment changed or does not exist"));
+    }
+    Ok(payment_reply(200, id, p))
+}
+
 fn main() -> std::io::Result<()> {
     let mut app = Router::new(Database::new());
     app.read("/", list);
@@ -108,5 +256,14 @@ fn main() -> std::io::Result<()> {
     app.try_read("/entries/:id", quote);
     app.try_post("/entries", debit);
     app.try_post("/entries/:id/refunds", refund);
+    app.try_read("/inventory", show_inventory);
+    app.try_read("/reservations/:id", show_reservation);
+    app.try_post("/reservations/:id", hold);
+    app.try_post("/reservations/:id/confirm", |db, req| settle(db, req, Reservation::confirm));
+    app.try_post("/reservations/:id/release", |db, req| settle(db, req, Reservation::release));
+    app.try_read("/payments/:id", show_payment);
+    app.try_post("/payments/:id", authorize_payment);
+    app.try_post("/payments/:id/captures", |db, req| change_payment(db, req, Payment::capture));
+    app.try_post("/payments/:id/refunds", |db, req| change_payment(db, req, Payment::refund));
     app.run_schema(&[Migration::History(MIGRATIONS)])
 }

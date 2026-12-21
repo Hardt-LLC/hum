@@ -2,12 +2,13 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { randomBytes, scryptSync } from 'node:crypto';
 import { once } from 'node:events';
-import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, watch, writeFileSync } from 'node:fs';
+import { chmodSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, watch, writeFileSync } from 'node:fs';
 import { request } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { createServer } from '../host/server.mjs';
+import { createFiles } from '../host/files.mjs';
 
 function credentials(t) {
   const dir = mkdtempSync(join(tmpdir(), 'hum-account-'));
@@ -260,6 +261,63 @@ test('local signup cannot claim another proxy principal or mix credential source
   const own = await send('POST', session, {...headers, 'X-Hum-User': 'alice'}, signup);
   assert.equal(own.status, 303);
   assert.match(own.cookie, /; Secure/);
+});
+
+test('combined browser authentication must be explicitly configured and cannot fall back to a single source', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'hum-combined-config-'));
+  t.after(() => rmSync(dir, {recursive:true, force:true}));
+  const identity = join(dir, 'identity.json'), accounts = join(dir, 'accounts.sqlite');
+  writeFileSync(identity, JSON.stringify({issuer:'https://id.example', jwksUri:'https://id.example/keys',
+    audience:'hum-api', accounts:[{subject:'a', user:'alex', roles:[]}]}));
+  const open = options => createServer({command:process.execPath, ...options});
+  for (const options of [{}, {accounts}, {identity}, {accounts, identity, keys:identity}, {accounts, identity, redis:'redis://127.0.0.1', redisNamespace:'test'}])
+    assert.throws(() => open({...options, authMode:'local-oidc'}));
+  assert.throws(() => open({accounts, identity}), /credential source/);
+  assert.throws(() => open({accounts, identity, authMode:'local-oidc'}), /browser/);
+  for (const authMode of ['', 'local', 'LOCAL-OIDC']) assert.throws(() => open({authMode}), /HUM_AUTH_MODE/);
+});
+
+test('a development stylesheet reload never discloses a credential through a replaced path', async t => {
+  const {keys} = credentials(t), css = keys + '.css';
+  writeFileSync(css, 'body { color: green; }');
+  const {send} = await privateApp(t, {keys, css});
+  const read = () => send('GET', '/app.css');
+  assert.equal((await read()).text, 'body { color: green; }');
+  for (const alias of [linkSync, symlinkSync]) {
+    rmSync(css); alias(keys, css);
+    const blocked = await read();
+    assert.equal(blocked.status, 503);
+    assert.doesNotMatch(blocked.text, /alice|bob/);
+    rmSync(css); writeFileSync(css, 'body { color: black; }');
+    assert.equal((await read()).text, 'body { color: black; }');
+  }
+});
+
+test('private account files, SQLite sidecars and aliased provider mappings cannot be published as assets', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'hum-private-assets-')); t.after(() => rmSync(dir, {recursive:true, force:true}));
+  const assets = join(dir, 'assets'); mkdirSync(assets);
+  const accounts = join(dir, 'accounts.sqlite'), identity = join(dir, 'identity.json');
+  writeFileSync(identity, JSON.stringify({issuer:'https://id.example', jwksUri:'https://id.example/keys',
+    oauth:{clientId:'hum', authorizationEndpoint:'https://id.example/login', tokenEndpoint:'https://id.example/token'},
+    accounts:[{subject:'subscriber', user:'alex', roles:[]}]}));
+  const options = {identity, accounts, authMode:'local-oidc', command:process.execPath};
+  const probe = async args => {
+    const server = createServer({...options, args:['-e', "process.stdout.write('http\\t1\\n');process.stdin.resume()"], ...args});
+    try { return await server.probe(); } finally { await server.drain(); }
+  };
+  const alias = join(assets, 'public.json'); linkSync(identity, alias);
+  await assert.rejects(probe({staticDir:assets}), /credential/);
+  assert.equal(statSync(accounts, {throwIfNoEntry:false}), undefined, 'reject unsafe assets before opening or migrating accounts');
+  rmSync(alias);
+  await assert.rejects(probe({accounts:join(assets, 'users.sqlite'), staticDir:assets}), /account|credential/i);
+  for (const suffix of ['-journal', '-wal', '-shm']) {
+    const path = accounts + suffix;
+    writeFileSync(path, 'private sidecar'); linkSync(path, alias);
+    assert.throws(() => createFiles({accounts, css:alias}), /credential/);
+    assert.throws(() => createFiles({accounts, staticDir:assets}), /credential/);
+    rmSync(alias); rmSync(path);
+  }
+  await assert.rejects(probe({args:['-e', "console.log('ok\\t0\\tPage');process.stdin.on('data', () => console.log('stale\\t0\\tPage'))"]}), /HTTP router/);
 });
 
 function mailFixture(t) {

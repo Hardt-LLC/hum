@@ -4,7 +4,7 @@ Build an app, check its behavior, and run a single instance on a private network
 
 ## Install the project generator {#install}
 
-On macOS or Linux, use Python 3.8+ to install the generator under your home directory. From the [pinned release](https://github.com/Hardt-LLC/hum/releases/tag/v0.1.0-alpha.14), save `install-hum.py` and `hum-cli.tar.gz.sha256` in a new directory. Inspect the installer before running it. The checksum file must come from the trusted release, not from the copy of the archive you want to check.
+On macOS or Linux, use Python 3.8+ to install the generator under your home directory. From the [pinned release](https://github.com/Hardt-LLC/hum/releases/tag/v0.1.0-alpha.15), save `install-hum.py` and `hum-cli.tar.gz.sha256` in a new directory. Inspect the installer before running it. The checksum file must come from the trusted release, not from the copy of the archive you want to check.
 
 ```
 python3 install-hum.py --sha256 "$(awk '{print $1}' hum-cli.tar.gz.sha256)"
@@ -24,7 +24,7 @@ For an offline install, save the same release archive alongside its trusted chec
 node --test tests/new.test.mjs
 ```
 
-Use `--prefix "$HOME/tools"` to choose a different prefix, and put that prefix's `bin` on PATH. Install directories must belong to you and must not be symlinks or writable by group or others. The installer refuses to replace an existing `bin/hum` or version directory. To uninstall, check the target with `readlink "$HOME/.local/bin/hum"`. If it points to this installation, remove just that link and `~/.local/share/hum/v0.1.0-alpha.14`. Substitute your prefix if you used one. Your generated projects are unaffected.
+Use `--prefix "$HOME/tools"` to choose a different prefix, and put that prefix's `bin` on PATH. Install directories must belong to you and must not be symlinks or writable by group or others. The installer refuses to replace an existing `bin/hum` or version directory. To uninstall, check the target with `readlink "$HOME/.local/bin/hum"`. If it points to this installation, remove just that link and `~/.local/share/hum/v0.1.0-alpha.15`. Substitute your prefix if you used one. Your generated projects are unaffected.
 
 On Linux the build container mounts the project read-only without permission overrides. The generated files respect your shell’s `umask`. If you use a private mask such as `077`, create a private parent directory, then generate the project inside it with `(umask 022; hum new --server board)`. Only `board` is mounted. Keep credentials outside that directory.
 
@@ -38,6 +38,8 @@ Run these commands from the project root. The default package is `app` in a star
 : [Generate a standalone SQL API](first-app.html#generate-resource) with a migration, typed inputs, OpenAPI and HTTP tests. Preview with `hum generate resource tickets title:text priority:integer active:bool --dry-run`. Remove `--dry-run` to create `tickets`, then run `cd tickets && ./hum test`. Use `./hum generate` in a framework checkout.
 `hum generate models <name> <schema.json> [--ci] [--dry-run]`
 : [Generate related SQL resources](first-app.html#generate-models) in a new project. Declare parents before children. The command reads a local JSON file, not an existing database. It does not overwrite a project or rewrite applied migrations.
+`hum generate models <name> <schema.json> --update [--previous old.json] [--apply]`
+: From the project’s parent, [preview additions](first-app.html#update-models) against the generated files. Include a typed default for each new scalar on an existing table. Use `--previous` only to adopt an unmodified project without a manifest. `--apply` updates files, not the database. Review and build them, back up the database, then check and apply the migrations separately.
 `./hum identity check <config> [--origin https://app.example]`
 : Check [identity settings](identity.html) and inspect the callback URI without sending credentials to a provider. Use the deployed origin for a production configuration.
 `./hum fmt [package] [--check]`
@@ -46,6 +48,8 @@ Run these commands from the project root. The default package is `app` in a star
 : Compile the app, check its verdict and run the Hum library tests without starting a listener. Compiler output keeps its original locations; Hum adds hints for common syntax, borrow, proof and build errors. Run `./hum test` for the HTTP integration tests as well.
 `./hum openapi [package]`
 : Build and [export the router’s OpenAPI JSON](openapi.html#export) on stdout without opening a port or a store. Defaults to `examples/server` in a checkout.
+`./hum routes [package] [--json]`
+: List the operations in the app’s [OpenAPI document](openapi.html#export) without starting HTTP or running migrations. Inspect methods, paths, summaries and operation IDs in document order. Use `./hum routes --json` for an array of objects with `method`, `path` and, when supplied, `summary` and `operationId`. Undocumented endpoints and proxy rules are not inferred.
 `./hum doctor`
 : Check Node, SQLite, tar, Docker, the cached toolchain and optional packages. Missing prerequisites exit nonzero. Warnings include an uncached image or low memory. The check does not pull an image or connect to your application database.
 `./hum add postgres identity websocket redis s3`
@@ -72,6 +76,7 @@ Run these commands from the project root. The default package is `app` in a star
 : Serve the existing binary with the package’s `app.css`, if present.
 `./hum native [package] [port]`
 : Launch a previously built app with `--hum-native`. Set `HUM_NATIVE_WORKERS` to a worker count from 1 to 8. Choose `HUM_NATIVE_STORE` for [a snapshot](native.html#store) or `HUM_NATIVE_PG_SOCKET` for [local PostgreSQL](native.html#postgres), according to the app’s entry point. Use [`HUM_NATIVE_KEYS`](native.html#keys) to require machine bearer keys. Hosted credentials are not accepted. The default package in a full checkout is `examples/native`.
+: For a disposable database sharing a network namespace, use [loopback TCP](native.html#postgres-tcp) with `HUM_NATIVE_PG_TCP_CONTAINER` instead of the socket volume. For remote databases, use the TLS connector below.
 `./hum pg-tunnel {up|socket|down} NAME`
 : Start, locate or remove a [verified PostgreSQL connector](postgres.html#native-tls). Pass its socket volume to `HUM_NATIVE_PG_SOCKET`. Set `HUM_NATIVE_PG_POOL` to [share connections](native.html#pool) and `HUM_NATIVE_PG_READERS` to [reserve some for reads](native.html#readers). This verifies the database link, not the HTTP client.
 `./hum worker [package] [args...]`
@@ -79,7 +84,7 @@ Run these commands from the project root. The default package is `app` in a star
 
 For example, run `./hum watch examples/counter 4318`, edit `app.css`, then refresh. A stylesheet-only edit doesn't invoke the compiler or reset existing sessions. Adding or removing the stylesheet restarts the host so pages gain or lose their stylesheet link. Keep `app.css` inside the workspace. If the watched Rattle sources use file embedding such as `include_str!`, watch checks stylesheet changes too, so a native binary doesn't keep an older embedded style. Changing the launcher also restarts the server. `./hum watch site` uses port `4321` by default and restarts after each successful check to pick up matching pages and assets.
 
-If a check fails, look above the watch status line for the compiler's original error and file location, when provided. Before the first successful check no app is serving. After that, a failed or superseded check leaves the last checked binary and assets in place; even a new tab opens the checked app. Fix the reported error and save. Wait for the recovery message before refreshing. Diagnostics stay in the terminal rather than being served to browsers.
+If a check fails, look above the watch status line for the compiler’s original error. `check` and `watch` point to editable files and related move or borrow sites when available. Before the first successful check no app is serving. After that, a failed or superseded check leaves the last checked binary and assets in place. Even a stylesheet edit waits if the build is broken. Fix the reported error and save; after a failed check, resaving a build input retries it even if the contents are identical. Wait for the recovery message before refreshing. Diagnostics stay in the terminal rather than being served to browsers.
 
 ## Run the tests {#tests}
 
@@ -119,6 +124,8 @@ For a private, interactive copy of this guide, run `./hum release site hum-site:
 For deployment, use x86-64-v3 Linux with Docker Engine 25 or later and Compose v2. Follow **Run on a private network** in the README included with the [source download](../hum.tar.gz) to set up proxy credentials, TLS, startup checks and rollback. The supplied Compose file publishes only Caddy, on loopback by default.
 
 For the server example set `HUM_IMAGE=hum-server:local`. Leave `app_data` in place across upgrades. It holds `/var/lib/hum/app.sqlite`. The proxy supplies `req.user()` by default. Add `-f deploy/keys.yaml` after `-f deploy/compose.yaml` and mount a key file as described in the README to require a [second sign-in](state.html#sessions).
+
+To offer [both local and provider sign-in](identity.html#combined), install the identity adapter before building the release and use the `deploy/identity.yaml` overlay instead of `deploy/keys.yaml`. Set `HUM_AUTH_MODE=local-oidc`, provide a separate `HUM_ACCOUNTS` path on persistent storage, and mount a private outbox if using email. The proxy name must match the sign-in name. The two sources never share ownership or permissions by name.
 
 ## Limits and shutdown {#limits}
 

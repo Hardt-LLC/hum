@@ -1,5 +1,5 @@
 import { hash, randomBytes } from 'node:crypto';
-import { closeSync, constants as fs, fstatSync, lstatSync, openSync, opendirSync, readSync, realpathSync, statSync } from 'node:fs';
+import { closeSync, constants as fs, fstatSync, lstatSync, openSync, opendirSync, readFileSync, readSync, realpathSync, statSync } from 'node:fs';
 import { link, lstat, open, realpath, unlink } from 'node:fs/promises';
 import { extname, join, relative, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
@@ -41,7 +41,7 @@ function entries(path, visit) {
 
 // Snapshot only operator-selected regular files. URL strings are literal map
 // keys, never decoded, joined, or passed to the filesystem on a request.
-function staticFiles(directory, mail, s3Config) {
+function staticFiles(directory, mail, guard) {
   const assets = new Map();
   let count = 0, total = 0;
   function walk(dir, prefix, depth) {
@@ -53,7 +53,7 @@ function staticFiles(directory, mail, s3Config) {
       const listed = lstatSync(path, big);
       if (listed.isSymbolicLink() || realpathSync.native(path) !== path) return;
       if (mail && same(listed, mail.stat)) throw new Error('HUM_MAIL_DIR cannot appear inside static assets.');
-      if (s3Config && same(listed, s3Config)) throw error(503, 'HUM_S3 cannot appear inside static assets.');
+      guard?.(listed);
       if (listed.isDirectory()) return walk(path, key, depth + 1);
       if (!regular(listed)) return;
       const fd = openSync(path, readFlags);
@@ -246,16 +246,45 @@ function sendObject(req, res, inline, size, data) {
   sendBytes(req, res, inline ? 'image/png' : binary, size, data);
 }
 
-export function createFiles({staticDir, uploadDir, s3, mailDir, css, pageScript}) {
+// Keep the original credential identities across rotations. Also check current
+// names when opening a development asset: SQLite sidecars can appear later.
+export function assetGuard({keys, identity, accounts, s3}, s3Stat) {
+  const paths = [keys, identity, s3].filter(Boolean);
+  if (accounts) for (const suffix of ['', '-journal', '-wal', '-shm']) paths.push(accounts + suffix);
+  if (!paths.length) return;
+  const lookup = path => statSync(path, {bigint:true, throwIfNoEntry:false});
+  const original = paths.map(path => path === s3 && s3Stat ? s3Stat : lookup(path)).filter(Boolean);
+  return (stat, refresh = false) => {
+    const matches = item => item && same(item, stat);
+    if (original.some(matches) || refresh && paths.some(path => matches(lookup(path))))
+      throw error(503, 'A credential file cannot be a published application asset.');
+  };
+}
+
+export function readAssetSync(path, guard) {
+  if (!guard) return readFileSync(path);
+  const fd = openSync(path, fs.O_RDONLY | fs.O_NONBLOCK);
+  try {
+    const stat = fstatSync(fd, big);
+    if (!stat.isFile()) throw error(503, 'Expected a regular application asset.');
+    guard(stat, true);
+    return readFileSync(fd);
+  } finally { closeSync(fd); }
+}
+
+export function createFiles({staticDir, uploadDir, s3, mailDir, keys, identity, accounts, css, pageScript}) {
   if (s3 !== undefined && uploadDir !== undefined) throw error(503, 'Choose either HUM_S3 or HUM_UPLOAD_DIR.');
   const remote = s3 === undefined ? null : createS3(s3, fileLimit);
-  if (remote) for (const path of [css, pageScript]) {
-    const asset = path && statSync(path, {...big, throwIfNoEntry:false});
-    if (asset && same(asset, remote.configStat)) throw error(503, 'HUM_S3 cannot be a published application asset.');
-  }
   const assetsRoot = root(staticDir), spool = root(uploadDir), enabled = !!(remote || spool);
+  const guard = (assetsRoot || spool || css || pageScript) && assetGuard({keys, identity, accounts, s3}, remote?.configStat);
+  if (guard) for (const path of [css, pageScript]) {
+    if (!path) continue;
+    const asset = statSync(path, {...big, throwIfNoEntry:false});
+    if (asset) guard(asset);
+    else throw error(503, 'Use existing application assets separate from credential files.');
+  }
   if (assetsRoot && spool && (contains(assetsRoot.path, spool.path) || contains(spool.path, assetsRoot.path))) throw new Error('Use separate static and upload directories.');
-  const assets = staticFiles(assetsRoot, assetsRoot && root(mailDir), remote?.configStat), saved = new Map();
+  const assets = staticFiles(assetsRoot, assetsRoot && root(mailDir), guard), saved = new Map();
   let used = 0;
   const pending = new Set();
   if (spool) {
@@ -265,6 +294,7 @@ export function createFiles({staticDir, uploadDir, s3, mailDir, css, pageScript}
       const match = /^hum-([0-9a-f]{32})\.(blob|png)$/.exec(entry.name);
       if (!match || !entry.isFile()) return;
       const path = join(spool.path, entry.name), stat = lstatSync(path, big);
+      guard?.(stat);
       if (!regular(stat)) return;
       if (stat.size > fileLimit || (used += Number(stat.size)) > spoolLimit || saved.size >= objectLimit) throw new Error('Upload store exceeds capacity.');
       if (saved.has(match[1])) throw new Error('Duplicate upload ID.');

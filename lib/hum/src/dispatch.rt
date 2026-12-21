@@ -166,10 +166,42 @@ pub fn bounded_transfer(source: u32, destination: u32, amount: u32, ceiling: u32
         source + destination ≤ ceiling → 0 < amount → amount ≤ source →
         result ≡ Some (source - amount, destination + amount)
     }
+    ensures cumulative {
+        (left next : ℕ) → result ≡ Some (left, next) → source + destination ≡ ceiling →
+        (destination < next) × (next ≤ ceiling) × (left + next ≡ ceiling)
+    }
 {
     if amount == 0 || amount > source || source > ceiling || destination > ceiling { return None; }
     if amount > ceiling - destination { return None; }
     Some((source - amount, destination + amount))
+}
+
+/// Consume exactly one live reservation's units from aggregate held stock.
+/// The caller chooses the destination (confirmed or available), never a partial amount.
+#[total]
+pub(crate) fn settle_hold(live: bool, held: u32, destination: u32, units: u32) -> Option<(u32, u32)>
+    ensures accepted {
+        (left right : ℕ) → result ≡ Some (left, right) → (live ≡ true) ×
+        specs.CanTransfer held destination units 4294967295 × (left + units ≡ held) ×
+        (right ≡ destination + units) × (left + right ≡ held + destination)
+    }
+    ensures complete {
+        live ≡ true → specs.CanTransfer held destination units 4294967295 →
+        result ≡ Some (held - units, destination + units)
+    }
+    ensures terminal { live ≡ false → result ≡ None }
+{
+    if !live { return None; }
+    bounded_transfer(held, destination, units, 4294967295)
+}
+
+/// Validate cumulative counters without computing their sum in machine arithmetic.
+#[total]
+pub(crate) fn payment_totals(authorized: u32, captured: u32, refunded: u32) -> bool
+    ensures accepted { result ≡ true → specs.PaymentTotals authorized captured refunded }
+    ensures complete { refunded ≤ captured → captured ≤ authorized → result ≡ true }
+{
+    refunded <= captured && captured <= authorized
 }
 
 #[test]

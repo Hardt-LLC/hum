@@ -1,4 +1,4 @@
-//! Checked quota changes and revision pairs for conditional writes.
+//! Checked business transitions. Persist replacements with conditional writes.
 use crate::{dispatch, Response};
 
 /// Used and available units of one fixed, inclusive capacity.
@@ -29,6 +29,102 @@ impl Quota {
 
     pub fn used(self) -> u32 { self.used }
     pub fn remaining(self) -> u32 { self.remaining }
+}
+
+/// Fixed stock partitioned into available, held and confirmed units.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Inventory {
+    available: u32,
+    held: u32,
+    confirmed: u32,
+}
+
+impl Inventory {
+    /// Reject an overallocated opening without ever adding held and confirmed.
+    pub fn new(capacity: u32, held: u32, confirmed: u32) -> Option<Self> {
+        let unsold = dispatch::quota_remaining(confirmed, capacity)?;
+        let available = dispatch::quota_remaining(held, unsold)?;
+        Some(Self { available, held, confirmed })
+    }
+
+    /// Persist both replacements together under a new, non-reusable reservation ID.
+    pub fn hold(self, units: u32) -> Option<(Self, Reservation)> {
+        let (available, held) = dispatch::bounded_transfer(self.available, self.held, units, u32::MAX)?;
+        Some((Self { available, held, ..self }, Reservation { units, status: ReservationStatus::Held }))
+    }
+
+    pub fn available(self) -> u32 { self.available }
+    pub fn held(self) -> u32 { self.held }
+    pub fn confirmed(self) -> u32 { self.confirmed }
+    pub fn capacity(self) -> u32 { self.available + self.held + self.confirmed }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReservationStatus { Held, Confirmed, Released }
+
+/// One all-or-nothing claim on one inventory. Settlement consumes this value.
+/// Use a persistent ID and conditionally replace it when settling stored claims.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Reservation {
+    units: u32,
+    status: ReservationStatus,
+}
+
+impl Reservation {
+    /// Rehydrate a reservation read from storage, not a client assertion of ownership.
+    pub fn restore(units: u32, status: ReservationStatus) -> Option<Self> {
+        if units == 0 { return None; }
+        Some(Self { units, status })
+    }
+
+    /// Move this entire live hold to confirmed stock. Both outputs replace the inputs.
+    pub fn confirm(self, stock: Inventory) -> Option<(Inventory, Self)> {
+        let (held, confirmed) = dispatch::settle_hold(self.status == ReservationStatus::Held, stock.held, stock.confirmed, self.units)?;
+        Some((Inventory { held, confirmed, ..stock }, Self { status: ReservationStatus::Confirmed, ..self }))
+    }
+
+    /// Move this entire live hold back to available stock. A terminal hold cannot release.
+    pub fn release(self, stock: Inventory) -> Option<(Inventory, Self)> {
+        let (held, available) = dispatch::settle_hold(self.status == ReservationStatus::Held, stock.held, stock.available, self.units)?;
+        Some((Inventory { held, available, ..stock }, Self { status: ReservationStatus::Released, ..self }))
+    }
+
+    pub fn units(&self) -> u32 { self.units }
+    pub fn status(&self) -> ReservationStatus { self.status }
+}
+
+/// Lifetime capture/refund counters for one fixed authorization, in minor units.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Payment {
+    authorized: u32,
+    captured: u32,
+    refunded: u32,
+}
+
+impl Payment {
+    pub fn authorize(authorized: u32) -> Self { Self { authorized, captured: 0, refunded: 0 } }
+
+    /// Rehydrate cumulative counters. Refunded units do not become capturable again.
+    pub fn new(authorized: u32, captured: u32, refunded: u32) -> Option<Self> {
+        if !dispatch::payment_totals(authorized, captured, refunded) { return None; }
+        Some(Self { authorized, captured, refunded })
+    }
+
+    pub fn capture(self, cents: u32) -> Option<Self> {
+        let (_, captured) = dispatch::bounded_transfer(self.uncaptured(), self.captured, cents, self.authorized)?;
+        Some(Self { captured, ..self })
+    }
+
+    pub fn refund(self, cents: u32) -> Option<Self> {
+        let (_, refunded) = dispatch::bounded_transfer(self.outstanding(), self.refunded, cents, self.captured)?;
+        Some(Self { refunded, ..self })
+    }
+
+    pub fn authorized(self) -> u32 { self.authorized }
+    pub fn captured(self) -> u32 { self.captured }
+    pub fn refunded(self) -> u32 { self.refunded }
+    pub fn uncaptured(self) -> u32 { self.authorized - self.captured }
+    pub fn outstanding(self) -> u32 { self.captured - self.refunded }
 }
 
 /// Bind `next()` in SET and `observed()` in WHERE on the same database write.
@@ -98,6 +194,60 @@ mod tests {
         let empty = full.release(max).unwrap();
         assert_eq!((empty.used(), empty.remaining()), (0, max));
         assert_eq!(empty.reserve(max).unwrap().used(), max);
+    }
+
+    #[test]
+    fn reservations_settle_only_once_without_taking_another_hold() {
+        let stock = Inventory::new(10, 0, 0).unwrap();
+        let (stock, first) = stock.hold(6).unwrap();
+        let (full, second) = stock.hold(4).unwrap();
+        assert!(full.hold(1).is_none());
+        let (stock, released) = first.release(full).unwrap();
+        assert_eq!((stock.available(), stock.held(), stock.confirmed()), (6, 4, 0));
+        assert!(released.confirm(stock).is_none());
+        let (stock, sold) = second.confirm(stock).unwrap();
+        assert_eq!((stock.available(), stock.held(), stock.confirmed()), (6, 0, 4));
+        assert!(stock.hold(7).is_none());
+        let (stock, _) = stock.hold(4).unwrap();
+        assert!(sold.release(stock).is_none());
+    }
+
+    #[test]
+    fn inventory_partitions_full_width_stock_without_wrapping() {
+        let max = u32::MAX;
+        assert!(Inventory::new(max, max, 1).is_none());
+        assert!(Inventory::new(0, 0, 1).is_none());
+        assert!(Reservation::restore(0, ReservationStatus::Held).is_none());
+        let stock = Inventory::new(max, 0, 0).unwrap();
+        assert!(stock.hold(0).is_none());
+        let (_, unfunded) = stock.hold(1).unwrap();
+        assert!(unfunded.confirm(stock).is_none());
+        let (full, held) = stock.hold(max).unwrap();
+        let (restored, _) = held.release(full).unwrap();
+        assert_eq!((restored.available(), restored.held(), restored.confirmed()), (max, 0, 0));
+        let (full, held) = restored.hold(max).unwrap();
+        let (sold, _) = held.confirm(full).unwrap();
+        assert_eq!((sold.available(), sold.held(), sold.confirmed()), (0, 0, max));
+    }
+
+    #[test]
+    fn refund_does_not_reopen_capture_room_even_at_u32_max() {
+        let max = u32::MAX;
+        assert!(Payment::new(max - 1, max, 0).is_none());
+        assert!(Payment::new(max, max - 1, max).is_none());
+        let zero = Payment::new(0, 0, 0).unwrap();
+        assert!(zero.capture(1).is_none());
+        let payment = Payment::new(max, max - 2, max - 3).unwrap();
+        assert!(payment.capture(0).is_none());
+        assert!(payment.refund(0).is_none());
+        assert!(payment.refund(2).is_none());
+        let payment = payment.refund(1).unwrap();
+        assert_eq!((payment.uncaptured(), payment.outstanding(), payment.refunded()), (2, 0, max - 2));
+        assert!(payment.capture(3).is_none());
+        let payment = payment.capture(2).unwrap().refund(2).unwrap();
+        assert_eq!((payment.authorized(), payment.captured(), payment.refunded()), (max, max, max));
+        assert!(payment.capture(1).is_none());
+        assert!(payment.refund(1).is_none());
     }
 
     #[test]

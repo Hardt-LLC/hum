@@ -57,7 +57,9 @@ Run `./hum test` in the starter to exercise the same form and API with an [isola
 
 Open [the API reference](http://127.0.0.1:4317/docs) or fetch [the OpenAPI 3.1 document](http://127.0.0.1:4317/openapi.json). Hum takes paths and methods from the router. `#[derive(ApiInput)]` generates the request binder and schema; `#[derive(ApiObject)]` generates the JSON encoder and schema. [Operations](https://hardt-llc.github.io/hum/docs/openapi.html) associate those schemas with each route, status and media type.
 
-Run `./hum check` for the compiler verdict and library tests, `./hum fmt` to format the app, `./hum fmt --check` to check formatting without writing, and `./hum openapi > board.json` to export the contract without starting a listener or opening a database.
+Filter `/docs` by method and path, or bookmark an operation. Browsing a write operation never sends the write. Run `./hum routes` to list the published operations, `./hum routes --json` to inspect them in a script, and `./hum openapi > board.json` to export the contract without starting a listener or opening a database.
+
+Use `./hum check` for the compiler verdict, source locations and library tests, `./hum fmt` to format the app, and `./hum fmt --check` to check formatting without writing. `./hum watch` keeps serving the last checked app and assets during a broken build.
 
 ### State, inputs and access
 
@@ -108,7 +110,18 @@ cd tracker
 ./hum watch
 ```
 
-Create a project, add a task, then request `GET /tasks?project_id=1`. A missing parent or an attempt to delete a project with tasks returns `409`. The [generated service](https://hardt-llc.github.io/hum/docs/first-app.html#generate-models) includes typed models, migrations, foreign keys, indexes, OpenAPI and HTTP tests. This is a starting point for a new database, not a migration diff against a running service.
+Create a project, add a task, then request `GET /tasks?project_id=1`. A missing parent or an attempt to delete a project with tasks returns `409`. The [generated service](https://hardt-llc.github.io/hum/docs/first-app.html#generate-models) includes typed models, migrations, foreign keys, indexes, OpenAPI and HTTP tests.
+
+To [add a field or a related table](https://hardt-llc.github.io/hum/docs/first-app.html#update-models), save the complete desired schema as `next.json` alongside `models.json`. Supply a typed default for each new scalar on an existing table. With the watcher stopped, run these from the parent of `tracker/`:
+
+```sh
+hum generate models tracker next.json --update         # Inspect the plan
+hum generate models tracker next.json --update --apply # Write files only
+cd tracker
+./hum test && ./hum migrate --status
+```
+
+Hum compares the generated files, not a live database. It refuses destructive changes and edited generated files. Back up the database and review the pending SQL before running `./hum migrate`.
 
 ### Build a versioned JSON API
 
@@ -134,7 +147,7 @@ The records API registers `app.put("/:key", typed!(replace; path, json))`. The h
 
 Run `./hum package search` in any starter to find the bundled records, CSV and pagination libraries. [Install an exact version](https://hardt-llc.github.io/hum/docs/packages.html) with `./hum package install hum_csv 0.1.0` or pin a GitHub commit or local snapshot. Builds check the installed sources against `hum-packages.lock` offline.
 
-Records, Dispatch and generated APIs can [serve PostgreSQL directly from Rattle](https://hardt-llc.github.io/hum/docs/native.html#postgres). Each worker has a private Unix-socket session by default. Set `HUM_NATIVE_WORKERS=8 HUM_NATIVE_PG_POOL=3 HUM_NATIVE_PG_READERS=2` to [reserve two sessions for reads and one for writes](https://hardt-llc.github.io/hum/docs/native.html#readers). Compare [throughput and latency](https://hardt-llc.github.io/hum/docs/benchmark.html#native-sql) with the same database connection budget as Gin and Axum. For remote databases, the optional [TLS connector](https://hardt-llc.github.io/hum/docs/postgres.html#native-tls) uses verified TLS and channel-bound SCRAM outside the Rattle process. This does not add HTTP authentication. Choose the Node host for sign-in, uploads and jobs.
+Records, Dispatch and generated APIs can [serve PostgreSQL directly from Rattle](https://hardt-llc.github.io/hum/docs/native.html#postgres). Use a private Unix socket or [loopback TCP in a disposable database container](https://hardt-llc.github.io/hum/docs/native.html#postgres-tcp). Each worker has its own session by default. Set `HUM_NATIVE_WORKERS=8 HUM_NATIVE_PG_POOL=3 HUM_NATIVE_PG_READERS=2` to [reserve two sessions for reads and one for writes](https://hardt-llc.github.io/hum/docs/native.html#readers). Compare [throughput and latency](https://hardt-llc.github.io/hum/docs/benchmark.html#native-sql) with the same database connection budget as Gin and Axum. For remote databases, the optional [TLS connector](https://hardt-llc.github.io/hum/docs/postgres.html#native-tls) uses verified TLS and channel-bound SCRAM outside the Rattle process. This does not add HTTP authentication. Choose the Node host for sign-in, uploads and jobs.
 
 [Route middleware](https://hardt-llc.github.io/hum/docs/http.html#service-layers) can combine a role policy, per-user limits and a redacted audit callback. Only opt public, path-only representations into `cached_read`. Authorization and quotas still run on hits. Native threads share a limiter; separate hosted workers and replicas do not.
 
@@ -183,7 +196,7 @@ HUM_UPLOAD_DIR="$PWD/.hum/uploads" HUM_ACCOUNTS=.hum/data/accounts.sqlite ./hum 
 
 Open [the dedicated session host](http://hum-4317.localhost:4317/), create an account and save a draft. [Fieldnotes](https://hardt-llc.github.io/hum/docs/fieldnotes.html) serves HTML and JSON from [the same program](examples/fieldnotes/src/main.rt). Writers can find, edit and publish their own drafts. Two competing edits cannot both advance a revision. The losing form keeps its submitted copy. Attach a PNG to a draft, publish it and leave a comment from another account. A [moderator](https://hardt-llc.github.io/hum/docs/fieldnotes.html#community) can review drafts and remove comments at `/admin`. Back up the account store, application database and private uploads together. Without an authentication source, local visitors can only read published posts.
 
-Set `HUM_MAIL_DIR` to a separate private outbox to require [email verification and enable password recovery](https://hardt-llc.github.io/hum/docs/identity.html#local-mail). Hum writes `.eml` files; you supply the relay. Back up the account file before the first upgrade. For assigned roles, choose [one or more OpenID Connect providers](https://hardt-llc.github.io/hum/docs/identity.html#providers) instead of local accounts.
+Set `HUM_MAIL_DIR` to a separate private outbox to require [email verification and enable password recovery](https://hardt-llc.github.io/hum/docs/identity.html#local-mail). Hum writes `.eml` files; you supply the relay. Back up the account file before the first upgrade. To offer [local and provider sign-in together](https://hardt-llc.github.io/hum/docs/identity.html#combined), install `./hum add identity` and set `HUM_AUTH_MODE=local-oidc` with both `HUM_ACCOUNTS` and `HUM_IDENTITY`. Provider roles, drafts and recovery mailboxes stay separate even when usernames match.
 
 ### Run a live room
 
@@ -392,6 +405,8 @@ The [access and transaction contracts](https://hardt-llc.github.io/hum/docs/disp
 
 Use [`hum::verified`](https://hardt-llc.github.io/hum/docs/dispatch.html#verified) in ordinary handlers without writing a proof. Triage uses `Quota::reserve` and `release` to keep invitations and members within a workspace’s seat limit. Fieldnotes uses `Revision::advance` to bind the observed and next revisions in one conditional update. Rattle checks the underlying arithmetic. The application must still check permissions and the number of rows changed.
 
+The same [ledger example](https://hardt-llc.github.io/hum/docs/state.html#stock) uses `Inventory` and `Reservation` to hold, confirm or release stock. `Payment` limits cumulative captures to the original authorization and refunds to captured funds. A refund never reopens capture room. These are [checked accounting operations](https://hardt-llc.github.io/hum/docs/dispatch.html#payments), not a payment processor.
+
 The `hum` script pins an [unofficial toolchain image](https://github.com/martinshane/rattle-toolchain) by digest, based on [upstream revision 3237c1496](https://github.com/anthropics/rattle/tree/3237c1496bb7566637d2bacf51c67d8c984d4e56). The default `checked=take` trusts prechecked upstream logic and standard library results. The build checks this project's contracts and proofs locally.
 
 To recheck the upstream dependencies too, use a local Rattle build on x86-64 Linux. Set `RATTLE_HOME` to the upstream `rattle/` directory containing `build/rattle` and `MODULE.bazel`:
@@ -488,7 +503,8 @@ Methods other than `GET`, `HEAD` and `OPTIONS` require an `Origin` matching `HUM
 | `HUM_SESSION_SECONDS` | 3600 | Key-based sessions expire after this fixed lifetime (1 to 86400 seconds). |
 | `HUM_READERS` | 0 | Add up to 8 read workers on a snapshot or PostgreSQL router. |
 | `HUM_WRITERS` | 1 | Set the total writer count, 1–8. Multiple writers require PostgreSQL. |
-| `HUM_ACCOUNTS` | unset | Enable local password registration on one host with a separate private SQLite path. Do not combine with keys, an identity provider or Redis. |
+| `HUM_ACCOUNTS` | unset | Enable local password registration on one host with a separate private SQLite path. Do not combine with keys or Redis. |
+| `HUM_AUTH_MODE` | unset | Defaults to a single credential source. `local-oidc` requires local accounts and an OIDC browser provider. It never links accounts by name. |
 | `HUM_MAIL_DIR` | unset | Require verified email and enable password reset for local accounts. Mount an existing private, writable outbox and configure a relay. |
 | `HUM_REDIS`, `HUM_REDIS_NAMESPACE` | unset | Configure both for shared HTTP sessions or PostgreSQL job dispatch. Connection loss withdraws readiness. |
 | `HUM_JOB_ROLE` | both | With Redis jobs, use `producer` to reserve work or `consumer` to execute it. |

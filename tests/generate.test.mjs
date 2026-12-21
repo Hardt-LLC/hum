@@ -1,13 +1,14 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { accessSync, constants, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { accessSync, chmodSync, constants, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { cliFiles } from '../host/new.mjs';
+import { openSql } from '../host/sql.mjs';
 
 const generator = fileURLToPath(new URL('../host/generate.mjs', import.meta.url));
 const tickets = ['resource', 'tickets', 'title:text', 'priority:integer', 'active:bool'];
@@ -21,7 +22,7 @@ function workspace(t) {
   return cwd;
 }
 function cli(cwd, ...args) {
-  return spawnSync(process.execPath, [generator, ...args], {cwd, encoding:'utf8'});
+  return spawnSync(process.execPath, [generator, ...args], {cwd, encoding:'utf8', env:{...process.env, HUM_DATABASE:join(cwd,'data.sqlite')}});
 }
 
 test('preview describes the API and optional workflow without claiming a destination', t => {
@@ -117,6 +118,177 @@ test('generation refuses occupied destinations including dangling links, even in
   assert.equal(existsSync(join(cwd, 'absent')), false);
 });
 
+function evolution(t) {
+  const cwd = workspace(t), dir = join(cwd, 'tracker'), file = join(cwd, 'schema.json');
+  const save = doc => writeFileSync(file, JSON.stringify(doc));
+  save(models);
+  const generate = (...args) => cli(cwd, 'models', 'tracker', file, ...args);
+  const created = generate();
+  assert.equal(created.status, 0, created.stderr);
+  return {cwd, dir, file, save, generate};
+}
+
+function filesIn(dir) {
+  const result = {};
+  for (const entry of readdirSync(dir, {recursive:true, withFileTypes:true})) {
+    const path = join(entry.parentPath, entry.name);
+    if (entry.isFile()) result[path] = createHash('sha256').update(readFileSync(path)).digest('hex');
+    if (entry.isSymbolicLink()) result[path] = 'link:' + readlinkSync(path);
+  }
+  return result;
+}
+
+test('model evolution preserves two migration prefixes and backfills only when SQL runs', t => {
+  const {cwd, dir, save, generate} = evolution(t), database = join(cwd,'data.sqlite');
+  const migrationDir = join(dir, 'app/src/migrations');
+  const steps = () => readdirSync(migrationDir).sort().map(name => [name, readFileSync(join(migrationDir, name), 'utf8')]);
+  let db;
+  t.after(() => db?.close());
+  const migrate = files => {
+    db?.close(); db = undefined;
+    openSql(database, files.map(([name,sql]) => ({id:name.slice(4,-4), sql}))).close();
+    db = new DatabaseSync(database);
+    db.exec('PRAGMA foreign_keys = ON');
+  };
+  const original = steps();
+  migrate(original);
+  db.exec("INSERT INTO resource_projects VALUES (1,3,'Old')");
+  const projects = {name:'projects', fields:['title:text', 'label:text', 'priority:integer', 'active:bool'],
+    defaults:{label:"Café's ?; table", priority:-3, active:false}};
+  const notes = {name:'notes', fields:['task_id:ref:tasks', 'body:text'], defaults:{body:'Open'}};
+  save({models:[projects, models.models[1], notes]});
+  const unrelated = join(dir, 'tests/custom.test.mjs');
+  writeFileSync(unrelated, 'custom');
+  const baseline = filesIn(dir);
+  const preview = generate('--update');
+  assert.equal(preview.status, 0, preview.stderr);
+  assert.match(preview.stdout, /projects\.priority/);
+  assert.match(preview.stdout, /GET \/projects.*size.*46 -> 22/);
+  assert.match(preview.stdout, /notes.*body:text \(default "Open"\)/);
+  assert.deepEqual(filesIn(dir), baseline);
+  const apply = () => {
+    const result = generate('--update', '--apply');
+    assert.equal(result.status, 0, result.stderr);
+  };
+  apply();
+  assert.throws(() => db.prepare('SELECT field_label FROM resource_projects'), /no such column/i);
+  const first = steps();
+  assert.deepEqual(first.slice(0, original.length), original);
+  migrate(first);
+  assert.deepEqual({...db.prepare('SELECT * FROM resource_projects').get()},
+    {id:1, revision:3, field_title:'Old', field_label:"Café's ?; table", field_priority:-3, field_active:0});
+  for (const assignment of ['field_priority=0.5', 'field_active=2', "field_label=''" ]) {
+    assert.throws(() => db.exec('UPDATE resource_projects SET ' + assignment), /constraint/i);
+  }
+  assert.throws(() => db.exec("INSERT INTO resource_notes VALUES (1,1,1,'Unknown')"), /foreign key/i);
+  save({models:[{name:'projects', fields:projects.fields}, models.models[1],
+    {...notes, fields:[...notes.fields,'closed:bool'], defaults:{closed:true}}]});
+  apply();
+  const second = steps();
+  assert.deepEqual(second.slice(0, first.length), first);
+  migrate(second);
+  db.exec("INSERT INTO resource_tasks VALUES(1,1,'Task',1,1); INSERT INTO resource_notes(id,revision,field_task_id) VALUES (1,1,1)");
+  assert.deepEqual({...db.prepare('SELECT field_closed,field_body FROM resource_notes').get()}, {field_closed:1, field_body:'Open'});
+  const evolved = filesIn(dir);
+  apply();
+  assert.deepEqual(filesIn(dir), evolved);
+  save({models:[{...projects, defaults:{priority:-2}}, models.models[1], {...notes,fields:[...notes.fields,'closed:bool']}]});
+  const changedDefault = generate('--update','--apply');
+  assert.notEqual(changedDefault.status, 0);
+  assert.match(changedDefault.stderr, /projects\.priority/);
+  assert.deepEqual(filesIn(dir), evolved);
+  assert.equal(readFileSync(unrelated, 'utf8'), 'custom');
+});
+
+test('model evolution reports incompatible declarations without changing any project files', t => {
+  const {dir, file, save, generate} = evolution(t), before = filesIn(dir);
+  const [project, task] = models.models;
+  writeFileSync(file, '{"models":[{"name":"projects","fields":["title:text","count:integer"],"defaults":{"count":1.00000000000000000001}},' + JSON.stringify(task) + ']}');
+  assert.match(generate('--update','--apply').stderr, /projects\.count/);
+  assert.deepEqual(filesIn(dir), before);
+  for (const [declarations, hint] of [
+    [[project], /tasks/],
+    [[project, {...task, fields:['done:bool','project_id:ref:projects','renamed:text'], defaults:{renamed:'Text'}}], /tasks\.title/],
+    [[{...project, fields:['title:bool']}, task], /projects\.title/],
+    [[project, {...task, fields:['title:text','done:bool','project_id:integer']}], /tasks\.project_id/],
+    [[project, {...task, fields:[...task.fields,'other:ref:projects']}], /tasks\.other/],
+    ...[undefined, null, '1', 1.5, 2147483648].map(value => [[{...project, fields:[...project.fields,'count:integer'],
+      ...(value === undefined ? {} : {defaults:{count:value}})}, task], /projects\.count/]),
+    [[{...project, fields:[...project.fields,'done:bool'], defaults:{done:1}}, task], /projects\.done/],
+    ...[' ', 'x'.repeat(201), '\ud800', 'a\0b'].map(value => [[{...project, fields:[...project.fields,'label:text'], defaults:{label:value}}, task], /projects\.label/]),
+  ]) {
+    save({models:declarations});
+    const result = generate('--update', '--apply');
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, hint);
+    assert.deepEqual(filesIn(dir), before);
+  }
+});
+
+test('model evolution refuses modified, colliding, linked and interrupted project files', t => {
+  const {cwd, dir, save, generate} = evolution(t);
+  save({models:[...models.models,{name:'notes', fields:['body:text']}]});
+  const reject = () => {
+    const before = filesIn(dir), result = generate('--update', '--apply');
+    assert.notEqual(result.status, 0);
+    assert.deepEqual(filesIn(dir), before);
+  };
+  const state = join(dir, '.hum-models.json'), saved = readFileSync(state);
+  for (const malformed of ['{', ' '.repeat(131073), '{"name":"tracker","version":1,"events":[{"name":"../escape","fields":["a:text"]}]}']) {
+    writeFileSync(state, malformed); reject();
+  }
+  writeFileSync(state, saved);
+  mkdirSync(join(dir, '.hum-models-update')); reject(); rmSync(join(dir,'.hum-models-update'), {recursive:true});
+  const stray = join(dir,'app/src/migrations/008-unrecorded.sql');
+  writeFileSync(stray, 'SELECT 1'); reject(); rmSync(stray);
+  for (const path of ['app/src/main.rt','tests/models.test.mjs','app/src/migrations/001-create-resource-projects.sql']) {
+    const file = join(dir,path), original = readFileSync(file);
+    writeFileSync(file, 'custom\n'); reject(); writeFileSync(file, original);
+  }
+  const collision = join(dir, 'app/src/model_notes.rt');
+  writeFileSync(collision, 'custom\n'); reject(); rmSync(collision);
+  symlinkSync(join(cwd, 'outside'), collision); reject(); rmSync(collision);
+  assert.equal(existsSync(join(cwd, 'outside')), false);
+  const file = join(dir, 'tests/models.test.mjs'), content = readFileSync(file);
+  rmSync(file); rmSync(join(dir,'tests'), {recursive:true});
+  mkdirSync(join(cwd,'external-tests')); writeFileSync(join(cwd,'external-tests/models.test.mjs'), content);
+  symlinkSync(join(cwd,'external-tests'), join(dir,'tests')); reject();
+  assert.deepEqual(readFileSync(join(cwd,'external-tests/models.test.mjs')), content);
+});
+
+test('model evolution rolls back an earlier migration and generated module after a late write failure', {skip:process.getuid?.() === 0}, t => {
+  const {dir, save, generate} = evolution(t), before = filesIn(dir);
+  save({models:[...models.models,{name:'notes', fields:['project_id:ref:projects']}]});
+  const tests = join(dir, 'tests'), mode = lstatSync(tests).mode & 0o777;
+  chmodSync(tests, 0o555);
+  try {
+    const result = generate('--update','--apply');
+    assert.notEqual(result.status, 0);
+    assert.deepEqual(filesIn(dir), before);
+    assert.equal(existsSync(join(dir,'.hum-models-update')), false);
+  } finally { chmodSync(tests, mode); }
+  const again = generate('--update','--apply');
+  assert.equal(again.status, 0, again.stderr);
+});
+
+test('legacy projects require an explicit matching previous declaration before adoption', t => {
+  const {dir, cwd, generate, save} = evolution(t), manifest = join(dir, '.hum-models.json');
+  rmSync(manifest);
+  const old = join(cwd, 'previous.json');
+  writeFileSync(old, JSON.stringify(models));
+  save({models:[...models.models,{name:'notes',fields:['body:text']}]});
+  assert.notEqual(generate('--update','--apply').status, 0);
+  assert.notEqual(generate('--update','--apply','--previous','schema.json').status, 0);
+  const before = filesIn(dir);
+  const plan = generate('--update','--previous',old);
+  assert.equal(plan.status, 0, plan.stderr);
+  assert.deepEqual(filesIn(dir), before);
+  const apply = generate('--update','--previous',old,'--apply');
+  assert.equal(apply.status, 0, apply.stderr);
+  assert.ok(existsSync(manifest));
+  assert.notEqual(generate('--update','--previous',old).status, 0);
+});
+
 test('the installed CLI creates an independent service with HTTP tests and a constrained schema', t => {
   const cwd = workspace(t);
   const root = fileURLToPath(new URL('../', import.meta.url));
@@ -129,6 +301,8 @@ test('the installed CLI creates an independent service with HTTP tests and a con
   execFileSync(join(prefix, 'bin/hum'), ['generate', ...tickets, '--ci'], {cwd});
   writeFileSync(join(cwd, 'schema.json'), JSON.stringify(models));
   execFileSync(join(prefix, 'bin/hum'), ['generate', 'models', 'tracker', 'schema.json'], {cwd});
+  writeFileSync(join(cwd, 'schema.json'), JSON.stringify({models:[...models.models,{name:'notes', fields:['task_id:ref:tasks']}]}));
+  execFileSync(join(prefix, 'bin/hum'), ['generate', 'models', 'tracker', 'schema.json', '--update', '--apply'], {cwd});
   rmSync(prefix, {recursive:true});
   const dir = join(cwd, 'tickets');
   accessSync(join(dir, 'hum'), constants.X_OK);
@@ -160,6 +334,8 @@ test('the installed CLI creates an independent service with HTTP tests and a con
   const task = db.prepare('INSERT INTO resource_tasks VALUES (?,1,?,0,?)');
   assert.throws(() => task.run(1, 'Orphan', 2), /foreign key/i);
   task.run(1, 'Triage', 1);
+  db.exec('INSERT INTO resource_notes VALUES (1,1,1)');
+  assert.throws(() => db.exec('DELETE FROM resource_tasks WHERE id=1'), /foreign key/i);
   assert.throws(() => db.exec('DELETE FROM resource_projects WHERE id=1'), /foreign key/i);
   const plan = db.prepare('EXPLAIN QUERY PLAN SELECT id FROM resource_tasks WHERE field_project_id=1 AND id>1 ORDER BY id LIMIT 20').all();
   assert.ok(plan.some(row => /SEARCH .*INDEX/i.test(row.detail)), JSON.stringify(plan));

@@ -4,7 +4,7 @@ import {mkdirSync, readFileSync, writeFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {createHash} from 'node:crypto';
 
-const BASELINE = '0127d68b5ceabf4d93c6afc9d2f68a97e540cc6d';
+const BASELINE = 'a09dd2888121eb104b2a57f1f65df46e2d642ed5';
 const THRESHOLD = 10; // percent in the worse direction, inclusive
 const [profile, directory, ...flags] = process.argv.slice(2);
 if (!['measure','smoke'].includes(profile) || !directory || flags.some(f => f !== '--enforce')) {
@@ -58,13 +58,12 @@ const scenarios = ['postgres-crud','postgres-list','postgres-ssr'];
 const operations = {'postgres-crud':['create','read-created','update','read-updated','delete','read-deleted'],
   'postgres-list':['list'], 'postgres-ssr':['render'], 'postgres-write':['update']};
 const latency = r => r && positive(r.p50_us) && Number.isFinite(r.p95_us) && Number.isFinite(r.p99_us) && r.p50_us <= r.p95_us && r.p95_us <= r.p99_us;
-// The three-server order and the three-scenario order both rotate left once per round.
-const positionOf = (index, round) => (index + 3 - (round - 1)) % 3 + 1;
+const positionOf = (index, round, count) => (index + count - (round - 1) % count) % count + 1;
 function service(text) {
   const data = indexRows(text);
   const base = data.take('baseline'), env = data.take('environment'), smoke = profile === 'smoke';
-  check(base.revision === BASELINE && digest(base.app_sha256), 'Missing or incorrect alpha.13 baseline identity.');
-  const [rounds,clients,warm,units] = smoke ? [1,2,2,4] : [3,8,256,2048];
+  check(base.revision === BASELINE && digest(base.app_sha256), 'Missing or incorrect alpha.14 baseline identity.');
+  const [rounds,clients,warm,units] = smoke ? [1,2,2,4] : [4,8,256,2048];
   check(env.profile === (smoke ? 'smoke' : 'run') && env.platform === 'linux/x64' && env.rounds === rounds &&
     env.clients === clients && env.warmup_units === warm && env.measured_units === units, `Incorrect environment or workload for ${profile}.`);
   check(['app','gin','axum'].every(k => digest(env.sha256?.[k])) && digest(env.client_sha256), 'Missing executable or client identity.');
@@ -73,6 +72,7 @@ function service(text) {
   check(env.writer_connections === 1 && env.reader_connections === 2 && env.hum_native_connections === 1 &&
     env.hum_native_transport === 'unix' && Array.isArray(env.hum_pool_writers) && env.hum_pool_writers.length === 2 &&
     env.hum_pool_writers[0] === 1 && env.hum_pool_writers[1] === 4, 'Incorrect comparison connection budgets.');
+  check(env.hum_tcp_workers === 8, 'Incorrect native TCP worker count.');
   const split = env.hum_native_split;
   check(split?.workers === 8 && split.writer_connections === env.writer_connections && split.reader_connections === env.reader_connections &&
     split.database_transport === 'unix', 'Incorrect native split budget.');
@@ -81,7 +81,7 @@ function service(text) {
     const r = data.take(type, framework, scenario, round, revision, writers);
     const context = `${type} ${framework} ${scenario} round ${round}${revision ? ' ' + revision : ''}`;
     const scenarioIndex = scenarios.indexOf(scenario);
-    check(r.position === position && (type === 'pool' || r.scenario_position === positionOf(scenarioIndex, round)), `Incorrect order for ${context}.`);
+    check(r.position === position && (type === 'pool' || r.scenario_position === positionOf(scenarioIndex, round, scenarios.length)), `Incorrect order for ${context}.`);
     check(r.clients === clients && r.warmup_units === warm && r.measured_units === units, `Unmatched load for ${context}.`);
     const db = r.database;
     check(db?.fsync === 'on' && db.synchronous_commit === 'on' && typeof db.version === 'string' && db.version.length &&
@@ -94,12 +94,14 @@ function service(text) {
       r.operations[op]?.requests === units && latency(r.operations[op])), `Invalid operation evidence for ${context}.`);
     if (ops.length === 1) check(['p50_us','p95_us','p99_us'].every(key => r[key] === r.operations[ops[0]][key]),
       `Contradictory latency for ${context}.`);
+    if (framework === 'hum-split') check(r.writer_connections === split.writer_connections && r.reader_connections === split.reader_connections &&
+      r.database_transport === split.database_transport, `Unmatched native split budget for ${context}.`);
     return r;
   }
   for (const scenario of scenarios) {
-    for (const framework of ['hum','hum-native']) {
+    for (const framework of ['hum','hum-native','hum-split']) {
       const before = [], after = [];
-      for (let round = 1; round <= rounds; round++) {
+      for (let round = 1; round <= Math.min(rounds, 3); round++) {
         before.push(trial('paired', framework, scenario, round, round % 2 ? 1 : 2, 'baseline'));
         after.push(trial('paired', framework, scenario, round, round % 2 ? 2 : 1, 'candidate'));
       }
@@ -109,11 +111,11 @@ function service(text) {
     }
     for (let r = 1; r <= rounds; r++) {
       trial('native-sql', 'hum-native', scenario, r, 'after-pool');
-      const row = trial('native-split', 'hum-split', scenario, r, 'after-native');
-      check(row.writer_connections === split.writer_connections && row.reader_connections === split.reader_connections &&
-        row.database_transport === split.database_transport, `Unmatched native split budget for ${scenario} round ${r}.`);
-      for (const [i,framework] of ['hum','gin','axum'].entries()) {
-        const server = trial('trial', framework, scenario, r, positionOf(i, r));
+      trial('native-split', 'hum-split', scenario, r, 'after-native');
+      for (const [i,framework] of ['hum','gin','axum','hum-tcp'].entries()) {
+        const server = trial('trial', framework, scenario, r, positionOf(i, r, 4));
+        if (framework === 'hum-tcp') check(server.locked_reader_role === 'hum-native-reader' && server.locked_writer_role === 'hum-native-writer',
+          `Unmatched native TCP lock roles for ${scenario} round ${r}.`);
         check(server.writer_connections === env.writer_connections && server.reader_connections === env.reader_connections &&
           server.database_transport === 'tcp', `Unmatched ${framework} database budget for ${scenario} round ${r}.`);
       }
@@ -146,7 +148,7 @@ function codec(text) {
 const pct = n => `${n > 0 ? '+' : ''}${n.toFixed(2)}%`;
 function markdown() {
   const out = ['## Hum paired service benchmark', '', `Profile: **${profile}** · Result: **${report.status}** · Policy: ${report.enforce ? 'enforce' : 'warn'}`,
-    '', `Baseline: \`${BASELINE}\` (alpha.13) · Candidate: \`${report.candidate ?? 'unavailable'}\``, ''];
+    '', `Baseline: \`${BASELINE}\` (alpha.14) · Candidate: \`${report.candidate ?? 'unavailable'}\``, ''];
   if (report.errors.length) out.push(...report.errors.map(e => `- ${e}`), '', 'Do not use timings from this run.');
   else if (profile === 'smoke') out.push('Correctness only. No performance verdict or publishable timings.');
   else {

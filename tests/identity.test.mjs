@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, watch, writeFileSync } from 'node:fs';
 import { createServer as httpServer, request } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -65,7 +65,8 @@ async function issuer(t, expectedScope = 'openid') {
         body.get('redirect_uri') !== grant.p.get('redirect_uri') || !body.get('code_verifier') ||
         await calculatePKCECodeChallenge(body.get('code_verifier')) !== grant.p.get('code_challenge'))
       return json(400, {error: 'invalid_grant'});
-    const {claims, wrongKey} = grant.options;
+    const {claims, wrongKey, exchange} = grant.options;
+    if (exchange) await exchange();
     const id = await sign({iss: url, aud: clientId, sub: subject, exp: epoch() + 300, iat: epoch(),
       nonce: grant.p.get('nonce'), roles: ['admin'], ...claims}, 'JWT', wrongKey ? other : privateKey);
     return json(200, {id_token: id, access_token: 'opaque-provider-access', token_type: 'Bearer'});
@@ -169,6 +170,164 @@ test('OIDC requires both the initiating browser and single-use state, then logou
     assert.ok(!(finish.text + JSON.stringify(logs)).includes(secret));
 });
 
+test('combined sign-in keeps a local mailbox, recovery, ownership and roles separate from the same provider name', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'hum-combined-'));
+  t.after(() => rmSync(dir, {recursive:true, force:true}));
+  const mailDir = join(dir, 'outgoing'); mkdirSync(mailDir, {mode:0o700});
+  const idp = await issuer(t), proxy = {origin:'https://board.test', secret:randomBytes(32).toString('hex')};
+  idp.config.oauth.redirectUri = proxy.origin + callback;
+  const service = await app(t, {config:{providers:{staff:idp.config}}}, {accounts:join(dir, 'accounts.sqlite'), mailDir,
+    authMode:'local-oidc', proxy, maxPerUser:1});
+  const transport = {'X-Hum-Proxy':proxy.secret, 'X-Hum-User':user};
+  const send = (method, path, headers = {}, body) => service.send(method, path, {...transport, ...headers}, body);
+  const html = {Accept:'text/html'}, post = (fields, headers = {}) => send('POST', session,
+    {...html, ...form, Origin:proxy.origin, ...headers}, new URLSearchParams(fields).toString());
+  const email = 'reader@example.test', password = 'a private local password', replacement = 'another local password';
+  const receive = async () => {
+    const watcher = watch(mailDir), signal = AbortSignal.timeout(3000);
+    let name;
+    try { while (!(name = readdirSync(mailDir).find(name => name.endsWith('.eml')))) await once(watcher, 'change', {signal}); }
+    finally { watcher.close(); }
+    const path = join(mailDir, name), letter = readFileSync(path, 'utf8'); rmSync(path);
+    assert.ok(letter.includes(`To: ${email}\r\n`));
+    return /\r\nCode: ([\w-]{43})\r\n/.exec(letter)[1];
+  };
+  const get = async cookie => {
+    const response = await send('GET', '/', {Cookie:cookie}); assert.equal(response.status, 200);
+    return JSON.parse(response.text);
+  };
+  const home = await send('GET', session, html);
+  for (const text of ['Username', 'Create an account', 'Forgot password', 'Sign in with staff']) assert.ok(home.text.includes(text));
+  const start = () => begin(service, transport, 'provider=staff');
+  idp.respondWith({claims:{email, email_verified:true, preferred_username:user}});
+  const flow = await start();
+  assert.equal((await send('GET', flow.path, {...navigation, Cookie:flow.binding, 'X-Hum-User':'other'})).status, 401);
+  const finish = await send('GET', flow.path, {...navigation, Cookie:flow.binding});
+  assert.equal(finish.status, 200);
+  const federated = sessionCookie(finish), provider = await get(federated);
+  assert.deepEqual(provider.roles, ['editor']); assert.ok(provider.session);
+  assert.equal((await send('GET', '/', {Cookie:federated, 'X-Hum-User':'other'})).status, 401);
+  assert.doesNotMatch((await send('GET', session + '?enroll', {...html, Cookie:federated})).text, /name="email"|Recovery email verified/);
+  assert.equal((await post({action:'enroll', email}, {Cookie:federated})).status, 401);
+  const signup = {action:'signup', username:user, email};
+  assert.equal((await post(signup, {Origin:'https://elsewhere.test'})).status, 403);
+  assert.equal((await post({...signup, provider:'staff'})).status, 422);
+  const sent = await post(signup); assert.equal(sent.status, 202);
+  const code = await receive(), entered = Promise.withResolvers(), resume = Promise.withResolvers();
+  idp.respondWith({exchange:() => { entered.resolve(); return resume.promise; }});
+  const pending = await start();
+  const returning = send('GET', pending.path, {...navigation, Cookie:pending.binding});
+  let local;
+  try {
+    await Promise.race([entered.promise, returning.then(() => assert.fail('Expected a token exchange'))]);
+    const verify = await post({action:'verify', username:user, code, password}, {Cookie:pending.binding});
+    assert.equal(verify.status, 303); local = sessionCookie(verify);
+  } finally { resume.resolve(); }
+  assert.equal((await returning).status, 401);
+  const owner = await get(local);
+  assert.notEqual(provider.user, owner.user); assert.deepEqual(owner.roles, []); assert.ok(owner.session);
+  assert.equal((await send('GET', pending.path, {...navigation, Cookie:pending.binding})).status, 401);
+  assert.equal((await post({provider:'staff'}, {Cookie:local})).status, 401);
+  const jwt = bearer(await idp.issue({email}));
+  assert.equal((await send('GET', '/', {...jwt, Cookie:local})).status, 401);
+  assert.equal((await send('POST', session, {Origin:proxy.origin, ...jwt, Cookie:local})).status, 401);
+  assert.equal((await post({action:'login', username:user, password}, jwt)).status, 400);
+  const tokenOwner = JSON.parse((await send('GET', '/', jwt)).text);
+  assert.deepEqual(tokenOwner, {...provider, session:false});
+  assert.equal((await post({action:'recover', username:user})).status, 202);
+  const reset = await post({action:'reset', username:user, code:await receive(), password:replacement});
+  assert.equal(reset.status, 200);
+  assert.equal((await send('GET', '/', {Cookie:local})).status, 401);
+  assert.deepEqual(await get(federated), provider);
+  assert.equal((await post({action:'login', username:user, password})).status, 401);
+  // A local form submitted with the same binding must not mint a second
+  // session after the browser's provider callback won the race.
+  const stale = await post({action:'login', username:user, password:replacement}, {Cookie:flow.binding});
+  assert.equal(stale.status, 401);
+  assert.equal(sessionCookie(stale), undefined);
+  assert.ok(stale.cookies.some(value => value.includes('hum-login=;') && value.includes('Max-Age=0')));
+  const login = await post({action:'login', username:user, password:replacement});
+  assert.equal(login.status, 303); assert.deepEqual(await get(sessionCookie(login)), owner);
+  assert.equal((await post({logout:'1'}, {Cookie:federated})).status, 303);
+  assert.equal((await send('GET', '/', {Cookie:federated})).status, 401);
+  assert.deepEqual(await get(sessionCookie(login)), owner);
+  const tokenSession = await send('POST', session, {Origin:proxy.origin, ...jwt});
+  assert.equal(tokenSession.status, 204);
+  assert.deepEqual(await get(sessionCookie(tokenSession)), provider);
+  for (const [cookie, principal, method] of [[sessionCookie(login), owner, 'local'], [sessionCookie(tokenSession), provider, 'oidc']]) {
+    const info = await send('GET', session, {Cookie:cookie});
+    assert.deepEqual(JSON.parse(info.text), {user:principal.user, username:user, method, roles:principal.roles});
+  }
+  const afterUpstreamExpiry = Date.now() + 301_000;
+  t.mock.method(Date, 'now', () => afterUpstreamExpiry);
+  assert.equal((await send('GET', '/', {Cookie:sessionCookie(tokenSession)})).status, 401);
+  assert.deepEqual(await get(sessionCookie(login)), owner);
+  for (const secret of [code, password, replacement, email]) assert.ok(!JSON.stringify(service.logs).includes(secret));
+});
+
+test('combined login tabs share one completion, not one failed attempt', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'hum-login-'));
+  t.after(() => rmSync(dir, {recursive:true, force:true}));
+  const idp = await issuer(t), service = await app(t, idp, {authMode:'local-oidc', accounts:join(dir, 'accounts.sqlite')});
+  const {send, origin} = service;
+  const password = 'example password for alex';
+  const post = (action, cookie) => send('POST', session, {...form, Origin:origin, Cookie:cookie},
+    new URLSearchParams({action, username:user, password}).toString());
+  const loginPage = async () => {
+    const page = await send('GET', session, {Accept:'text/html'});
+    assert.equal(page.status, 200);
+    return page.cookies.find(value => value.includes('SameSite=Lax')).split(';')[0];
+  };
+  const finish = flow => send('GET', flow.path, {...navigation, Cookie:flow.binding});
+
+  // The local tab took its cookie snapshot before the other tab started OIDC.
+  const initial = await loginPage();
+  const inFlight = await begin(service, {Cookie:initial});
+  const created = await post('signup', initial);
+  assert.equal(created.status, 303);
+  const lost = await finish(inFlight);
+  assert.equal(lost.status, 401);
+  assert.equal(sessionCookie(lost), undefined);
+  assert.equal((await send('DELETE', session, {Origin:origin, Cookie:sessionCookie(created)})).status, 204);
+
+  const retry = await loginPage();
+  const replaced = await begin(service, {Cookie:retry});
+  const active = await begin(service, {Cookie:replaced.binding});
+  const oldCallback = await finish({...replaced, binding:active.binding});
+  assert.equal(oldCallback.status, 401);
+  assert.equal(oldCallback.cookies.length, 0);
+  const conflict = await post('signup', active.binding);
+  assert.equal(conflict.status, 409);
+  assert.equal(conflict.cookies.length, 0);
+  const completed = await finish(active);
+  assert.equal(completed.status, 200);
+  assert.equal((await post('login', retry)).status, 401);
+  assert.equal((await send('DELETE', session, {Origin:origin, Cookie:sessionCookie(completed)})).status, 204);
+
+  const declined = await begin(service, {Cookie:await loginPage()});
+  const url = new URL(declined.path, origin);
+  url.searchParams.delete('code'); url.searchParams.set('error', 'access_denied');
+  const failed = await finish({...declined, path:url.pathname + url.search});
+  assert.equal(failed.status, 401);
+  assert.ok(failed.cookies.some(c => c.startsWith('hum-login=;') && c.includes('Max-Age=0')));
+  assert.equal((await post('login', await loginPage())).status, 303);
+});
+
+test('combined provider ownership follows the issuer and subject, not mutable names or the configured button', async t => {
+  const first = await issuer(t), second = await issuer(t);
+  const dir = mkdtempSync(join(tmpdir(), 'hum-subjects-')); t.after(() => rmSync(dir, {recursive:true, force:true}));
+  const owner = async (idp, name, label, subject) => {
+    const config = {...idp.config, accounts:[{user:name, subject, roles:[]}]};
+    const {send} = await app(t, {config:{providers:{[label]:config}}}, {authMode:'local-oidc', accounts:join(dir, `${label}.sqlite`)});
+    const response = await send('GET', '/', bearer(await idp.issue({sub:subject})));
+    assert.equal(response.status, 200); return JSON.parse(response.text).user;
+  };
+  const original = await owner(first, 'alex', 'staff', subject);
+  assert.equal(await owner(first, 'renamed', 'work', subject), original);
+  assert.notEqual(await owner(second, 'alex', 'other', subject), original);
+  assert.notEqual(await owner(first, 'alex', 'replacement', 'new-subject'), original);
+});
+
 test('gateway staff publication needs a live cookie and both mapped roles; a reader can only subscribe', async t => {
   const idp = await issuer(t);
   idp.config.accounts[0].roles = ['editor', 'publisher'];
@@ -215,6 +374,27 @@ test('OIDC survives a cross-site browser return with scripts disabled', {skip: !
   await page.getByText('Signed in as alex').waitFor();
   await page.getByRole('button', {name: 'Sign out'}).click();
   await page.getByRole('button', {name: 'Sign in with identity provider'}).waitFor();
+});
+
+test('the mobile sign-in page offers both methods and opens the mapped account without scripts', {skip: !process.env.HUM_BROWSER}, async t => {
+  const {chromium} = await import('playwright');
+  const idp = await issuer(t), identity = file(t, {providers:{work:idp.config}});
+  const base = await serve(t, 'fieldnotes', undefined, {identity, accounts:identity + '.sqlite', authMode:'local-oidc'});
+  const browser = await chromium.launch({channel:process.env.HUM_BROWSER});
+  t.after(() => browser.close());
+  const page = await browser.newPage({javaScriptEnabled:false, viewport:{width:320,height:680}});
+  page.setDefaultTimeout(6000);
+  await page.goto(base);
+  await page.getByRole('form', {name:'Local account'}).getByLabel('Password', {exact:true}).waitFor();
+  await page.getByRole('link', {name:'Create an account'}).waitFor();
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  await page.getByRole('button', {name:'Sign in with work'}).click();
+  await page.getByRole('link', {name:'Continue to identity provider'}).click();
+  await page.getByRole('link', {name:'Continue to the app'}).click();
+  await page.goto(new URL(session, page.url()).href);
+  await page.getByText('Signed in with your identity provider.').waitFor();
+  await page.getByRole('button', {name:'Sign out'}).click();
+  await page.getByRole('button', {name:'Sign in with work'}).waitFor();
 });
 
 test('named issuers require an explicit choice and bind the browser return to that issuer', async t => {

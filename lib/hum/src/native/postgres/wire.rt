@@ -1,7 +1,9 @@
 //! PostgreSQL 3.0. Extended queries bind application data in text format.
 //! Reuse a socket only after the server reports ReadyForQuery.
+use super::Endpoint;
 use crate::Json;
-use std::io::{BufReader, Read, Write};
+use std::io::{self, BufReader, Read, Write};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
 use std::os::unix::net::UnixStream;
 use std::time::Duration;
 
@@ -14,8 +16,43 @@ pub(super) struct ResultSet {
     pub columns: bool,
 }
 
+enum Socket { Unix(UnixStream), Tcp(TcpStream) }
+
+impl Read for Socket {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        match self { Self::Unix(s) => s.read(bytes), Self::Tcp(s) => s.read(bytes) }
+    }
+}
+
+impl Socket {
+    fn connect(endpoint: Endpoint) -> io::Result<Self> {
+        let read = Some(Duration::from_secs(7));
+        let write = Some(Duration::from_secs(2));
+        match endpoint {
+            Endpoint::Unix => {
+                let socket = UnixStream::connect("/pg/.s.PGSQL.5432")?;
+                socket.set_read_timeout(read)?;
+                socket.set_write_timeout(write)?;
+                Ok(Self::Unix(socket))
+            },
+            Endpoint::Loopback(port) => {
+                let address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+                let socket = TcpStream::connect_timeout(&address, Duration::from_secs(2))?;
+                socket.set_nodelay(true)?;
+                socket.set_read_timeout(read)?;
+                socket.set_write_timeout(write)?;
+                Ok(Self::Tcp(socket))
+            },
+        }
+    }
+
+    fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+        match self { Self::Unix(s) => s.write_all(bytes), Self::Tcp(s) => s.write_all(bytes) }
+    }
+}
+
 pub(crate) struct Connection {
-    socket: BufReader<UnixStream>,
+    socket: BufReader<Socket>,
     input: Vec<u8>,
     output: Vec<u8>,
     plans: Plans,
@@ -241,13 +278,11 @@ impl Connection {
         Some(head[0])
     }
 
-    pub(super) fn open(user: &str, database: &str, application: &str) -> Option<Self> {
+    pub(super) fn open(endpoint: Endpoint, user: &str, database: &str, application: &str) -> Option<Self> {
         for name in [user, database] {
             if name.is_empty() || name.len() > 63 || name.contains('\0') { return None; }
         }
-        let socket = UnixStream::connect("/pg/.s.PGSQL.5432").ok()?;
-        socket.set_read_timeout(Some(Duration::from_secs(7))).ok()?;
-        socket.set_write_timeout(Some(Duration::from_secs(2))).ok()?;
+        let socket = Socket::connect(endpoint).ok()?;
         let plans = Plans { active: Vec::new(), next_name: 0 };
         let mut conn = Self { socket: BufReader::new(socket), input: Vec::new(), output: Vec::new(), plans, state: 0, conflict: false };
         let out = &mut conn.output;
@@ -266,7 +301,7 @@ impl Connection {
                 b'R' if !authenticated && conn.input.as_slice() == &[0u8; 4] => authenticated = true,
                 b'S' | b'K' | b'N' => {},
                 b'Z' if authenticated && conn.input.as_slice() == b"I" => { conn.state = b'I'; return Some(conn); },
-                _ => return None, // Never answer password challenges or fall back to TCP.
+                _ => return None, // Never answer password challenges or switch transports.
             }
         }
         None

@@ -8,18 +8,19 @@ import {spawnSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
 
 const tool = fileURLToPath(new URL('./regression.mjs', import.meta.url));
-const sha = '0127d68b5ceabf4d93c6afc9d2f68a97e540cc6d';
+const sha = 'a09dd2888121eb104b2a57f1f65df46e2d642ed5';
 const digest = 'b'.repeat(64);
 const operations = {'postgres-crud': ['create', 'read-created', 'update', 'read-updated', 'delete', 'read-deleted'],
   'postgres-list': ['list'], 'postgres-ssr': ['render'], 'postgres-write': ['update']};
 const scenarios = ['postgres-crud', 'postgres-list', 'postgres-ssr'];
 function evidence(profile = 'measure') {
-  const smoke = profile === 'smoke', rounds = smoke ? 1 : 3;
+  const smoke = profile === 'smoke', rounds = smoke ? 1 : 4;
   const load = {clients: smoke ? 2 : 8, warmup_units: smoke ? 2 : 256, measured_units: smoke ? 4 : 2048};
   const rows = [{type: 'baseline', revision: sha, app_sha256: digest}, {type: 'environment', ...load,
     profile: smoke ? 'smoke' : 'run', rounds, platform: 'linux/x64', sha256: {app: digest, gin: digest, axum: digest}, client_sha256: digest,
     server_cpu: 0, database_cpu: 1, client_cpu: 1, server_memory_mib: 1024, database_memory_mib: 1024, client_memory_mib: 1024,
     writer_connections: 1, reader_connections: 2, hum_native_connections: 1, hum_native_transport: 'unix', hum_pool_writers: [1,4],
+    hum_tcp_workers: 8,
     hum_native_split: {workers: 8, writer_connections: 1, reader_connections: 2, database_transport: 'unix'}}];
   for (const revision of ['baseline', 'candidate']) rows.push({type: 'adapter', revision, scenario: 'sqlite-list',
     rows: 16, bytes: 879, queries_per_batch: 100, ns_per_query: Array(10).fill(1000)});
@@ -33,13 +34,17 @@ function evidence(profile = 'measure') {
     }
     for (let i = 0; i < 3; i++) {
       const scenario = scenarios[(round - 1 + i) % 3], pos = {scenario_position: i + 1};
-      for (let j = 0; j < 3; j++) trial('trial', ['hum', 'gin', 'axum'][(round - 1 + j) % 3], scenario, j + 1,
-        {...pos, writer_connections: 1, reader_connections: 2, database_transport: 'tcp'});
+      for (let j = 0; j < 4; j++) {
+        const name = ['hum', 'gin', 'axum', 'hum-tcp'][(round - 1 + j) % 4];
+        trial('trial', name, scenario, j + 1, {...pos, writer_connections: 1, reader_connections: 2, database_transport: 'tcp',
+          ...(name === 'hum-tcp' && {locked_reader_role:'hum-native-reader', locked_writer_role:'hum-native-writer'})});
+      }
       trial('native-sql', 'hum-native', scenario, 'after-pool', pos);
       trial('native-split', 'hum-split', scenario, 'after-native', {...pos, writer_connections: 1, reader_connections: 2, database_transport: 'unix'});
-      for (const framework of ['hum', 'hum-native']) {
-        trial('paired', framework, scenario, round % 2 ? 1 : 2, {...pos, revision: 'baseline'});
-        trial('paired', framework, scenario, round % 2 ? 2 : 1, {...pos, revision: 'candidate'});
+      if (round <= 3) for (const framework of ['hum', 'hum-native', 'hum-split']) {
+          const budget = framework === 'hum-split' ? {reader_connections:2, writer_connections:1, database_transport:'unix'} : {};
+        trial('paired', framework, scenario, round % 2 ? 1 : 2, {...pos, ...budget, revision: 'baseline'});
+        trial('paired', framework, scenario, round % 2 ? 2 : 1, {...pos, ...budget, revision: 'candidate'});
       }
     }
     for (const w of [1,4]) trial('pool', 'hum', 'postgres-write', (round % 2 === 1) === (w === 1) ? 1 : 2, {writer_connections: w});
@@ -77,7 +82,7 @@ test('one slow round or batch is not a regression; measurements on the good side
   e.codec = e.codec.replace('. 16 rows, 879 bytes: 100 ns/decode', '. 16 rows, 879 bytes: 900 ns/decode');
   const {status, json} = run(t, e, '--enforce');
   assert.equal(status, 0); assert.equal(json.status, 'ok'); assert.deepEqual(json.warnings, []);
-  assert.equal(json.metrics.length, 15);
+  assert.equal(json.metrics.length, 21);
 });
 
 test('matches by round, not file order or ratios of independent medians; boundary regressions warn and enforce', t => {
@@ -94,6 +99,16 @@ test('matches by round, not file order or ratios of independent medians; boundar
     assert.deepEqual(bad.map(m => [m.metric, m.median_delta_pct, m.breaches]), [['requests_per_second',-10,2], ['p95_us',10,2]]);
     assert.match(markdown, /postgres-list/); assert.match(log, /::warning::.*postgres-list/);
   }
+});
+
+test('split Unix p95 compares the candidate to its own matched baseline, not to the single or TCP series', t => {
+  const e = evidence();
+  for (const r of e.rows.filter(r => r.type === 'paired' && r.framework === 'hum-split' && r.scenario === 'postgres-list' && r.revision === 'candidate')) {
+    r.operations.list.p95_us = r.p95_us = r.round === 2 ? 100 : 110;
+  }
+  const {status, json} = run(t, e, '--enforce');
+  assert.equal(status, 1);
+  assert.deepEqual(json.metrics.filter(m => m.regression).map(m => [m.workload, m.metric, m.breaches]), [['hum-split/postgres-list', 'p95_us', 2]]);
 });
 
 test('codec order reverses for the middle pair; SQLite needs six of ten over threshold', t => {
@@ -127,6 +142,12 @@ test('a split trial is mandatory and must match the shared budget, socket transp
     (e) => { e.rows[1].database_memory_mib = 2048; },
     e => { e.rows.find(r => r.type === 'trial' && r.framework === 'gin').writer_connections = 4; },
     e => { delete e.rows.find(r => r.type === 'trial' && r.framework === 'hum').reader_connections; },
+    e => { e.rows.find(r => r.type === 'paired' && r.framework === 'hum-split' && r.revision === 'baseline').database_transport = 'tcp'; },
+    e => { delete e.rows.find(r => r.type === 'paired' && r.framework === 'hum-split' && r.revision === 'candidate').reader_connections; },
+    e => { delete e.rows.find(r => r.framework === 'hum-tcp').locked_reader_role; },
+    e => { e.rows.find(r => r.framework === 'hum-tcp').locked_writer_role = 'hum-native-reader'; },
+    e => { e.rows.find(r => r.framework === 'hum-tcp').position = 1; },
+    e => { e.rows.splice(e.rows.findIndex(r => r.framework === 'hum-tcp'), 1); },
     e => { e.rows.find(r => r.type === 'trial' && r.framework === 'axum').database_transport = 'unix'; },
   ]) {
     const e = evidence('smoke'); damage(e, e.rows.find(r => r.type === 'native-split'));

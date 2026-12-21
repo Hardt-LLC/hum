@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { principal } from './policy.mjs';
@@ -22,7 +23,7 @@ function fields(value, allowed, name) {
 
 // The operator pins every endpoint, key source, client and algorithm. Users are
 // unique across the entire configuration, even when two issuers share a sub.
-function createIssuer(config, secure, origin, users) {
+function createIssuer(config, secure, origin, users, namespaced) {
   fields(config, ['issuer', 'jwksUri', 'algorithm', 'audience', 'oauth', 'accounts', 'allowLoopbackHttp'], 'provider');
   const {issuer, jwksUri, algorithm = 'RS256', audience, oauth, allowLoopbackHttp = false} = config;
   if (typeof allowLoopbackHttp !== 'boolean') throw invalid('allowLoopbackHttp must be a boolean.');
@@ -50,7 +51,13 @@ function createIssuer(config, secure, origin, users) {
     if (typeof user !== 'string' || !principal.test(user) || users.has(user)) throw invalid(`${name}.user must be a valid principal, unique across all providers.`);
     if (!Array.isArray(roles) || roles.length > 16 || roles.some(s => typeof s !== 'string' || !role.test(s)) ||
         new Set(roles).size !== roles.length) throw invalid(`${name}.roles must contain at most 16 distinct role names of 1–48 letters, digits, underscores or hyphens.`);
-    accounts.set(subject, {user, roles: Object.freeze(roles)});
+    const account = {user, roles:Object.freeze(roles)};
+    if (namespaced) {
+      // OIDC identity is the pair (iss, sub), never a profile claim, button or proxy alias.
+      account.principal = 'oidc.' + createHash('sha256').update(JSON.stringify([issuer, subject])).digest('hex');
+      account.method = 'oidc';
+    }
+    accounts.set(subject, account);
     users.add(user);
   }
   const metadata = {issuer, jwks_uri: jwksUri};
@@ -117,10 +124,10 @@ function createIssuer(config, secure, origin, users) {
     if (secure && incoming !== oauth.redirectUri) throw denied();
     return incoming;
   };
-  async function start(host) {
+  async function start(host, browser) {
     const redirectUri = redirectFor(host), api = await loadOAuth();
     const verifier = api.generateRandomCodeVerifier(), challenge = await api.calculatePKCECodeChallenge(verifier);
-    const state = api.generateRandomState(), nonce = api.generateRandomNonce(), binding = api.generateRandomState();
+    const state = api.generateRandomState(), nonce = api.generateRandomNonce(), binding = browser ?? api.generateRandomState();
     const location = new URL(metadata.authorization_endpoint);
     const params = {client_id: client.client_id, redirect_uri: redirectUri, response_type: 'code',
       scope, code_challenge_method: 'S256', code_challenge: challenge, state, nonce};
@@ -160,7 +167,7 @@ function createIssuer(config, secure, origin, users) {
   return {issuer, verify, start, finish, redirectFor, oauth:!!oauth, check};
 }
 
-export function createIdentity(source, secure, origin, shared) {
+export function createIdentity(source, secure, origin, shared, namespaced = false) {
   let config;
   try { config = JSON.parse(source); } catch { throw invalid('Expected a valid JSON identity file.'); }
   const named = config && Object.hasOwn(config, 'providers');
@@ -173,7 +180,7 @@ export function createIdentity(source, secure, origin, shared) {
   const choices = [], providers = new Map(), issuers = new Map(), users = new Set();
   for (const [id, record] of named ? Object.entries(config.providers) : [['',config]]) {
     let adapter;
-    try { adapter = createIssuer(record, secure, origin, users); }
+    try { adapter = createIssuer(record, secure, origin, users, namespaced); }
     catch (err) {
       if (named && err instanceof ConfigError) throw invalid(`Provider ${id}: ${err.message}`);
       throw err;
@@ -195,18 +202,30 @@ export function createIdentity(source, secure, origin, shared) {
   }
   // One aggregate bound, one cookie and one atomic consume for all issuers.
   const pending = shared ?? new Map();
-  const cancel = binding => shared ? pending.remove(binding) : pending.delete(binding);
+  // Combined forms share a one-use browser binding before either method
+  // starts. Idle forms must not consume the provider transaction budget.
+  const forms = namespaced ? new Map() : null;
+  const active = binding => (forms?.get(binding) ?? pending.get(binding)?.until) > performance.now();
+  function prepare(binding, seconds) {
+    if (forms.size >= maxTransactions) forms.delete(forms.keys().next().value);
+    forms.set(binding, performance.now() + seconds * 1000);
+  }
+  const cancel = binding => shared ? pending.remove(binding) : pending.delete(binding) || forms?.delete(binding);
   async function start(id, host, previous, proxyUser, sessionId) {
     const adapter = providers.get(id);
     if (!adapter?.oauth) throw denied();
-    const {binding, location, tx} = await adapter.start(host);
+    const {binding, location, tx} = await adapter.start(host, namespaced ? previous : undefined);
     Object.assign(tx, {provider:id, proxyUser, sessionId});
     if (shared) await pending.put(binding, tx, transactionSeconds * 1000, previous, false);
     else {
       const now = performance.now();
       for (const [key, entry] of pending) { if (entry.until > now) break; pending.delete(key); }
+      // A local login can complete while PKCE is being prepared. Never
+      // recreate a consumed binding or accept a client-chosen one.
+      if (namespaced && previous !== undefined && !active(previous)) throw denied();
       pending.delete(previous);
       if (pending.size >= maxTransactions) throw error(503, 'Too many sign-in attempts in progress.');
+      forms?.delete(previous);
       pending.set(binding, {...tx, until:now + transactionSeconds * 1000});
     }
     return {binding, seconds:transactionSeconds, location};
@@ -218,8 +237,18 @@ export function createIdentity(source, secure, origin, shared) {
         named && (query.getAll('iss').length !== 1 || query.get('iss') !== adapter.issuer)) throw denied();
     // RFC 9207: check the authorization server identity BEFORE exchanging a code. Neither
     // the query nor a token may redirect the verifier or client secret to another endpoint.
-    if (!await cancel(binding)) throw denied();
-    return adapter.finish(tx, query, proxyUser);
+    if (shared) {
+      if (!await cancel(binding)) throw denied();
+      return adapter.finish(tx, query, proxyUser);
+    }
+    // Claim before exchanging the code, but leave this claim cancellable while the IdP responds.
+    if (pending.get(binding) !== tx || tx.exchanging) throw denied();
+    tx.exchanging = true;
+    try {
+      const result = await adapter.finish(tx, query, proxyUser);
+      if (pending.get(binding) !== tx || tx.until <= performance.now()) throw denied();
+      return result;
+    } finally { if (pending.get(binding) === tx) pending.delete(binding); }
   }
   async function check() {
     const lines = [];
@@ -231,7 +260,8 @@ export function createIdentity(source, secure, origin, shared) {
     }
     return lines.join('\n');
   }
-  return {verify, start, finish, cancel, check, oauth:choices.length > 0, choices:named ? choices : undefined};
+  return {verify, start, finish, cancel, check, ...(namespaced ? {prepare, active} : {}),
+    oauth:choices.length > 0, choices:named ? choices : undefined};
 }
 
 function releaseOrigin(value) {

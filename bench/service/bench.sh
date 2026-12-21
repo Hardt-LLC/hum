@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-image=hum-service-bench:alpha14
+image=hum-service-bench:alpha15
 postgres=postgres:17.12-alpine@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325
 usage() { echo 'Usage: bench/service/bench.sh {build|run|smoke|clean}' >&2; exit 2; }
 [[ $# == 1 ]] || usage
@@ -33,7 +33,7 @@ if [[ -n $baseline ]]; then
     "$(git -C "$baseline" rev-parse HEAD)" "$(sha256sum "$prior" | cut -d' ' -f1)"
 fi
 id=$(docker image inspect --format '{{.Id}}' "$image")
-rounds=3 clients=8 warm=256 units=2048
+rounds=4 clients=8 warm=256 units=2048
 if [[ $1 == smoke ]]; then rounds=1 clients=2 warm=2 units=4; fi
 # DB and driver share CPU 1 so this also works on two-vCPU Linux runners.
 common=(--platform linux/amd64 --init --read-only --cap-drop ALL --security-opt no-new-privileges --memory 1g --memory-swap 1g)
@@ -57,6 +57,7 @@ console.log(JSON.stringify({type:'environment', utc:new Date().toISOString(), im
   rounds:+rounds, clients:+clients, warmup_units:+warm, measured_units:+units, server_cpu:0, database_cpu:1, client_cpu:1,
   server_memory_mib:1024, database_memory_mib:1024, client_memory_mib:1024, writer_connections:1, reader_connections:2,
   hum_pool_writers:[1,4], hum_native_connections:1, hum_native_transport:'unix',
+  hum_tcp_workers:8,
   hum_native_split:{workers:8, writer_connections:1, reader_connections:2, database_transport:'unix'},
   sha256:Object.fromEntries(['app','gin','axum'].map(f => [f,execFileSync('sha256sum',[f],{encoding:'utf8'}).split(' ')[0]])),
   client_sha256:createHash('sha256').update(readFileSync('client.mjs')).digest('hex')}));
@@ -67,14 +68,14 @@ if [[ -n $baseline ]]; then
     -v "$baseline/host:/bench/prior/host:ro" -v "$baseline/package-lock.json:/bench/prior/package-lock.json:ro" \
     "$id" node rows.mjs prior
 fi
-names=(hum gin axum)
+names=(hum gin axum hum-tcp)
 for ((r=0; r<rounds; r++)); do
-  for ((p=0; p<3; p++)); do
-    name=${names[(r+p)%3]}
+  for ((p=0; p<${#names[@]}; p++)); do
+    name=${names[(r+p)%${#names[@]}]}
     echo "Round $((r+1)), position $((p+1)): $name" >&2
     # Fresh anonymous PGDATA on normal Docker storage (fsync and synchronous commits enabled).
     pg=$(docker run -d --platform linux/amd64 --network none --cpuset-cpus 1 --memory 1g --memory-swap 1g \
-      -v /var/run/postgresql -e POSTGRES_PASSWORD=benchmark "$postgres")
+      -v /var/run/postgresql -e POSTGRES_INITDB_ARGS=--auth-host=scram-sha-256 -e POSTGRES_PASSWORD=benchmark "$postgres")
     ready=false
     for ((n=0; n<60; n++)); do
       if docker exec "$pg" pg_isready -qh 127.0.0.1; then ready=true; break; fi
@@ -83,9 +84,19 @@ for ((r=0; r<rounds; r++)); do
     done
     if [[ $ready != true ]]; then docker logs "$pg" >&2; exit 1; fi
     sql=(docker exec "$pg" psql -X -q -v ON_ERROR_STOP=1 -U postgres)
-    "${sql[@]}" -c "CREATE ROLE bench LOGIN PASSWORD 'bench'" -c 'CREATE DATABASE service OWNER bench' >&2
+    url=$dsn
+    if [[ $name == hum-tcp ]]; then
+      # Only this disposable database, role and IPv4 loopback address may use trust.
+      docker exec -u postgres "$pg" sh -ec 'sed -i "1i host native bench 127.0.0.1/32 trust" "$PGDATA/pg_hba.conf"; pg_ctl reload -D "$PGDATA"' >&2
+      "${sql[@]}" -c 'CREATE ROLE bench LOGIN' -c 'CREATE DATABASE native OWNER bench' >&2
+      url=postgresql://bench@127.0.0.1:5432/native?sslmode=disable
+    else
+      "${sql[@]}" -c "CREATE ROLE bench LOGIN PASSWORD 'bench'" -c 'CREATE DATABASE service OWNER bench' >&2
+    fi
     if [[ $name == hum ]]; then
       args=(node host/server.mjs --port 4317 -- /bench/app)
+    elif [[ $name == hum-tcp ]]; then
+      args=(/bench/app --hum-native 8 --postgres-tcp 127.0.0.1:5432 3 --readers 2)
     else
       docker exec "$pg" psql -X -q -v ON_ERROR_STOP=1 -U bench -d service \
         -c 'CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT NOT NULL)' >&2
@@ -95,6 +106,7 @@ for ((r=0; r<rounds; r++)); do
       local url=$1 writers=$2 position=$3 revision=${4:-} pair=${5:-} worker=$app
       local shared=("${common[@]}" --network "container:$pg")
       local runtime=(-e HUM_DATABASE="$url" -e HUM_READERS=2 -e HUM_WRITERS="${writers:-1}") label=$name
+      if [[ $name == hum-tcp ]]; then runtime=(); fi
       if [[ $position == native || $position == native-split ]]; then
         local socket
         socket=$(docker inspect --format '{{range .Mounts}}{{if eq .Destination "/var/run/postgresql"}}{{.Name}}{{end}}{{end}}' "$pg")
@@ -116,7 +128,7 @@ for ((r=0; r<rounds; r++)); do
       fi
       docker rm -fv "$server" >/dev/null; server=''
     }
-    measure "$dsn" '' "$((p+1))"
+    measure "$url" '' "$((p+1))"
     if [[ $name == hum ]]; then
       # The cross-framework trials above always use the same connection budget.
       # Separately vary just Hum's writer count and alternate the order by round.
@@ -127,7 +139,7 @@ for ((r=0; r<rounds; r++)); do
         measure "${dsn/service/pool$writers}" "$writers" "$((i+1))"
       done
       # A local Unix socket and one shared connection are a different deployment.
-      # Report it separately, never as a fourth equal-budget comparison server.
+      # Report it separately from the rotated TCP servers.
       "${sql[@]}" -c 'CREATE DATABASE native OWNER bench' >&2
       args=(/bench/app --hum-native 1 --postgres)
       measure "${dsn/service/native}" '' native
@@ -136,17 +148,21 @@ for ((r=0; r<rounds; r++)); do
       "${sql[@]}" -c 'ALTER DATABASE native RENAME TO single_native' -c 'CREATE DATABASE native OWNER bench' >&2
       args=(/bench/app --hum-native 8 --postgres 3 --readers 2)
       measure "${dsn/service/native}" '' native-split
-      if [[ -n $baseline ]]; then
+      if [[ -n $baseline && $r -lt 3 ]]; then
         # Matched service pairs on the same runner. The native app has a fixed
         # database name, so rename each finished database out of the way.
         versions=(baseline candidate)
-        for transport in hosted native; do
+        for transport in hosted native native-split; do
           for ((j=0; j<2; j++)); do
             version=${versions[(j+r)%2]}
-            if [[ $transport = native ]]; then
-              "${sql[@]}" -c "ALTER DATABASE native RENAME TO completed$j" -c 'CREATE DATABASE native OWNER bench' >&2
-              args=(/bench/app --hum-native 1 --postgres)
-              measure "${dsn/service/native}" '' native "$version" "$((j+1))"
+            if [[ $transport != hosted ]]; then
+              "${sql[@]}" -c "ALTER DATABASE native RENAME TO completed_${transport//-/_}_$j" -c 'CREATE DATABASE native OWNER bench' >&2
+              if [[ $transport == native-split ]]; then
+                args=(/bench/app --hum-native 8 --postgres 3 --readers 2)
+              else
+                args=(/bench/app --hum-native 1 --postgres)
+              fi
+              measure "${dsn/service/native}" '' "$transport" "$version" "$((j+1))"
             else
               "${sql[@]}" -c "CREATE DATABASE paired$j OWNER bench" >&2
               args=(node host/server.mjs --port 4317 -- /bench/app)

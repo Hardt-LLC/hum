@@ -11,7 +11,7 @@ use std::io::{self, IoSlice, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::os::{fd::AsRawFd, linux};
 use std::sync::RwLock;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -32,7 +32,7 @@ pub struct Native {
     workers: usize,
     keys: Option<Keys>,
     store: bool,
-    postgres: bool,
+    postgres: Option<postgres::Endpoint>,
     pg_pool: Option<usize>,
     pg_readers: usize,
     stylesheet: Option<&'static str>,
@@ -43,7 +43,7 @@ impl Native {
         if !(1..=MAX_WORKERS).contains(&workers) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "Expected 1 to 8 native workers"));
         }
-        Ok(Self { workers, keys: None, store: false, postgres: false, pg_pool: None, pg_readers: 0, stylesheet: None })
+        Ok(Self { workers, keys: None, store: false, postgres: None, pg_pool: None, pg_readers: 0, stylesheet: None })
     }
 
     /// No arguments selects the hosted worker. Native keys and storage require an explicit worker count.
@@ -61,7 +61,7 @@ impl Native {
             out.flush()?;
             std::process::exit(0);
         }
-        let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "Expected --hum-native [WORKERS [--keys] [--store|--postgres [POOL [--readers COUNT]]]] (1 <= COUNT < POOL <= WORKERS <= 8)");
+        let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "Expected --hum-native [WORKERS [--keys] [--store|(--postgres|--postgres-tcp 127.0.0.1:PORT) [POOL [--readers COUNT]]]] (1 <= COUNT < POOL <= WORKERS <= 8)");
         let count = |s: &[u8]| -> io::Result<usize> {
             if s.len() == 1 && matches!(s[0], b'1'..=b'8') { Ok((s[0] - b'0') as usize) }
             else { Err(invalid()) }
@@ -77,8 +77,13 @@ impl Native {
         if keyed { storage = next(); }
         if let Some(flag) = storage {
             if flag == b"--store" { native.store = true; }
-            else if flag == b"--postgres" {
-                native.postgres = true;
+            else if flag == b"--postgres" || flag == b"--postgres-tcp" {
+                native.postgres = Some(if flag == b"--postgres" { postgres::Endpoint::Unix } else {
+                    let address = std::str::from_utf8(next().ok_or_else(invalid)?).map_err(|_| invalid())?;
+                    let port = address.strip_prefix("127.0.0.1:").ok_or_else(invalid)?;
+                    if port.starts_with('0') || !port.bytes().all(|byte| byte.is_ascii_digit()) { return Err(invalid()); }
+                    postgres::Endpoint::Loopback(port.parse::<u16>().map_err(|_| invalid())?)
+                });
                 if let Some(value) = next() {
                     let size = count(value)?;
                     if size > workers { return Err(invalid()); }
@@ -479,7 +484,7 @@ fn watch(set: &mut [u8; 128], fd: i32) -> io::Result<()> {
 // Only wait after a whole pass would block. In particular, a pipelined
 // request already in memory must not wait for another packet to arrive.
 #[unconfined]
-fn wait_ready(listener: &TcpListener, clients: &[Client], capacity: usize) -> io::Result<()> {
+fn wait_ready(listener: &TcpListener, clients: &[Client], capacity: usize) -> io::Result<bool> {
     let mut read = [0u8; 128];
     let mut write = [0u8; 128];
     if clients.len() < capacity { watch(&mut read, listener.as_raw_fd())?; }
@@ -500,7 +505,11 @@ fn wait_ready(listener: &TcpListener, clients: &[Client], capacity: usize) -> io
     timeout[8..].copy_from_slice(&(wait.subsec_micros() as u64).to_le_bytes());
     let result = linux::select(1024, &mut read, &mut write, &mut [0; 128], Some(&mut timeout));
     if result < 0 && result != -4 { return Err(io::Error::from_raw_os_error(-result as i32)); }
-    Ok(()) // On EINTR the next pass rechecks deadlines and socket state.
+    // On EINTR the next pass rechecks deadlines and socket state. A full
+    // worker did not watch the listener and need not inspect its descriptor.
+    if result <= 0 || clients.len() == capacity { return Ok(false); }
+    let fd = listener.as_raw_fd() as usize;
+    Ok(read[fd / 8] & (1u8 << (fd % 8)) != 0)
 }
 
 #[unconfined]
@@ -524,30 +533,49 @@ fn bind(keys: Option<&Keys>) -> io::Result<TcpListener> {
 }
 
 #[unconfined]
-fn serve<A: Handler>(listener: &TcpListener, mut site: Site<'_, A>, capacity: usize, stopping: &AtomicBool) -> io::Result<()> {
+fn serve<A: Handler>(listener: &TcpListener, mut site: Site<'_, A>, capacity: usize, stopping: &AtomicBool, idle: Option<&AtomicUsize>) -> io::Result<()> {
     let mut clients: Vec<Client> = Vec::with_capacity(capacity);
     let mut scratch = [0u8; READ_CHUNK];
     while !stopping.load(Ordering::Relaxed) {
         for _ in 0..8 {
             if clients.len() == capacity { break; }
+            // A blocking SQL handler stalls every client on this worker. Give
+            // idle workers first choice before taking a second connection.
+            if !clients.is_empty() && idle.is_some_and(|n| n.load(Ordering::Relaxed) > 0) { break; }
             let stream = match listener.accept() {
                 Ok((stream, _)) => stream,
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
                 Err(error) if matches!(error.kind(), io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted) => continue,
                 Err(error) => return Err(error),
             };
-            if let Ok(client) = Client::new(stream) { clients.push(client); }
+            if let Ok(client) = Client::new(stream) {
+                if clients.is_empty() {
+                    if let Some(n) = idle { n.fetch_sub(1, Ordering::Relaxed); }
+                }
+                clients.push(client);
+            }
         }
         let mut progress = false;
         let mut index = 0;
         while index < clients.len() {
             match clients[index].tick(&mut site, &mut scratch, Instant::now()) {
-                Turn::Done => { clients.swap_remove(index); progress = true; },
+                Turn::Done => {
+                    clients.swap_remove(index);
+                    if clients.is_empty() {
+                        if let Some(n) = idle { n.fetch_add(1, Ordering::Relaxed); }
+                    }
+                    progress = true;
+                },
                 Turn::Progress => { index += 1; progress = true; },
                 Turn::Wait => { index += 1; },
             }
         }
-        if !progress { wait_ready(listener, &clients, capacity)?; }
+        if !progress {
+            // Yield only for a waiting connection, never on keep-alive data.
+            if wait_ready(listener, &clients, capacity)? && !clients.is_empty() && idle.is_some_and(|n| n.load(Ordering::Relaxed) > 0) {
+                thread::yield_now();
+            }
+        }
     }
     Ok(())
 }
@@ -560,7 +588,7 @@ impl<S> Router<S> {
     #[unconfined]
     fn serve_local(mut self, styled: bool, keys: Option<&Keys>) -> io::Result<()> {
         let listener = bind(keys)?;
-        serve(&listener, Site { app: &mut self, styled, keys }, MAX_CLIENTS, &AtomicBool::new(false))
+        serve(&listener, Site { app: &mut self, styled, keys }, MAX_CLIENTS, &AtomicBool::new(false), None)
     }
 }
 
@@ -583,7 +611,7 @@ impl Native {
     /// Serve one router and its optional embedded stylesheet. All workers share the same state.
     #[unconfined]
     pub fn serve<S: Send + Sync>(self, mut app: Router<S>) -> io::Result<()> {
-        if self.store || self.postgres { return Err(io::Error::new(io::ErrorKind::InvalidInput, "This application does not support a native store")); }
+        if self.store || self.postgres.is_some() { return Err(io::Error::new(io::ErrorKind::InvalidInput, "This application does not support a native store")); }
         self.mount(&mut app)?;
         if self.workers == 1 { return app.serve_local(self.stylesheet.is_some(), self.keys.as_ref()); }
         let (state, routes) = app.into_parts();
@@ -609,14 +637,15 @@ impl Native {
         let keys = self.keys.as_ref();
         let listener = bind(keys)?;
         let stopping = AtomicBool::new(false);
-        if workers == 1 { return serve(&listener, Site { app: apps.pop().unwrap(), styled, keys }, MAX_CLIENTS, &stopping); }
+        if workers == 1 { return serve(&listener, Site { app: apps.pop().unwrap(), styled, keys }, MAX_CLIENTS, &stopping, None); }
+        let idle = self.postgres.map(|_| AtomicUsize::new(workers));
         thread::scope(|scope| {
             let mut handles = Vec::with_capacity(workers);
             for (index, app) in apps.into_iter().enumerate() {
                 let capacity = MAX_CLIENTS / workers + if index < MAX_CLIENTS % workers { 1 } else { 0 };
-                let (listener, stopping) = (&listener, &stopping);
+                let (listener, stopping, idle) = (&listener, &stopping, idle.as_ref());
                 let started = thread::Builder::new().spawn_scoped(scope, move || {
-                    let result = serve(listener, Site { app, styled, keys }, capacity, stopping);
+                    let result = serve(listener, Site { app, styled, keys }, capacity, stopping, idle);
                     if result.is_err() { stopping.store(true, Ordering::Relaxed); }
                     result
                 });
@@ -646,7 +675,16 @@ mod tests {
         assert_eq!(parse(&["--hum-native"]).unwrap().unwrap().workers, 1);
         assert_eq!(parse(&["--hum-native", "8"]).unwrap().unwrap().workers, 8);
         assert!(parse(&["--hum-native", "1", "--store"]).unwrap().unwrap().is_stored());
-        assert!(parse(&["--hum-native", "2", "--postgres"]).unwrap().unwrap().postgres);
+        assert!(matches!(parse(&["--hum-native", "2", "--postgres"]).unwrap().unwrap().postgres, Some(postgres::Endpoint::Unix)));
+        let tcp = parse(&["--hum-native", "8", "--postgres-tcp", "127.0.0.1:5432", "3", "--readers", "2"]).unwrap().unwrap();
+        assert!(matches!(tcp.postgres, Some(postgres::Endpoint::Loopback(5432))));
+        assert_eq!((tcp.pg_pool, tcp.pg_readers), (Some(3), 2));
+        assert!(parse(&["--hum-native", "1", "--postgres-tcp"]).is_err());
+        for addr in ["", "127.0.0.1", "127.0.0.1:", "127.0.0.1:0", "127.0.0.1:05432", "127.0.0.1:+1", "127.0.0.1:65536",
+                     "localhost:5432", "192.168.1.5:5432", "127.0.0.1:5432/db", "user@127.0.0.1:5432", "--postgres"] {
+            assert!(parse(&["--hum-native", "4", "--postgres-tcp", addr]).is_err());
+        }
+        assert!(parse(&["--hum-native", "4", "--postgres-tcp", "127.0.0.1:5432", "--store"]).is_err());
         assert!(parse(&["--hum-native", "1", "--postgres", "--store"]).is_err());
         assert_eq!(parse(&["--hum-native", "4", "--postgres", "1"]).unwrap().unwrap().pg_pool, Some(1));
         assert_eq!(parse(&["--hum-native", "8", "--postgres", "8"]).unwrap().unwrap().pg_pool, Some(8));

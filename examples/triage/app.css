@@ -116,6 +116,13 @@ button:hover,.button:hover { background:#30465c; color:white; }
 .access::before { content:"Triage"; display:block; color:var(--night); font-weight:760; letter-spacing:-.06em; font-size:1.7rem; }
 .access header { margin:1.8rem 0 .45rem; }
 .access h1 { font-size:2.5rem; margin-bottom:.6rem; }
+.access h2 { font-size:1.15rem; margin-top:1.35rem; }
+.access section { margin-top:1rem; border-top:1px solid var(--rule); }
+.access section p { margin:.6rem 0 0; }
+.access button { max-width:100%; overflow-wrap:anywhere; }
+.access section button { width:100%; background:var(--sheet); color:var(--night); }
+.access section button:hover { background:var(--night); color:white; }
+.access p a { display:inline-block; line-height:2.75rem; }
 .access p { margin:1rem 0; color:var(--muted); }
 .access small { color:var(--muted); } .access form small { margin-top:.25rem; }
 .access .add { display:flex; flex-wrap:wrap; align-items:center; gap:.7rem; }

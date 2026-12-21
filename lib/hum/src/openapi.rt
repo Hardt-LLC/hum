@@ -1,5 +1,5 @@
-//! Snapshot registered HTTP operations into an OpenAPI document and a static page.
-use crate::{Json, Page, Response, Router, Tag::*};
+//! Snapshot registered HTTP operations into an OpenAPI document and a read-only explorer.
+use crate::{Attr, Data, Json, Page, Response, Router, Tag::*};
 use std::collections::{BTreeMap, HashSet};
 
 mod typed;
@@ -270,13 +270,11 @@ fn show_content(ui: &mut Page, message: &Json, expanded: bool) {
     }
 }
 
-fn show_operation(ui: &mut Page, method: &str, op: &Json) {
-    ui.el(H3).with(|ui| {
-        ui.el(Code).text(&method.to_ascii_uppercase());
-        if let Some(summary) = op.get("summary").and_then(Json::as_str) { ui.text(" · "); ui.text(summary); }
-    });
+fn show_operation(ui: &mut Page, method: &str, path: &str, op: &Json) {
+    ui.el(H2).with(|ui| { ui.el(Code).text(method); ui.text(" "); ui.text(path); });
+    if let Some(summary) = op.get("summary").and_then(Json::as_str) { ui.el(P).text(summary); }
     if let Some(Json::Array(params)) = op.get("parameters") {
-        ui.el(H4).text("Parameters");
+        ui.el(H3).text("Parameters");
         ui.el(Dl).with(|ui| {
             for p in params {
                 ui.el(Dt).text(&format!("{} · {} ({})", text(p, "name"), text(p, "in"),
@@ -289,17 +287,111 @@ fn show_operation(ui: &mut Page, method: &str, op: &Json) {
         });
     }
     if let Some(body) = op.get("requestBody") {
-        ui.el(H4).text("Request body (required)");
+        ui.el(H3).text("Request body (required)");
         ui.el(P).text(text(body, "description"));
         show_content(ui, body, true);
     }
-    ui.el(H4).text("Responses");
+    ui.el(H3).text("Responses");
     ui.el(Dl).with(|ui| {
         for (status, response) in members(op.get("responses").unwrap()) {
             ui.el(Dt).text(status);
             ui.el(Dd).with(|ui| { ui.el(P).text(text(response, "description")); show_content(ui, response, false); });
         }
     });
+}
+
+// A template is already path-encoded. Encode it once more as a query value:
+// literal %7B must not select a capture, and '+' in a path is not a space.
+fn operation_url(method: &str, path: &str) -> String {
+    const HEX: &[u8] = b"0123456789ABCDEF";
+    let mut url = format!("/docs?method={}&path=", method);
+    for b in path.bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~/".contains(&b) { url.push(b as char); }
+        else {
+            url.push('%');
+            url.push(HEX[(b >> 4) as usize] as char);
+            url.push(HEX[(b & 15) as usize] as char);
+        }
+    }
+    url
+}
+
+fn choice(ui: &mut Page, value: &str, label: &str, selected: bool) {
+    let option = ui.el(Choice).attr(Attr::Value, value);
+    let option = if selected { option.attr(Attr::Selected, "") } else { option };
+    option.text(label);
+}
+
+// Absent or empty means all; repeated controls must not select an operation.
+fn filter<'a>(query: &'a Data, name: &str) -> Option<&'a str> {
+    if query.get(name).is_none() { Some("") } else { query.single(name) }
+}
+
+pub(crate) fn explore(spec: &Json, query: &Data) -> Response {
+    let info = spec.get("info").unwrap();
+    let title = text(info, "title");
+    let paths = spec.get("paths").unwrap();
+    let path = filter(query, "path");
+    let method = filter(query, "method");
+    // Never interpolate supplied filter text. Use only names and descriptions in
+    // the publication, even if a URL includes credentials or unknown fields.
+    let selected = path.filter(|p| !p.is_empty()).and_then(|p| members(paths).iter().find(|(key, _)| key.as_str() == p));
+    let detail = selected.and_then(|(path, item)| members(item).iter()
+        .find(|(verb, _)| method.is_some_and(|m| verb.eq_ignore_ascii_case(m)))
+        .map(|(verb, op)| (path, verb.to_ascii_uppercase(), op)));
+    let page_title = detail.as_ref().map(|(path, verb, _)| format!("{} {} · {}", verb, path, title));
+    Response::html(200, page_title.as_deref().unwrap_or(title), |ui| ui.el(Main).class("api-docs").with(|ui| {
+        ui.el(Header).with(|ui| {
+            ui.el(H1).text(title);
+            ui.el(P).text(&format!("Version {}", text(info, "version")));
+            ui.el(A).href("/openapi.json").text("OpenAPI JSON");
+        });
+        if let Some((path, verb, op)) = detail {
+            ui.el(A).class("api-back").href("/docs").text("All operations");
+            ui.el(Article).class("api-operation").with(|ui| show_operation(ui, &verb, path, op));
+            return;
+        }
+        ui.el(H2).text("Browse operations");
+        ui.el(P).text("Choose a method or a path to narrow the list. Choose both to open an operation.");
+        ui.el(Form).class("api-filter").with(|ui| {
+            ui.el(Div).with(|ui| {
+                ui.el(Label).attr(Attr::For, "api-method").text("Method");
+                ui.el(Select).attr(Attr::Id, "api-method").attr(Attr::Name, "method").with(|ui| {
+                    choice(ui, "", "All methods", method == Some(""));
+                    for m in [ApiMethod::Get, ApiMethod::Post, ApiMethod::Put, ApiMethod::Patch, ApiMethod::Delete] {
+                        choice(ui, m.name(), m.name(), method.is_some_and(|s| s.eq_ignore_ascii_case(m.name())));
+                    }
+                });
+            });
+            ui.el(Div).with(|ui| {
+                ui.el(Label).attr(Attr::For, "api-path").text("Path");
+                ui.el(Select).attr(Attr::Id, "api-path").attr(Attr::Name, "path").with(|ui| {
+                    choice(ui, "", "All paths", path == Some(""));
+                    for (key, _) in members(paths) { choice(ui, key, key, path == Some(key.as_str())); }
+                });
+            });
+            ui.el(Button).attr(Attr::Type, "submit").text("Browse");
+        });
+        if path != Some("") || method != Some("") { ui.el(A).href("/docs").text("Clear filters"); }
+        ui.el(Nav).class("api-index").label("Operations").with(|ui| {
+            let mut any = false;
+            for (key, item) in members(paths) {
+                if path != Some("") && path != Some(key.as_str()) { continue; }
+                for (verb, op) in members(item) {
+                    if !method.is_some_and(|m| m.is_empty() || verb.eq_ignore_ascii_case(m)) { continue; }
+                    any = true;
+                    let upper = verb.to_ascii_uppercase();
+                    ui.el(Div).class("api-row").with(|ui| {
+                        ui.el(A).href(&operation_url(&upper, key)).with(|ui| {
+                            ui.el(Code).text(&upper); ui.text(" "); ui.text(key);
+                        });
+                        if let Some(summary) = op.get("summary").and_then(Json::as_str) { ui.el(P).text(summary); }
+                    });
+                }
+            }
+            if !any { ui.el(P).text("No matching operations."); }
+        });
+    }))
 }
 
 impl<S> Router<S> {
@@ -328,26 +420,11 @@ impl<S> Router<S> {
             paths.push((template(canonical, false), Json::Object(methods)));
         }
         assert!(metadata.is_empty(), "metadata has no registered operation");
-        let page = Response::html(200, title, |ui| ui.el(Main).class("api-docs").with(|ui| {
-            ui.el(Header).with(|ui| {
-                ui.el(H1).text(title);
-                ui.el(P).text(&format!("Version {}", version));
-                ui.el(A).href("/openapi.json").text("OpenAPI JSON");
-            });
-            for (path, item) in &paths {
-                ui.el(Section).class("api-path").with(|ui| {
-                    ui.el(H2).text(path);
-                    for (method, op) in members(item) {
-                        ui.el(Article).class("api-operation").with(|ui| show_operation(ui, method, op));
-                    }
-                });
-            }
-        }));
         let spec = Json::object(vec![("openapi", Json::string("3.1.0")),
             ("info", Json::object(vec![("title", Json::string(title)), ("version", Json::string(version))])),
             ("paths", Json::Object(paths))]);
-        self.document("/openapi.json", Response::json(200, spec));
-        self.document("/docs", page);
+        self.document("/openapi.json", Response::new(200, "json", spec.encode()));
+        self.explorer(spec);
     }
 }
 
@@ -497,7 +574,7 @@ mod tests {
         let responses = patch.get("responses").unwrap();
         assert_eq!(responses.get("404").unwrap().get("description").unwrap().as_str(), Some("Task missing"));
         assert!(responses.get("204").unwrap().get("content").is_none());
-        let page = app.handle("GET", "/docs", "", "");
+        let page = app.handle("GET", "/docs?method=PATCH&path=/api/tasks/%7Bid%7D", "", "");
         for visible in ["/openapi.json", "/api/tasks/{id}", "Update &lt;status&gt;", "Task identifier", "Preview only", "New state", "done", "404", "Task missing"] {
             assert!(page.body().contains(visible), "missing {}", visible);
         }
@@ -525,6 +602,55 @@ mod tests {
         let content = post.get("responses").unwrap().get("200").unwrap().get("content").unwrap();
         let schema = content.get("application/json").unwrap().get("schema").unwrap();
         assert_eq!(schema.get("items").unwrap().get("type").unwrap().as_str(), Some("string"));
+        let index = app.handle("GET", "/docs", "", "");
+        assert!(index.body().contains("/docs?method=GET&amp;path=/things/%257Bid%257D"));
+        let literal = app.handle("GET", "/docs?method=GET&path=/things/%257Bid%257D", "", "");
+        assert!(literal.body().contains("/things/%7Bid%7D"));
+        assert!(!literal.body().contains("Parameters"));
+        let alias = app.handle("GET", "/docs?method=POST&path=/things/%7Bid%7D", "", "");
+        assert!(alias.body().contains("id · path (required)"));
+        assert!(alias.body().contains("Selection key"));
+    }
+
+    #[test]
+    fn eight_related_collections_publish_an_index_without_inlining_every_record() {
+        let mut app = Router::new(());
+        let mut ops = Vec::new();
+        let mut fields = Vec::new();
+        for name in ["id", "revision", "account_id", "project_id", "owner_id", "rank", "cost", "stock",
+                     "bin", "lane", "section", "weight", "length", "width"] {
+            fields.push((name, ApiSchema::Integer(1, 2147483647), true));
+        }
+        let record = ApiSchema::object(fields);
+        let page = ApiSchema::object(vec![("items", ApiSchema::array(record.clone()), true),
+            ("next_after", ApiSchema::nullable(ApiSchema::U32), true)]);
+        for (collection, item) in [("/accounts", "/accounts/:id"), ("/projects", "/projects/:id"),
+            ("/teams", "/teams/:id"), ("/orders", "/orders/:id"), ("/lines", "/lines/:id"),
+            ("/bins", "/bins/:id"), ("/parts", "/parts/:id"), ("/shipments", "/shipments/:id")] {
+            app.read(collection, get);
+            app.post(collection, change);
+            app.read(item, get);
+            app.put(item, change);
+            app.delete(item, change);
+            ops.push(ApiOperation::new(ApiMethod::Get, collection, "List records")
+                .query("project_id", ApiSchema::U32, false, "Filter by project")
+                .json_response(200, page.clone(), "Page of records"));
+            ops.push(ApiOperation::new(ApiMethod::Put, item, "Update record")
+                .json_body(record.clone(), "Current revision and fields").json_response(200, record.clone(), "Saved"));
+        }
+        app.openapi("Warehouse", "1", ops);
+        let index = app.handle("GET", "/docs", "", "");
+        assert!(index.body().contains("/docs?method=DELETE&amp;path=/shipments/%7Bid%7D"));
+        assert!(!index.body().contains("next_after"));
+        let detail = app.handle("GET", "/docs?method=GET&path=/shipments", "", "");
+        assert!(detail.body().contains("Filter by project"));
+        assert!(detail.body().contains("next_after"));
+        assert!(detail.body().contains("nullable integer"));
+        assert!(!detail.body().contains("/accounts"));
+        let mut frame = String::new();
+        for response in [index, detail, app.handle("GET", "/openapi.json", "", "")] {
+            assert!(response.frame(&mut frame));
+        }
     }
 
     #[test]

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -48,6 +48,43 @@ test('missing docs, a SQL request and a JSON response that is not a spec fail ex
   await assert.rejects(document('http\t1', '{"openapi":"3.1.0","paths":[]}'), /OpenAPI document/i);
 });
 
+test('route discovery reads checked operation metadata and never prints schema or path-item metadata', t => {
+  const root = project(t);
+  mkdirSync(join(root, 'host'));
+  const cli = join(root, 'host/openapi.mjs');
+  copyFileSync(join(host, 'openapi.mjs'), cli);
+  symlinkSync(join(host, 'worker.mjs'), join(root, 'host/worker.mjs'));
+  writeFileSync(join(root, 'hum'), `#!/usr/bin/env node
+if (process.argv.slice(2).join(' ') !== 'worker app') process.exit(2);
+process.argv = ['node', 'http\\t3\\t[]', require('node:fs').readFileSync('spec.json', 'utf8')];
+${service}`, {mode: 0o755});
+  const paths = {'/items/{id}': {parameters: [], put: {operationId: 'edit', summary: 'Edit\nitem'}, get: {}},
+    '/ok': {get: {summary: 'Health'}}, 'x-count': 2};
+  const set = paths => writeFileSync(join(root, 'spec.json'), JSON.stringify({openapi: '3.1.0', info: {title: 'Demo', version: '1'}, paths}));
+  const run = (...args) => spawnSync(process.execPath, [cli, 'app', '--routes', ...args], {cwd: root, encoding: 'utf8'});
+  set(paths);
+  const json = run('--json');
+  assert.equal(json.status, 0, json.stderr);
+  assert.deepEqual(JSON.parse(json.stdout), [
+    {method: 'PUT', path: '/items/{id}', operationId: 'edit', summary: 'Edit\nitem'},
+    {method: 'GET', path: '/items/{id}'}, {method: 'GET', path: '/ok', summary: 'Health'}]);
+  const plain = run();
+  assert.equal(plain.status, 0, plain.stderr);
+  const lines = plain.stdout.trimEnd().split('\n');
+  assert.equal(lines.length, 3);
+  assert.match(lines[0], /PUT\s+\/items\/\{id\}.*edit.*Edit.*item/);
+  assert.match(lines[1], /^GET\s+\/items\/\{id\}$/);
+  assert.match(lines[2], /GET\s+\/ok.*Health/);
+  set({});
+  assert.match(run().stdout, /no documented routes/i);
+  assert.deepEqual(JSON.parse(run('--json').stdout), []);
+  set({'/ok': {get: {}}, '/bad': {post: []}});
+  const bad = run('--json');
+  assert.notEqual(bad.status, 0);
+  assert.equal(bad.stdout, '');
+  assert.match(bad.stderr, /invalid.*operation/i);
+});
+
 function diagnostics(cwd, input) {
   return spawnSync(process.execPath, [join(host, 'diagnostics.mjs'), 'app'], {cwd, input, encoding: 'utf8'});
 }
@@ -60,6 +97,24 @@ test('compiler hints retain the original bytes and map a labeled borrow failure 
   assert.equal(run.stdout, log);
   assert.match(run.stderr, /app\/src\/main\.rt:8:68/);
   assert.match(run.stderr, /borrow/i);
+});
+
+test('Rattle move and linear errors retain source locations without copying code, notes or absolute paths into hints', t => {
+  const run = diagnostics(project(t), `error: this value may have been moved
+  --> /tmp/bazel/sandbox/execroot/_main/app/src/main.rt:17:52
+17 | fn f() { let _ = "secret-marker"; }
+note: the move is at /workspace/app/src/main.rt:17:42
+error: a value that can't be dropped is lost here; pass it on, or give its type \`Drop\` by a derive or a bound
+ --> lib/hum/src/model.rt:19:9
+error: this \`match\` doesn't cover \`SecretVariant\`
+ --> /private/secret-marker.rt:2:9
+`);
+  assert.equal(run.status, 0);
+  assert.match(run.stderr, /app\/src\/main\.rt:17:52:.*borrow/i);
+  assert.match(run.stderr, /app\/src\/main\.rt:17:42/);
+  assert.match(run.stderr, /lib\/hum\/src\/model\.rt:19:9:.*consum/i);
+  assert.match(run.stderr, /match arm/i);
+  assert.doesNotMatch(run.stderr, /secret-marker|SecretVariant|\/tmp|\/private/i);
 });
 
 test('successful logs and diagnostic-looking source text acquire no misleading hints', t => {

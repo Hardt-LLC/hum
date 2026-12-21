@@ -44,31 +44,40 @@ function cookie(req, name) {
   return found;
 }
 
+function providerForm(provider) {
+  const buttons = provider.choices ? provider.choices.map(id => `<button name="provider" value="${id}">Sign in with ${id}</button>`).join(' ') : '<button name="login" value="1">Sign in with identity provider</button>';
+  return `<form method="post" action="${endpoint}" aria-label="Sign in with an identity provider">${buttons}</form>`;
+}
+
 function form(user, invalid, provider, recovery = '') {
   // Principal IDs are restricted to the proxy's ASCII alphabet. The submitted
   // key is never echoed, even on failure. This page works without a script.
   const content = user
     ? `<h1>Your session</h1><p>Signed in as ${user}</p>${recovery}<form class="add" method="post" action="${endpoint}"><a href="/">Back to app</a><button name="logout" value="1">Sign out</button></form>`
-    : provider?.oauth ? `<h1>Sign in</h1><p>Use your identity provider to sign in to this server.</p><form method="post" action="${endpoint}">${provider.choices ? provider.choices.map(id => `<button name="provider" value="${id}">Sign in with ${id}</button>`).join(' ') : '<button name="login" value="1">Sign in with identity provider</button>'}</form>`
+    : provider?.oauth ? `<h1>Sign in</h1><p>Use your identity provider to sign in to this server.</p>${providerForm(provider)}`
     : provider ? '<h1>Private API</h1><p>This server requires a bearer access token from its identity provider.</p>'
     : `<h1>Sign in</h1><p>Use the access key from this server’s administrator.</p><form method="post" action="${endpoint}"><label for="access">Access key</label><div class="add"><input id="access" type="password" name="key" autocomplete="current-password" required${invalid ? ' aria-invalid="true" aria-describedby="error"' : ''}><button>Sign in</button></div></form>${invalid ? '<p role="alert" id="error">Invalid access key. Check the key and try again.</p>' : ''}`;
   return `<main class="access"><header><small>Hum / Private server</small></header>${content}</main>`;
 }
 
-export function createAccess({keys, identity, accounts: accountPath, mailDir, staticDir, uploadDir, secure, origin, shared, sessionSeconds = 3600, maxSessions = 32, maxPerUser = maxSessions}) {
-  if ([keys, identity, accountPath].filter(value => value !== undefined).length !== 1)
+export function createAccess({keys, identity, accounts: accountPath, authMode, mailDir, staticDir, uploadDir, secure, origin, shared, sessionSeconds = 3600, maxSessions = 32, maxPerUser = maxSessions}) {
+  const local = accountPath !== undefined, combined = authMode === 'local-oidc';
+  if (authMode !== undefined && (!combined || !local || identity === undefined || keys !== undefined))
+    throw error(400, 'HUM_AUTH_MODE=local-oidc requires HUM_ACCOUNTS and HUM_IDENTITY, without HUM_KEYS. Otherwise omit HUM_AUTH_MODE.');
+  if (!combined && [keys, identity, accountPath].filter(value => value !== undefined).length !== 1)
     throw new TypeError('Configure exactly one Hum credential source.');
-  const local = accountPath !== undefined;
   const mail = mailDir !== undefined;
   if (local && shared) throw new TypeError('Local password accounts cannot share sessions across hosts.');
   let passwords;
   if (!Number.isSafeInteger(sessionSeconds) || sessionSeconds < 1 || sessionSeconds > 86400) throw configError();
-  const source = local ? null : readFileSync(keys ?? identity, 'utf8');
+  const source = keys !== undefined || identity !== undefined ? readFileSync(keys ?? identity, 'utf8') : null;
   // Never authorize a session minted under a different issuer, key file, role
   // mapping or transport policy. Pin the same bytes that were actually parsed.
   const scope = shared && digest(JSON.stringify([origin, secure, sessionSeconds, keys !== undefined, source]));
   const users = keys === undefined ? null : accounts(source);
-  const provider = identity === undefined ? null : createIdentity(source, secure, origin, shared?.records(`oidc:${scope}`, maxTransactions));
+  const provider = identity === undefined ? null : createIdentity(source, secure, origin, shared?.records(`oidc:${scope}`, maxTransactions), combined);
+  if (combined && !provider.oauth) throw error(400, 'HUM_AUTH_MODE=local-oidc requires a browser OIDC provider.');
+  const alternative = combined ? providerForm(provider) : '';
   const sessions = shared?.records(`sessions:${scope}`, maxSessions, maxPerUser) ?? new Map();
   const name = secure ? '__Host-hum' : 'hum', bindingName = name + '-login';
   const live = entry => entry !== undefined && (shared || performance.now() < entry.until) &&
@@ -83,6 +92,7 @@ export function createAccess({keys, identity, accounts: accountPath, mailDir, st
   async function access(req, res, path, type, body, proxyUser, show) {
     const dedicated = secure || req.headers.host.toLowerCase() === sessionHost(req.socket.localPort);
     const raw = dedicated ? cookie(req, name) : undefined;
+    const binding = dedicated && provider?.oauth && access.account(path) ? cookie(req, bindingName) : undefined;
     const id = raw === undefined ? undefined : digest(raw);
     const entry = id && await sessions.get(id);
     const current = live(entry) && (!secure || entry.user === proxyUser) ? entry : undefined;
@@ -92,7 +102,7 @@ export function createAccess({keys, identity, accounts: accountPath, mailDir, st
     const redirect = location => { res.writeHead(303, {Location: location}).end(); };
     const login = () => redirect(dedicated ? endpoint : `http://${sessionHost(req.socket.localPort)}${endpoint}`);
     const deny = () => {
-      if (!local) res.setHeader('WWW-Authenticate', 'Bearer realm="Hum"');
+      if (!local || provider) res.setHeader('WWW-Authenticate', 'Bearer realm="Hum"');
       throw error(401, 'Authentication required.');
     };
     const setCookie = (key, value, seconds, sameSite) => res.appendHeader('Set-Cookie',
@@ -112,15 +122,26 @@ export function createAccess({keys, identity, accounts: accountPath, mailDir, st
       } else {
         // Token-derived deadlines can precede older entries. Only sweep on mint.
         let count = 0;
+        const owner = account.principal ?? account.user;
         for (const [key, value] of sessions) {
           if (!live(value)) sessions.delete(key);
-          else if (value.user === account.user && key !== replaceId) count++;
+          else if ((value.principal ?? value.user) === owner && key !== replaceId) count++;
         }
         if (replaceId && !sessions.has(replaceId)) return deny();
         if (count >= maxPerUser) throw error(429, 'Too many sessions for this account.');
         if (!replaceId && sessions.size >= maxSessions) throw error(503, 'Session limit reached.');
-        // No await between the capacity check, the insert and session issuance.
+        // Combined mode is single-host. No await between checking the
+        // binding, committing the account and consuming the sign-in attempt.
+        const claim = combined && binding && path === endpoint;
+        if (claim && !provider.active(binding)) {
+          setCookie(bindingName, '', 0, 'Lax');
+          return deny();
+        }
         if (register && !register()) return false;
+        if (claim) {
+          provider.cancel(binding);
+          setCookie(bindingName, '', 0, 'Lax');
+        }
         sessions.delete(replaceId);
         sessions.set(digest(fresh), {...account, until: performance.now() + duration});
       }
@@ -131,12 +152,18 @@ export function createAccess({keys, identity, accounts: accountPath, mailDir, st
       if (req.method !== 'GET') { res.setHeader('Allow', 'GET'); throw error(405, 'Method not allowed.'); }
       if (!dedicated || auth) return deny();
       const query = new URLSearchParams(req.url.slice(req.url.indexOf('?') + 1));
-      const {account, sessionId} = await provider.finish(req.headers.host, query, cookie(req, bindingName), proxyUser);
-      // Strict session cookies may be absent on the cross-site return. Rotate
-      // only the session that started this flow, and never revive a logout.
-      if (current && id !== sessionId) return deny();
-      await issueSession(account, sessionId);
-      setCookie(bindingName, '', 0, 'Lax');
+      try {
+        const {account, sessionId} = await provider.finish(req.headers.host, query, binding, proxyUser);
+        // Strict session cookies may be absent on the cross-site return. Rotate
+        // only the session that started this flow, and never revive a logout.
+        if (current && id !== sessionId) return deny();
+        await issueSession(account, sessionId);
+      } finally {
+        // A declined grant consumes the transaction too. A wrong state or
+        // stale callback must not clear a still-pending replacement.
+        if (combined && binding && !provider.active(binding)) setCookie(bindingName, '', 0, 'Lax');
+      }
+      if (!combined) setCookie(bindingName, '', 0, 'Lax');
       // A fresh same-origin navigation sends the Strict session cookie. Avoid a
       // redirect chain originating at the IdP, and never forward the code URL.
       res.writeHead(200, {'Content-Type': 'text/html; charset=utf-8', 'Referrer-Policy': 'no-referrer'}).end(
@@ -147,19 +174,28 @@ export function createAccess({keys, identity, accounts: accountPath, mailDir, st
     if (path === endpoint) {
       if (req.method === 'GET' && wantsPage) {
         if (!dedicated) return login();
+        if (combined && auth) return deny();
         if (local) {
           const page = req.url.slice((endpoint + '?').length);
           if (!current) {
+            if (combined && !provider.active(binding)) {
+              const browser = token(), seconds = 15 * 60;
+              provider.prepare(browser, seconds);
+              setCookie(bindingName, browser, seconds, 'Lax');
+            }
             const pages = mail ? ['signup','verify','recover','reset'] : ['signup'];
-            return show(accountForm(pages.includes(page) ? page : 'login', undefined, mail), 200);
+            return show(accountForm(pages.includes(page) ? page : 'login', undefined, mail, alternative), 200);
           }
+          if (current.method === 'oidc') return show(form(current.user, false, null, '<p>Signed in with your identity provider.</p>'), 200);
+          const method = combined ? '<p>Signed in with your local account.</p>' : '';
           if (mail) {
             if (!passwords.verified(current.user)) {
               if (page === 'enroll' || page === 'confirm') return show(accountForm(page, undefined, true), 200);
-              return show(form(current.user, false, null, `<p><a href="${endpoint}?enroll">Add a recovery email</a></p>`), 200);
+              return show(form(current.user, false, null, `${method}<p><a href="${endpoint}?enroll">Add a recovery email</a></p>`), 200);
             }
-            return show(form(current.user, false, null, '<p>Recovery email verified.</p>'), 200);
+            return show(form(current.user, false, null, method + '<p>Recovery email verified.</p>'), 200);
           }
+          return show(form(current.user, false, null, method), 200);
         }
         return show(form(current?.user, false, provider), 200);
       }
@@ -170,7 +206,7 @@ export function createAccess({keys, identity, accounts: accountPath, mailDir, st
         if (req.method === 'DELETE' || native && body === 'logout=1') {
           if (auth || !current) return deny();
           if (provider?.oauth) {
-            await provider.cancel(cookie(req, bindingName));
+            await provider.cancel(binding);
             setCookie(bindingName, '', 0, 'Lax');
           }
           const revoked = shared ? await sessions.remove(id) : sessions.delete(id);
@@ -179,18 +215,31 @@ export function createAccess({keys, identity, accounts: accountPath, mailDir, st
           if (native) redirect(endpoint); else res.writeHead(204).end();
           return;
         }
-        if (local) {
-          if (!native || auth) return deny();
-          const result = await passwords.authenticate(body, {proxyUser: secure ? proxyUser : undefined, current,
+        if (native && provider?.oauth) {
+          const selection = provider.choices ? /^provider=([a-z][a-z0-9-]{0,31})$/.exec(body)?.[1] : body === 'login=1' ? '' : undefined;
+          if (selection !== undefined) {
+            if (combined && current) return deny();
+            const flow = await provider.start(selection, req.headers.host, binding, proxyUser, current ? id : undefined);
+            setCookie(bindingName, flow.binding, flow.seconds, 'Lax');
+            // A link starts a new navigation. A form redirect would subject
+            // every subsequent login and MFA origin to this page's form-action.
+            const href = flow.location.replaceAll('&', '&amp;').replaceAll('"', '&quot;');
+            return show(`<main class="access"><h1>Sign in</h1><a rel="noreferrer" href="${href}">Continue to identity provider</a></main>`, 200);
+          }
+          if (!local) return deny();
+        }
+        if (local && native) {
+          if (current?.method === 'oidc') return deny();
+          const result = await passwords.authenticate(body, {proxyUser: secure ? proxyUser : undefined, current, manageOnly:combined && !!current,
             active: () => live(sessions.get(id)), site: secure ? origin : `http://${sessionHost(req.socket.localPort)}`,
-            revoke: user => { for (const [key, value] of sessions) if (value.user === user) sessions.delete(key); }});
+            revoke: user => { for (const [key, value] of sessions) if (value.method === 'local' && value.user === user) sessions.delete(key); }});
           let reply = result;
           if (result.user) {
-            if (await issueSession({user:result.user, principal:result.principal, roles:noRoles}, current ? id : undefined, result.commit)) return redirect('/');
+            if (await issueSession({user:result.user, principal:result.principal, method:'local', roles:noRoles}, current ? id : undefined, result.commit)) return redirect('/');
             reply = result.conflict;
           }
           if (wantsPage) show(reply.page === 'account' ? form(current.user, false, null, `<p>${reply.message}</p>`) :
-            accountForm(reply.page, reply.message, mail), reply.status);
+            accountForm(reply.page, reply.message, mail, alternative), reply.status);
           else if (reply.status >= 400) throw error(reply.status, reply.message);
           else res.writeHead(reply.status, {'Content-Type':'application/json; charset=utf-8'}).end(JSON.stringify({message:reply.message}));
           if (reply.deliver) {
@@ -199,16 +248,6 @@ export function createAccess({keys, identity, accounts: accountPath, mailDir, st
             try { reply.deliver(); } catch { console.error('Hum could not queue account mail. Check the private spool and account store.'); }
           }
           return;
-        }
-        if (native && provider?.oauth) {
-          const selection = provider.choices ? /^provider=([a-z][a-z0-9-]{0,31})$/.exec(body)?.[1] : body === 'login=1' ? '' : undefined;
-          if (selection === undefined) return deny();
-          const flow = await provider.start(selection, req.headers.host, cookie(req, bindingName), proxyUser, current ? id : undefined);
-          setCookie(bindingName, flow.binding, flow.seconds, 'Lax');
-          // A link starts a new navigation. A form redirect would subject
-          // every subsequent login and MFA origin to this page's form-action.
-          const href = flow.location.replaceAll('&', '&amp;').replaceAll('"', '&quot;');
-          return show(`<main class="access"><h1>Sign in</h1><a rel="noreferrer" href="${href}">Continue to identity provider</a></main>`, 200);
         }
         const key = native && !provider ? /^key=([\w-]{43})$/.exec(body)?.[1] : bearer?.[1];
         const account = await credential(key);
@@ -234,14 +273,15 @@ export function createAccess({keys, identity, accounts: accountPath, mailDir, st
     }
     const {user, roles} = account;
     if (path === endpoint) {
-      res.writeHead(200, {'Content-Type': 'application/json; charset=utf-8'}).end(JSON.stringify(provider ? {user, roles} : {user}));
+      const info = combined ? {user:account.principal, username:user, method:account.method, roles} : provider ? {user, roles} : {user};
+      res.writeHead(200, {'Content-Type': 'application/json; charset=utf-8'}).end(JSON.stringify(info));
       return;
     }
     // The opaque ID is immutable. Rotation always removes it before publishing
     // the replacement. Check it again after queuing and on each stream delivery.
     const active = !auth ? async () => live(await sessions.get(id))
       : account.expires === undefined ? undefined : () => Date.now() < account.expires;
-    return {user: local ? account.principal : user, roles, session: !auth, active};
+    return {user: account.principal ?? user, roles, session: !auth, active};
   }
   if (local) access.open = async () => { passwords = await openAccounts(accountPath, {mailDir, staticDir, uploadDir}); return passwords.close; };
   access.callback = !!provider?.oauth;
