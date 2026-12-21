@@ -22,9 +22,9 @@ export const template = [
   ]),
   ['deploy', ['Caddyfile', 'compose.yaml', 'keys.yaml', 'identity.yaml', 'Dockerfile']],
   ['deploy/pg-tunnel', ['Dockerfile', 'main.go', 'go.mod', 'go.sum']],
-  ['host', ['worker.mjs', 'policy.mjs', 'server.mjs', 'http.mjs', 'auth.mjs', 'engine.mjs', 'store.mjs', 'sql.mjs', 'sql-worker.mjs',
+  ['host', ['worker.mjs', 'policy.mjs', 'server.mjs', 'http.mjs', 'auth.mjs', 'engine.mjs', 'store.mjs', 'sql.mjs', 'sql-worker.mjs', 'sqlite-file.mjs',
     'identity.mjs', 'accounts.mjs', 'database.mjs', 'postgres.mjs', 'redis.mjs', 'adapters.mjs', 'doctor.mjs', 'migrate.mjs',
-    'format.sh', 'diagnostics.mjs', 'openapi.mjs', 'package.mjs', 'pg-tunnel.sh',
+    'format.sh', 'diagnostics.mjs', 'openapi.mjs', 'package.mjs', 'pg-tunnel.sh', 'deploy.sh',
     'security.mjs', 'files.mjs', 's3.mjs', 'streams.mjs', 'operations.mjs', 'inspect.mjs', 'export.mjs', 'watch.mjs', 'testing.mjs']],
   ['web', ['hum.js', 'wire.mjs', 'local.js', 'machine.js', 'process.js', 'elf-license.txt']],
 ];
@@ -34,7 +34,7 @@ const examples = new Set(['counter', ...flags.values()]);
 function appFiles(example) {
   return [
     [`examples/${example}`, ['api', 'jobs'].includes(example) ? ['BUILD.bazel'] : ['BUILD.bazel', 'app.css'], 'app'],
-    [`examples/${example}/src`, example === 'triage' ? ['main.rt', 'pages.rt'] : ['main.rt'], 'app/src'],
+    [`examples/${example}/src`, example === 'triage' ? ['main.rt', 'pages.rt', 'billing.rt'] : ['main.rt'], 'app/src'],
     ...(example === 'server' ? [['tests', ['board.test.mjs']]] : []),
     ...(example === 'relay' ? [['examples/relay', ['app.js'], 'app'], ['tests', ['relay.test.mjs']]] : []),
     ...(example === 'api' ? [['tests', ['records.test.mjs']]] : []),
@@ -43,7 +43,8 @@ function appFiles(example) {
 }
 // The installed generator reads the same regular files as a checkout. Never package a whole directory.
 export const cliFiles = [...template, ...Array.from(examples).flatMap(appFiles)]
-  .flatMap(([dir, files]) => files.map(file => join(dir, file))).concat('host/new.mjs', 'host/generate.mjs', 'host/ci.yml', 'package-lock.json');
+  .flatMap(([dir, files]) => files.map(file => join(dir, file))).concat('host/new.mjs', 'host/generate.mjs',
+    'host/generate-admin.mjs', 'host/admin.css', 'host/generate-query.mjs', 'host/ci.yml', 'package-lock.json');
 
 export function createProject(destination, example = 'counter', ci = false, customize) {
   if (!examples.has(example)) throw new Error('Unknown starter.');

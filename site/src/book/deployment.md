@@ -4,7 +4,7 @@ Build an app, check its behavior, and run a single instance on a private network
 
 ## Install the project generator {#install}
 
-On macOS or Linux, use Python 3.8+ to install the generator under your home directory. From the [pinned release](https://github.com/Hardt-LLC/hum/releases/tag/v0.1.0-alpha.15), save `install-hum.py` and `hum-cli.tar.gz.sha256` in a new directory. Inspect the installer before running it. The checksum file must come from the trusted release, not from the copy of the archive you want to check.
+On macOS or Linux, use Python 3.8+ to install the generator under your home directory. From the [pinned release](https://github.com/Hardt-LLC/hum/releases/tag/v0.1.0-alpha.16), save `install-hum.py` and `hum-cli.tar.gz.sha256` in a new directory. Inspect the installer before running it. The checksum file must come from the trusted release, not from the copy of the archive you want to check.
 
 ```
 python3 install-hum.py --sha256 "$(awk '{print $1}' hum-cli.tar.gz.sha256)"
@@ -24,7 +24,7 @@ For an offline install, save the same release archive alongside its trusted chec
 node --test tests/new.test.mjs
 ```
 
-Use `--prefix "$HOME/tools"` to choose a different prefix, and put that prefix's `bin` on PATH. Install directories must belong to you and must not be symlinks or writable by group or others. The installer refuses to replace an existing `bin/hum` or version directory. To uninstall, check the target with `readlink "$HOME/.local/bin/hum"`. If it points to this installation, remove just that link and `~/.local/share/hum/v0.1.0-alpha.15`. Substitute your prefix if you used one. Your generated projects are unaffected.
+Use `--prefix "$HOME/tools"` to choose a different prefix, and put that prefix's `bin` on PATH. Install directories must belong to you and must not be symlinks or writable by group or others. The installer refuses to replace an existing `bin/hum` or version directory. To uninstall, check the target with `readlink "$HOME/.local/bin/hum"`. If it points to this installation, remove just that link and `~/.local/share/hum/v0.1.0-alpha.16`. Substitute your prefix if you used one. Your generated projects are unaffected.
 
 On Linux the build container mounts the project read-only without permission overrides. The generated files respect your shell’s `umask`. If you use a private mask such as `077`, create a private parent directory, then generate the project inside it with `(umask 022; hum new --server board)`. Only `board` is mounted. Keep credentials outside that directory.
 
@@ -36,8 +36,8 @@ Run these commands from the project root. The default package is `app` in a star
 : Create a [snapshot server](http.html#start) with `--server`, a [versioned records API](sql.html#records) with `--api`, [Dispatch](dispatch-app.html#start) with `--sql`, a [background job service](jobs.html#reports) with `--jobs`, [Fieldnotes](fieldnotes.html) with `--fieldnotes`, [Relay](streams.html#relay) with `--relay`, [Triage](triage.html) with `--triage`, or a [counter](first-app.html#package) without a flag. Add `--ci` for a [GitHub Actions check](#tests). The parent directory must exist and the destination must not. In a framework checkout use `./hum new` instead. Generated projects use SQLite by default when storage is needed. Relay includes pinned WebSocket manifests under `host/`. Commit both manifests so CI can restore the adapter. Run `./hum add websocket` before testing locally.
 `hum generate resource <name> <field>:<text|integer|bool>... [--ci] [--dry-run]`
 : [Generate a standalone SQL API](first-app.html#generate-resource) with a migration, typed inputs, OpenAPI and HTTP tests. Preview with `hum generate resource tickets title:text priority:integer active:bool --dry-run`. Remove `--dry-run` to create `tickets`, then run `cd tickets && ./hum test`. Use `./hum generate` in a framework checkout.
-`hum generate models <name> <schema.json> [--ci] [--dry-run]`
-: [Generate related SQL resources](first-app.html#generate-models) in a new project. Declare parents before children. The command reads a local JSON file, not an existing database. It does not overwrite a project or rewrite applied migrations.
+`hum generate models <name> <schema.json> [--admin] [--ci] [--dry-run]`
+: [Generate related SQL resources](first-app.html#generate-models) with search, sorting, summaries and reference traversal. Declare parents before children. Add `--admin` for [server-rendered pages and a role-protected API](first-app.html#admin). The command reads a local JSON file, not an existing database. It does not overwrite a project or rewrite applied migrations.
 `hum generate models <name> <schema.json> --update [--previous old.json] [--apply]`
 : From the project’s parent, [preview additions](first-app.html#update-models) against the generated files. Include a typed default for each new scalar on an existing table. Use `--previous` only to adopt an unmodified project without a manifest. `--apply` updates files, not the database. Review and build them, back up the database, then check and apply the migrations separately.
 `./hum identity check <config> [--origin https://app.example]`
@@ -66,7 +66,7 @@ Run these commands from the project root. The default package is `app` in a star
 
 `./hum dev [package] [port]`
 : Build and serve on loopback, without authentication by default. `Router::run` keeps the shared model in memory. `Router::run_stored` saves a [snapshot](state.html). `Router::run_sql` serves [SQL transactions](sql.html). `run(model)` starts a separate model per document.
-`./hum key USER KEY_FILE`
+`./hum key USER KEY_FILE [--roles ROLE[,ROLE...]]`
 : Add a generated [access key](state.html#keys) for an HTTP router. The file path is relative to the caller. Keep it outside the build workspace.
 `./hum watch [package] [port]`
 : Build, serve and recheck after saves in the package, `lib/`, locked dependencies, the launcher or root Bazel settings. A configured [page module](streams.html#relay) is checked for readability and saved with the matching HTTP build. Watch groups nearby edits and skips saves that leave file contents unchanged. If a compiler input is rewritten during compilation, the candidate is discarded and watch checks the latest save. A successful check restarts an HTTP router and reopens any stored model. For a live document, refresh to start a new model. Stop with Ctrl+C.
@@ -126,6 +126,20 @@ For deployment, use x86-64-v3 Linux with Docker Engine 25 or later and Compose v
 For the server example set `HUM_IMAGE=hum-server:local`. Leave `app_data` in place across upgrades. It holds `/var/lib/hum/app.sqlite`. The proxy supplies `req.user()` by default. Add `-f deploy/keys.yaml` after `-f deploy/compose.yaml` and mount a key file as described in the README to require a [second sign-in](state.html#sessions).
 
 To offer [both local and provider sign-in](identity.html#combined), install the identity adapter before building the release and use the `deploy/identity.yaml` overlay instead of `deploy/keys.yaml`. Set `HUM_AUTH_MODE=local-oidc`, provide a separate `HUM_ACCOUNTS` path on persistent storage, and mount a private outbox if using email. The proxy name must match the sign-in name. The two sources never share ownership or permissions by name.
+
+## Preview and apply a deployment {#deploy}
+
+After setting up the proxy secrets, use the project launcher instead of repeating Compose options by hand. Build or pull the reviewed application image first. Set `HUM_SECRETS_DIR` to the absolute directory holding the secret files. Export settings in the shell: the command does not load a project `.env`. Keep a distinct, stable `COMPOSE_PROJECT_NAME` per installation (default `hum`).
+
+```sh
+./hum deploy hum-server:local --keys
+# Back up the data and check the pending schema changes first.
+./hum deploy hum-server:local --keys --apply
+```
+
+Use `--keys` for the second sign-in, `--identity` for the identity overlay or neither for the base stack. Preview checks the Compose model, required files and the local release image's standard `/readyz` probe. It reports image IDs without starting services or applying migrations. Keep the previous image available. Even for a stopped app, the launcher refuses to drop or switch an existing key or identity mount, local `HUM_ACCOUNTS` path or explicit `HUM_AUTH_MODE`. It cannot detect a removed container or a different project name.
+
+`--apply` pulls the pinned proxy if missing, recreates **both** services, waits up to 90 seconds for Compose readiness and checks the healthy app image against the preview from that invocation. Expect downtime and loss of local sessions. Startup can apply migrations. Verify the TLS certificate and sign-in through the proxy yourself. If the roll-out fails, inspect Compose status and logs and [restore dependencies](operations.html#recovery). Only redeploy the old image after confirming database compatibility or restoring a backup. There is no automatic schema rollback or volume removal.
 
 ## Limits and shutdown {#limits}
 

@@ -9,13 +9,13 @@ function postgres(database) {
   return false;
 }
 
-export async function openDatabase(database, steps, disconnect) {
+export async function openDatabase(database, steps, disconnect, expectedFile) {
   if (postgres(database)) {
     const {openPostgres} = await import('./postgres.mjs');
     return openPostgres(database, steps, disconnect);
   }
   const {openSql} = await import('./sql.mjs');
-  return openSql(database, steps);
+  return openSql(database, steps, expectedFile);
 }
 
 export async function migrationStatus(database, steps) {

@@ -100,7 +100,7 @@ function openSpool(path, accounts, directories) {
     if (!privateDir(stat)) throw unsafe();
     dir = realpathSync.native(selected);
     accessSync(dir, constants.R_OK | constants.W_OK | constants.X_OK);
-    if (contains(stat, dirname(resolve(accounts)))) throw unsafe();
+    if (contains(stat, dirname(accounts))) throw unsafe();
     for (const directory of directories) {
       if (directory === undefined) continue;
       const other = realpathSync.native(resolve(directory));
@@ -130,19 +130,24 @@ function openSpool(path, accounts, directories) {
   };
 }
 
-export async function openAccounts(path, {mailDir, staticDir, uploadDir} = {}) {
+export function accountFile(path) {
   if (typeof path !== 'string' || !path || path === ':memory:' || path.includes('://'))
     throw error(503, 'HUM_ACCOUNTS requires a separate persistent SQLite file.');
+  return resolve(path);
+}
+
+export async function openAccounts(path, {mailDir, staticDir, uploadDir, expectedFile} = {}) {
+  path = accountFile(path);
   const {openSql} = await import('./sql.mjs');
   // Validate private storage boundaries before committing an irreversible schema upgrade.
   const directories = [staticDir, uploadDir];
   const spool = mailDir === undefined ? undefined : openSpool(mailDir, path, directories);
   for (const directory of directories) {
-    if (directory !== undefined && contains(lstatSync(realpathSync.native(directory), big), dirname(resolve(path))))
+    if (directory !== undefined && contains(lstatSync(realpathSync.native(directory), big), dirname(path)))
       throw error(503, 'Keep the account database outside static and upload directories.');
   }
   let db;
-  try { db = openSql(path, schema); }
+  try { db = openSql(path, schema, expectedFile); }
   catch { throw error(503, 'Cannot open the account store. Check its path, permissions and exclusive lock.'); }
   function transaction(read, work) {
     db.begin(read);
@@ -181,6 +186,7 @@ export async function openAccounts(path, {mailDir, staticDir, uploadDir} = {}) {
     });
   }
   return {
+    file: db.file,
     close: db.close,
     verified: username => !!transaction(true, () => address(username))?.email,
     async authenticate(body, {proxyUser, current, active, revoke, site, manageOnly}) {

@@ -4,6 +4,7 @@
 use hum::{Attr, Bind, Database, Fields, Invalid, Json, Layout, Page, Request, Response, Router, Tag::*};
 use hum::verified::Quota;
 mod pages;
+mod billing;
 
 const MAX: u32 = 2147483647;
 const SEAT_LIMIT: u32 = 24;
@@ -21,6 +22,12 @@ const MIGRATIONS: &[(&str, &str)] = &[
     ("admin-delegation", "ALTER TABLE triage_members ADD COLUMN delegated INTEGER NOT NULL DEFAULT 0 CHECK(delegated IN (0,1) AND (delegated = 0 OR role = 'member'))"),
     ("admin-revision", "ALTER TABLE triage_workspaces ADD COLUMN admin_revision INTEGER NOT NULL DEFAULT 0"),
     ("admin-activity", "CREATE TABLE triage_admin_activity(team_id INTEGER NOT NULL REFERENCES triage_workspaces(id), revision INTEGER NOT NULL, actor TEXT NOT NULL, event TEXT NOT NULL, subject TEXT NOT NULL, recorded TEXT NOT NULL, PRIMARY KEY(team_id,revision))"),
+    ("subscriptions", "CREATE TABLE triage_subscriptions(team_id INTEGER PRIMARY KEY REFERENCES triage_workspaces(id), plan TEXT NOT NULL CHECK(plan IN ('legacy','starter','team')), status TEXT NOT NULL CHECK(status IN ('active','canceled')), revision INTEGER NOT NULL CHECK(revision BETWEEN 1 AND 2147483646))"),
+    ("existing-subscriptions", "INSERT INTO triage_subscriptions(team_id,plan,status,revision) SELECT id,'legacy','active',1 FROM triage_workspaces"),
+    ("issue-usage", "CREATE TABLE triage_usage(team_id INTEGER NOT NULL REFERENCES triage_workspaces(id), period TEXT NOT NULL CHECK(LENGTH(period) = 7 AND SUBSTRING(period,5,1) = '-' AND CAST(CAST(SUBSTRING(period,1,4) AS INTEGER) AS TEXT) = SUBSTRING(period,1,4) AND SUBSTRING(period,6,2) IN ('01','02','03','04','05','06','07','08','09','10','11','12')), issues_used INTEGER NOT NULL CHECK(issues_used BETWEEN 1 AND 2147483646), PRIMARY KEY(team_id,period))"),
+    ("existing-usage", "INSERT INTO triage_usage(team_id,period,issues_used) SELECT team_id,SUBSTRING(recorded,1,7),COUNT(*) FROM triage_activity WHERE revision = 1 GROUP BY team_id,SUBSTRING(recorded,1,7)"),
+    ("billing-activity", "CREATE TABLE triage_billing_activity(team_id INTEGER NOT NULL REFERENCES triage_workspaces(id), revision INTEGER NOT NULL, actor TEXT NOT NULL, event TEXT NOT NULL, plan TEXT NOT NULL, status TEXT NOT NULL, payment TEXT, reference TEXT, cents INTEGER, authorized INTEGER, captured INTEGER, refunded INTEGER, recorded TEXT NOT NULL, PRIMARY KEY(team_id,revision), UNIQUE(team_id,reference), CHECK(refunded >= 0 AND refunded <= captured AND captured <= authorized))"),
+    ("payment-history", "CREATE INDEX triage_payment_history ON triage_billing_activity(team_id,payment,revision)"),
 ];
 
 fn main() -> std::io::Result<()> {
@@ -36,6 +43,10 @@ fn main() -> std::io::Result<()> {
             r.post("/:team/remove", |db, req| submitted(req, remove_member(db, req)));
             r.try_read("/:team/members", members);
             r.try_read("/:team/admin", dashboard);
+            r.try_read("/:team/billing", billing::show);
+            r.post("/:team/billing/subscription", |db, req| submitted(req, billing::change_subscription(db, req)));
+            r.post("/:team/billing/authorize", |db, req| submitted(req, billing::authorize(db, req)));
+            r.post("/:team/billing/settle", |db, req| submitted(req, billing::settle(db, req)));
             r.post("/:team/grant", |db, req| submitted(req, delegate(db, req, true)));
             r.post("/:team/revoke", |db, req| submitted(req, delegate(db, req, false)));
             r.post("/:team/issues", |db, req| submitted(req, new_issue(db, req)));
@@ -87,7 +98,10 @@ fn bind<'a, T: Bind<'a>>(req: &'a Request) -> Result<T, Response> {
         let msg = match field {
             "title" => "Use a single-line issue title, up to 100 characters.", "details" => "Include 1 to 1,600 characters of detail.",
             "name" => "Use a single-line workspace name, up to 64 characters.", "account" => "Paste the complete account ID from your teammate’s Workspaces page.",
-            "revision" => "Reopen the issue to get a valid revision.", _ => "Check the submitted fields and try again.",
+            "revision" => "Reload the page to get the current revision.",
+            "reference" | "payment" => "Use an external reference of 1 to 64 letters, digits, underscores, periods or hyphens.",
+            "cents" => "Enter a positive whole number of USD cents, no more than 2147483647.",
+            _ => "Check the submitted fields and try again.",
         };
         err(req, error.status(), msg)
     }) }
@@ -186,6 +200,7 @@ fn new_workspace(db: &mut Database, req: &Request) -> Reply {
     db.execute("INSERT INTO triage_workspaces(id,name,next_issue,seats) VALUES (?,?,1,1)", vec![Json::u32(team), Json::string(input.name)])?;
     db.execute("INSERT INTO triage_members(team_id,account,role) VALUES (?,?,'owner')", vec![Json::u32(team), Json::string(user)])?;
     admin_event(db, req, team, "Workspace created", user)?;
+    billing::start(db, req, team)?;
     if api(req) { Ok(Response::json(201, Json::object(vec![("id", Json::u32(team)), ("name", Json::string(input.name)), ("role", Json::string("owner"))]))) }
     else { Ok(Response::redirect(&workspace_path(team))) }
 }
@@ -312,8 +327,9 @@ fn queue(db: &Database, req: &Request) -> Reply {
     };
     let mut rows = db.query(sql, params)?;
     let next = next_page(&mut rows, "id");
-    if api(req) { Ok(Response::json(200, Json::object(vec![("issues", Json::Array(rows)), ("next_before", next_json(next))]))) }
-    else { Ok(pages::queue(req, &space, &rows, next, status, scope)) }
+    let meter = billing::state(db, req, num(&space, "id"))?;
+    if api(req) { Ok(Response::json(200, Json::object(vec![("issues", Json::Array(rows)), ("next_before", next_json(next)), ("usage", billing::usage(&meter))]))) }
+    else { Ok(pages::queue(req, &space, &rows, next, status, scope, &meter)) }
 }
 fn issue_row(db: &Database, req: &Request, team: u32, issue: u32) -> Result<Json, Response> {
     db.query("SELECT id,title,details,reporter,status,assignee,revision FROM triage_issues WHERE team_id = ? AND id = ?", vec![Json::u32(team), Json::u32(issue)])?.pop().ok_or_else(|| err(req, 404, "Issue not found."))
@@ -328,9 +344,9 @@ fn detail(db: &Database, req: &Request) -> Reply {
     if api(req) { Ok(Response::json(200, Json::object(vec![("issue", row), ("activity", Json::Array(log)), ("next_before", next_json(next))]))) }
     else { Ok(pages::detail(req, &space, &row, &roster(db, team, false)?, &log, next)) }
 }
-fn record(db: &mut Database, team: u32, issue: u32, who: &str, event: &str) -> Result<(), Response> {
-    // Insert the committed candidate's state, never a client-provided audit record.
-    let rows = db.execute("INSERT INTO triage_activity(team_id,issue_id,revision,actor,event,status,assignee,recorded) SELECT team_id,id,revision,?,?,status,assignee,CAST(CURRENT_TIMESTAMP AS TEXT) FROM triage_issues WHERE team_id = ? AND id = ?", vec![Json::string(who), Json::string(event), Json::u32(team), Json::u32(issue)])?;
+fn record(db: &mut Database, team: u32, issue: u32, who: &str, event: &str, opened: Json) -> Result<(), Response> {
+    // Openings use the meter's timestamp even if the month changed during the write.
+    let rows = db.execute("INSERT INTO triage_activity(team_id,issue_id,revision,actor,event,status,assignee,recorded) SELECT team_id,id,revision,?,?,status,assignee,COALESCE(?,CAST(CURRENT_TIMESTAMP AS TEXT)) FROM triage_issues WHERE team_id = ? AND id = ?", vec![Json::string(who), Json::string(event), opened, Json::u32(team), Json::u32(issue)])?;
     if rows != 1 { return Err(Response::error(500, "Could not record the issue revision.")); }
     Ok(())
 }
@@ -341,6 +357,7 @@ fn new_issue(db: &mut Database, req: &Request) -> Reply {
     let space = workspace(db, req)?;
     let team = num(&space, "id");
     let d = bind::<Draft>(req)?;
+    let opened = billing::reserve_issue(db, req, team)?;
     if db.execute("UPDATE triage_workspaces SET next_issue = next_issue + 1 WHERE id = ? AND next_issue < 2147483647", vec![Json::u32(team)])? != 1 {
         return Err(err(req, 409, "No issue numbers remain in this workspace."));
     }
@@ -348,7 +365,7 @@ fn new_issue(db: &mut Database, req: &Request) -> Reply {
     let issue = num(&seq[0], "id");
     let who = account(req)?;
     db.execute("INSERT INTO triage_issues(team_id,id,title,details,reporter,status,revision) VALUES (?,?,?,?,?,'open',1)", vec![Json::u32(team), Json::u32(issue), Json::string(d.title), Json::String(d.details), Json::string(who)])?;
-    record(db, team, issue, who, "Opened the issue")?;
+    record(db, team, issue, who, "Opened the issue", opened)?;
     receipt(db, req, team, issue, 201)
 }
 fn submitted(req: &Request, reply: Reply) -> Response {
@@ -375,6 +392,6 @@ fn change(db: &mut Database, req: &Request) -> Reply {
     let assignee = if edit.assignee.is_empty() { Json::Null } else { Json::string(edit.assignee) };
     let changed = db.execute("UPDATE triage_issues SET title = ?, details = ?, status = ?, assignee = ?, revision = revision + 1 WHERE team_id = ? AND id = ? AND revision = ? AND revision < 2147483646", vec![Json::string(edit.draft.title), Json::String(edit.draft.details), Json::string(edit.status), assignee, Json::u32(team), Json::u32(issue), Json::u32(edit.revision)])?;
     if changed != 1 { return Err(pages::stale(req)); }
-    record(db, team, issue, account(req)?, event)?;
+    record(db, team, issue, account(req)?, event, Json::Null)?;
     receipt(db, req, team, issue, 200)
 }

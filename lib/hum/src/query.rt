@@ -247,9 +247,12 @@ impl Text {
     pub fn set<'a>(self, s: &'a str) -> Assignment<'a> {
         Assignment { column: self.0, value: Value::Text(s), subtract: false }
     }
-    pub fn eq<'a>(self, s: &'a str) -> Predicate<'a> {
-        Predicate(Condition::Test(self.0, " = ?", Some(Value::Text(s))))
+    fn compare<'a>(self, op: &'static str, s: &'a str) -> Predicate<'a> {
+        Predicate(Condition::Test(self.0, op, Some(Value::Text(s))))
     }
+    pub fn eq<'a>(self, s: &'a str) -> Predicate<'a> { self.compare(" = ?", s) }
+    pub fn lt<'a>(self, s: &'a str) -> Predicate<'a> { self.compare(" < ?", s) }
+    pub fn gt<'a>(self, s: &'a str) -> Predicate<'a> { self.compare(" > ?", s) }
 }
 
 pub(crate) struct Statement { pub(crate) sql: String, pub(crate) params: Vec<Json> }

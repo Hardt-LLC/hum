@@ -19,7 +19,7 @@ function lane(worker) {
   return {worker, tail: Promise.resolve(), pending: 0, snapshot: undefined};
 }
 
-export async function startEngine(worker, decodeReply, {database, readers = 0, writers = 1, startPeer, startWorker}) {
+export async function startEngine(worker, decodeReply, {database, expectedFiles, readers = 0, writers = 1, startPeer, startWorker, observeDependencies}) {
   const writer = lane(worker), all = [writer], writePool = [writer], readPool = [];
   const postgres = /^postgres(?:ql)?:\/\//i.test(database);
   let store, committed, retired = false;
@@ -71,9 +71,12 @@ export async function startEngine(worker, decodeReply, {database, readers = 0, w
     slot.sql = startWorker({command: process.execPath, args: [fileURLToPath(new URL('./sql-worker.mjs', import.meta.url))],
       frameTimeoutMs: worker.frameTimeoutMs, idleTimeoutMs: 0, env: {NODE_EXTRA_CA_CERTS: process.env.NODE_EXTRA_CA_CERTS}});
     slot.sql.closed.then(retire);
-    const result = await slot.sql.exchange(JSON.stringify([database, worker.migrations]) + '\n', decodeText);
+    const result = await slot.sql.exchange(JSON.stringify([database, worker.migrations, expectedFiles?.database]) + '\n', decodeText);
     if (result === 'unsupported') throw error(503, 'SQL routers require Node 24.16+ LTS or 26.1+.');
-    if (result !== 'ready') throw error(503, 'Cannot open or migrate the SQL database.');
+    if (result === 'failed') throw error(503, 'Cannot open or migrate the SQL database.');
+    const opened = JSON.parse(result);
+    if (opened.ready !== true) throw unavailable();
+    slot.file = opened.file;
   }
   try {
     if (!worker.migrations && /^[a-z][a-z0-9+.-]*:\/\//i.test(database))
@@ -83,7 +86,7 @@ export async function startEngine(worker, decodeReply, {database, readers = 0, w
     if (worker.stored) {
       const {openStore} = await import('./store.mjs');
       if (retired) throw unavailable();
-      store = openStore(database);
+      store = openStore(database, expectedFiles?.database);
       const existing = store.load();
       committed = await load(worker, existing);
       if (existing === undefined) store.save(committed);
@@ -100,9 +103,7 @@ export async function startEngine(worker, decodeReply, {database, readers = 0, w
     }
     await Promise.all(all.slice(1).map(async slot => {
       const peer = slot.worker;
-      if (await peer.probe() !== 'http' || peer.stored !== worker.stored || peer.traced !== worker.traced ||
-          peer.roles !== worker.roles || peer.jobs !== worker.jobs ||
-          JSON.stringify(peer.migrations) !== JSON.stringify(worker.migrations)) throw unavailable();
+      if (await peer.probe() !== 'http' || !peer.sameProtocol(worker)) throw unavailable();
       if (store) slot.snapshot = await load(peer, committed);
       else await connect(slot);
     }));
@@ -223,7 +224,36 @@ export async function startEngine(worker, decodeReply, {database, readers = 0, w
     return pending;
   }
 
+  // Readiness never dispatches an application route. Share probes, never queue
+  // one behind live work, and never touch a transaction outside its own lane.
+  let check, nextCheck = 0;
+  async function checkSql(slot) {
+    if (!available()) return;
+    const payload = '["query","SELECT 1 AS ok",[]]';
+    const {pg, sql} = slot;
+    if (pg) pg.begin(true);
+    const rows = pg ? await bounded(pg.request(payload)) : await sql.exchange('read\t' + payload + '\n', decodeText);
+    if (rows !== '[{"ok":1}]') throw unavailable();
+    const ended = pg ? await bounded(pg.finish(false)) === false && !pg.conflicted : await sql.exchange('rollback\n', decodeText) === 'discarded';
+    if (!ended) throw unavailable();
+  }
+  observeDependencies?.({
+    snapshot: () => ({worker:all.every(slot => !slot.worker.stopped),
+      sql:worker.migrations ? !retired && all.every(slot => slot.pg || (slot.sql && !slot.sql.stopped)) : undefined}),
+    async ready() {
+      if (!available() || !worker.migrations) return available();
+      if (!check && performance.now() >= nextCheck) {
+        nextCheck = performance.now() + 1000;
+        check = Promise.all(all.filter(slot => !slot.pending).map(slot => enqueue(slot, () => checkSql(slot))))
+          .catch(retire).finally(() => { check = undefined; });
+      }
+      await check;
+      return available();
+    },
+  });
+
   return {
+    file:store?.file ?? writer.file,
     available,
     // Disconnected callers can have a write in flight after the HTTP listener closes.
     async settled() {

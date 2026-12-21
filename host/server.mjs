@@ -6,6 +6,7 @@ import { createServer as httpServer } from 'node:http';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { createAccess } from './auth.mjs';
+import { accountFile } from './accounts.mjs';
 import { assetGuard, readAssetSync } from './files.mjs';
 import { createRedis } from './redis.mjs';
 import { createOperations } from './operations.mjs';
@@ -46,7 +47,7 @@ export function renderDocument({title = 'Hum', lang = 'en', description, icon, s
 
 export function createServer({ command, args = [], css, title = 'Hum', lang = 'en', proxy, log,
   manifest, database, readers = 0, writers = 1, keys, identity, accounts, authMode, mailDir, sessionSeconds, redis, redisNamespace, jobRole,
-  corsOrigins, requestsPerMinute, metrics = false, trustTraceparent = false, staticDir, uploadDir, s3, pageScript,
+  corsOrigins, requestsPerMinute, metrics = false, trustTraceparent = false, otlpTracesUrl, staticDir, uploadDir, s3, pageScript,
   maxSessions = 32, maxPerUser = proxy ? 6 : maxSessions, idleTimeoutMs = 15 * 60_000,
   frameTimeoutMs = 30_000, shutdownTimeoutMs = 15_000, workerEnv = proxy ? {} : undefined }) {
   if (typeof command !== 'string' || !command || command.includes('\0') || !Array.isArray(args) ||
@@ -55,6 +56,7 @@ export function createServer({ command, args = [], css, title = 'Hum', lang = 'e
     if (!Number.isInteger(n) || n < 1 || n > 0x7fffffff) throw new RangeError('Invalid session limit or timeout.');
   if (!Number.isInteger(readers) || readers < 0 || readers > 8) throw new RangeError('Expected 0 to 8 read workers.');
   if (!Number.isInteger(writers) || writers < 1 || writers > 8) throw new RangeError('Expected 1 to 8 write workers.');
+  if (accounts !== undefined) accounts = accountFile(accounts);
   // Read once at startup. The URL never selects a path; changed bytes take
   // effect only on a new server, including a successful watched rebuild.
   const guardAsset = (css || pageScript) && assetGuard({keys, identity, accounts, s3});
@@ -64,15 +66,19 @@ export function createServer({ command, args = [], css, title = 'Hum', lang = 'e
     moduleBytes = readAssetSync(pageScript, guardAsset);
   }
   const policy = proxy === undefined ? null : createPolicy({requestsPerMinute, ...proxy});
-  if (typeof trustTraceparent !== 'boolean' || (trustTraceparent && (!policy || typeof log !== 'function')))
-    throw new TypeError('Trusting traceparent requires an authenticated proxy and request logging.');
-  const shared = redis === undefined && redisNamespace === undefined ? null : createRedis(redis, redisNamespace);
-  if (jobRole !== undefined && (!shared || !['producer', 'consumer', 'both'].includes(jobRole)))
-    throw new TypeError('Expected a Redis job role: producer, consumer or both.');
-  if (mailDir !== undefined && accounts === undefined) throw new TypeError('HUM_MAIL_DIR requires HUM_ACCOUNTS.');
-  const access = keys === undefined && identity === undefined && accounts === undefined && authMode === undefined ? null :
-    createAccess({keys, identity, accounts, authMode, mailDir, staticDir, uploadDir, origin: policy?.origin, secure: !!policy, sessionSeconds, maxSessions, maxPerUser, shared});
-  const streams = createStreams();
+  if (typeof trustTraceparent !== 'boolean' || (trustTraceparent && (!policy || (typeof log !== 'function' && otlpTracesUrl === undefined))))
+    throw new TypeError('Trusting traceparent requires an authenticated proxy and request logging or OTLP export.');
+  function services() {
+    const shared = redis === undefined && redisNamespace === undefined ? null : createRedis(redis, redisNamespace);
+    if (jobRole !== undefined && (!shared || !['producer', 'consumer', 'both'].includes(jobRole)))
+      throw new TypeError('Expected a Redis job role: producer, consumer or both.');
+    if (mailDir !== undefined && accounts === undefined) throw new TypeError('HUM_MAIL_DIR requires HUM_ACCOUNTS.');
+    const access = keys === undefined && identity === undefined && accounts === undefined && authMode === undefined ? null :
+      createAccess({keys, identity, accounts, authMode, mailDir, staticDir, uploadDir, origin: policy?.origin, secure: !!policy, sessionSeconds, maxSessions, maxPerUser, shared});
+    return {access, shared};
+  }
+  const initial = services();
+  let streams = createStreams();
   // The build supplies exact routes and worker arguments. A request path is
   // only ever a lookup key, never a filename or a command-line argument.
   const bundle = manifest && JSON.parse(readFileSync(manifest, 'utf8'));
@@ -97,12 +103,15 @@ export function createServer({ command, args = [], css, title = 'Hum', lang = 'e
     } finally { await file.close(); }
   }
   const sessions = new Map();
-  const operations = createOperations({metrics, log, sessions, saturation: () => app.saturation()});
-  const security = createSecurity({policy, access, corsOrigins, requestsPerMinute, pageScript,
+  let health, storage, attempts = 0, recoveries = 0;
+  const operations = createOperations({metrics, log, sessions, otlpTracesUrl, saturation: () => app.saturation(),
+    dependencies: () => ({...health.snapshot(), attempts, recoveries})});
+  const security = createSecurity({policy, access:initial.access, corsOrigins, requestsPerMinute, pageScript,
     onAuthenticated: trustTraceparent ? operations.continueTrace : undefined});
   const counts = new Map();
   const workers = new Set();
-  let draining, probe, app, ready = !access && !shared && s3 === undefined;
+  const requiresHttp = initial.shared || initial.access || readers || writers > 1 || staticDir || uploadDir || s3 !== undefined || metrics || corsOrigins?.length || pageScript;
+  let draining, closed = false, probe, app, retry, recovery, ready = !requiresHttp;
 
   function stopAll() {
     for (const worker of workers) worker.stop();
@@ -156,7 +165,7 @@ export function createServer({ command, args = [], css, title = 'Hum', lang = 'e
   async function route(req, res, path, check, trace) {
     if (check) {
       if (app) requestType(req);
-      const ok = path === '/healthz' || (ready && !draining && (!app || app.available));
+      const ok = path === '/healthz' || (ready && (!app || !draining && await health.ready()) && !draining);
       return send(res, ok ? 200 : 503, 'text/plain', ok ? 'ok' : 'unavailable');
     }
     if (draining) throw error(503, 'Service is shutting down.');
@@ -258,15 +267,37 @@ export function createServer({ command, args = [], css, title = 'Hum', lang = 'e
   server.on('upgrade', (req, socket, head) => streams.upgrade(req, socket, head, dispatch));
   server.maxHeadersCount = 0; // Inspect duplicates even at the end; Node's byte cap still applies.
   server.maxConnections = 128;
-  server.once('close', () => { if (!draining) stopAll(); });
+  server.once('close', () => { closed = true; clearTimeout(retry); storage?.close(); if (!draining) stopAll(); });
 
-  async function detect() {
-    if (draining) throw error(503, 'Service is shutting down.');
-    ready = false;
-    const launch = () => startWorker({...workerOptions, quiet: !!policy || !!log || !process.stderr.isTTY});
+  // A dead generation never accepts another exchange. Re-probe the worker and
+  // reopen its dependencies in isolation; do not hand queued writes to its successor.
+  function recover(previous, delay = 250) {
+    if (draining || closed) return;
+    retry = setTimeout(() => {
+      attempts++;
+      recovery = detect(previous).then(() => { recoveries++; }, () => recover(previous, Math.min(10_000, delay * 2)));
+    }, delay).unref();
+  }
+
+  async function detect(previous) {
+    if (!previous) ready = false;
+    const streamSet = previous ? createStreams() : streams;
+    const group = [];
+    function spawn(options) {
+      if (draining || closed) throw error(503, 'Service is shutting down.');
+      const worker = startWorker(options);
+      group.push(worker);
+      return worker;
+    }
+    const launch = () => spawn({...workerOptions, quiet: !!policy || !!log || !process.stderr.isTTY});
+    // Never silently replace a missing or rotated local database with an empty one.
+    storage?.check();
     const worker = launch();
+    let installed = false;
     try {
       const mode = await worker.probe();
+      if (previous && (mode !== 'http' || !worker.sameProtocol(previous))) throw error(503, 'HTTP worker protocol changed.');
+      const {shared, access} = previous && (initial.shared || initial.access?.open) ? services() : initial;
       if (mode === 'http') {
         if (shared) {
           if ((!access || jobRole) && !worker.jobs) throw error(503, 'Redis requires HTTP sessions or a job router.');
@@ -276,26 +307,45 @@ export function createServer({ command, args = [], css, title = 'Hum', lang = 'e
           await shared.connect(() => worker.stop(error(503, 'Redis connection lost.')));
           if (worker.stopped) { shared.close(); throw error(503, 'Application unavailable.'); }
         }
-        app = await httpApplication(worker, (reply, nonce) => renderDocument({title: reply.title || title, lang,
+        let dependencies;
+        const candidate = await httpApplication(worker, (reply, nonce) => renderDocument({title: reply.title || title, lang,
           stylesheet: css ? '/app.css' : undefined, script: nonce ? '/app.js' : undefined, nonce}, reply.body), pageCsp,
-          {database, readers, writers, startPeer: launch, startWorker, access, shared, jobRole, staticDir, uploadDir, s3, mailDir, keys, identity, accounts, streams, operations, admit, css, pageScript});
-        worker.closed.then(() => streams.close());
-        if (draining) app.stopScheduling();
-      } else if (shared || access || readers || writers > 1 || staticDir || uploadDir || s3 !== undefined || metrics || corsOrigins?.length || pageScript) {
+          {database, expectedFiles:storage?.files, readers, writers, startPeer:launch, startWorker:spawn, access, shared, jobRole, staticDir, uploadDir, s3, mailDir, keys, identity, accounts,
+            streams:streamSet, operations, admit, css, pageScript, observeDependencies: value => { dependencies = value; }});
+        const durable = (worker.migrations || worker.stored) && database && database !== ':memory:';
+        const local = candidate.files.database || candidate.files.accounts;
+        const pin = durable && !previous && local
+          ? (await import('./sqlite-file.mjs')).pinStorage : undefined;
+        if (draining || closed || !candidate.available) throw error(503, 'Application unavailable.');
+        if (pin) storage = pin(candidate.files);
+        else storage?.check();
+        worker.closed.then(async () => {
+          streamSet.close();
+          if (!durable || (local && !storage) || draining || closed) return;
+          // A disconnect can precede the end of sibling workers or SQL sessions.
+          // An unsuccessful finalization is not a commit receipt or a retry signal.
+          await Promise.allSettled([candidate.settled(), ...group.map(w => w.closed)]);
+          recover(worker);
+        });
+        app = candidate; health = dependencies; streams = streamSet; installed = true;
+      } else if (requiresHttp) {
         throw error(503, 'Configured HTTP services require an HTTP router.');
       }
       ready = true;
       return mode;
     } finally {
-      if (!app) { worker.stop(); await worker.closed; }
+      if (!installed) {
+        for (const child of group) child.stop();
+        await Promise.all(group.map(child => child.closed));
+      }
     }
   }
-  // A new process would reset application state. Even concurrent probe calls
-  // share the original startup outcome; readiness observes the worker itself.
+  // Initial probe calls share the original startup outcome, including failure.
   server.probe = () => probe ??= detect();
   server.drain = () => {
     if (draining) return draining;
     log?.({event: 'draining', sessions: sessions.size});
+    clearTimeout(retry);
     app?.stopScheduling();
     streams.close();
     draining = new Promise(resolve => {
@@ -304,10 +354,12 @@ export function createServer({ command, args = [], css, title = 'Hum', lang = 'e
         stopAll();
       }, shutdownTimeoutMs).unref();
       server.close(async () => {
+        const flushed = operations.flush(shutdownTimeoutMs);
         await app?.settled();
         clearTimeout(deadline);
-        stopAll(); // Also closes a startup worker when we never acquired a listener.
-        Promise.all(Array.from(workers, worker => worker.closed)).then(resolve);
+        stopAll(); // Also closes a preflight worker that never acquired a listener.
+        await Promise.all([recovery, flushed, ...Array.from(workers, worker => worker.closed)]);
+        resolve();
       });
     });
     return draining;
@@ -347,6 +399,7 @@ async function main(argv) {
     if (process.env[name] !== undefined && !/^[01]$/.test(process.env[name])) throw error(400, `Expected 0 or 1 for ${name}.`);
   }
   options.metrics = process.env.HUM_METRICS === '1';
+  options.otlpTracesUrl = process.env.HUM_OTLP_TRACES_URL || undefined;
   options.trustTraceparent = process.env.HUM_TRUST_TRACEPARENT === '1';
   if (production || process.env.HUM_LOG === '1') options.log = entry => console.log(JSON.stringify({time: new Date().toISOString(), ...entry}));
   if (process.env.HUM_SESSION_SECONDS !== undefined) options.sessionSeconds = Number(process.env.HUM_SESSION_SECONDS);

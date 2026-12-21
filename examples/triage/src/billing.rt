@@ -1,0 +1,147 @@
+//! The host runs each write handler in a single SQL transaction. The meter,
+//! issued ticket and ticket activity commit together; the billing revision and
+//! its immutable ledger entry do likewise. No operation moves money.
+use super::*;
+use hum::verified::{Payment, Revision};
+
+pub(super) fn limit(plan: &str) -> u32 {
+    match plan { "starter" => 20, "team" => 200, "legacy" => MAX - 1, _ => 0 }
+}
+pub(super) fn state(db: &Database, req: &Request, team: u32) -> Result<Json, Response> {
+    let row = db.query("SELECT s.plan,s.status,s.revision,CAST(CURRENT_TIMESTAMP AS TEXT) AS opened,SUBSTRING(CAST(CURRENT_TIMESTAMP AS TEXT),1,7) AS period,COALESCE(u.issues_used,0) AS issues_used FROM triage_subscriptions s LEFT JOIN triage_usage u ON u.team_id = s.team_id AND u.period = SUBSTRING(CAST(CURRENT_TIMESTAMP AS TEXT),1,7) WHERE s.team_id = ?", vec![Json::u32(team)])?.pop().ok_or_else(|| err(req, 500, "Workspace subscription is missing."))?;
+    if txt(&row, "period").as_bytes().get(4) != Some(&b'-') { return Err(err(req, 500, "Configure ISO dates for issue metering.")); }
+    Ok(row)
+}
+fn summary(row: &Json) -> Vec<(&'static str, Json)> {
+    let plan = txt(row, "plan");
+    vec![("plan", Json::string(plan)), ("status", Json::string(txt(row, "status"))), ("period", Json::string(txt(row, "period"))), ("issues_used", Json::u32(num(row, "issues_used"))), ("issue_limit", Json::u32(limit(plan)))]
+}
+pub(super) fn usage(row: &Json) -> Json { Json::object(summary(row)) }
+pub(super) fn reserve_issue(db: &mut Database, req: &Request, team: u32) -> Result<Json, Response> {
+    let row = state(db, req, team)?;
+    if txt(&row, "status") != "active" { return Err(err(req, 409, "Issue intake is paused. Ask the workspace owner to reactivate the subscription.")); }
+    let used = num(&row, "issues_used");
+    let next = Quota::new(used, limit(txt(&row, "plan"))).and_then(|q| q.reserve(1)).ok_or_else(|| err(req, 409, "This month's issue allowance is full. Change plans or wait for the next month."))?;
+    let period = txt(&row, "period");
+    let n = if used == 0 {
+        db.execute("INSERT INTO triage_usage(team_id,period,issues_used) VALUES (?,?,?) ON CONFLICT(team_id,period) DO NOTHING", vec![Json::u32(team), Json::string(period), Json::u32(next.used())])?
+    } else {
+        db.execute("UPDATE triage_usage SET issues_used = ? WHERE team_id = ? AND period = ? AND issues_used = ?", vec![Json::u32(next.used()), Json::u32(team), Json::string(period), Json::u32(used)])?
+    };
+    if n != 1 { return Err(err(req, 409, "Another issue took this unit. Reload the inbox before submitting again.")); }
+    Ok(Json::string(txt(&row, "opened")))
+}
+fn subscription_event(db: &mut Database, req: &Request, team: u32, event: &str) -> Result<(), Response> {
+    if db.execute("INSERT INTO triage_billing_activity(team_id,revision,actor,event,plan,status,recorded) SELECT team_id,revision,?,?,plan,status,CAST(CURRENT_TIMESTAMP AS TEXT) FROM triage_subscriptions WHERE team_id = ?", vec![Json::string(account(req)?), Json::string(event), Json::u32(team)])? != 1 { return Err(err(req, 500, "Could not record the subscription change.")); }
+    Ok(())
+}
+pub(super) fn start(db: &mut Database, req: &Request, team: u32) -> Result<(), Response> {
+    db.execute("INSERT INTO triage_subscriptions(team_id,plan,status,revision) VALUES (?,'starter','active',1)", vec![Json::u32(team)])?;
+    subscription_event(db, req, team, "Subscription started")
+}
+fn owner(db: &Database, req: &Request) -> Result<u32, Response> {
+    let space = workspace(db, req)?;
+    if txt(&space, "role") != "owner" { return Err(err(req, 403, "Only the workspace owner can change a subscription or record payments.")); }
+    Ok(num(&space, "id"))
+}
+fn stale(req: &Request) -> Response { err(req, 409, "Billing changed. Reload workspace billing before submitting again.") }
+fn advance(db: &mut Database, req: &Request, team: u32, row: &Json, expected: u32, plan: &str, status: &str) -> Result<(), Response> {
+    let rev = Revision::advance(num(row, "revision"), expected).map_err(|_| stale(req))?;
+    if rev.next() >= MAX || db.execute("UPDATE triage_subscriptions SET revision = ?,plan = ?,status = ? WHERE team_id = ? AND revision = ?", vec![Json::u32(rev.next()), Json::string(plan), Json::string(status), Json::u32(team), Json::u32(rev.observed())])? != 1 { return Err(stale(req)); }
+    Ok(())
+}
+fn receipt(req: &Request, team: u32) -> Response {
+    if api(req) { Response::empty(204) } else { Response::redirect(&format!("{}/billing", workspace_path(team))) }
+}
+struct Subscription<'a> { revision: u32, plan: &'a str, status: &'a str }
+impl<'a> Bind<'a> for Subscription<'a> {
+    fn bind(f: Fields<'a>) -> Result<Self, Invalid> {
+        f.only(&["revision", "plan", "status"])?;
+        let plan = f.string("plan")?;
+        if !matches!(plan, "starter" | "team" | "legacy") { return Err(Invalid::new("plan", "Unknown subscription plan")); }
+        let status = f.string("status")?;
+        if !matches!(status, "active" | "canceled") { return Err(Invalid::new("status", "Unknown subscription status")); }
+        Ok(Self { plan, status, revision: f.u32("revision", 1, MAX - 1)? })
+    }
+}
+pub(super) fn change_subscription(db: &mut Database, req: &Request) -> Reply {
+    let team = owner(db, req)?;
+    let input = bind::<Subscription>(req)?;
+    let row = state(db, req, team)?;
+    if input.revision != num(&row, "revision") { return Err(stale(req)); }
+    let old = txt(&row, "plan");
+    if input.plan == "legacy" && old != "legacy" { return Err(err(req, 409, "Legacy capacity is reserved for upgraded workspaces.")); }
+    if Quota::new(num(&row, "issues_used"), limit(input.plan)).is_none() { return Err(err(req, 409, "This month's issue usage exceeds the selected plan. Choose a larger plan or change it next month.")); }
+    if old != input.plan || txt(&row, "status") != input.status {
+        advance(db, req, team, &row, input.revision, input.plan, input.status)?;
+        subscription_event(db, req, team, "Subscription changed")?;
+    }
+    Ok(receipt(req, team))
+}
+fn valid_reference(value: &str) -> bool {
+    !value.is_empty() && value.len() <= 64 && value.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+}
+fn reference<'a>(f: &Fields<'a>, name: &'static str) -> Result<&'a str, Invalid> {
+    let value = f.string(name)?;
+    if valid_reference(value) { Ok(value) } else { Err(Invalid::new(name, "Use 1 to 64 ASCII letters, digits, hyphens, periods or underscores")) }
+}
+struct Authorization<'a> { revision: u32, reference: &'a str, cents: u32 }
+fn authorization<'a>(f: &Fields<'a>) -> Result<Authorization<'a>, Invalid> {
+    Ok(Authorization { revision: f.u32("revision", 1, MAX - 1)?, reference: reference(f, "reference")?, cents: f.u32("cents", 1, MAX)? })
+}
+impl<'a> Bind<'a> for Authorization<'a> {
+    fn bind(f: Fields<'a>) -> Result<Self, Invalid> { f.only(&["reference", "revision", "cents"])?; authorization(&f) }
+}
+struct Settlement<'a> { entry: Authorization<'a>, payment: &'a str, capture: bool }
+impl<'a> Bind<'a> for Settlement<'a> {
+    fn bind(f: Fields<'a>) -> Result<Self, Invalid> {
+        f.only(&["reference", "revision", "cents", "payment", "kind"])?;
+        let capture = match f.string("kind")? { "capture" => true, "refund" => false, _ => return Err(Invalid::new("kind", "Choose capture or refund")) };
+        Ok(Self { entry: authorization(&f)?, payment: reference(&f, "payment")?, capture })
+    }
+}
+fn record_payment(db: &mut Database, req: &Request, team: u32, entry: &Authorization, payment: &str, event: &str, sums: Payment) -> Reply {
+    let row = state(db, req, team)?;
+    advance(db, req, team, &row, entry.revision, txt(&row, "plan"), txt(&row, "status"))?;
+    // Reference uniqueness covers all operations, even across two authorizations
+    // and after the client has fetched a fresh revision. Refunds never free
+    // capture capacity: both lifetime counters come from the verified model.
+    if db.execute("INSERT INTO triage_billing_activity(team_id,revision,actor,event,plan,status,payment,reference,cents,authorized,captured,refunded,recorded) SELECT team_id,revision,?,?,plan,status,?,?,?,?,?,?,CAST(CURRENT_TIMESTAMP AS TEXT) FROM triage_subscriptions WHERE team_id = ? ON CONFLICT(team_id,reference) DO NOTHING", vec![Json::string(account(req)?), Json::string(event), Json::string(payment), Json::string(entry.reference), Json::u32(entry.cents), Json::u32(sums.authorized()), Json::u32(sums.captured()), Json::u32(sums.refunded()), Json::u32(team)])? != 1 {
+        return Err(err(req, 409, "This external transaction reference has already been recorded in the workspace."));
+    }
+    Ok(receipt(req, team))
+}
+pub(super) fn authorize(db: &mut Database, req: &Request) -> Reply {
+    let team = owner(db, req)?;
+    let input = bind::<Authorization>(req)?;
+    record_payment(db, req, team, &input, input.reference, "Payment authorized", Payment::authorize(input.cents))
+}
+pub(super) fn settle(db: &mut Database, req: &Request) -> Reply {
+    let team = owner(db, req)?;
+    let input = bind::<Settlement>(req)?;
+    let row = db.query("SELECT authorized,captured,refunded FROM triage_billing_activity WHERE team_id = ? AND payment = ? ORDER BY revision DESC LIMIT 1", vec![Json::u32(team), Json::string(input.payment)])?.pop().ok_or_else(|| err(req, 404, "Payment authorization not found in this workspace."))?;
+    let old = Payment::new(num(&row, "authorized"), num(&row, "captured"), num(&row, "refunded")).ok_or_else(|| err(req, 500, "Invalid stored payment totals."))?;
+    let (next, event) = if input.capture { (old.capture(input.entry.cents), "Payment captured") } else { (old.refund(input.entry.cents), "Payment refunded") };
+    let sums = next.ok_or_else(|| err(req, 409, "The amount exceeds the remaining authorization or refundable balance."))?;
+    record_payment(db, req, team, &input.entry, input.payment, event, sums)
+}
+macro_rules! history_sql {
+    ($filter:literal) => { concat!("SELECT revision,actor,event,plan,status,payment,reference,cents,authorized,captured,refunded,authorized - captured AS uncaptured,captured - refunded AS outstanding,recorded FROM triage_billing_activity WHERE team_id = ? AND revision < ?", $filter, " ORDER BY revision DESC LIMIT 13") };
+}
+pub(super) fn show(db: &Database, req: &Request) -> Reply {
+    let space = manager(db, req)?;
+    let team = num(&space, "id");
+    let cursor = before(req, &["before", "payment"])?;
+    let q = req.query();
+    let payment = if q.get("payment").is_some() { Some(q.single("payment").filter(|v| valid_reference(v)).ok_or_else(|| err(req, 400, "Use one valid payment reference."))?) } else { None };
+    let mut params = vec![Json::u32(team), Json::u32(cursor)];
+    let sql = if let Some(key) = payment { params.push(Json::string(key)); history_sql!(" AND payment = ?") } else { history_sql!("") };
+    let mut log = db.query(sql, params)?;
+    let next = next_page(&mut log, "revision");
+    let row = state(db, req, team)?;
+    if api(req) {
+        let mut fields = summary(&row);
+        fields.push(("revision", Json::u32(num(&row, "revision")))); fields.push(("activity", Json::Array(log))); fields.push(("next_before", next_json(next)));
+        Ok(Response::json(200, Json::object(fields)))
+    } else { Ok(pages::billing_page(req, &space, &row, &log, next, payment)) }
+}

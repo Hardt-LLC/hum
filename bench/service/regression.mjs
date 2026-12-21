@@ -4,7 +4,7 @@ import {mkdirSync, readFileSync, writeFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {createHash} from 'node:crypto';
 
-const BASELINE = 'a09dd2888121eb104b2a57f1f65df46e2d642ed5';
+const BASELINE = '7dd8b184b1989e94207b30420778f66a328db735';
 const THRESHOLD = 10; // percent in the worse direction, inclusive
 const [profile, directory, ...flags] = process.argv.slice(2);
 if (!['measure','smoke'].includes(profile) || !directory || flags.some(f => f !== '--enforce')) {
@@ -62,7 +62,7 @@ const positionOf = (index, round, count) => (index + count - (round - 1) % count
 function service(text) {
   const data = indexRows(text);
   const base = data.take('baseline'), env = data.take('environment'), smoke = profile === 'smoke';
-  check(base.revision === BASELINE && digest(base.app_sha256), 'Missing or incorrect alpha.14 baseline identity.');
+  check(base.revision === BASELINE && digest(base.app_sha256), 'Missing or incorrect alpha.15 baseline identity.');
   const [rounds,clients,warm,units] = smoke ? [1,2,2,4] : [4,8,256,2048];
   check(env.profile === (smoke ? 'smoke' : 'run') && env.platform === 'linux/x64' && env.rounds === rounds &&
     env.clients === clients && env.warmup_units === warm && env.measured_units === units, `Incorrect environment or workload for ${profile}.`);
@@ -96,10 +96,14 @@ function service(text) {
       `Contradictory latency for ${context}.`);
     if (framework === 'hum-split') check(r.writer_connections === split.writer_connections && r.reader_connections === split.reader_connections &&
       r.database_transport === split.database_transport, `Unmatched native split budget for ${context}.`);
+    if (framework === 'hum-tcp') check(r.locked_reader_role === 'hum-native-reader' && r.locked_writer_role === 'hum-native-writer',
+      `Unmatched native TCP lock roles for ${context}.`);
+    if (type === 'trial' || framework === 'hum-tcp') check(r.writer_connections === env.writer_connections &&
+      r.reader_connections === env.reader_connections && r.database_transport === 'tcp', `Unmatched TCP database budget for ${context}.`);
     return r;
   }
   for (const scenario of scenarios) {
-    for (const framework of ['hum','hum-native','hum-split']) {
+    for (const framework of ['hum','hum-native','hum-split','hum-tcp']) {
       const before = [], after = [];
       for (let round = 1; round <= Math.min(rounds, 3); round++) {
         before.push(trial('paired', framework, scenario, round, round % 2 ? 1 : 2, 'baseline'));
@@ -113,11 +117,7 @@ function service(text) {
       trial('native-sql', 'hum-native', scenario, r, 'after-pool');
       trial('native-split', 'hum-split', scenario, r, 'after-native');
       for (const [i,framework] of ['hum','gin','axum','hum-tcp'].entries()) {
-        const server = trial('trial', framework, scenario, r, positionOf(i, r, 4));
-        if (framework === 'hum-tcp') check(server.locked_reader_role === 'hum-native-reader' && server.locked_writer_role === 'hum-native-writer',
-          `Unmatched native TCP lock roles for ${scenario} round ${r}.`);
-        check(server.writer_connections === env.writer_connections && server.reader_connections === env.reader_connections &&
-          server.database_transport === 'tcp', `Unmatched ${framework} database budget for ${scenario} round ${r}.`);
+        trial('trial', framework, scenario, r, positionOf(i, r, 4));
       }
     }
   }
@@ -148,7 +148,7 @@ function codec(text) {
 const pct = n => `${n > 0 ? '+' : ''}${n.toFixed(2)}%`;
 function markdown() {
   const out = ['## Hum paired service benchmark', '', `Profile: **${profile}** · Result: **${report.status}** · Policy: ${report.enforce ? 'enforce' : 'warn'}`,
-    '', `Baseline: \`${BASELINE}\` (alpha.14) · Candidate: \`${report.candidate ?? 'unavailable'}\``, ''];
+    '', `Baseline: \`${BASELINE}\` (alpha.15) · Candidate: \`${report.candidate ?? 'unavailable'}\``, ''];
   if (report.errors.length) out.push(...report.errors.map(e => `- ${e}`), '', 'Do not use timings from this run.');
   else if (profile === 'smoke') out.push('Correctness only. No performance verdict or publishable timings.');
   else {

@@ -97,8 +97,51 @@ async function release(t, image, useKeys = false) {
     assert.equal(response.status(), 200);
     return page;
   }
-  return {login, alice, bob, compose, origin, key};
+  const deploy = (...flags) => execFileSync('./hum', ['deploy', image, ...flags], {
+    env: {...env, COMPOSE_PROJECT_NAME:project}, encoding:'utf8', stdio:'pipe', timeout:120000,
+  });
+  return {login, alice, bob, compose, origin, key, deploy};
 }
+
+test('preview protects a stopped local login and rejects liveness-only images', async t => {
+  const image = process.env.HUM_SERVER_IMAGE || 'hum-server:local';
+  const dir = await mkdtemp(join(tmpdir(), 'hum-preview-'));
+  const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(COMPOSE_|HUM_)/.test(k)));
+  Object.assign(env, {HUM_SECRETS_DIR:dir, COMPOSE_PROJECT_NAME:`hum-test-${randomUUID()}`, HUM_IMAGE:image});
+  const options = {env, encoding:'utf8', stdio:'pipe'};
+  const compose = (...args) => execFileSync('docker', ['compose','--env-file','/dev/null','-f',composeFile,...args], options).trim();
+  const preview = (candidate, settings = {}) => spawnSync('./hum', ['deploy',candidate], {...options, env:{...env,...settings}});
+  t.after(async () => {
+    try { compose('down', '--volumes'); } finally { await rm(dir, {recursive:true,force:true}); }
+  });
+  for (const file of ['proxy','users']) await writeFile(join(dir,file), randomBytes(32).toString('hex'), {mode:0o400});
+  const accounts = '/var/lib/hum/private-accounts.sqlite';
+  env.HUM_ACCOUNTS = accounts;
+  compose('create','--pull','never','app');
+  const existing = compose('ps','--all','--quiet','app');
+  assert.ok(existing);
+  const ok = preview(image);
+  assert.equal(ok.status, 0, ok.stderr);
+  assert.doesNotMatch(ok.stdout + ok.stderr, /private-accounts/);
+  for (const settings of [{HUM_ACCOUNTS:undefined}, {HUM_ACCOUNTS:'/var/lib/hum/other.sqlite'}, {HUM_AUTH_MODE:'local-oidc'}]) {
+    const denied = preview(image, settings);
+    assert.notEqual(denied.status, 0);
+    assert.match(denied.stderr, /HUM_ACCOUNTS|HUM_AUTH_MODE/);
+    assert.doesNotMatch(denied.stdout + denied.stderr, /private-accounts/);
+  }
+  for (const check of ['NONE', 'CMD curl -f http://127.0.0.1:4317/healthz']) {
+    const candidate = execFileSync('docker', ['build','--platform','linux/amd64','--quiet','-'], {
+      ...options, input:`FROM ${image}\nLABEL test=${env.COMPOSE_PROJECT_NAME}\nHEALTHCHECK ${check}\n`,
+    }).trim();
+    try {
+      const denied = preview(candidate);
+      assert.notEqual(denied.status, 0);
+      assert.match(denied.stderr, /readiness/);
+    } finally { execFileSync('docker', ['image','rm',candidate], options); }
+  }
+  assert.equal(compose('ps','--all','--quiet','app'), existing);
+  assert.equal(compose('ps','--quiet','app'), '');
+});
 
 test('released desk authenticates over TLS and binds edits and close to the document owner', async t => {
   const {login, alice, bob} = await release(t, process.env.HUM_IMAGE || 'hum-desk:local');
@@ -134,7 +177,7 @@ test('released desk authenticates over TLS and binds edits and close to the docu
 });
 
 test('a replacement server keeps committed tasks but not sessions behind the TLS proxy', async t => {
-  const {login, alice, bob, compose, origin, key} = await release(t, process.env.HUM_SERVER_IMAGE || 'hum-server:local', true);
+  const {login, alice, bob, compose, origin, key, deploy} = await release(t, process.env.HUM_SERVER_IMAGE || 'hum-server:local', true);
   const signIn = async page => {
     await page.getByLabel('Access key').fill(key);
     await page.getByRole('button', {name: 'Sign in'}).click();
@@ -150,7 +193,15 @@ test('a replacement server keeps committed tasks but not sessions behind the TLS
   await input.fill(title);
   await input.press('Enter');
   await owner.getByText(title, {exact: true}).waitFor();
-  compose(['up', '-d', '--force-recreate', '--no-deps', '--wait', '--wait-timeout', '90', 'app']);
+  const active = () => compose(['ps', '-q', 'app']);
+  const original = active();
+  const plan = deploy('--keys');
+  assert.ok(!plan.includes(key) && !plan.includes(alice.password));
+  assert.throws(() => deploy('--apply'), /--keys/);
+  assert.throws(() => deploy('--keys', '--identity', '--apply'), /Usage/);
+  assert.equal(active(), original);
+  deploy('--keys', '--apply');
+  assert.notEqual(active(), original);
   await owner.goto(origin);
   await signIn(owner);
   await owner.getByText(title, {exact: true}).waitFor();

@@ -33,15 +33,42 @@ The optional connector exposes **only a Unix socket** to the Rattle app and open
 ./hum build examples/api
 export HUM_PG_HOST=db.example.org HUM_PG_USER=hum HUM_PG_DATABASE=hum
 export HUM_PG_CA_FILE="$HOME/secrets/db-ca.pem" HUM_PG_PASSWORD_FILE="$HOME/secrets/hum.password"
-socket=$(./hum pg-tunnel up records) || exit 1
-HUM_NATIVE_PG_SOCKET="$socket" ./hum native examples/api 4317
+./hum pg-tunnel up records || exit 1
+HUM_NATIVE_PG_TUNNEL=records ./hum native examples/api 4317
 ```
 
 `up` builds only the connector from pinned inputs and prints a fresh private Docker volume name **after** a real verified login. Only one connector may own a given instance name. The app mounts its socket volume read-only at `/pg` and receives neither certificate material nor credentials. Treat access to the socket like access to the database role: never share the volume with other apps. Only the configured role/database and Hum's native startup parameters are accepted. UTF8, `search_path=public`, standard-conforming strings, a five-second statement timeout and a two-second lock timeout apply from startup, including migrations. Established sessions forward the PostgreSQL wire stream; the connector never retries a query or a commit.
 
 The upstream `application_name` is `hum-native` by default. With [reserved read sessions](native.html#readers) it is `hum-native-reader` or `hum-native-writer`. These labels are for monitoring, not authorization. Recreate an older connector with `down` and `up` before enabling this split.
 
-Use `./hum pg-tunnel socket records` to recover the volume name. Stop the app first, then run `./hum pg-tunnel down records` to remove the connector and its socket volume (not the upstream database). To rotate secrets or the CA, run `down` and repeat `up` with the replacement files, then restart the app with the **new** volume. To exercise the verified path and its rejection cases from a checkout, build `examples/api` and run `HUM_TEST_NATIVE_TLS=1 node --test tests/pg-tunnel.test.mjs` with Docker and OpenSSL available. The test creates its own CA, network and disposable database; it never needs production credentials.
+`HUM_NATIVE_PG_TUNNEL=records` selects an existing **running** connector by name. Alternatively, pass the output of `./hum pg-tunnel socket records` as `HUM_NATIVE_PG_SOCKET`; do not set both. Stop the app before running `./hum pg-tunnel down records`, which removes the connector and its socket volume, not the database. To rotate the password, CA or client identity, stop the app, run `down`, replace the files, run `up` again and restart the app. The name can stay the same; the volume changes.
+
+### Require a client certificate as well as a password
+
+Before `up`, set both variables below, or leave both unset for the usual server-verified TLS and SCRAM connection:
+
+```sh
+export HUM_PG_CLIENT_CERT_FILE="$HOME/secrets/hum-chain.pem"
+export HUM_PG_CLIENT_KEY_FILE="$HOME/secrets/hum.key"
+```
+
+The certificate file is PEM: the client leaf first, then any intermediate certificates. Supply its matching **unencrypted PEM private key** in a separate file. Use the same private directory or file permissions as for the password, with absolute paths to regular, non-symlink files readable by the connector UID. The files are mounted read-only, never copied into the image. A missing half, unreadable file or mismatched pair prevents startup.
+
+On PostgreSQL, set `ssl_ca_file` to the CA trusted to issue **client** identities. On the applicable `hostssl` rule, use `scram-sha-256 clientcert=verify-full`; for example, for role/database `hum` within the connector's actual subnet:
+
+```
+hostssl hum hum 10.20.30.0/24 scram-sha-256 clientcert=verify-full
+```
+
+Choose a certificate whose common name matches the PostgreSQL role, or configure an explicit server-side identity map. Rule order matters: do not let a broader rule match first. The connector requires the server to request a client certificate and requires a certificate to be sent. Only the server can enforce how it validates that identity. The client still checks the **server** CA and SAN and requires channel-bound SCRAM with the password. PostgreSQL `cert` authentication alone is not supported.
+
+### Use an alternate endpoint at connection startup
+
+Set `HUM_PG_FALLBACK_HOST=db-b.example.org` before `up` to allow **one alternate**. Both endpoints use the same `HUM_PG_PORT`, database, role, password, CA and client identity. Use one distinct DNS hostname or IPv4 address per setting, not a URL, list or `host:port`. Each server certificate must match the endpoint used: the alternate is never verified against the primary's name. Both endpoints must serve the same logical, writable database. Hum does not check replication state, promote a standby, route reads to replicas or prevent split brain; those are deployment responsibilities.
+
+The startup probe and each **new** native connection try the primary first. A DNS failure, TCP refusal or TCP connect timeout can lead to the alternate. Both attempts share a five-second deadline; with an alternate the primary gets at most half of that budget for DNS and TCP. Once TCP connects, a TLS, certificate, SCRAM, database login or protocol failure **ends the attempt**. A server that accepts TCP but stops responding does not trigger fallback. There is no plaintext or weaker-credential retry. An established session never changes endpoints: a lost write or commit can have an unknown outcome. Reconcile the operation before resubmitting it.
+
+To exercise both modes and the rejection cases from a checkout, build `examples/api` and run `HUM_TEST_NATIVE_TLS=1 node --test tests/pg-tunnel.test.mjs` with Docker and OpenSSL available. The test uses isolated databases and its own certificates; it never needs production credentials.
 
 ## Size the connection pool {#pool}
 
@@ -55,7 +82,7 @@ This opens three long-lived database sessions. The writer handles mutations and 
 
 For independent writes, set `HUM_WRITERS` to the **total** number of writers (1–8, default 1). Set `HUM_READERS` to the number of extra read-only workers (0–8, default 0). For example, `HUM_WRITERS=4 HUM_READERS=2 ./hum serve` opens six connections. Each Rattle worker has a dedicated asynchronous connection in the host. There is no extra SQL process for PostgreSQL. Budget these **per host**, including during rolling upgrades. Connect directly or use a session-mode proxy.
 
-Mutations go to a writer with the fewest outstanding requests. Without dedicated readers, reads use that same pool but still run in read-only transactions. The first writer alone schedules jobs. Shutdown waits for every lane, even when a client disconnects. A lost worker or connection withdraws readiness; restart the affected host. SQLite, snapshot and non-SQL routers reject multiple writers.
+Mutations go to a writer with the fewest outstanding requests. Without dedicated readers, reads use that same pool but still run in read-only transactions. The first writer alone schedules jobs. Shutdown waits for every lane, even when a client disconnects. A lost worker or connection withdraws readiness. Restore connectivity and watch [automatic pool recovery](operations.html#recovery); restart explicitly if startup never succeeded. SQLite, snapshot and non-SQL routers reject multiple writers.
 
 ## Handle conflicting writes {#conflicts}
 

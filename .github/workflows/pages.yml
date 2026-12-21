@@ -60,9 +60,11 @@ jobs:
           HUM_BROWSER: chrome
           HUM_TEST_NATIVE_PG: '1'
           HUM_TEST_NATIVE_TLS: '1'
+          HUM_TEST_OTLP_TLS: '1'
           HUM_TEST_S3_GATEWAY: ${{ runner.temp }}/versitygw_v1.12.0_Linux_x86_64/versitygw
           HUM_TEST_TRIAGE: postgres://postgres:hum-ci-only@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/hum_triage
           HUM_TEST_POSTGRES: postgres://postgres:hum-ci-only@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/hum_test
+          HUM_TEST_RECOVERY_POSTGRES: postgres://postgres:hum-ci-only@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/hum_recovery
           HUM_TEST_DISPATCH: postgres://postgres:hum-ci-only@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/hum_dispatch
           HUM_TEST_CATALOG: postgres://postgres:hum-ci-only@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/hum_catalog
           HUM_TEST_FIELDNOTES: postgres://postgres:hum-ci-only@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/hum_journal
@@ -70,6 +72,7 @@ jobs:
           HUM_TEST_REDIS: redis://hum-ci:hum-ci-only@127.0.0.1:${{ job.services.redis.ports['6379'] }}
         run: |
           docker exec ${{ job.services.postgres.id }} createdb -U postgres hum_dispatch
+          docker exec ${{ job.services.postgres.id }} createdb -U postgres hum_recovery
           docker exec ${{ job.services.postgres.id }} createdb -U postgres hum_catalog
           docker exec ${{ job.services.postgres.id }} createdb -U postgres hum_journal
           docker exec ${{ job.services.postgres.id }} createdb -U postgres hum_triage
@@ -166,6 +169,16 @@ jobs:
           ./hum add postgres
           HUM_TEST_MODELS=postgres://postgres:hum-ci-only@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/hum_models ./hum test
           ./hum openapi | jq -e '.paths["/projects"].post and .paths["/tasks/{id}"].put and any(.paths["/tasks"].get.parameters[]; .name == "project_id" and .in == "query")'
+      - name: Exercise the role-protected HTML and query routes from the installed CLI
+        run: |
+          cd "$RUNNER_TEMP"
+          jq '.models[1].indexes = [["project_id", "done"]]' models.json > admin.json
+          "$RUNNER_TEMP/installer/.local/bin/hum" generate models office admin.json --admin --ci
+          cd office
+          ./hum add postgres
+          docker exec ${{ job.services.postgres.id }} createdb -U postgres hum_office
+          HUM_TEST_MODELS=postgres://postgres:hum-ci-only@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/hum_office ./hum test
+          ./hum openapi | jq -e '.paths["/tasks/_query/rows"].get and .paths["/tasks/_query/summary"].get and (.paths | has("/admin/tasks") | not)'
       - name: Evolve the generated API with existing SQLite and PostgreSQL data
         env:
           UPGRADE_DB: postgres://postgres:hum-ci-only@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/hum_upgrade

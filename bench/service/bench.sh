@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-image=hum-service-bench:alpha15
+image=hum-service-bench:alpha16
 postgres=postgres:17.12-alpine@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325
 usage() { echo 'Usage: bench/service/bench.sh {build|run|smoke|clean}' >&2; exit 2; }
 [[ $# == 1 ]] || usage
@@ -129,6 +129,14 @@ for ((r=0; r<rounds; r++)); do
       docker rm -fv "$server" >/dev/null; server=''
     }
     measure "$url" '' "$((p+1))"
+    if [[ $name == hum-tcp && -n $baseline && $r -lt 3 ]]; then
+      # Both binaries support loopback TCP. Reuse the isolated cluster, not its data.
+      versions=(baseline candidate)
+      for ((j=0; j<2; j++)); do
+        "${sql[@]}" -c "ALTER DATABASE native RENAME TO finished_tcp_$j" -c 'CREATE DATABASE native OWNER bench' >&2
+        measure "$url" '' tcp "${versions[(j+r)%2]}" "$((j+1))"
+      done
+    fi
     if [[ $name == hum ]]; then
       # The cross-framework trials above always use the same connection budget.
       # Separately vary just Hum's writer count and alternate the order by round.

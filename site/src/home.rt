@@ -29,7 +29,7 @@ pub fn view(ui: &mut Ui, site: &Site<'_>) {
                 ui.el(P).text("Add a task in the browser. Mark it complete with curl. Restart the server and the change is still there. The form works without JavaScript.");
                 ui.el(A).class("forward").href("./docs/http.html#start").text("Run the example");
                 ui.el(A).class("forward").href("./docs/openapi.html").text("Publish the API reference");
-                ui.el(A).class("forward").href("./docs/first-app.html#generate-models").text("Generate a relational API");
+                ui.el(A).class("forward").href("./docs/first-app.html#admin").text("Generate an API and admin screens");
                 ui.el(A).class("forward").href("./hum-server.tar.gz").attr(Attr::Download, "").text("Download the server starter");
             });
             let source = include_str!("server.txt");
@@ -81,7 +81,7 @@ const EXAMPLES: &[Example] = &[
         task: "Leave a note for the next shift, resolve it through the API, then reload the board to see what changed.",
         guide: "dispatch-app.html", command: "hum new --sql shift", archive: Some("sql"), demo: true },
     Example { app: "triage", name: "Triage", topic: "SaaS · Issue inbox",
-        task: "Create a workspace, invite a teammate and grant admin access. Review seat usage, role changes and issue history.",
+        task: "Invite a teammate, assign issues and manage a subscription. Review monthly usage and record external payments.",
         guide: "triage.html", command: "hum new --triage inbox", archive: Some("triage"), demo: false },
     Example { app: "relay", name: "Relay", topic: "WebSockets · Live updates",
         task: "Open two browser tabs on one local server. Send an update from one and watch it arrive in the other without refreshing.",

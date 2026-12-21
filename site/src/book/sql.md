@@ -187,11 +187,42 @@ let rows = db.select(NOTES.select(FIELDS).filter(Predicate::any(&alternatives)).
     .order_by(BODY.column(), Order::Asc).then_by(ID.column(), Order::Desc).limit(40))?;
 ```
 
-`order_by` sets the primary order, replacing prior sort keys; `then_by` appends a distinct key with its own direction. For predictable ties finish with a key unique in the result. Multi-key sorts place nulls first on both engines; text collation still follows your database. `limit` takes 0–256 rows. Writes return the number of changed rows. Both column types support `set` and `eq`. Integer columns also support `lt`, `le`, `gt`, `ge`, and `subtract(n)` as an atomic update assignment. Use `column().clear()` to bind null, and `column().is_null()` or `is_not_null()` to test for null. The database enforces constraints, including non-nullability. For self-joins or conditions beyond the typed queries below, use static SQL.
+`order_by` sets the primary order, replacing prior sort keys; `then_by` appends a distinct key with its own direction. For predictable ties finish with a key unique in the result. Multi-key sorts place nulls first on both engines; text collation still follows your database. `limit` takes 0–256 rows. Writes return the number of changed rows. Both column types support `set`, `eq`, `lt` and `gt`. Integer columns also support `le`, `ge`, and `subtract(n)` as an atomic update assignment. Use `column().clear()` to bind null, and `column().is_null()` or `is_not_null()` to test for null. The database enforces constraints, including non-nullability. For self-joins or conditions beyond the typed queries below, use static SQL.
 
 Names must be unquoted lower-case ASCII identifiers of at most 63 bytes: start with a letter or underscore, then use letters, digits or underscores. Avoid SQL keywords on both engines. The portable builder also excludes system names, `pg_`, `sqlite_` and `regproc` prefixes, and database control words such as `owner`, `schema`, `trigger` and `rule`. Use a name like `owner_id` instead.
 
 The builder rejects foreign columns, duplicate projections or assignments, empty projections and writes without assignments where required. Updates and deletes require at least one predicate; an intentional whole-table operation needs a reviewed static statement. A builder accepts up to 64 columns or predicates per list and the usual per-call limits below. A rejected call fails the request even if the handler ignores its result.
+
+## Query a generated collection {#generated-queries}
+
+A project created with `hum generate models` keeps its ordinary CRUD routes and adds read-only query routes. Open `/docs` for the fields, references and page limits of your own collections. For example, suppose `tasks` declares `title:text`, `done:bool`, `points:integer` and `project_id:ref:projects`:
+
+```sh
+base=http://127.0.0.1:4317
+curl "$base/tasks/_query/rows?eq_project_id=7&eq_done=false&min_points=3&max_points=8&sort=points&dir=desc&size=2"
+curl "$base/tasks/_query/summary?eq_project_id=7&eq_done=false&min_points=3&max_points=8&measure=points"
+```
+
+`eq_FIELD` selects an exact value. Text follows the same trimming and 200-character limit as writes; booleans use `true` or `false`, and references use positive IDs. `min_FIELD` and `max_FIELD` are inclusive bounds for declared integers, `id` and `revision`. You can combine predicates; a row must satisfy **all** of them. Unknown parameters, duplicate values and invalid types return `400` rather than silently broadening a query.
+
+For text containing line breaks or other controls, use `hex_FIELD` **instead of** `eq_FIELD`. Supply the exact stored UTF-8 bytes as hexadecimal digits: `hex_title=610a62` matches `a`, a line feed and `b`. The URL decoder still rejects control characters, even percent-encoded. Supplying both forms is an error.
+
+`sort` accepts one field, including `id` (the default) or `revision`. `dir` is `asc` (the default) or `desc`. Ties are ordered by ID in the same direction; text ordering follows the database collation. The response has `items` and `next`. For example, `"next":{"after_id":42,"after_value":"5"}` means that the last delivered task had 5 points and ID 42. For the next page keep the same filters, sort and direction and send **both** cursor fields:
+
+```sh
+curl "$base/tasks/_query/rows?eq_project_id=7&eq_done=false&min_points=3&max_points=8&sort=points&dir=desc&size=2&after_id=42&after_value=5"
+```
+
+When sorting by ID or by a field constrained to a single value with `eq_FIELD` or `hex_FIELD`, `next` contains only `after_id`. Replace the previous cursor with exactly the fields returned. Text cursors are already hexadecimal UTF-8. Use `URLSearchParams` or equivalent form encoding; stop when `next` is `null`. If the next target would exceed 4,096 bytes, the server returns `400` rather than a cursor you cannot follow. Shorten the filters or sort by ID. Page size is bounded per collection so even escaped text fits the database reply. Each page is a separate read: editing a sort or filter value between requests may move the record. The original `GET /tasks?after=...` endpoint continues to use its own `next_after` cursor.
+
+`_query/summary` summarizes every matching row, not just one page. It accepts the same filters, but no page or sort parameters. `measure` can be a declared integer, `id` (default) or `revision`. A result such as `{"count":3,"min":3,"max":8,"sum":16}` describes the whole filtered set. With no matches, `count` is zero and the other values are null. A sum outside the JSON safe-integer range fails the request rather than returning a rounded result.
+
+```sh
+curl "$base/tasks/42/_parent/project_id"                 # the project referenced by task 42
+curl "$base/projects/7/_children/tasks/project_id?size=2" # tasks pointing to project 7 via project_id
+```
+
+A parent lookup returns one record. The reverse lookup returns the child collection's usual `{items,next_after}` page in ascending ID order; pass `after` to continue. The field in the URL distinguishes, for example, a task's source project from its destination project. An existing parent with no matching children returns an empty page. A missing record or unknown relationship returns `404`.
 
 ## Read a relation and page through ties {#relations}
 
@@ -332,7 +363,7 @@ Keep SQL in the application source. Do not format request data into statements. 
 
 ## Know the transaction boundary {#transactions}
 
-Register GET handlers with `read`, not `get`. With SQLite, one Rattle worker handles requests in order and the host sets the database to query-only for reads. A separate process owns the SQLite connection so that a slow statement cannot block the HTTP event loop. With PostgreSQL, you can add [parallel readers and writers](postgres.html#pool). A confirmed transaction conflict returns `409` without replaying the request. A worker timeout retires the service; check for a possible commit before retrying.
+Register GET handlers with `read`, not `get`. With SQLite, one Rattle worker handles requests in order and the host sets the database to query-only for reads. A separate process owns the SQLite connection so that a slow statement cannot block the HTTP event loop. With PostgreSQL, you can add [parallel readers and writers](postgres.html#pool). A confirmed transaction conflict returns `409` without replaying the request. A worker timeout retires the pool. A durable router can [recover automatically](operations.html#recovery); check for a possible commit before retrying.
 
 Requests that do not reach SQL skip transaction setup entirely. SQLite reuses up to 64 prepared statements per connection, not result rows. All statements from a write handler and its middleware share one transaction. A final status below `400` proposes a commit. An error response, a failed SQL call, or a refused host action rolls the transaction back. An ignored SQL error cannot turn a partial update into a successful response. A failed commit is not acknowledged. A lost connection after commit can still hide a successful write from the caller; check the ledger before retrying.
 

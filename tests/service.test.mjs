@@ -2,12 +2,13 @@ import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { request } from 'node:http';
 import { createServer as tcpServer } from 'node:net';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { openStore } from '../host/store.mjs';
 import { randomBytes } from 'node:crypto';
 import { test } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 import { createServer } from '../host/server.mjs';
 
 const origin = 'https://desk.example.test';
@@ -150,6 +151,61 @@ test('a malformed HTTP reply retires the shared worker without exposing or reset
   for (const value of ['private-worker-output', 'private-target', 'private-user'])
     assert.ok(!(failure.text + JSON.stringify(logs)).includes(value));
 });
+
+// Hold the greeting until the test has changed the file. A stat before spawning
+// a replacement is not enough: SQLite must open the original file without CREATE.
+for (const [target, rotate] of [['snapshot', false], ['SQL', false], ['SQL', true], ['accounts', false], ['accounts', true], ['PostgreSQL accounts', false]]) {
+  const postgres = target === 'PostgreSQL accounts';
+  test(`recovery refuses a ${rotate ? 'replaced' : 'missing'} ${target} file during the worker handshake`,
+    {timeout:8000, skip:process.platform === 'win32' ? 'Windows SQLite pins can deny renames' :
+      postgres && !process.env.HUM_TEST_RECOVERY_POSTGRES && 'requires a separate disposable PostgreSQL database'}, async t => {
+    const dir = mkdtempSync(join(tmpdir(), 'hum-reopen-'));
+    const gate = tcpServer();
+    gate.listen(0, '127.0.0.1');
+    await once(gate, 'listening');
+    t.after(() => { gate.close(); rmSync(dir, {recursive:true, force:true}); });
+    const app = join(dir, 'app #%.db'), account = join(dir, 'accounts #%.db');
+    // These absent intermediate directories are removed by the driver's path normalization.
+    const database = postgres ? process.env.HUM_TEST_RECOVERY_POSTGRES : `${dir}/unused/../app #%.db`;
+    if (postgres) assert.ok(/^postgres(?:ql)?:\/\//i.test(database), 'Expected a disposable PostgreSQL URL');
+    const accounts = target.endsWith('accounts') ? `${dir}/unused/../accounts #%.db` : undefined;
+    const path = accounts ? account : app;
+    const greeting = target === 'snapshot' ? 'http\t2' : 'http\t3\t[]';
+    const {server, send} = await service(t, {database, accounts, command:process.execPath, args:['-e', `
+      const gate = require('node:net').connect(${gate.address().port}, '127.0.0.1');
+      gate.on('data', () => console.log(${JSON.stringify(greeting)})).on('end', () => process.exit());
+      require('node:readline').createInterface({input:process.stdin}).on('line', line => {
+        if (line.startsWith('LOAD\\t')) console.log(line.slice(5) || '7');
+      }).on('close', () => gate.end());
+    `]});
+    const first = once(gate, 'connection');
+    const startup = server.probe();
+    const [original] = await first;
+    original.write('greet');
+    assert.equal(await startup, 'http');
+    assert.equal((await send('/readyz')).status, 200);
+    const next = once(gate, 'connection');
+    original.end();
+    const [candidate] = await next;
+    renameSync(path, path + '.saved');
+    // Even a byte-identical database is not the original identity.
+    if (rotate) copyFileSync(path + '.saved', path);
+    candidate.write('greet');
+    while (!candidate.destroyed) {
+      assert.equal((await send('/readyz')).status, 503);
+      await delay(10);
+    }
+    if (rotate) rmSync(path);
+    else assert.equal(existsSync(path), false, 'recovery created a database at the missing path');
+    const restored = once(gate, 'connection');
+    renameSync(path + '.saved', path);
+    const [replacement] = await restored;
+    replacement.write('greet');
+    while ((await send('/readyz')).status === 503) await delay(10);
+    assert.equal((await send('/readyz')).status, 200);
+    await server.drain();
+  });
+}
 
 test('a stalled PostgreSQL handshake cannot leave startup or drain pending', {timeout: 4500}, async t => {
   const listener = tcpServer(socket => socket.resume());

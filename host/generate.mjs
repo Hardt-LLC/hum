@@ -1,10 +1,12 @@
-import { chmodSync, closeSync, constants, fstatSync, linkSync, lstatSync, mkdirSync, opendirSync, openSync, readSync, renameSync, rmdirSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, constants, fstatSync, linkSync, lstatSync, mkdirSync, opendirSync, openSync, readFileSync, readSync, renameSync, rmdirSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { migrationsValid, staticStatement } from './database.mjs';
 import { createProject } from './new.mjs';
+import { adminRoot, adminSource } from './generate-admin.mjs';
+import { querySource, querySupport, queryTests } from './generate-query.mjs';
 
 const usage = `Usage: hum generate resource <name> <field>:<type>... [--ci] [--dry-run]
-       hum generate models <name> <schema.json> [--ci] [--dry-run]
+       hum generate models <name> <schema.json> [--admin] [--ci] [--dry-run]
        hum generate models <name> <schema.json> --update [--apply] [--previous old.json]
 Example: hum generate resource tickets title:text priority:integer active:bool --ci
 Example schema: {"models":[{"name":"projects","fields":["title:text"]},{"name":"tasks","fields":["project_id:ref:projects","done:bool"]}]}
@@ -13,6 +15,8 @@ Create a new directory named <name> under the current directory. Supply 1–12
 required fields: text (1–200 trimmed characters), integer (signed 32-bit), or
 bool (true/false). Use lowercase ASCII identifiers, at most 40 characters.
 Hum supplies id and revision. --ci adds a test workflow; --dry-run writes nothing.
+--admin creates a dashboard and requires the admin role for all pages and data routes.
+Add model indexes as lists of 1–3 field names, e.g. "indexes":[["project_id","done"]].
 --update previews additive model changes. --apply edits generated files, never the database.
 New scalar fields on existing models need typed backfills, e.g. "defaults":{"priority":0}.
 --previous identifies an unmodified alpha.14 project without a model manifest.`;
@@ -42,7 +46,7 @@ function safeDefault(model, {name, type}, value) {
   if (!valid) throw new Error(`Invalid ${type} default for ${model}.${name}; supply a valid typed scalar literal.`);
 }
 
-function model(name, declarations, previous, defaults = {}) {
+function model(name, declarations, previous, defaults = {}, indexes = []) {
   identifier(name, true);
   if (!Array.isArray(declarations) || declarations.length < 1 || declarations.length > 12) throw new Error('Supply between 1 and 12 field definitions per model.');
   if (defaults === null || typeof defaults !== 'object' || Array.isArray(defaults)) throw new Error(`Expected a defaults object for ${name}.`);
@@ -70,10 +74,20 @@ function model(name, declarations, previous, defaults = {}) {
     return f;
   });
   for (const key of Object.keys(defaults)) if (!names.has(key)) throw new Error(`No declared field for default ${name}.${key}.`);
+  if (!Array.isArray(indexes) || indexes.length > 8) throw new Error(`Expected at most eight indexes on ${name}.`);
+  const seen = new Set(fields.filter(f => f.parent).map(f => f.name));
+  for (const keys of indexes) {
+    if (!Array.isArray(keys) || keys.length < 1 || keys.length > 3 || new Set(keys).size !== keys.length || !keys.every(k => names.has(k))) {
+      throw new Error(`Each index on ${name} needs one to three distinct declared fields. Hum appends id.`);
+    }
+    const id = keys.join(',');
+    if (seen.has(id)) throw new Error(`Duplicate index on ${name} (${id}); references are already indexed.`);
+    seen.add(id);
+  }
   // A page fetches one lookahead row. Bound the worst encoded row (including
   // a six-byte JSON escape per text character) below the 64 KiB SQL reply.
   const bytes = fields.reduce((n, f) => n + Math.max(3, f.name.length) + 6 + (f.type === 'text' ? 1200 : 16), 64);
-  return {name, fields, table:`resource_${name}`, sequence:`sequence_${name}`, module:`model_${name}`,
+  return {name, fields, indexes, table:`resource_${name}`, sequence:`sequence_${name}`, module:`model_${name}`,
     pageSize:Math.min(64, Math.floor(60000 / bytes) - 1), refs:fields.filter(f => f.parent)};
 }
 
@@ -119,6 +133,11 @@ function parseJson(bytes) {
   return doc;
 }
 
+function creation(entry) {
+  return exactKeys(entry, ['name','fields', ...(Object.hasOwn(entry ?? {}, 'defaults') ? ['defaults'] : []),
+    ...(Object.hasOwn(entry ?? {}, 'indexes') ? ['indexes'] : [])]);
+}
+
 function readModels(path) {
   const doc = parseJson(boundedRead(path, 32768, 'JSON schema'));
   if (!exactKeys(doc, ['models']) || !Array.isArray(doc.models) || doc.models.length < 1 || doc.models.length > 8) {
@@ -126,9 +145,9 @@ function readModels(path) {
   }
   const previous = new Map();
   return doc.models.map(entry => {
-    if (!exactKeys(entry, ['name','fields']) && !exactKeys(entry, ['name','fields','defaults'])) throw new Error('Every model needs name, fields and optionally defaults.');
+    if (!creation(entry)) throw new Error('Every model needs name, fields and optionally defaults and indexes.');
     if (previous.has(entry.name)) throw new Error(`Duplicate model '${entry.name}'.`);
-    const spec = model(entry.name, entry.fields, previous, entry.defaults);
+    const spec = model(entry.name, entry.fields, previous, entry.defaults, entry.indexes);
     previous.set(spec.name, spec);
     return spec;
   });
@@ -142,7 +161,7 @@ function parse([command, name, ...args]) {
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
     if (!arg.startsWith('-')) { values.push(arg); continue; }
-    if (!['--ci','--dry-run'].includes(arg) && !(command === 'models' && ['--update','--apply','--previous'].includes(arg))) throw new Error(`Unknown option '${arg}'.`);
+    if (!['--ci','--dry-run'].includes(arg) && !(command === 'models' && ['--admin','--update','--apply','--previous'].includes(arg))) throw new Error(`Unknown option '${arg}'.`);
     if (flags.has(arg)) throw new Error(`Duplicate option '${arg}'.`);
     flags.add(arg);
     if (arg === '--previous') {
@@ -152,10 +171,11 @@ function parse([command, name, ...args]) {
   }
   const update = flags.has('--update'), apply = flags.has('--apply');
   if ((apply || previous) && !update) throw new Error('--apply and --previous require --update.');
+  if (update && flags.has('--admin')) throw new Error('--admin is a creation option. Updates keep the project’s original access policy.');
   if (update && (flags.has('--ci') || flags.has('--dry-run'))) throw new Error('--update is already a preview; use --apply to edit files, without --ci or --dry-run.');
   if (command === 'models' && values.length !== 1) throw new Error('Supply exactly one schema.json path.');
   return {name, command, models:command === 'models' ? readModels(values[0]) : [model(name, values)],
-    ci:flags.has('--ci'), dryRun:flags.has('--dry-run'), update, apply, previous};
+    ci:flags.has('--ci'), admin:flags.has('--admin'), dryRun:flags.has('--dry-run'), update, apply, previous};
 }
 
 function column(f) {
@@ -175,6 +195,14 @@ function schema({name, table, fields}, multi) {
   return `CREATE TABLE ${table} (\n    id INTEGER ${multi ? `CONSTRAINT pk_row_${name} ` : ''}PRIMARY KEY NOT NULL CHECK (id BETWEEN 1 AND 2147483647),\n    revision INTEGER NOT NULL CHECK (revision BETWEEN 1 AND 2147483647 AND revision = CAST(revision AS INTEGER)),\n${columns.join(',\n')}\n)\n`;
 }
 
+// Only validated field names reach this point. The ordinal belongs to the model's
+// creation history, so reordering the JSON cannot rename a deployed index.
+function searchIndex({name, table}, keys, i, steps) {
+  const id = `search-${i + 1}-${name}`, columns = keys.map(key => 'field_' + key).join(',');
+  steps.push({id, file:`migrations/${String(steps.length + 1).padStart(3,'0')}-${id}.sql`,
+    sql:`CREATE INDEX ix_search_${name}_${i + 1} ON ${table}(${columns},id)`});
+}
+
 function migrations({command, models}, steps = []) {
   const multi = command === 'models';
   for (const model of models) {
@@ -189,11 +217,12 @@ function migrations({command, models}, steps = []) {
     add('create-sequence', `CREATE TABLE ${sequence}(slot INTEGER ${multi ? `CONSTRAINT pk_seq_${name} ` : ''}PRIMARY KEY CHECK(slot = 1), last_id INTEGER NOT NULL CHECK(last_id BETWEEN 0 AND 2147483647))`);
     add('seed-sequence', `INSERT INTO ${sequence}(slot,last_id) VALUES (1,0)`);
     refs.forEach((field, i) => add(`index-${i+1}`, `CREATE INDEX idx_${name}_${i+1} ON ${table}(${field.sql},id)`));
+    model.indexes.forEach((keys, i) => searchIndex(model, keys, i, steps));
   }
   return steps;
 }
 
-function application({name, command, models}, steps) {
+function application({name, command, models, admin}, steps) {
   const multi = command === 'models';
   const hasText = models.some(m => m.fields.some(f => f.type === 'text'));
   return `//! Revision-checked ${name} API. Each successful write request commits one database transaction.
@@ -223,13 +252,25 @@ fn missing() -> Response { Response::error(404, "Record not found") }
 fn exists(db: &Database, table: Table, column: Integer, value: i64) -> Result<bool, Response> {
     Ok(!db.select(table.select(&[column.column()]).filter(column.eq(value)).limit(1))?.is_empty())
 }
-${multi ? '' : '\n' + modelSource(models[0], models, false)}
+${admin !== undefined && multi ? querySupport(hasText) : ''}${admin ? adminRoot(name, models) : multi ? '' : '\n' + modelSource(models[0], models, false)}
 fn main() -> std::io::Result<()> {
     let mut app = Router::new(Database::new());
-    app.read("/", |_, _| Response::text(200, "Collections: ${models.map(m => `/${m.name}`).join(', ')}. See /docs for the API reference.\\n"));
+${admin ? `    let mut ops = Vec::new();
+    let policy = hum::Policy::AllRoles(&["admin"]);
+    app.scope(|app| {
+        app.require(policy);
+${models.map(m => `        ${m.module}::register(app, &mut ops);`).join('\n')}
+    });
+    // Snapshot the API before adding HTML. Offline contract export needs no credentials.
+    app.openapi("${name} API", "1.0", ops);
+    app.scope(|app| {
+        app.require(policy);
+        register_overview(app);
+${models.map(m => `        ${m.module}::register_admin(app);`).join('\n')}
+    });` : `    app.read("/", |_, _| Response::text(200, "Collections: ${models.map(m => `/${m.name}`).join(', ')}. See /docs for the API reference.\\n"));
     let mut ops = vec![ApiOperation::new(ApiMethod::Get, "/", "Service overview").response(200, "Collection URLs in plain text")];
 ${models.map(m => `    ${multi ? m.module+'::' : ''}register(&mut app, &mut ops);`).join('\n')}
-    app.openapi("${name} API", "1.0", ops);
+    app.openapi("${name} API", "1.0", ops);`}
     match Native::from_args()? {
         Some(native) => native.stylesheet(include_str!("app.css")).serve_postgres(app, "hum", "hum", MIGRATIONS),
         None => app.run_sql(MIGRATIONS),
@@ -238,12 +279,15 @@ ${models.map(m => `    ${multi ? m.module+'::' : ''}register(&mut app, &mut ops)
 `;
 }
 
-function modelSource({name, fields, table, sequence, refs, pageSize}, models, multi) {
+function modelSource({name, fields, table, sequence, refs, pageSize}, models, multi, queries, admin) {
   const children = models.flatMap(m => m.refs.filter(f => f.parent.name === name).map(f => [m, f]));
   const vis = multi ? 'pub(super) ' : '';
   const lines = fn => fields.map(fn).join('\n');
   const hasText = fields.some(f => f.type === 'text');
   const fieldNames = fields.map(f => JSON.stringify(f.name)).join(', ');
+  const formText = admin && hasText;
+  const readField = f => f.type === 'text' ? (formText ? `desk::text(f, "${f.name}", form)?` : `f.text("${f.name}", 200)?.to_string()`) :
+    f.type === 'bool' ? `f.boolean("${f.name}")?` : `f.i64("${f.name}", ${f.parent ? 1 : -2147483648}, 2147483647)?`;
   return `${multi ? `//! /${name} records, input validation, persistence and API contract.\nuse super::*;\n\n` : ''}const MAX_PAGE: u32 = ${pageSize};
 ${vis}const ROWS: Table = Table::new("${table}");
 ${vis}const ID: Integer = ROWS.integer("id");
@@ -269,9 +313,9 @@ struct Draft {
 ${lines(f => `    ${f.name}: ${f.type === 'text' ? 'String' : f.type === 'bool' ? 'bool' : 'i64'},`)}
 }
 impl Draft {
-    fn read(f: &Fields<'_>) -> Result<Self, Invalid> {
+    fn read(f: &Fields<'_>${formText ? ', form: bool' : ''}) -> Result<Self, Invalid> {
         Ok(Self {
-${lines(f => `            ${f.name}: ${f.type === 'text' ? `f.text("${f.name}", 200)?.to_string()` : f.type === 'bool' ? `f.boolean("${f.name}")?` : `f.i64("${f.name}", ${f.parent ? 1 : -2147483648}, 2147483647)?`},`)}
+${lines(f => `            ${f.name}: ${readField(f)},`)}
         })
     }
 
@@ -291,17 +335,31 @@ ${lines(f => `            ${f.name}: ${f.type === 'bool' ? `if self.${f.name} { 
 impl<'a> Bind<'a> for Draft {
     fn bind(f: Fields<'a>) -> Result<Self, Invalid> {
         f.only(&[${fieldNames}])?;
-        Draft::read(&f)
+        Draft::read(&f${formText ? ', false' : ''})
     }
 }
 struct Edit { draft: Draft, revision: u32 }
 impl<'a> Bind<'a> for Edit {
     fn bind(f: Fields<'a>) -> Result<Self, Invalid> {
         f.only(&[${fieldNames}, "revision"])?;
-        Ok(Self { draft: Draft::read(&f)?, revision: f.u32("revision", 1, MAX)? })
+        Ok(Self { draft: Draft::read(&f${formText ? ', false' : ''})?, revision: f.u32("revision", 1, MAX)? })
     }
 }
-struct Page { after: Option<i64>, size: u32${refs.map(f => `, ${f.name}: Option<i64>`).join('')} }
+${formText ? `struct FormDraft(Draft);
+impl<'a> Bind<'a> for FormDraft {
+    fn bind(f: Fields<'a>) -> Result<Self, Invalid> {
+        f.only(&[${fieldNames}])?;
+        Ok(Self(Draft::read(&f, true)?))
+    }
+}
+struct FormEdit(Edit);
+impl<'a> Bind<'a> for FormEdit {
+    fn bind(f: Fields<'a>) -> Result<Self, Invalid> {
+        f.only(&[${fieldNames}, "revision"])?;
+        Ok(Self(Edit { draft: Draft::read(&f, true)?, revision: f.u32("revision", 1, MAX)? }))
+    }
+}
+` : ''}struct Page { after: Option<i64>, size: u32${refs.map(f => `, ${f.name}: Option<i64>`).join('')} }
 impl<'a> Bind<'a> for Page {
     fn bind(f: Fields<'a>) -> Result<Self, Invalid> {
         f.only(&["after", "size"${refs.map(f => `, "${f.name}"`).join('')}])?;
@@ -376,7 +434,7 @@ ${vis}fn register(app: &mut Router<Database>, ops: &mut Vec<ApiOperation>) {
     app.read("/${name}/:id", typed!(read; path));
     app.put("/${name}/:id", typed!(replace; path, json));
     app.delete("/${name}/:id", typed!(remove; path, json));
-    use ApiMethod::*;
+${queries ? '    register_queries(app, ops);\n' : ''}    use ApiMethod::*;
     let positive = ApiSchema::Integer(1, 2147483647);
     let item = |method, summary| ApiOperation::new(method, "/${name}/:id", summary)
         .path("id", positive.clone(), "Positive decimal ID, without leading zeros.");
@@ -503,13 +561,86 @@ test('invalid JSON fields cannot create a row or be supplied from a query string
 `;
 }
 
-function modelTests(models) {
+const adminFixture = `import {execFileSync} from 'node:child_process';
+import {mkdtempSync, rmSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+
+async function adminClient(t, options) {
+  const dir = mkdtempSync(join(tmpdir(), 'hum-admin-'));
+  t.after(() => rmSync(dir, {recursive:true, force:true}));
+  const keys = join(dir,'keys');
+  function issue(...flags) {
+    const key = execFileSync('./hum', ['key','operator',keys,...flags], {encoding:'utf8'}).trim();
+    return {headers:{Authorization:'Bearer ' + key}};
+  }
+  const admin = issue('--roles','admin'), viewer = issue();
+  const client = await testClient(t, {...options, keys});
+  const collection = '/' + models[0].name;
+  for (const target of ['/', '/admin' + collection, collection, collection + '/_query/rows']) {
+    assert.equal((await client.request(target)).status, 401);
+    assert.equal((await client.request(target, viewer)).status, 403);
+  }
+  assert.equal((await client.json('POST', collection, models[0].drafts[0], viewer)).status, 403);
+  assert.equal((await client.form('/admin' + collection, models[0].drafts[0], viewer)).status, 403);
+  assert.equal((await client.request('/', admin)).status, 200);
+  return {
+    request: target => client.request(target, admin),
+    json: (method, target, body) => client.json(method, target, body, admin),
+    form: (target, body) => client.form(target, body, admin),
+  };
+}
+
+test('missing operator configuration never makes data public', async t => {
+  const {request} = await testClient(t);
+  for (const target of ['/', '/' + models[0].name, '/admin/' + models[0].name]) {
+    assert.equal((await request(target, {headers:{'X-Hum-User':'operator','X-Hum-Roles':'admin'}})).status, 401);
+  }
+});
+`;
+
+const adminExercise = `    // HTML and JSON share the same record, revision and conditional writes.
+    const screens = '/admin' + collection;
+    assert.equal((await request(screens + '/new')).status, 200);
+    const created = await form(screens, bodies[0]);
+    assert.equal(created.status, 303);
+    const detail = created.headers.get('location');
+    assert.ok(detail.startsWith(screens + '/'));
+    const api = detail.slice('/admin'.length);
+    const saved = await (await request(api)).json();
+    assert.deepEqual(saved, {...bodies[0], id:saved.id, revision:1});
+    for (const page of [screens, detail, detail + '/edit']) assert.equal((await request(page)).status, 200);
+    assert.equal((await form(detail + '/edit', {...bodies[1], revision:1})).status, 303);
+    assert.equal((await form(detail + '/edit', {...bodies[0], revision:1})).status, 409);
+    assert.equal((await form(detail + '/delete', {revision:1})).status, 409);
+    assert.deepEqual(await (await request(api)).json(), {...bodies[1], id:saved.id, revision:2});
+    assert.equal((await form(detail + '/delete', {revision:2})).status, 303);
+    assert.equal((await request(api)).status, 404);
+    const text = Object.keys(drafts[0]).find(k => typeof drafts[0][k] === 'string');
+    if (text) {
+      const browserText = 'a'.repeat(198) + '\\r\\nb';
+      for (const stored of ['a'.repeat(198) + '\\nb', 'first\\r\\nsecond', 'first\\rsecond']) {
+        const record = await (await json('POST', collection, {...bodies[0],[text]:stored})).json();
+        const edit = screens + '/' + record.id + '/edit';
+        const url = collection + '/' + record.id;
+        const fields = {...bodies[1], [text]:stored.replace(/\\r\\n?|\\n/g,'\\r\\n'), revision:1};
+        assert.equal((await form(edit,fields)).status,303);
+        assert.equal((await (await request(url)).json())[text],stored);
+        assert.equal((await form(edit,{...fields, [text]:browserText, revision:2})).status,303);
+        assert.equal((await (await request(url)).json())[text],browserText.replace('\\r',''));
+        assert.equal((await form(edit,{...fields,[text]:browserText+'c',revision:3})).status,422);
+        assert.equal((await json('DELETE',url,{revision:3})).status,204);
+      }
+    }
+`;
+
+function modelTests(models, admin) {
   const fixtures = models.map(({name, fields, refs}) => ({name, drafts:[sample(fields, false),sample(fields, true)],
     parents:Object.fromEntries(refs.map(f => [f.name,f.parent.name]))}));
   return `import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { testClient } from '../host/testing.mjs';
-
+${admin ? adminFixture : ''}
 // Two independent families let a filtered list prove it excluded another parent's rows.
 const models = ${JSON.stringify(fixtures, null, 2)};
 
@@ -529,7 +660,7 @@ if (process.env.HUM_TEST_MODELS) test('PostgreSQL: create, filter, reparent and 
 });
 
 async function exercise(t, options) {
-  const {request, json} = await testClient(t, options);
+  const ${admin ? '{request, json, form} = await adminClient' : '{request, json} = await testClient'}(t, options);
   const spec = await (await request('/openapi.json')).json();
   const families = new Map();
   for (const {name, drafts, parents} of models) {
@@ -607,8 +738,8 @@ ${models.some(m => m.fields.some(f => Object.hasOwn(f,'default'))) ? `    // A d
         assert.equal((await json('DELETE', collection + '/' + item.id, {revision:item.revision})).status, 204);
       }
     }
-  }
-  // Remove children first: restrictions must not outlive the referencing rows.
+${admin ? adminExercise : ''}  }
+${admin !== undefined ? queryTests(models) + '\n' : ''}  // Remove children first: restrictions must not outlive the referencing rows.
   for (const {name} of models.toReversed()) {
     for (const {id, revision} of families.get(name)) {
       const item = '/' + name + '/' + id;
@@ -637,32 +768,39 @@ const describeField = f => declaration(f) + (Object.hasOwn(f, 'default') ? ` (de
 function createEvent(m) {
   const defaults = m.fields.filter(f => Object.hasOwn(f, 'default'));
   return {name:m.name, fields:m.fields.map(declaration), ...(defaults.length ?
-    {defaults:Object.fromEntries(defaults.map(f => [f.name, f.default]))} : {})};
+    {defaults:Object.fromEntries(defaults.map(f => [f.name, f.default]))} : {}), ...(m.indexes.length ? {indexes:m.indexes} : {})};
 }
 
 // This is an instruction history, not a list of writable paths or executable SQL.
 // Replay derives all owned paths and every byte of the prior output independently.
-function replay(name, events) {
-  if (!Array.isArray(events) || !events.length || events.length > 96) throw new Error('Invalid model manifest history.');
+function replay(name, events, admin) {
+  if (!Array.isArray(events) || !events.length || events.length > 128) throw new Error('Invalid model manifest history.');
   const byName = new Map(), steps = [];
   for (const event of events) {
-    if (exactKeys(event, ['name','fields']) || exactKeys(event, ['name','fields','defaults'])) {
+    if (creation(event)) {
       if (byName.size >= 8 || byName.has(event.name)) throw new Error('Invalid model creation in manifest.');
-      const m = model(event.name, event.fields, byName, event.defaults);
+      const m = model(event.name, event.fields, byName, event.defaults, event.indexes);
       byName.set(m.name, m);
       migrations({command:'models', models:[m]}, steps);
+    } else if (exactKeys(event, ['name','index'])) {
+      const prior = byName.get(event.name);
+      if (!prior) throw new Error('Index on unknown model in manifest.');
+      const shape = createEvent(prior);
+      const m = model(prior.name, shape.fields, byName, shape.defaults, [...prior.indexes, event.index]);
+      searchIndex(m, event.index, prior.indexes.length, steps);
+      byName.set(m.name, m);
     } else if (exactKeys(event, ['name','add','default'])) {
       const prior = byName.get(event.name);
       if (!prior || typeof event.add !== 'string') throw new Error('Invalid field addition in manifest.');
       const key = event.add.split(':')[0], shape = createEvent(prior);
-      const m = model(prior.name, [...shape.fields,event.add], byName, {...shape.defaults, [key]:event.default});
+      const m = model(prior.name, [...shape.fields,event.add], byName, {...shape.defaults, [key]:event.default}, prior.indexes);
       const f = m.fields.at(-1), number = steps.length + 1, id = `add-${number}-${f.name}`;
       byName.set(m.name, m);
       steps.push({id, file:`migrations/${String(number).padStart(3,'0')}-${id}.sql`, sql:`ALTER TABLE ${m.table} ADD COLUMN ${column(f)}`});
     } else throw new Error('Invalid entry in model manifest.');
   }
   validateSteps(steps);
-  return {name, command:'models', models:[...byName.values()], steps};
+  return {name, command:'models', models:[...byName.values()], steps, admin};
 }
 
 function validateSteps(steps) {
@@ -672,18 +810,22 @@ function validateSteps(steps) {
   } catch { throw new Error('Generated migrations exceed the portable SQL limits (128 steps, 8 KiB each, 64 KiB in total).'); }
 }
 
-function manifest(name, events) {
-  const text = JSON.stringify({version:1, name, events}, null, 2) + '\n';
+// v1 projects carry their own older runtime, without typed text cursors or role keys.
+// Preserve their CRUD templates when appending migrations, never silently swap libraries.
+function manifest(name, events, admin) {
+  const doc = admin === undefined ? {version:1, name, events} : {version:2, name, admin, events};
+  const text = JSON.stringify(doc, null, 2) + '\n';
   if (Buffer.byteLength(text) > manifestLimit) throw new Error('Model history exceeds the 128 KiB manifest limit.');
   return text;
 }
 
 function modelFiles(spec) {
-  const {models, steps} = spec;
+  const {models, steps, admin} = spec, queries = admin !== undefined;
   return new Map([
     ['app/BUILD.bazel', build], ...steps.map(s => ['app/src/' + s.file, s.sql]),
-    ...models.map(m => [`app/src/${m.module}.rt`, modelSource(m, models, true)]),
-    ['app/src/main.rt', application(spec, steps)], ['tests/models.test.mjs', modelTests(models)],
+    ...models.map(m => [`app/src/${m.module}.rt`, modelSource(m, models, true, queries, admin) +
+      (queries ? querySource(m, models) : '') + (admin ? adminSource(m, models) : '')]),
+    ['app/src/main.rt', application(spec, steps)], ['tests/models.test.mjs', modelTests(models, admin)],
   ]);
 }
 
@@ -707,6 +849,13 @@ function additions(oldModels, newModels) {
         changes.push({name:old.name, add:declaration(f), default:f.default});
       }
     }
+    const current = new Set(old.indexes.map(k => k.join(',')));
+    for (const keys of next.indexes) {
+      if (current.delete(keys.join(','))) continue;
+      diff.push(`+ index ${old.name} (${keys.join(', ')}, id)`);
+      changes.push({name:old.name, index:keys});
+    }
+    for (const keys of current) errors.push(`- index ${old.name} (${keys},id) (removal or replacement)`);
     if (next.pageSize < old.pageSize) diff.push(`~ GET /${old.name}: maximum page size ${old.pageSize} -> ${next.pageSize}`);
   }
   for (const m of newModels.filter(m => !oldModels.some(old => old.name === m.name))) {
@@ -746,30 +895,32 @@ function matches(path, expected) {
 function updateProject(spec, root) {
   const lock = checkedPath(root, transactionPath), file = join(root, manifestPath);
   if (stat(lock)) throw new Error(`An update is running or was interrupted. Inspect ${lock} and restore the last consistent project before retrying.`);
-  let events, priorManifest;
+  let events, priorManifest, admin;
   const state = stat(file);
   if (state) {
     if (spec.previous) throw new Error('--previous is only for projects without a model manifest.');
     if (!state.isFile() || state.nlink !== 1) throw new Error(`Expected a regular model manifest, not a link: ${file}`);
     const bytes = boundedRead(file, manifestLimit, 'model manifest'), doc = parseJson(bytes);
-    if (!exactKeys(doc, ['version','name','events']) || doc.version !== 1 || doc.name !== spec.name) throw new Error('Model manifest version or project name does not match.');
+    if (exactKeys(doc, ['version','name','admin','events']) && doc.version === 2 && typeof doc.admin === 'boolean') admin = doc.admin;
+    else if (!exactKeys(doc, ['version','name','events']) || doc.version !== 1) throw new Error('Invalid model manifest version or settings.');
+    if (doc.name !== spec.name) throw new Error('Model manifest project name does not match.');
     events = doc.events;
     // Structural validation precedes serialization of untrusted input.
     priorManifest = bytes.toString('utf8');
   } else {
     if (!spec.previous) throw new Error('No model manifest. For an unmodified alpha.14 models project, supply --previous old.json.');
     events = readModels(spec.previous).map(createEvent);
-    if (events.some(e => e.defaults)) throw new Error('An alpha.14 declaration cannot contain defaults.');
+    if (events.some(e => e.defaults || e.indexes)) throw new Error('An alpha.14 declaration cannot contain defaults or indexes.');
   }
-  const old = replay(spec.name, events), before = modelFiles(old);
+  const old = replay(spec.name, events, admin), before = modelFiles(old);
   if (priorManifest !== undefined) {
-    if (manifest(spec.name, events) !== priorManifest) throw new Error('Model manifest was modified; restore the generated version.');
+    if (manifest(spec.name, events, admin) !== priorManifest) throw new Error('Model manifest was modified; restore the generated version.');
     before.set(manifestPath, priorManifest);
   }
   const {changes, diff} = additions(old.models, spec.models);
   const history = events.concat(changes);
-  const after = changes.length ? modelFiles(replay(spec.name, history)) : new Map(before);
-  after.set(manifestPath, manifest(spec.name, history));
+  const after = changes.length ? modelFiles(replay(spec.name, history, admin)) : new Map(before);
+  after.set(manifestPath, manifest(spec.name, history, admin));
   const check = () => {
     for (const [rel] of after) matches(checkedPath(root, rel), before.get(rel));
     // A leftover numbered SQL step may belong to an interrupted or hand-edited
@@ -871,9 +1022,14 @@ function run(args) {
   if (lstatSync(dest, {throwIfNoEntry:false})) throw new Error(`Destination already exists: ${dest}`);
   const multi = spec.command === 'models', steps = migrations(spec), testFile = `tests/${spec.command}.test.mjs`;
   if (multi) validateSteps(steps);
-  const state = multi ? manifest(spec.name, spec.models.map(createEvent)) : undefined;
+  const state = multi ? manifest(spec.name, spec.models.map(createEvent), spec.admin) : undefined;
   if (spec.dryRun) {
     const summary = spec.models.map(({name, fields, pageSize}) => `GET, POST /${name}; GET, PUT, DELETE /${name}/:id\nFields: ${fields.map(describeField).join(', ')}\nPage size: 1–${pageSize}`);
+    if (multi) for (const m of spec.models) {
+      summary.push(`GET /${m.name}/_query/rows, /${m.name}/_query/summary`);
+      if (spec.admin) summary.push(`Admin only: /admin/${m.name} (list, show, create, edit, delete)`);
+      for (const keys of m.indexes) summary.push(`Index: ${m.name} (${keys.join(', ')}, id)`);
+    }
     console.log([`Would create ${dest}.`, ...summary, 'app/BUILD.bazel', 'app/app.css', 'app/src/main.rt',
       ...(multi ? spec.models.map(m => `app/src/${m.module}.rt`) : []), ...steps.filter(s => s.file).map(s => 'app/src/' + s.file),
       testFile, ...(multi ? [manifestPath] : []), ...(spec.ci ? ['.github/workflows/hum.yml'] : [])].join('\n'));
@@ -883,6 +1039,7 @@ function run(args) {
   createProject(dest, 'server', spec.ci, project => {
     if (multi) {
       mkdirSync(join(project, 'app/src/migrations'));
+      if (spec.admin) writeFileSync(join(project, 'app/app.css'), readFileSync(new URL('./admin.css', import.meta.url)));
       for (const [path, text] of modelFiles({...spec, steps})) {
         writeFileSync(join(project, path), text, {flag:['app/src/main.rt','app/BUILD.bazel'].includes(path) ? 'w' : 'wx'});
       }
@@ -895,7 +1052,9 @@ function run(args) {
     }
     unlinkSync(join(project, 'tests/board.test.mjs'));
   });
-  console.log(`Created ${dest}\nRun: cd ${spec.name} && ./hum doctor && ./hum test\nStart with ./hum watch, then GET http://127.0.0.1:4317/${spec.models[0].name}. SQLite needs Node 24.16+ LTS or 26.1+.`);
+  const start = spec.admin ? `Issue a key outside the project and save the printed value:\nkeys=$(mktemp -d)/keys\n./hum key operator "$keys" --roles admin\nHUM_KEYS="$keys" ./hum watch\nOpen http://hum-4317.localhost:4317/ and sign in.` :
+    `Start with ./hum watch, then GET http://127.0.0.1:4317/${spec.models[0].name}.`;
+  console.log(`Created ${dest}\nRun: cd ${spec.name} && ./hum doctor && ./hum test\n${start} SQLite needs Node 24.16+ LTS or 26.1+.`);
 }
 
 try { run(process.argv.slice(2)); }

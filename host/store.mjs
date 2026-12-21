@@ -1,6 +1,4 @@
-import { closeSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, rmSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import { openSqliteFile } from './sqlite-file.mjs';
 
 const applicationId = 0x48756d31; // Hum1
 const maxBytes = 65536;
@@ -42,31 +40,6 @@ function initialize(db) {
   db.exec(`PRAGMA application_id=${applicationId}; ${schema}; INSERT INTO hum_state VALUES (0, NULL); COMMIT`);
 }
 
-// Never open and close an existing file outside SQLite: on POSIX, even a
-// second descriptor can release this process's locks on the first connection.
-function ensureFile(path) {
-  mkdirSync(dirname(path), {recursive: true, mode: 0o700});
-  const stat = file => lstatSync(file, {throwIfNoEntry: false});
-  const existing = stat(path);
-  if (stat(`${path}-wal`) || stat(`${path}-shm`)) throw invalidStore();
-  if (existing) {
-    if (!existing.isFile() || existing.size < 100) throw invalidStore();
-    return;
-  }
-  if (stat(`${path}-journal`)) throw invalidStore();
-
-  // Publish only a committed database. link is atomic and cannot overwrite a
-  // competing creator. A crash before publication leaves just a private temp dir.
-  const dir = mkdtempSync(`${path}.init-`);
-  const temp = resolve(dir, 'state');
-  try {
-    closeSync(openSync(temp, 'wx', 0o600));
-    const db = new DatabaseSync(temp);
-    try { begin(db); initialize(db); } finally { db.close(); }
-    linkSync(temp, path);
-  } finally { rmSync(dir, {recursive: true, force: true}); }
-}
-
 function readSnapshot(db) {
   // Read bounded raw bytes, not SQLite's replacement-decoded JavaScript TEXT.
   const rows = db.prepare(`SELECT id, typeof(snapshot) AS kind,
@@ -81,28 +54,23 @@ function readSnapshot(db) {
   return snapshot;
 }
 
-export function openStore(path) {
-  if (typeof path !== 'string' || !path || path.includes('\0')) throw invalidStore();
-  const memory = path === ':memory:';
-  if (!memory) path = resolve(path); // Treat URI-like names as ordinary filesystem paths.
-  let db;
+export function openStore(path, expectedFile) {
+  let db, file, snapshot;
   try {
-    if (!memory) ensureFile(path);
-    db = new DatabaseSync(path);
-    begin(db);
-    let snapshot;
-    if (memory) initialize(db);
-    else {
-      const marker = db.prepare('PRAGMA application_id').get().application_id;
-      const objects = db.prepare('SELECT sql FROM sqlite_schema LIMIT 2').all();
+    ({db, file} = openSqliteFile(path, expectedFile, (conn, fresh) => {
+      begin(conn);
+      if (fresh) return initialize(conn);
+      const marker = conn.prepare('PRAGMA application_id').get().application_id;
+      const objects = conn.prepare('SELECT sql FROM sqlite_schema LIMIT 2').all();
       if (marker !== applicationId || objects.length !== 1 || objects[0].sql !== schema ||
-          db.prepare('PRAGMA journal_mode').get().journal_mode !== 'delete' ||
-          db.prepare('PRAGMA quick_check(1)').get().quick_check !== 'ok') throw invalidStore();
-      snapshot = readSnapshot(db);
-      db.exec('COMMIT');
-    }
+          conn.prepare('PRAGMA journal_mode').get().journal_mode !== 'delete' ||
+          conn.prepare('PRAGMA quick_check(1)').get().quick_check !== 'ok') throw invalidStore();
+      snapshot = readSnapshot(conn);
+      conn.exec('COMMIT');
+    }));
     const update = db.prepare('UPDATE hum_state SET id=1, snapshot=?');
     return {
+      file,
       load() {
         if (!db) throw new Error('Hum database is closed');
         return snapshot;

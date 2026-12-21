@@ -60,7 +60,7 @@ New databases start with the value passed to `Router::new`. An existing database
 
 1. The writer runs the handler and the [middleware](http.html#guards). The final response determines the outcome.
 2. For a write with a `2xx` or `3xx` response, Hum checks that the new snapshot can be restored and that the reply fits the frame. The host commits any change to SQLite before sending the response.
-3. A `4xx` or `5xx` response, a lossy snapshot or an oversized reply restores the previous model. A failed database commit stops the application. Inspect the database and restart it explicitly.
+3. A `4xx` or `5xx` response, a lossy snapshot or an oversized reply restores the previous model. An uncertain commit retires the pool. Check the stored result before retrying; [recovery](operations.html#recovery) does not replay the request.
 
 This covers only the model served by `run_stored()`. The in-process `handle()` method does not open a database or roll back changes. A file write, email or remote request cannot be undone. A disconnected client may miss a successful commit. Check the result before retrying a write.
 
@@ -160,6 +160,8 @@ unset key
 ```
 
 An unauthenticated API call gets `401`. With `HUM_KEYS` set, the host checks access before dispatching to any application handler. The stylesheet and local health probes remain available. A missing, empty or malformed key file prevents startup. Add another key with `./hum key`, or remove an account’s lines to revoke its keys, then restart. Do not use passwords in place of generated keys.
+
+Issue a scoped key with `./hum key alice "$keys" --roles editor,publisher`. Use up to 16 distinct, case-sensitive names of 1–48 ASCII letters, digits, underscores or hyphens, without spaces. Only that key and sessions started from it receive those [roles](identity.html#authorize); other keys for Alice keep their own permissions. Keys issued without the option have no roles. Restart the host after changing the file.
 
 ## Sessions and permissions {#sessions}
 

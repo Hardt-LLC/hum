@@ -201,7 +201,7 @@ A reader or editor may subscribe at `GET /staff/events`. Publishing to the same 
 
 At the root, `require` protects **all** registered routes. Use `scope` to protect one route without altering its path. Each policy occupies its normal place among guards and middleware; a denial skips the handler and later layers, then runs already-entered after hooks in reverse. HEAD uses the GET policy; automatic OPTIONS advertises allowed methods, not permission. Empty role lists and invalid role names are rejected at registration.
 
-`req.user()` identifies the trusted local principal. `req.has_role("editor")` checks an exact, case-sensitive mapped role. Query parameters, bodies, context labels and token role claims do not grant authority. Route roles do not establish ownership of individual records: check the stored owner (for example with `req.can_manage(owner, "moderator")`) before a protected write. Applications using only access keys or a proxy have no mapped roles.
+`req.user()` identifies the trusted local principal. `req.has_role("editor")` checks an exact, case-sensitive mapped role. Query parameters, bodies, context labels and token role claims do not grant authority. Route roles do not establish ownership of individual records: check the stored owner (for example with `req.can_manage(owner, "moderator")`) before a protected write. A proxy alone grants no roles. [Hosted access keys](state.html#keys) can carry roles explicitly assigned at issuance.
 
 ## End access {#revoke}
 
