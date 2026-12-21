@@ -170,8 +170,10 @@ export async function startEngine(worker, decodeReply, {database, expectedFiles,
       // Once dispatched, the socket no longer owns this write. Finalize a file
       // or validate a publication before commit; notify subscribers only after it.
       if (!read && reply.status < 400) {
-        try { deliver = await prepare(reply); }
-        catch (cause) { refused = cause; }
+        try {
+          const action = prepare(reply);
+          if (action) deliver = await action;
+        } catch (cause) { refused = cause; }
       }
       if (transaction) {
         const commit = !refused && reply.status < 400;
@@ -212,7 +214,7 @@ export async function startEngine(worker, decodeReply, {database, expectedFiles,
       if (trace) trace.workerMs = performance.now() - start;
     }
     if (refused) throw refused;
-    await deliver?.();
+    if (deliver) await deliver();
     return reply;
   }
 

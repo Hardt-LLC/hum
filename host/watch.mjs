@@ -2,16 +2,77 @@ import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import { closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync,
-  readlinkSync, readSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+  readlinkSync, readSync, realpathSync, renameSync, rmSync, statSync, watch as watchDirectory, writeFileSync } from 'node:fs';
 import { constants } from 'node:os';
 import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { diagnose } from './diagnostics.mjs';
 import { assetGuard, readAssetSync } from './files.mjs';
 
-// Poll paths, not inodes: editors replace files and Docker mounts may not emit
-// events. Cache fingerprints by stat identity; most polls need no file reads.
-function observe(pkg) {
+const workspaceFiles = ['.bazelrc', '.bazelversion', 'MODULE.bazel', 'BUILD', 'BUILD.bazel'];
+
+// Directory notifications are a wakeup, never a verdict. Coalesce a burst into
+// one pending bit and retain a periodic scan for mount, link and rename cases
+// in which the OS never reports an event. No recursive watch of ignored trees.
+function saveEvents(pkg, signal) {
+  const roots = new Set([...workspaceFiles, 'hum', 'hum_packages', 'hum-packages.lock', 'lib', pkg.split(sep)[0]]);
+  const handles = new Map();
+  let epoch = 0, pending = false, disabled = false, wake;
+  function notify() { pending = true; wake?.(); }
+  function close() {
+    for (const {handle} of handles.values()) handle.close();
+    handles.clear();
+  }
+  function disable(error) {
+    if (disabled || signal.aborted) return;
+    disabled = true;
+    console.error(`Watch notifications unavailable (${error.code ?? 'filesystem error'}); polling for saves.`);
+    close(); notify();
+  }
+  signal.addEventListener('abort', () => { close(); notify(); }, {once:true});
+  return {
+    directory(dir) {
+      if (disabled) return;
+      const entry = handles.get(dir);
+      if (entry) { entry.epoch = epoch; return; }
+      try {
+        const handle = watchDirectory(dir, (event, name) => {
+          if (dir === '.' && name && !roots.has(name)) return;
+          if (name && event === 'rename') {
+            // Directory watches on Unix belong to an inode, not the new
+            // directory an editor may have put at the same path.
+            const path = join(dir, name);
+            if (handles.has(path)) for (const [key, entry] of handles) {
+              if (key === path || key.startsWith(path + sep)) { entry.handle.close(); handles.delete(key); }
+            }
+          }
+          notify();
+        });
+        handle.on('error', disable);
+        handles.set(dir, {handle, epoch});
+      } catch (error) {
+        if (error.code !== 'ENOENT' && error.code !== 'ENOTDIR') disable(error);
+      }
+    },
+    finishScan() {
+      for (const [dir, entry] of handles) if (entry.epoch !== epoch) { entry.handle.close(); handles.delete(dir); }
+      epoch++;
+      pending = false;
+    },
+    async wait() {
+      signal.throwIfAborted();
+      if (!pending) await new Promise(resolve => {
+        const timer = setTimeout(resolve, disabled ? 250 : 1000);
+        wake = () => { clearTimeout(timer); resolve(); };
+      });
+      wake = undefined;
+      signal.throwIfAborted();
+    },
+  };
+}
+
+// Always sample paths, not just notified inodes. Cache content by stat identity.
+function observe(pkg, events) {
   const stylesheet = join(pkg, 'app.css');
   const pageScript = process.env.HUM_PAGE_SCRIPT;
   const guard = assetGuard({keys:process.env.HUM_KEYS, identity:process.env.HUM_IDENTITY,
@@ -21,11 +82,13 @@ function observe(pkg) {
   const options = {bigint: true, throwIfNoEntry: false};
   const buffer = Buffer.allocUnsafe(64 * 1024);
   let cache = new Map();
+  const records = [];
+  let build = '', revision = '';
 
   function fingerprint(path, linked) {
     const link = linked ? lstatSync(path, options) : undefined;
     if (path === modulePath && !link?.isFile()) return;
-    const stat = statSync(path, options);
+    const stat = linked && !link?.isSymbolicLink() ? link : statSync(path, options);
     if (!stat?.isFile() && !link?.isSymbolicLink()) return;
     const stamp = `${stat?.dev}:${stat?.ino}:${stat?.size}:${stat?.mtimeNs}:${stat?.ctimeNs}/${link?.ino}:${link?.ctimeNs}`;
     const hit = cache.get(path);
@@ -58,11 +121,17 @@ function observe(pkg) {
   }
 
   return function snapshot() {
-    const seen = new Map(), entries = [], stamps = [];
+    const seen = new Map();
     let css, problem, embeds = false, site = false;
+    let count = 0, buildChanged = false, revisionChanged = false;
+    // Unchanged scans need neither per-path concatenation nor sorting. A
+    // different readdir order is harmless: rebuild canonical keys on a miss.
     function record(path, item) {
-      entries.push(`${path}\0${item.id}`);
-      stamps.push(`${path}\0${item.stamp}`);
+      const old = records[count++];
+      if (old?.path === path && old.item === item) return;
+      buildChanged ||= old?.path !== path || old.item.id !== item.id;
+      revisionChanged ||= old?.path !== path || old.item.stamp !== item.stamp;
+      records[count - 1] = {path, item};
     }
     function inaccessible(err, path) {
       if (err.status === 503) {
@@ -103,6 +172,7 @@ function observe(pkg) {
           if (!stat.isDirectory()) return;
         }
         children = readdirSync(dir, {withFileTypes: true});
+        events.directory(dir);
       }
       catch (err) {
         if (err.code === 'ENOENT' || err.code === 'ENOTDIR') return;
@@ -116,11 +186,12 @@ function observe(pkg) {
         else file(path, child.isSymbolicLink() || path === modulePath);
       }
     }
+    events.directory('.');
     if (pkg !== 'lib' && !pkg.startsWith('lib/')) tree(pkg);
     tree('lib');
     tree('hum_packages', true);
     file('hum-packages.lock', true);
-    for (const path of ['.bazelrc', '.bazelversion', 'MODULE.bazel', 'BUILD', 'BUILD.bazel']) file(path);
+    for (const path of workspaceFiles) file(path);
     const cli = file('hum');
     if (modulePath && !seen.has(modulePath)) file(modulePath, true);
     const script = seen.get(modulePath);
@@ -129,21 +200,27 @@ function observe(pkg) {
     // conservative rather than attempting to parse includes or expand macros.
     if (css && (site || embeds || script === css)) record(stylesheet, css);
     cache = seen;
+    events.finishScan();
     if (css?.unavailable) problem = 'Cannot serve app.css from outside the workspace.';
-    return {build: entries.sort().join('\0'), revision: stamps.sort().join('\0'), css, script, site, cli, problem};
+    if (records.length !== count) { records.length = count; buildChanged = revisionChanged = true; }
+    if (buildChanged) build = records.map(({path, item}) => `${path}\0${item.id}`).sort().join('\0');
+    if (revisionChanged) revision = records.map(({path, item}) => `${path}\0${item.stamp}`).sort().join('\0');
+    return {build, revision, css, script, site, cli, problem};
   };
 }
 
 const sameInputs = (a, b, retry) => a && b.build === a.build && b.css?.id === a.css?.id && b.problem === a.problem &&
   (!retry || a.revision === b.revision);
 
-async function nextSave(snapshot, handled, signal, retry) {
-  let previous;
+async function nextSave(snapshot, handled, signal, retry, events) {
+  let previous = handled ? undefined : snapshot(); // Already known stale: don't wait for another save.
   for (;;) {
-    await delay(250, undefined, {signal});
+    if (previous) await delay(50, undefined, {signal});
+    else await events.wait();
     const next = snapshot();
-    if (!sameInputs(handled, next, retry) && sameInputs(previous, next, retry)) return next;
-    previous = next;
+    if (sameInputs(handled, next, retry)) previous = undefined;
+    else if (sameInputs(previous, next, retry)) return next;
+    else previous = next;
   }
 }
 
@@ -215,7 +292,8 @@ async function watch(pkg, port) {
   process.on('SIGHUP', hangup);
   process.on('SIGINT', interrupt);
   process.on('SIGTERM', terminate);
-  const snapshot = observe(pkg);
+  const events = saveEvents(pkg, signal);
+  const snapshot = observe(pkg, events);
   function serve(dir) {
     const child = launch(port === undefined ? ['serve', pkg] : ['serve', pkg, port], signal, dir);
     server = child;
@@ -322,7 +400,7 @@ async function watch(pkg, port) {
     let inputs = snapshot();
     while (!signal.aborted) {
       const handled = await check(inputs);
-      if (!signal.aborted) inputs = await nextSave(snapshot, handled, signal, failedRevision !== undefined);
+      if (!signal.aborted) inputs = await nextSave(snapshot, handled, signal, failedRevision !== undefined, events);
     }
   } catch (err) {
     if (!(signal.aborted && err.name === 'AbortError')) throw err;

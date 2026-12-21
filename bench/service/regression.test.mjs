@@ -8,7 +8,7 @@ import {spawnSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
 
 const tool = fileURLToPath(new URL('./regression.mjs', import.meta.url));
-const sha = '7dd8b184b1989e94207b30420778f66a328db735';
+const sha = 'c6fd3e48c1c77be767c29157dfae0e5f18cdc855';
 const digest = 'b'.repeat(64);
 const operations = {'postgres-crud': ['create', 'read-created', 'update', 'read-updated', 'delete', 'read-deleted'],
   'postgres-list': ['list'], 'postgres-ssr': ['render'], 'postgres-write': ['update']};
@@ -18,9 +18,11 @@ function evidence(profile = 'measure') {
   const load = {clients: smoke ? 2 : 8, warmup_units: smoke ? 2 : 256, measured_units: smoke ? 4 : 2048};
   const rows = [{type: 'baseline', revision: sha, app_sha256: digest}, {type: 'environment', ...load,
     profile: smoke ? 'smoke' : 'run', rounds, platform: 'linux/x64', sha256: {app: digest, gin: digest, axum: digest}, client_sha256: digest,
+    image: `sha256:${digest}`, postgres_image:'postgres:17.12-alpine@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325',
     server_cpu: 0, database_cpu: 1, client_cpu: 1, server_memory_mib: 1024, database_memory_mib: 1024, client_memory_mib: 1024,
     writer_connections: 1, reader_connections: 2, hum_native_connections: 1, hum_native_transport: 'unix', hum_pool_writers: [1,4],
     hum_tcp_workers: 8,
+    authenticated_connector: {sha256: digest, cpu: 0, memory_mib: 1024, sslmode: 'verify-full'},
     hum_native_split: {workers: 8, writer_connections: 1, reader_connections: 2, database_transport: 'unix'}}];
   for (const revision of ['baseline', 'candidate']) rows.push({type: 'adapter', revision, scenario: 'sqlite-list',
     rows: 16, bytes: 879, queries_per_batch: 100, ns_per_query: Array(10).fill(1000)});
@@ -29,15 +31,19 @@ function evidence(profile = 'measure') {
       const ops = operations[scenario], requests = ops.length * load.measured_units;
       const latency = {p50_us: 50, p95_us: 100, p99_us: 500};
       rows.push({type, framework, scenario, round, position, ...extra, ...load, requests, seconds: requests / 100,
-        requests_per_second: 100, ...latency, operations: Object.fromEntries(ops.map(k => [k, {requests: load.measured_units, ...latency}])),
+        requests_per_second: 100, ...latency, operations: Object.fromEntries(ops.map(k => [k, {requests: load.measured_units, ...latency,
+          ...(framework === 'hum' && scenario === 'postgres-crud' && {server_timing:{queue:{...latency,p50_us:0}, worker:{...latency}}})}])),
         database: {version: '17.12', fsync: 'on', synchronous_commit: 'on'}});
     }
     for (let i = 0; i < 3; i++) {
       const scenario = scenarios[(round - 1 + i) % 3], pos = {scenario_position: i + 1};
       for (let j = 0; j < 4; j++) {
         const name = ['hum', 'gin', 'axum', 'hum-tcp'][(round - 1 + j) % 4];
-        trial('trial', name, scenario, j + 1, {...pos, writer_connections: 1, reader_connections: 2, database_transport: 'tcp',
-          ...(name === 'hum-tcp' && {locked_reader_role:'hum-native-reader', locked_writer_role:'hum-native-writer'})});
+        const budget = {...pos, writer_connections: 1, reader_connections: 2, database_transport: 'tcp',
+          ...(name === 'hum-tcp' && {locked_reader_role:'hum-native-reader', locked_writer_role:'hum-native-writer'})};
+        trial('trial', name, scenario, j + 1, budget);
+        trial('authenticated', name, scenario, j + 1, {...budget, authentication: {hba_method:'scram-sha-256',
+          system_user:'scram-sha-256:bench', tls_version:'TLSv1.3', verified_sessions:3}});
       }
       trial('native-sql', 'hum-native', scenario, 'after-pool', pos);
       trial('native-split', 'hum-split', scenario, 'after-native', {...pos, writer_connections: 1, reader_connections: 2, database_transport: 'unix'});
@@ -111,6 +117,40 @@ test('split Unix p95 compares the candidate to its own matched baseline, not to 
   const {status, json} = run(t, e, '--enforce');
   assert.equal(status, 1);
   assert.deepEqual(json.metrics.filter(m => m.regression).map(m => [m.workload, m.metric, m.breaches]), [['hum-split/postgres-list', 'p95_us', 2]]);
+});
+
+test('authenticated comparison is complete and matched but never contributes paired timings', t => {
+  const e = evidence();
+  for (const r of e.rows.filter(r => r.type === 'authenticated')) rate(r, 1);
+  const result = run(t, e, '--enforce');
+  assert.equal(result.status, 0, result.log);
+  assert.equal(result.json.metrics.length, 27);
+  for (const damage of [
+    (e,r) => e.rows.splice(e.rows.indexOf(r), 1), (e,r) => e.rows.push(r),
+    (_,r) => { r.position = 4; }, (_,r) => { r.clients++; }, (_,r) => { r.measured_units--; },
+    (_,r) => { r.reader_connections--; }, (_,r) => { r.authentication.verified_sessions--; },
+    (_,r) => { r.authentication.system_user = 'trust:bench'; }, (_,r) => { r.authentication.hba_method = 'trust'; },
+    (_,r) => { r.authentication.tls_version = null; }, (_,r) => { delete r.authentication; },
+    e => { e.rows[1].authenticated_connector.cpu = 1; }, e => { e.rows[1].authenticated_connector.sslmode = 'require'; },
+    e => { delete e.rows[1].authenticated_connector.sha256; },
+    e => { e.rows[1].postgres_image = 'postgres:17-alpine'; },
+    e => { e.rows.splice(e.rows.indexOf(paired(e)[0]), 1); },
+  ]) {
+    const e = evidence('smoke'); damage(e, e.rows.find(r => r.type === 'authenticated'));
+    assert.equal(run(t, e).status, 2, String(damage));
+  }
+});
+
+test('every hosted CRUD operation requires nonnegative ordered worker and queue evidence in both pairs', t => {
+  for (const damage of [
+    r => { delete r.operations.create.server_timing; }, r => { r.operations.update.server_timing.worker.p95_us = -1; },
+    r => { r.operations.delete.server_timing.queue.p99_us = 5; }, r => { r.operations['read-created'].server_timing.worker.p50_us = null; },
+  ]) {
+    for (const revision of ['baseline', 'candidate']) {
+      const e = evidence('smoke'); damage(e.rows.find(r => r.type === 'paired' && r.framework === 'hum' && r.scenario === 'postgres-crud' && r.revision === revision));
+      assert.equal(run(t,e).status,2);
+    }
+  }
 });
 
 test('codec order reverses for the middle pair; SQLite needs six of ten over threshold', t => {

@@ -60,6 +60,8 @@ These are predicates over the values passed to them. They do not prove that the 
 
 For example, `Quota::new(2, 5)` has three units available. Reserving all three succeeds; reserving four does not. Releasing two from the original quota succeeds; releasing three does not. A zero limit is valid, but a zero reservation or release never is. All of this works through `u32::MAX`, even if adding the requested amount to usage would wrap. Choose a database column that can hold your application's limit: a PostgreSQL `INTEGER` cannot store the full `u32` range.
 
+Use `with_limit(new_limit)` to change the capacity without losing usage. For a quota with two used seats, `with_limit(2)` leaves no room, `with_limit(5)` leaves three seats, and `with_limit(1)` returns `None`. It uses the same checked opening split. Persist the new limit under the same revision as seat reservations.
+
 ## Writing with a checked revision {#revision}
 
 Two requests can both read the last available seat. To prevent both from taking it, pair the quota calculation with a conditional database write. Here the caller has authorized access to `team` and read `used`, `limit` and `observed` from **the same team row**. Only `expected` comes from the submitted revision. Every change to this row's usage or limit must advance its revision.
@@ -98,7 +100,7 @@ Use `hum::verified::{Inventory, Reservation, ReservationStatus}` when a hold nee
 `reservation.confirm(stock)`
 : Moves all its units from held to confirmed. Confirmed units remain unavailable. Returns replacements for **both** stock and reservation.
 `reservation.release(stock)`
-: Moves all its units from held to available. Both confirm and release reject a terminal reservation or insufficient held stock. There is no partial settlement or automatic expiry.
+: Moves all its units from held to available. Both confirm and release reject a terminal reservation or insufficient held stock. Use a [divisible claim](#orders) for partial settlement. Neither kind expires automatically.
 
 Read the claim with `units()` and `status()`. `Reservation::restore(units, status)` accepts a positive amount and one of `ReservationStatus::Held`, `Confirmed` or `Released`. Restore the matching reservation and stock from your own storage. A positive amount and a status are not evidence that a client owns a hold.
 
@@ -120,6 +122,44 @@ assert!(p.refund(51).is_none());
 Capture moves positive units from uncaptured to captured, capped by `authorized()`. Refund moves positive units from outstanding to refunded, capped by `captured()`. Both return `Option<Payment>` with a replacement value; a rejected operation changes nothing. A refund does not replenish capture room. A zero authorization is a valid empty library value. Exact moves work through `u32::MAX` without adding an unchecked amount to a balance.
 
 **Proof boundary.** The `payment_totals` contract and `payment_partition` lemma establish that uncaptured plus outstanding plus refunded equals authorized over mathematical naturals. Both changes use `bounded_transfer`. Its `cumulative` postcondition says that, for two balances partitioning a ceiling, the credited total strictly increases, does not exceed the ceiling, and still sums to that ceiling with its complement. The ceiling is the authorization for capture and the captured total for refund. These contracts cover the arithmetic kernels, not a particular currency, a processor authorization, or a database commit. A replayed call on an old value computes the same replacement. For an at-most-once database change per accepted quote, compare both cumulative totals at write time as in the [Ledger payment example](state.html#payments).
+
+## Ship part of an order and cancel the rest {#orders}
+
+For stock alone, use `Inventory::hold_partial(units)`. It returns replacement inventory and a `PartialReservation`. `claim.fulfill(stock, units)` transfers pending units to confirmed stock; `claim.cancel(stock, units)` makes them available again. Each returns both replacements or `None`. A claim is closed when `pending()` reaches zero; `fulfilled()` and `cancelled()` retain how it closed. To restore it, pass the original unit count and both lifetime counters to `PartialReservation::restore`.
+
+For a fixed-price line, `hum::verified::LineOrder` composes that claim with a payment. Placing the order holds every unit and authorizes the whole line. Fulfilling captures exactly the shipped units' price; cancelling costs nothing. Refunds are credits against the outstanding charge, **not** stock returns. These are local accounting operations, not calls to a payment processor.
+
+```rt
+use hum::verified::{Inventory, LineOrder};
+
+let stock = Inventory::new(10, 0, 0).unwrap();
+let (stock, order) = LineOrder::place(stock, 5, 57).unwrap(); // 5 units, 57 cents each
+let (stock, order) = order.fulfill(stock, 3).unwrap();
+let (stock, order) = order.cancel(stock, 2).unwrap();
+let order = order.refund(70).unwrap();
+assert_eq!((stock.available(), stock.held(), stock.confirmed()), (7, 0, 3));
+assert_eq!((order.claim().pending(), order.payment().captured(), order.payment().outstanding()), (0, 171, 101));
+```
+
+The line price and unit count must be positive and their product must fit a `u32`. `LineOrder::restore(units, unit_cents, fulfilled, cancelled, refunded)` derives captured cents from shipped units and rejects inconsistent counters. A rejected transition returns no replacements. A successful transition is still only a proposed edit to the state that you read.
+
+**Proof boundary.** The `draw_claim` contract admits a positive draw only if the claim covers it, the aggregate held stock covers the *entire pending claim*, and crediting the chosen settlement counter fits. It gives the exact debit and credit, proves their sum unchanged, and shows that pending units strictly decrease. For example, with nine held units and five pending on this claim, shipping three leaves six held, of which two remain pending on this claim: four remain for other claims before and after. The `claim_backing` lemma establishes this relation over mathematical naturals. The paired stock change uses `bounded_transfer`. The proofs cover these arithmetic kernels, not the price calculation (which uses checked multiplication), record identity, HTTP authorization, SQL, or delivery of goods or money.
+
+### Try it in Ledger
+
+Run `HUM_DATABASE=:memory: ./hum dev examples/ledger` and use a fresh, never-reused order ID. Ledger tracks orders against the same ten-unit pool as its ordinary reservations. On an untouched database:
+
+```sh
+base=http://127.0.0.1:4317
+curl -i --json '{"units":5,"unit_cents":57}' "$base/orders/8"  # 201, revision 1
+curl -i --json '{"revision":1,"units":3}' "$base/orders/8/fulfill"  # 200, captured 171
+curl -i --json '{"revision":1,"units":3}' "$base/orders/8/fulfill"  # 409, stale
+curl -i --json '{"revision":2,"units":2}' "$base/orders/8/cancel"   # 200, pending 0
+curl -i --json '{"revision":3,"cents":70}' "$base/orders/8/refund"  # 200, outstanding 101
+curl -sS "$base/orders/8"  # revision 4
+```
+
+Each change checks the submitted revision and conditionally replaces the stored order at that revision. Stock moves also compare the inventory counts and commit in the **same transaction**. If either write loses its comparison, the transaction rolls back. A duplicate ID, an overflowing line price, a stale revision, a shipment larger than the pending claim, or an excessive refund gets `409`. Read the order again after a conflict or lost reply; do not resubmit the same business action with a fresh revision without checking whether it already took effect. Ledger is a shared SQLite example: it does not determine the owner or trustworthiness of an order or its price. Supply server-side prices and enforce access to the order and its inventory before using this pattern with private data.
 
 ## What the proof covers {#scope}
 

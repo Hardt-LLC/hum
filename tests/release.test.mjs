@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
-import { chmod, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { get } from 'node:https';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -97,10 +97,12 @@ async function release(t, image, useKeys = false) {
     assert.equal(response.status(), 200);
     return page;
   }
-  const deploy = (...flags) => execFileSync('./hum', ['deploy', image, ...flags], {
-    env: {...env, COMPOSE_PROJECT_NAME:project}, encoding:'utf8', stdio:'pipe', timeout:120000,
-  });
-  return {login, alice, bob, compose, origin, key, deploy};
+  function deploy(args, settings = {}) {
+    return execFileSync('./hum', ['deploy', ...args], {
+      env: {...env, COMPOSE_PROJECT_NAME:project, ...settings}, encoding:'utf8', stdio:'pipe', timeout:120000,
+    });
+  }
+  return {login, alice, bob, compose, origin, key, deploy, dir};
 }
 
 test('preview protects a stopped local login and rejects liveness-only images', async t => {
@@ -117,17 +119,21 @@ test('preview protects a stopped local login and rejects liveness-only images', 
   for (const file of ['proxy','users']) await writeFile(join(dir,file), randomBytes(32).toString('hex'), {mode:0o400});
   const accounts = '/var/lib/hum/private-accounts.sqlite';
   env.HUM_ACCOUNTS = accounts;
+  env.HUM_DATABASE = '/var/lib/hum/private-tasks.sqlite';
+  env.HUM_MAIL_DIR = '/var/lib/hum/private-outbox';
   compose('create','--pull','never','app');
   const existing = compose('ps','--all','--quiet','app');
   assert.ok(existing);
   const ok = preview(image);
   assert.equal(ok.status, 0, ok.stderr);
-  assert.doesNotMatch(ok.stdout + ok.stderr, /private-accounts/);
-  for (const settings of [{HUM_ACCOUNTS:undefined}, {HUM_ACCOUNTS:'/var/lib/hum/other.sqlite'}, {HUM_AUTH_MODE:'local-oidc'}]) {
+  assert.doesNotMatch(ok.stdout + ok.stderr, /private-(accounts|tasks|outbox)/);
+  for (const settings of [{HUM_ACCOUNTS:undefined}, {HUM_ACCOUNTS:'/var/lib/hum/other.sqlite'}, {HUM_AUTH_MODE:'local-oidc'},
+    {HUM_DATABASE:undefined}, {HUM_DATABASE:'postgres://user:private-password@localhost/other'},
+    {HUM_MAIL_DIR:undefined}, {HUM_MAIL_DIR:'/var/lib/hum/other-mail'}]) {
     const denied = preview(image, settings);
     assert.notEqual(denied.status, 0);
-    assert.match(denied.stderr, /HUM_ACCOUNTS|HUM_AUTH_MODE/);
-    assert.doesNotMatch(denied.stdout + denied.stderr, /private-accounts/);
+    assert.match(denied.stderr, /HUM_ACCOUNTS|HUM_AUTH_MODE|HUM_DATABASE|HUM_MAIL_DIR/);
+    assert.doesNotMatch(denied.stdout + denied.stderr, /private-(accounts|tasks|outbox|password)/);
   }
   for (const check of ['NONE', 'CMD curl -f http://127.0.0.1:4317/healthz']) {
     const candidate = execFileSync('docker', ['build','--platform','linux/amd64','--quiet','-'], {
@@ -176,8 +182,25 @@ test('released desk authenticates over TLS and binds edits and close to the docu
   assert.deepEqual(probes, [404, 404]);
 });
 
-test('a replacement server keeps committed tasks but not sessions behind the TLS proxy', async t => {
-  const {login, alice, bob, compose, origin, key, deploy} = await release(t, process.env.HUM_SERVER_IMAGE || 'hum-server:local', true);
+test('guarded rollback restores the exact previous server, proxy login and committed tasks', async t => {
+  const image = process.env.HUM_SERVER_IMAGE || 'hum-server:local';
+  const {login, alice, bob, compose, origin, key, deploy, dir} = await release(t, image, true);
+  const docker = (...args) => execFileSync('docker', args, {encoding:'utf8', stdio:'pipe'}).trim();
+  const active = service => compose(['ps', '-q', service]);
+  const runningImage = () => docker('inspect', '-f', '{{.Image}}', active('app'));
+  const previous = runningImage();
+  // Use two real, schema-compatible release images, not two tags of the same image.
+  // A caller may supply its actual next release; otherwise build a distinct labeled layer locally.
+  let next = process.env.HUM_SERVER_NEXT_IMAGE;
+  if (!next) {
+    next = `hum-test-${randomUUID()}:next`;
+    execFileSync('docker', ['build', '--quiet', '--platform', 'linux/amd64', '-t', next, '-'], {
+      input:`FROM ${image}\nLABEL org.hum.release-drill=${next}\n`, stdio:['pipe','pipe','pipe'], timeout:120000,
+    });
+    t.after(() => docker('image', 'rm', next));
+  }
+  const current = docker('image', 'inspect', '-f', '{{.Id}}', next);
+  assert.notEqual(current, previous, 'rollout must use distinct image IDs');
   const signIn = async page => {
     await page.getByLabel('Access key').fill(key);
     await page.getByRole('button', {name: 'Sign in'}).click();
@@ -193,19 +216,57 @@ test('a replacement server keeps committed tasks but not sessions behind the TLS
   await input.fill(title);
   await input.press('Enter');
   await owner.getByText(title, {exact: true}).waitFor();
-  const active = () => compose(['ps', '-q', 'app']);
-  const original = active();
-  const plan = deploy('--keys');
+  const original = active('app');
+  const plan = deploy([next, '--keys']);
   assert.ok(!plan.includes(key) && !plan.includes(alice.password));
-  assert.throws(() => deploy('--apply'), /--keys/);
-  assert.throws(() => deploy('--keys', '--identity', '--apply'), /Usage/);
-  assert.equal(active(), original);
-  deploy('--keys', '--apply');
-  assert.notEqual(active(), original);
+  assert.throws(() => deploy([next, '--apply']), /--keys/);
+  assert.throws(() => deploy([next, '--keys', '--identity', '--apply']), /Usage/);
+  assert.throws(() => deploy([current, '--keys', '--rollback-from', previous, '--apply']), /previous image/i);
+  assert.equal(active('app'), original);
+  deploy([next, '--keys', '--apply']);
+  const replacement = active('app'), proxy = active('proxy');
+  assert.notEqual(replacement, original);
+  assert.equal(runningImage(), current);
+  const rollback = [previous, '--rollback-from', current, '--keys'];
+  assert.match(deploy(rollback), /preview only/i);
+  assert.throws(() => deploy([previous.slice(0, 19), '--rollback-from', current, '--keys', '--apply']), /full image ID/i);
+  assert.throws(() => deploy([previous, '--rollback-from', previous, '--keys', '--apply']), /current image/i);
+  assert.throws(() => deploy([current, '--rollback-from', current, '--keys', '--apply']), /previous image/i);
+  assert.throws(() => deploy([previous, '--rollback-from', current, '--apply']), /--keys/);
+  assert.throws(() => deploy([...rollback, '--apply'], {HUM_DATABASE:'/var/lib/hum/other.sqlite'}), /configuration/i);
+  // Atomic rotation changes the host file without changing the path or the live bind mount.
+  const keys = join(dir, 'keys');
+  await chmod(keys, 0o400);
+  try { assert.throws(() => deploy(rollback), /secret files/i); }
+  finally { await chmod(keys, 0o444); }
+  await rename(keys, keys + '.saved');
+  try {
+    await writeFile(keys, await readFile(keys + '.saved'), {mode:0o600});
+    execFileSync('./hum', ['key','bob',keys], {stdio:'pipe'});
+    assert.throws(() => deploy([...rollback, '--apply']), /secret files/i);
+  } finally { await rename(keys + '.saved', keys); }
+  assert.equal(active('app'), replacement);
+  assert.equal(active('proxy'), proxy);
+  await owner.goto(origin);
+  await signIn(owner);
+  await owner.getByText(title, {exact:true}).waitFor();
+  const during = 'Written on the candidate';
+  await input.fill(during);
+  await input.press('Enter');
+  await owner.getByText(during, {exact:true}).waitFor();
+  compose(['stop', 'app']); // Roll back even if the candidate is no longer serving.
+  assert.match(deploy(rollback), /preview only/i);
+  assert.equal(active('app'), '');
+  deploy([...rollback, '--apply']);
+  assert.notEqual(active('app'), replacement);
+  assert.equal(runningImage(), previous);
+  assert.throws(() => deploy([...rollback, '--apply']), /current image/i);
+  assert.equal(active('proxy'), proxy);
+  assert.equal((await challenge(origin, compose(['exec', '-T', 'proxy', 'cat', '/data/caddy/pki/authorities/local/root.crt'])))[0], 401);
   await owner.goto(origin);
   await signIn(owner);
   await owner.getByText(title, {exact: true}).waitFor();
   await owner.getByRole('link', {name: 'View JSON'}).click();
   const tasks = JSON.parse(await owner.locator('body').innerText());
-  assert.deepEqual(tasks.at(-1), {id: 3, title, done: false});
+  assert.deepEqual(tasks.slice(2), [{id:3, title, done:false}, {id:4, title:during, done:false}]);
 });

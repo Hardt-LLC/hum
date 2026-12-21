@@ -1,5 +1,6 @@
 import { spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
+import { packageStatus, statusLine } from './package.mjs';
 
 function report(state, detail) {
   console.log(`${state.padEnd(5)} ${detail}`);
@@ -35,6 +36,10 @@ else {
     report(machine === 'x86_64' ? 'OK' : 'FAIL', 'Pinned linux/amd64 toolchain launch (build still requires AVX2)');
   }
 }
+const packages = packageStatus();
+if (packages.ok) report(packages.entries.length ? 'OK' : 'INFO', packages.entries.length
+  ? `Verified ${packages.entries.length} locked Rattle package(s) offline.` : 'No locked Rattle packages.');
+else for (const entry of packages.entries) if (entry.state !== 'verified') report('FAIL', statusLine(entry));
 const generator = existsSync('host/new.mjs');
 const modules = generator ? 'node_modules' : 'host/node_modules';
 for (const [feature, names] of [['postgres', ['pg']], ['identity', ['jose', 'oauth4webapi']], ['websocket', ['ws']], ['redis', ['ioredis']], ['s3', ['aws4']]]) {
@@ -42,5 +47,5 @@ for (const [feature, names] of [['postgres', ['pg']], ['identity', ['jose', 'oau
   report(installed ? 'OK' : 'INFO', installed ? `${feature} installed` : `Optional in a project: ./hum add ${feature}`);
 }
 if (!process.exitCode) report('INFO', generator
-  ? 'Choose a starter with new: counter (default), --server, --api, --sql, --jobs, --fieldnotes, --relay or --triage.'
+  ? 'Run ./hum new --list to choose a starter.'
   : 'Run ./hum watch to serve this project on loopback.');

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { openSql } from '../host/sql.mjs';
 import { serve } from './serve.mjs';
 
@@ -105,6 +106,59 @@ test('only one hold can take the last stock, and settlement consumes its permane
   assert.deepEqual(await get(base, `/reservations/${unused}`), {id: unused, units: 10, state: 'confirmed'});
   assert.deepEqual(await inventory(), {capacity: 10, available: 0, held: 0, confirmed: 10});
   assert.equal((await hold(3, 1)).status, 409);
+});
+
+test('order quotes settle only their own units and capture only shipped value', async t => {
+  const base = await serve(t, 'ledger');
+  const path = '/orders/8';
+  const place = (units, unit_cents) => post(base, path, {units, unit_cents});
+  const change = (action, body) => post(base, `${path}/${action}`, body);
+  assert.equal((await place(2, 4294967295)).status, 409);
+  assert.equal((await fetch(base + path)).status, 404);
+  assert.equal((await post(base, '/reservations/3', {units: 4})).status, 201);
+  assert.equal((await place(5, 57)).status, 201);
+  assert.equal((await place(1, 1)).status, 409);
+  assert.equal((await change('refund', {revision: 1, cents: 1})).status, 409);
+  assert.equal((await change('fulfill', {revision: 1, units: 0})).status, 422);
+  assert.equal((await change('fulfill', {revision: 1, units: 6})).status, 409);
+  const ship = () => change('fulfill', {revision: 1, units: 3});
+  const twins = await Promise.all([ship(), ship()]);
+  assert.deepEqual(twins.map(r => r.status).sort(), [200, 409]);
+  assert.equal((await change('cancel', {revision: 1, units: 1})).status, 409);
+  assert.equal((await change('cancel', {revision: 2, units: 2})).status, 200);
+  assert.equal((await change('fulfill', {revision: 3, units: 1})).status, 409);
+  assert.equal((await change('refund', {revision: 3, cents: 172})).status, 409);
+  assert.equal((await change('refund', {revision: 3, cents: 70})).status, 200);
+  assert.equal((await change('refund', {revision: 3, cents: 70})).status, 409);
+  assert.deepEqual(await get(base, path), {id: 8, revision: 4, units: 5, unit_cents: 57,
+    pending: 0, fulfilled: 3, cancelled: 2, authorized: 285, captured: 171, refunded: 70, outstanding: 101});
+  assert.deepEqual(await get(base, '/inventory'), {capacity: 10, available: 3, held: 4, confirmed: 3});
+  assert.equal((await post(base, '/reservations/3/confirm', {})).status, 200);
+});
+
+test('a refused order update rolls back its stock change after reopening Ledger', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'hum-order-cas-'));
+  t.after(() => rm(dir, {recursive: true, force: true}));
+  const database = join(dir, 'orders.db');
+  const path = '/orders/1';
+  await t.test('hold two units and ship one', async t => {
+    const base = await serve(t, 'ledger', undefined, {database});
+    assert.equal((await post(base, path, {units: 2, unit_cents: 40})).status, 201);
+    assert.equal((await post(base, `${path}/fulfill`, {revision: 1, units: 1})).status, 200);
+  });
+  // Make the second conditional UPDATE affect zero rows, after inventory has been updated.
+  // Install this fixture offline: the running host owns an exclusive SQLite connection.
+  const db = new DatabaseSync(database);
+  try { db.exec('CREATE TRIGGER refuse_order BEFORE UPDATE ON orders BEGIN SELECT RAISE(IGNORE); END'); }
+  finally { db.close(); }
+  await t.test('discard the attempted cancellation and keep its revision', async t => {
+    const base = await serve(t, 'ledger', undefined, {database});
+    assert.equal((await post(base, `${path}/cancel`, {revision: 1, units: 1})).status, 409);
+    assert.equal((await post(base, `${path}/cancel`, {revision: 2, units: 1})).status, 409);
+    assert.deepEqual(await get(base, path), {id: 1, revision: 2, units: 2, unit_cents: 40,
+      pending: 1, fulfilled: 1, cancelled: 0, authorized: 80, captured: 40, refunded: 0, outstanding: 40});
+    assert.deepEqual(await get(base, '/inventory'), {capacity: 10, available: 8, held: 1, confirmed: 1});
+  });
 });
 
 test('payment quotes bound lifetime captures and refunds, not just the net charge', async t => {

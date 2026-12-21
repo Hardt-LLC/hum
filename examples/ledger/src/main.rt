@@ -1,9 +1,9 @@
-//! A shared expense budget, stock reservations and authorized payment ledgers.
+//! A shared expense budget, stock reservations, payments and fixed-price order lines.
 #![dialect(Rust)]
 
 use hum::{bounded_transfer, Bind, Database, Fields, Invalid, Json, Request, Response, Router};
 use hum::query::{Column, Integer, Migration, Order, Table, Text};
-use hum::verified::{Inventory, Payment, Reservation, ReservationStatus};
+use hum::verified::{Inventory, LineOrder, Payment, Reservation, ReservationStatus, Revision, RevisionConflict};
 
 const OPENING: u32 = 10000;
 const ENTRIES: Table = Table::new("entries");
@@ -24,6 +24,7 @@ const MIGRATIONS: &[(&str, &str)] = &[
     ("opening-stock", "INSERT INTO inventory(id,capacity,held,confirmed) VALUES (1,10,0,0)"),
     ("reservations", "CREATE TABLE reservations(id INTEGER PRIMARY KEY, units INTEGER NOT NULL CHECK(units BETWEEN 1 AND 4294967295), state TEXT NOT NULL CHECK(state IN ('held','confirmed','released'))) STRICT"),
     ("payments", "CREATE TABLE payments(id INTEGER PRIMARY KEY, authorized INTEGER NOT NULL CHECK(authorized BETWEEN 1 AND 4294967295), captured INTEGER NOT NULL DEFAULT 0 CHECK(captured BETWEEN 0 AND authorized), refunded INTEGER NOT NULL DEFAULT 0 CHECK(refunded BETWEEN 0 AND captured)) STRICT"),
+    ("orders", "CREATE TABLE orders(id INTEGER PRIMARY KEY, units INTEGER NOT NULL CHECK(units BETWEEN 1 AND 4294967295), unit_cents INTEGER NOT NULL CHECK(unit_cents BETWEEN 1 AND 4294967295 / units), fulfilled INTEGER NOT NULL DEFAULT 0 CHECK(fulfilled BETWEEN 0 AND units), cancelled INTEGER NOT NULL DEFAULT 0 CHECK(cancelled BETWEEN 0 AND units - fulfilled), refunded INTEGER NOT NULL DEFAULT 0 CHECK(refunded BETWEEN 0 AND fulfilled * unit_cents), revision INTEGER NOT NULL DEFAULT 1 CHECK(revision BETWEEN 1 AND 2147483647)) STRICT"),
 ];
 
 struct Expense<'a> { memo: &'a str, cents: u32 }
@@ -249,6 +250,101 @@ fn change_payment(db: &mut Database, req: &Request, apply: fn(Payment, u32) -> O
     Ok(payment_reply(200, id, p))
 }
 
+struct OrderLine { units: u32, unit_cents: u32 }
+
+impl<'a> Bind<'a> for OrderLine {
+    fn bind(fields: Fields<'a>) -> Result<Self, Invalid> {
+        fields.only(&["units", "unit_cents"])?;
+        Ok(Self { units: fields.u32("units", 1, u32::MAX)?, unit_cents: fields.u32("unit_cents", 1, u32::MAX)? })
+    }
+}
+
+fn order_reply(status: u16, id: i64, revision: u32, order: LineOrder) -> Response {
+    let claim = order.claim();
+    let payment = order.payment();
+    Response::json(status, Json::object(vec![("id", Json::i64(id)), ("revision", Json::u32(revision)),
+        ("units", Json::u32(claim.units())), ("unit_cents", Json::u32(order.unit_cents())), ("pending", Json::u32(claim.pending())),
+        ("fulfilled", Json::u32(claim.fulfilled())), ("cancelled", Json::u32(claim.cancelled())), ("authorized", Json::u32(payment.authorized())),
+        ("captured", Json::u32(payment.captured())), ("refunded", Json::u32(payment.refunded())), ("outstanding", Json::u32(payment.outstanding()))]))
+}
+
+fn read_order(db: &Database, id: i64) -> Result<(u32, LineOrder), Response> {
+    let row = db.query("SELECT units,unit_cents,fulfilled,cancelled,refunded,revision FROM orders WHERE id = ?", vec![Json::i64(id)])?
+        .pop().ok_or_else(|| Response::error(404, "Order not found"))?;
+    let order = LineOrder::restore(stored_count(&row, "units")?, stored_count(&row, "unit_cents")?, stored_count(&row, "fulfilled")?,
+            stored_count(&row, "cancelled")?, stored_count(&row, "refunded")?).ok_or_else(|| Response::error(500, "Invalid stored order"))?;
+    Ok((stored_count(&row, "revision")?, order))
+}
+
+fn show_order(db: &Database, req: &Request) -> Result<Response, Response> {
+    let id = req.bind_params::<LedgerId>()?.0;
+    let (revision, order) = read_order(db, id)?;
+    Ok(order_reply(200, id, revision, order))
+}
+
+fn place_order(db: &mut Database, req: &Request) -> Result<Response, Response> {
+    let id = req.bind_params::<LedgerId>()?.0;
+    let line = req.bind_json::<OrderLine>()?;
+    db.transaction(|tx| {
+        let old = inventory(tx)?;
+        let (next, order) = LineOrder::place(old, line.units, line.unit_cents).ok_or_else(|| Response::error(409, "Order exceeds stock or payment limit"))?;
+        if tx.execute("INSERT INTO orders(id,units,unit_cents) VALUES (?,?,?) ON CONFLICT(id) DO NOTHING",
+                vec![Json::i64(id), Json::u32(line.units), Json::u32(line.unit_cents)])? != 1 {
+            return Err(Response::error(409, "Order ID already used"));
+        }
+        replace_stock(tx, old, next)?;
+        Ok(order_reply(201, id, 1, order))
+    })
+}
+
+struct OrderUnits { revision: u32, units: u32 }
+struct OrderCredit { revision: u32, cents: u32 }
+
+impl<'a> Bind<'a> for OrderUnits {
+    fn bind(fields: Fields<'a>) -> Result<Self, Invalid> {
+        fields.only(&["revision", "units"])?;
+        Ok(Self { revision: fields.u32("revision", 1, 2147483647)?, units: fields.u32("units", 1, u32::MAX)? })
+    }
+}
+
+impl<'a> Bind<'a> for OrderCredit {
+    fn bind(fields: Fields<'a>) -> Result<Self, Invalid> {
+        fields.only(&["revision", "cents"])?;
+        Ok(Self { revision: fields.u32("revision", 1, 2147483647)?, cents: fields.u32("cents", 1, u32::MAX)? })
+    }
+}
+
+type SettleUnits = fn(LineOrder, Inventory, u32) -> Option<(Inventory, LineOrder)>;
+enum OrderChange { Settle(u32, SettleUnits), Refund(u32) }
+
+fn change_order(db: &mut Database, id: i64, expected: u32, change: OrderChange) -> Result<Response, Response> {
+    db.transaction(|tx| {
+        let (observed, order) = read_order(tx, id)?;
+        let revision = Revision::advance(observed, expected)?;
+        let next = match change {
+            OrderChange::Refund(cents) => order.refund(cents).ok_or_else(|| Response::error(409, "Refund exceeds outstanding charge"))?,
+            OrderChange::Settle(units, settle) => {
+                let old = inventory(tx)?;
+                let (stock, next) = settle(order, old, units).ok_or_else(|| Response::error(409, "Insufficient pending units or backing stock"))?;
+                replace_stock(tx, old, stock)?;
+                next
+            }
+        };
+        if tx.execute("UPDATE orders SET fulfilled = ?,cancelled = ?,refunded = ?,revision = ? WHERE id = ? AND revision = ?",
+                vec![Json::u32(next.claim().fulfilled()), Json::u32(next.claim().cancelled()), Json::u32(next.payment().refunded()),
+                     Json::u32(revision.next()), Json::i64(id), Json::u32(revision.observed())])? != 1 {
+            return Err(RevisionConflict.into());
+        }
+        Ok(order_reply(200, id, revision.next(), next))
+    })
+}
+
+fn settle_units(db: &mut Database, req: &Request, settle: SettleUnits) -> Result<Response, Response> {
+    let id = req.bind_params::<LedgerId>()?.0;
+    let quote = req.bind_json::<OrderUnits>()?;
+    change_order(db, id, quote.revision, OrderChange::Settle(quote.units, settle))
+}
+
 fn main() -> std::io::Result<()> {
     let mut app = Router::new(Database::new());
     app.read("/", list);
@@ -265,5 +361,13 @@ fn main() -> std::io::Result<()> {
     app.try_post("/payments/:id", authorize_payment);
     app.try_post("/payments/:id/captures", |db, req| change_payment(db, req, Payment::capture));
     app.try_post("/payments/:id/refunds", |db, req| change_payment(db, req, Payment::refund));
+    app.try_read("/orders/:id", show_order);
+    app.try_post("/orders/:id", place_order);
+    app.try_post("/orders/:id/fulfill", |db, req| settle_units(db, req, LineOrder::fulfill));
+    app.try_post("/orders/:id/cancel", |db, req| settle_units(db, req, LineOrder::cancel));
+    app.try_post("/orders/:id/refund", |db, req| {
+        let quote = req.bind_json::<OrderCredit>()?;
+        change_order(db, req.bind_params::<LedgerId>()?.0, quote.revision, OrderChange::Refund(quote.cents))
+    });
     app.run_schema(&[Migration::History(MIGRATIONS)])
 }

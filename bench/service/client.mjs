@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import http from 'node:http';
+import {readFileSync} from 'node:fs';
 import {pathToFileURL} from 'node:url';
 import {setTimeout as delay} from 'node:timers/promises';
 
@@ -42,7 +43,7 @@ export function exchange(agent, method, path, status, {draft, check = empty, typ
         assert.equal(res.statusCode, status, `${method} ${path}: expected ${status}, got ${res.statusCode}`);
         if (type) assert.equal(res.headers['content-type']?.split(';')[0], type);
         check(Buffer.concat(chunks, size).toString('utf8'));
-        resolve();
+        resolve(res);
       } catch (err) { reject(err); }
     });
     req.once('error', reject); req.end(payload);
@@ -91,8 +92,21 @@ async function prepare(db) {
 // Leave a full B-tree leaf and heap page between concurrent clients even
 // for tiny trials. Distinct rows on one index page can still conflict at SSI.
 const writerStride = 2048;
-async function batch(scenario, units, clients, measure, offset = 0) {
+export function serverTiming(headers) {
+  const queue = [], worker = [];
+  for (const header of headers) {
+    const m = /^queue;dur=(\d+(?:\.\d{1,3})?), worker;dur=(\d+(?:\.\d{1,3})?)$/.exec(header);
+    assert.ok(m, 'Missing or invalid hosted Server-Timing');
+    const q = Math.round(Number(m[1]) * 1000), w = Math.round(Number(m[2]) * 1000);
+    assert.ok(Number.isSafeInteger(q) && Number.isSafeInteger(w), 'Invalid Server-Timing duration');
+    queue.push(q); worker.push(w);
+  }
+  return {queue:distribution(queue), worker:distribution(worker)};
+}
+async function batch(scenario, units, clients, measure, offset = 0, captureTiming = false) {
   const agents = Array.from({length: clients}, agent), byOperation = new Map();
+  // Collect the same header on every CRUD lane. Only hosted Hum promises its format.
+  const headers = measure && scenario === 'postgres-crud' && new Map();
   let stopped = false;
   const started = measure && performance.now();
   try {
@@ -100,11 +114,15 @@ async function batch(scenario, units, clients, measure, offset = 0) {
       async function issue(op, method, path, status, opts) {
         if (stopped) throw new Error('Trial aborted');
         const start = measure && performance.now();
-        await exchange(a, method, path, status, opts);
+        const response = await exchange(a, method, path, status, opts);
         if (!measure) return;
         const us = (performance.now() - start) * 1000;
         if (!byOperation.has(op)) byOperation.set(op, []);
         byOperation.get(op).push(us);
+        if (headers) {
+          if (!headers.has(op)) headers.set(op, []);
+          headers.get(op).push(response.headers['server-timing']);
+        }
       }
       for (let i = lane; i < units; i += clients) {
         if (scenario === 'postgres-list') await issue('list', 'GET', '/notes', 200, rows(fixture));
@@ -127,6 +145,8 @@ async function batch(scenario, units, clients, measure, offset = 0) {
     if (!measure) return;
     const seconds = (performance.now() - started) / 1000;
     const operations = Object.fromEntries([...byOperation].map(([op, us]) => [op, {requests: us.length, ...distribution(us)}]));
+    // Header parsing and percentile sorting are outside the measured batch.
+    if (captureTiming) for (const [op, values] of headers) operations[op].server_timing = serverTiming(values);
     if (byOperation.size === 1) {
       const [one] = Object.values(operations);
       return {...one, seconds, requests_per_second: one.requests / seconds, operations};
@@ -151,7 +171,7 @@ export function splitBudget(sessions, transport = 'unix') {
 
 // Outside the clock, fill the lazy TCP pools and observe simultaneous work,
 // rather than inferring a read/write split from the number of idle connections.
-async function tcpBudget(db, nativeTcp) {
+async function tcpBudget(db, nativeTcp, audit) {
   const probes = Array.from({length: 5}, agent);
   await db.query('BEGIN');
   let pending;
@@ -164,7 +184,7 @@ async function tcpBudget(db, nativeTcp) {
     for (;;) {
       // Lazy pools can open new sessions while this lock transaction is polling.
       await db.query('SELECT pg_stat_clear_snapshot()');
-      const {rows: locks} = await db.query(`SELECT l.mode, a.application_name, a.client_addr IS NULL AS local FROM pg_locks l
+      const {rows: locks} = await db.query(`SELECT a.pid, l.mode, a.application_name, a.client_addr IS NULL AS local FROM pg_locks l
         JOIN pg_stat_activity a ON a.pid=l.pid WHERE locktype='relation' AND NOT granted
         AND database=(SELECT oid FROM pg_database WHERE datname=current_database()) AND relation='notes'::regclass`);
       if (locks.length >= 3) {
@@ -172,6 +192,7 @@ async function tcpBudget(db, nativeTcp) {
         const writers = locks.filter(l => l.mode === 'RowExclusiveLock').length;
         assert.deepEqual([locks.length, readers, writers], [3, 2, 1], 'Expected two concurrent reads and one write');
         assert.ok(locks.every(l => l.local === false), 'Waiting sessions must use TCP');
+        if (audit) await audit(locks.map(l => l.pid));
         if (nativeTcp) {
           const role = mode => locks.find(l => l.mode === mode).application_name;
           for (const l of locks) assert.equal(l.application_name, l.mode === 'AccessShareLock' ? 'hum-native-reader' : 'hum-native-writer');
@@ -190,13 +211,35 @@ async function tcpBudget(db, nativeTcp) {
   }
 }
 
+// The receipt is written by the connector before it acknowledges startup, not by the app.
+// Tie the upstream SYSTEM_USER to exactly the backends observed by an independent socket client.
+export function authenticationEvidence(sessions, receipts, rules) {
+  assert.deepEqual(rules, [{type:'hostssl', database:['native'], user_name:['bench'], address:'127.0.0.1',
+    netmask:'255.255.255.255', auth_method:'scram-sha-256', error:null}], 'Unexpected active benchmark HBA configuration');
+  const byPid = new Map(receipts.map(r => [r.pid,r.system_user]));
+  assert.equal(byPid.size, receipts.length, 'Ambiguous authentication receipts');
+  // The connector uses a fresh append-only log for each server. A fourth
+  // receipt means a reconnect, even if three sessions are currently open.
+  assert.equal(receipts.length, 3, 'Expected exactly three authenticated logins without reconnects');
+  assert.equal(sessions.length, 3, 'Expected all three verified sessions to remain open');
+  assert.equal(new Set(sessions.map(s => s.pid)).size, sessions.length);
+  for (const s of sessions) {
+    assert.equal(s.usename, 'bench'); assert.equal(s.address, '127.0.0.1');
+    assert.equal(s.ssl, true); assert.equal(s.version, 'TLSv1.3');
+    assert.equal(byPid.get(s.pid), 'scram-sha-256:bench', 'Missing SCRAM login for application backend');
+  }
+  return {hba_method:rules[0].auth_method, system_user:byPid.get(sessions[0].pid),
+    tls_version:sessions[0].version, verified_sessions:sessions.length};
+}
+
 async function trial() {
   const {Client} = await import('pg');
   const [framework, roundText, positionText, clientsText, warmText, unitsText, writerText, revision, pair] = process.argv.slice(2);
   const [round, clients, warm, units] = [roundText, clientsText, warmText, unitsText].map(Number);
   const native = framework === 'hum-native', split = framework === 'hum-split';
   const position = revision ? Number(pair) : split ? 'after-native' : native ? 'after-pool' : Number(positionText);
-  const db = new Client({connectionString: process.env.HUM_DATABASE});
+  const authenticated = process.env.HUM_BENCH_AUTHENTICATED === '1';
+  const db = new Client(authenticated ? {host:'/var/run/postgresql', database:'native', user:'postgres'} : {connectionString: process.env.HUM_DATABASE});
   await db.connect();
   try {
     const {rows: [database]} = await db.query(`SELECT current_setting('server_version') AS version,
@@ -239,20 +282,28 @@ async function trial() {
     if (split) splitBudget(await sessions());
     const nativeTcp = framework === 'hum-tcp';
     if (nativeTcp) splitBudget(await sessions(), 'tcp');
-    const tcp = nativeTcp || (!revision && !native && !split) ? await tcpBudget(db, nativeTcp) : undefined;
+    const audit = authenticated && (async locked => {
+      const {rows: open} = await db.query(`SELECT a.pid, a.usename, host(a.client_addr) AS address, s.ssl, s.version FROM pg_stat_activity a
+        LEFT JOIN pg_stat_ssl s USING (pid) WHERE a.datname=current_database() AND a.backend_type='client backend' AND a.pid<>pg_backend_pid()`);
+      if (locked) assert.deepEqual(new Set(open.map(s => s.pid)), new Set(locked), 'Lock holders must be the audited sessions');
+      const {rows: rules} = await db.query(`SELECT type, database, user_name, address, netmask, auth_method, error FROM pg_hba_file_rules
+        WHERE type IS DISTINCT FROM 'local' OR error IS NOT NULL`);
+      return authenticationEvidence(open, readFileSync('/audit/receipts','utf8').trimEnd().split('\n').map(s => JSON.parse(s)), rules);
+    });
+    const tcp = nativeTcp || (!revision && !native && !split) ? await tcpBudget(db, nativeTcp, audit) : undefined;
     const scenarios = ['postgres-crud', 'postgres-list', 'postgres-ssr'];
     for (let i = 0; i < scenarios.length; i++) {
       const scenario = scenarios[(round - 1 + i) % scenarios.length];
       await batch(scenario, warm, clients, false); await verify();
-      const m = await batch(scenario, units, clients, true); await verify();
-      const budget = split ? splitBudget(await sessions()) : tcp;
+      const m = await batch(scenario, units, clients, true, 0, framework === 'hum' && scenario === 'postgres-crud'); await verify();
+      const budget = split ? splitBudget(await sessions()) : audit ? {...tcp, authentication:await audit()} : tcp;
       if (tcp) {
         const open = await sessions();
         if (nativeTcp) splitBudget(open, 'tcp');
         assert.ok(open.length > 0 && open.length <= tcp.reader_connections + tcp.writer_connections && open.every(s => !s.local),
           'Unexpected session count or transport in TCP comparison');
       }
-      console.log(JSON.stringify({type: revision ? 'paired' : split ? 'native-split' : native ? 'native-sql' : 'trial', revision: revision || undefined,
+      console.log(JSON.stringify({type: authenticated ? 'authenticated' : revision ? 'paired' : split ? 'native-split' : native ? 'native-sql' : 'trial', revision: revision || undefined,
         framework, scenario, round, position, scenario_position: i + 1, ...budget,
         database, clients, warmup_units: warm, measured_units: units, ...m}));
     }

@@ -1,9 +1,12 @@
-//! Native machine keys: a private startup snapshot, never a client-selected identity.
+//! A private machine-key snapshot and optional process-local session and quota state.
+use crate::Response;
 use std::fs::{self, OpenOptions};
 use std::hint::black_box;
 use std::io::{self, Read};
 use std::os::linux;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::sync::Mutex;
+use std::time::Instant;
 
 const PATH: &str = "/run/secrets/hum_native_keys";
 const LIMIT: u64 = 16384;
@@ -11,12 +14,45 @@ const KEY_BYTES: usize = 64; // 32 random bytes in lowercase hex, compared as is
 const MAX_KEYS: usize = 64;
 
 struct Entry { user: String, roles: String, key: [u8; KEY_BYTES] }
-pub(super) struct Keys { entries: Vec<Entry> }
+pub(super) struct Keys { entries: Vec<Entry>, policy: Option<Policy> }
+
+const MAX_SESSIONS: usize = 128;
+const PER_KEY: usize = 8;
+const SESSION_PATH: &str = "/_hum/native/session";
+
+struct Session { handle: [u8; KEY_BYTES], key: usize, issued: Instant }
+struct State { sessions: Vec<Session>, windows: Vec<(u64, usize)>, start: Instant }
+struct Policy { ttl: u64, rate: usize, state: Mutex<State> }
+
+pub(super) enum Admission<'a> { Principal(&'a str, &'a str, bool), Control(Response) }
+
+impl State {
+    #[unconfined]
+    fn issue(&mut self, key: usize, now: Instant, ttl: u64) -> Result<Response, u16> {
+        self.sessions.retain(|s| now.duration_since(s.issued).as_secs() < ttl);
+        if self.sessions.iter().filter(|s| s.key == key).count() >= PER_KEY { return Err(429); }
+        if self.sessions.len() == MAX_SESSIONS { return Err(503); }
+        // Linux getrandom(GRND_NONBLOCK) never uses uninitialized entropy. Refuse
+        // a short read, EINTR, EAGAIN or denied syscall; there is no fallback.
+        let mut random = [0u8; 32];
+        if linux::getrandom(&mut random, 1) != 32 { return Err(503); }
+        let mut handle = [0u8; KEY_BYTES];
+        let hex = b"0123456789abcdef";
+        for (i, byte) in random.iter().copied().enumerate() {
+            handle[i * 2] = hex[(byte >> 4) as usize];
+            handle[i * 2 + 1] = hex[(byte & 15) as usize];
+        }
+        if self.sessions.iter().any(|s| same_key(&s.handle, &handle)) { return Err(503); }
+        let body = format!("{{\"token\":\"hs1_{}\",\"expires_in\":{}}}", std::str::from_utf8(&handle).unwrap(), ttl);
+        self.sessions.push(Session { handle, key, issued: now });
+        Ok(Response::new(201, "json", body))
+    }
+}
 
 fn invalid() -> io::Error { io::Error::new(io::ErrorKind::InvalidData, "Invalid native key file") }
 
 // Never branch on a mismatched prefix or replace the reduction with memcmp.
-// Both callers check the public token width before reading any key material.
+// Callers check the public token width before reading any key material.
 fn same_key(stored: &[u8; KEY_BYTES], supplied: &[u8]) -> bool {
     let mut difference = 0u8;
     for i in 0..KEY_BYTES { difference |= black_box(stored[i] ^ supplied[i]); }
@@ -25,7 +61,7 @@ fn same_key(stored: &[u8; KEY_BYTES], supplied: &[u8]) -> bool {
 
 impl Keys {
     #[unconfined]
-    pub(super) fn load() -> io::Result<Self> {
+    pub(super) fn load(ttl: usize, rate: usize) -> io::Result<Self> {
         if !fs::symlink_metadata(PATH).map_err(|_| invalid())?.is_file() { return Err(invalid()); }
         // O_NOFOLLOW | O_NONBLOCK: do not follow a replacement symlink or block on a FIFO.
         let file = OpenOptions::new().read(true).custom_flags(0o400000 | 0o4000).open(PATH).map_err(|_| invalid())?;
@@ -35,7 +71,21 @@ impl Keys {
         let mut bytes = Vec::with_capacity(meta.len() as usize);
         file.take(LIMIT + 1).read_to_end(&mut bytes).map_err(|_| invalid())?;
         if bytes.len() as u64 != meta.len() { return Err(invalid()); }
-        Self::parse(std::str::from_utf8(&bytes).map_err(|_| invalid())?).ok_or_else(invalid)
+        let mut keys = Self::parse(std::str::from_utf8(&bytes).map_err(|_| invalid())?).ok_or_else(invalid)?;
+        if ttl != 0 || rate != 0 {
+            let windows = if rate != 0 { vec![(0, 0); keys.entries.len()] } else { Vec::new() };
+            keys.policy = Some(Policy { ttl: ttl as u64, rate,
+                state: Mutex::new(State { sessions: Vec::new(), windows, start: Instant::now() }) });
+        }
+        Ok(keys)
+    }
+
+    // Loading a snapshot or migrating PostgreSQL may take part of a window.
+    #[unconfined]
+    pub(super) fn listening(&self) {
+        if let Some(policy) = &self.policy {
+            if policy.rate != 0 { policy.state.lock().unwrap().start = Instant::now(); }
+        }
     }
 
     fn parse(text: &str) -> Option<Self> {
@@ -60,18 +110,75 @@ impl Keys {
             key.copy_from_slice(raw.as_bytes());
             entries.push(Entry { user: user.to_string(), roles: roles.to_string(), key });
         }
-        Some(Self { entries })
+        Some(Self { entries, policy: None })
     }
 
-    pub(super) fn principal(&self, authorization: &str) -> Option<(&str, &str)> {
-        let (scheme, value) = authorization.split_once(' ')?;
+    fn principal(&self, key: usize, session: bool) -> Admission<'_> {
+        let entry = &self.entries[key];
+        Admission::Principal(&entry.user, &entry.roles, session)
+    }
+
+    #[unconfined]
+    pub(super) fn admit(&self, authorization: &str, method: &str, target: &str, length: usize, complete: bool) -> Result<Admission<'_>, u16> {
+        let (scheme, value) = authorization.split_once(' ').ok_or(401u16)?;
+        if !scheme.eq_ignore_ascii_case("Bearer") { return Err(401); }
         let value = value.trim_start_matches(' ');
-        if !scheme.eq_ignore_ascii_case("Bearer") || value.len() != KEY_BYTES { return None; }
-        let mut principal = None;
-        for entry in &self.entries {
-            if same_key(&entry.key, value.as_bytes()) { principal = Some((entry.user.as_str(), entry.roles.as_str())); }
+        let mut machine = None;
+        let handle = if let Some(handle) = value.strip_prefix("hs1_") {
+            if handle.len() != KEY_BYTES { return Err(401); }
+            Some(handle.as_bytes())
+        } else {
+            if value.len() != KEY_BYTES { return Err(401); }
+            for (i, entry) in self.entries.iter().enumerate() {
+                if same_key(&entry.key, value.as_bytes()) { machine = Some(i); }
+            }
+            if machine.is_none() { return Err(401); }
+            None
+        };
+        // No lock or clock read on the original machine-key path.
+        let Some(policy) = &self.policy else { return Ok(self.principal(machine.ok_or(401u16)?, false)); };
+        let mut state = policy.state.lock().unwrap();
+        let now = Instant::now();
+        let session = if let Some(handle) = handle {
+            if policy.ttl == 0 { return Err(401); }
+            let mut found = None;
+            for (i, s) in state.sessions.iter().enumerate() {
+                if same_key(&s.handle, handle) && now.duration_since(s.issued).as_secs() < policy.ttl { found = Some(i); }
+            }
+            Some(found.ok_or(401u16)?)
+        } else { None };
+        let key = match session { Some(i) => state.sessions[i].key, None => machine.unwrap() };
+        // Authenticate fragmented frames immediately, rechecking on completion.
+        // Only whole requests spend quota, mint a credential or remove one.
+        if !complete { return Ok(self.principal(key, session.is_some())); }
+        // Only revoking a live handle is free, not malformed control requests.
+        if method == "DELETE" && target == SESSION_PATH && length == 0 {
+            if let Some(i) = session {
+                state.sessions.swap_remove(i);
+                return Ok(Admission::Control(Response::empty(204)));
+            }
         }
-        principal
+        if policy.rate != 0 {
+            let window = now.duration_since(state.start).as_secs() / 60;
+            let entry = &mut state.windows[key];
+            if entry.0 != window { *entry = (window, 0); }
+            // This frame is fully consumed. A pipelined self-revocation may still proceed.
+            if entry.1 >= policy.rate { return Ok(Admission::Control(Response::error(429, super::reason(429)))); }
+            entry.1 += 1;
+        }
+        if policy.ttl != 0 && target.split('?').next() == Some(SESSION_PATH) {
+            if target != SESSION_PATH || length != 0 { return Err(400); }
+            if method == "DELETE" { return Err(403); }
+            if method != "POST" {
+                let mut response = Response::error(405, "Use POST or DELETE for a native session");
+                response.allow = "POST, DELETE".to_string();
+                return Ok(Admission::Control(response));
+            }
+            if session.is_some() { return Err(403); }
+            let reply = state.issue(key, now, policy.ttl).unwrap_or_else(|status| Response::error(status, super::reason(status)));
+            return Ok(Admission::Control(reply));
+        }
+        Ok(self.principal(key, session.is_some()))
     }
 }
 

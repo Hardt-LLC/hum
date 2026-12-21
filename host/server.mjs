@@ -368,7 +368,9 @@ export function createServer({ command, args = [], css, title = 'Hum', lang = 'e
 }
 
 async function main(argv) {
-  if (process.env.HUM_NATIVE_KEYS !== undefined) throw error(400, 'HUM_NATIVE_KEYS is for the native server, not the Node host.');
+  for (const name of ['HUM_NATIVE_KEYS', 'HUM_NATIVE_SESSION_TTL', 'HUM_NATIVE_RATE_LIMIT']) {
+    if (process.env[name] !== undefined) throw error(400, `${name} is for the native server, not the Node host.`);
+  }
   const sep = argv.indexOf('--');
   if (sep < 0 || !argv[sep + 1]) throw error(400, 'Usage: node host/server.mjs [--production] [--port N] [--title TEXT] [--css FILE] [--lang LANG] -- COMMAND [ARGS...]');
   const {values} = parseArgs({args: argv.slice(0, sep), options: {

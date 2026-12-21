@@ -26,16 +26,16 @@ if [[ -f host/new.mjs ]]; then default=examples/desk; fi
 usage() {
     echo 'Usage: ./hum {dev|watch|serve|native} [package] [port] | ./hum {build|export} [package] | ./hum worker [package] [args...] | ./hum test | ./hum release [package] [image:tag]' >&2
     if [[ -f host/new.mjs ]]; then
-        echo 'Create a standalone app: ./hum new [--server|--api|--sql|--jobs|--fieldnotes|--relay|--triage] [--ci] <destination>' >&2
+        echo 'Choose a starter: ./hum new --list | ./hum new [--server|--api|--sql|--jobs|--fieldnotes|--relay|--triage|--native] [--postgres] [--ci] [--dry-run] <destination>' >&2
         echo 'Generate a resource API: ./hum generate resource <name> <field>:<text|integer|bool>... [--ci] [--dry-run]' >&2
         echo 'Generate related APIs: ./hum generate models <name> <schema.json> [--admin] [--ci] [--dry-run]' >&2
         echo 'Plan model changes: ./hum generate models <name> <schema.json> --update [--previous old.json] [--apply]' >&2
     fi
     echo 'Check an app: ./hum fmt [package] [--check] | ./hum check [package] | ./hum openapi [package] | ./hum routes [package] [--json]' >&2
     echo 'Manage an app: ./hum doctor | ./hum add {postgres|identity|websocket|redis|s3} ... | ./hum migrate [package] [--status|--check]' >&2
-    echo 'Dependencies: ./hum package {search|versions|install|update|list|verify|restore} ... | ./hum pg-tunnel {up|socket|down} NAME' >&2
+    echo 'Dependencies: ./hum package {search|versions|install|update|list|status|verify|restore} ... | ./hum pg-tunnel {up|socket|down} NAME' >&2
     echo 'Issue an HTTP access key: ./hum key USER KEY_FILE [--roles ROLE[,ROLE...]]' >&2
-    echo 'Deploy a private release: ./hum deploy IMAGE [--keys|--identity] [--apply]' >&2
+    echo 'Deploy a private release: ./hum deploy IMAGE [--keys|--identity] [--rollback-from CURRENT_IMAGE_ID] [--apply]' >&2
     echo 'Check sign-in settings offline: ./hum identity check <config> [--origin https://app.example]' >&2
     echo "Default package: $default. A package and its rattle_binary have the same name." >&2
     exit 2
@@ -120,8 +120,8 @@ release() (
 )
 
 command=${1:-dev}
-if [[ -n ${HUM_NATIVE_KEYS+x} && ( $command = dev || $command = watch || $command = serve ) ]]; then
-    echo 'HUM_NATIVE_KEYS requires ./hum native. Use HUM_KEYS for hosted access keys.' >&2
+if [[ -n ${HUM_NATIVE_KEYS+x}${HUM_NATIVE_SESSION_TTL+x}${HUM_NATIVE_RATE_LIMIT+x} && ( $command = dev || $command = watch || $command = serve ) ]]; then
+    echo 'HUM_NATIVE_KEYS, HUM_NATIVE_SESSION_TTL and HUM_NATIVE_RATE_LIMIT require ./hum native. Use HUM_KEYS for hosted access keys.' >&2
     exit 1
 fi
 case "$command" in
@@ -181,7 +181,7 @@ case "$command" in
             if (( ${#tests[@]} )); then exec node --test "${tests[@]}"; fi
             exit 0
         fi
-        build test examples/desk examples/counter examples/server examples/api examples/ledger examples/gateway examples/native examples/dispatch examples/jobs examples/catalog examples/fieldnotes examples/relay examples/triage site bench/routes bench/service/app bench/service/codec
+        build test examples/desk examples/counter examples/server examples/api examples/ledger examples/gateway examples/native examples/dispatch examples/jobs examples/catalog examples/fieldnotes examples/relay examples/triage site bench/routes bench/service/app bench/service/codec bench/reliability/app
         exec node --test bench/service/{client,regression}.test.mjs tests/{auth,board,catalog,dispatch,fieldnotes,files,gateway,generate,http,identity,jobs,ledger,live,native,new,operations,package,pg-tunnel,policy,postgres,records,redis,relay,s3,security,service,sql,state,store,streams,tools,triage,watch}.test.mjs ;;
     watch)
         [[ $# -le 3 ]] || usage
@@ -219,6 +219,17 @@ if [[ $command = native ]]; then
     workers=${HUM_NATIVE_WORKERS-1}
     [[ $workers =~ ^[1-8]$ ]] || { echo 'Expected HUM_NATIVE_WORKERS from 1 to 8.' >&2; exit 2; }
     native=(--hum-native "$workers")
+    probe=keys
+    if [[ -n ${HUM_NATIVE_SESSION_TTL+x}${HUM_NATIVE_RATE_LIMIT+x} ]]; then
+        [[ -n ${HUM_NATIVE_KEYS:-} ]] || { echo 'Native sessions and rate limits require HUM_NATIVE_KEYS.' >&2; exit 2; }
+        if [[ -n ${HUM_NATIVE_SESSION_TTL+x} ]] && [[ ! $HUM_NATIVE_SESSION_TTL =~ ^[1-9][0-9]{0,3}$ || $HUM_NATIVE_SESSION_TTL -gt 3600 ]]; then
+            echo 'Expected HUM_NATIVE_SESSION_TTL from 1 to 3600 seconds.' >&2; exit 2
+        fi
+        if [[ -n ${HUM_NATIVE_RATE_LIMIT+x} ]] && [[ ! $HUM_NATIVE_RATE_LIMIT =~ ^[1-9][0-9]{0,4}$ || $HUM_NATIVE_RATE_LIMIT -gt 10000 ]]; then
+            echo 'Expected HUM_NATIVE_RATE_LIMIT from 1 to 10000 requests per minute.' >&2; exit 2
+        fi
+        probe=auth
+    fi
     if [[ -n ${HUM_NATIVE_PG_TUNNEL+x} ]]; then
         if [[ -n ${HUM_NATIVE_PG_TCP_CONTAINER+x}${HUM_NATIVE_PG_SOCKET+x}${HUM_NATIVE_STORE+x} || ! $HUM_NATIVE_PG_TUNNEL =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,62}$ ]]; then
             echo 'HUM_NATIVE_PG_TUNNEL requires one connector name and no other storage setting.' >&2
@@ -256,14 +267,19 @@ if [[ $command = native ]]; then
         # Probe the actual entry point without credentials, storage or a published
         # port. A legacy run_native() may ignore arguments and listen indefinitely.
         if ! capability=$("${runtime[@]}" --network none --user 65534:65534 "$image" \
-                timeout -k 1 3 /app --hum-probe-native-keys | head -c 64) || [[ $capability != hum-native-keys-v1 ]]; then
-            echo 'Native key probe failed. Rebuild with the current Hum library and use Native::from_args().' >&2
+                timeout -k 1 3 /app "--hum-probe-native-$probe" | head -c 64) || [[ $capability != "hum-native-$probe-v1" ]]; then
+            echo 'Native access probe failed. Rebuild with the current Hum library and use Native::from_args().' >&2
             exit 2
         fi
         listen=4318
         runtime+=(--mount "type=bind,src=$keys,dst=/run/secrets/hum_native_keys,readonly")
         native+=(--keys)
         access='bearer keys required'
+        if [[ -n ${HUM_NATIVE_SESSION_TTL+x} ]]; then
+            native+=(--sessions "$HUM_NATIVE_SESSION_TTL")
+            access='bearer keys or sessions required'
+        fi
+        if [[ -n ${HUM_NATIVE_RATE_LIMIT+x} ]]; then native+=(--rate-limit "$HUM_NATIVE_RATE_LIMIT"); fi
     fi
     if [[ -n ${HUM_NATIVE_PG_TCP_CONTAINER+x} ]]; then
         if [[ -n ${HUM_NATIVE_PG_SOCKET+x}${HUM_NATIVE_STORE+x} || ! $HUM_NATIVE_PG_TCP_CONTAINER =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]]; then

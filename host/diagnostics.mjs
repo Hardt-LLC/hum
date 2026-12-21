@@ -13,6 +13,9 @@ const rules = [
   [/\bborrow(?:ed|ing)?\b|doesn't live long enough/, 'Follow the compiler’s borrow and use locations. End the borrow before reusing or mutating the value.'],
   [/nothing named .+ is in scope|unresolved import/, 'Check the spelling, the `use` declaration and the package’s BUILD.bazel deps.'],
   [/proofs\/ doesn't answer|its tactic doesn't prove|goal .+ is false|default_tactic|precondition|postcondition/, 'Check the named goal against the function contract and its callers. Supply the missing guard, invariant or proof rather than disabling the check.'],
+  [/^error: expected `.+`, found `.+`$/, 'Compare the marked expression’s type with the parameter or return type. Check ownership and reference levels before adding a conversion.'],
+  [/^error: this needs a type annotation$/, 'Annotate the marked binding or the closure parameter so Rattle can determine the concrete type.'],
+  [/^error: this call takes \d+ arguments?, but has \d+$/, 'Compare the call with the function declaration. Check the number and order of arguments, including any router state or request parameter.'],
   [/^error: expected |brace is never closed|delimiter/, 'Inspect the marked token and its preceding declaration for a missing separator or unmatched delimiter.'],
 ];
 
@@ -54,7 +57,9 @@ export async function diagnose(input, output, pkg) {
       pending = {message: rules.find(([pattern]) => pattern.test(line))?.[1]};
     } else if (line.startsWith('ERROR: ')) {
       const target = /no such target '([^']+)'/.exec(line)?.[1];
-      if (target === `//${pkg}:${basename(pkg)}`) {
+      if (/no such (?:target|package) '(?:(?:@@)?\/\/)?hum_packages\//.test(line)) {
+        add('Run ./hum package status. For a missing pin run ./hum package restore; for a verified pin use its exact //hum_packages/ label from ./hum package list.');
+      } else if (target === `//${pkg}:${basename(pkg)}`) {
         add(`In ${pkg}/BUILD.bazel, declare a rattle_binary named "${basename(pkg)}" or select a different package.`);
       } else if (target) {
         add('Check the BUILD.bazel deps in the failing label; the dependency must name a declared target.');
@@ -69,6 +74,6 @@ export async function diagnose(input, output, pkg) {
   for (const hint of hints) console.error(`Hum hint: ${hint}`);
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (process.argv[1] && import.meta.url === import.meta.resolve(pathToFileURL(process.argv[1]).href)) {
   await diagnose(process.stdin, process.stdout, process.argv[2]);
 }

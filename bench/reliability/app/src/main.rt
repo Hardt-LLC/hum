@@ -1,0 +1,42 @@
+//! Isolated recovery drill. The counter deliberately has no idempotency key:
+//! replaying a successful increment would be visible in the final database.
+#![dialect(Rust)]
+
+use hum::{Database, Json, Request, Response, Router};
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::time::Duration;
+
+const SCHEMA: &[(&str, &str)] = &[("counters", "CREATE TABLE counters(slot INTEGER PRIMARY KEY, hits INTEGER NOT NULL CHECK(hits > 0)) STRICT")];
+
+fn slot(req: &Request) -> Result<Json, Response> {
+    req.params().u32("slot").filter(|n| *n <= 32).map(Json::u32)
+        .ok_or_else(|| Response::error(400, "Invalid counter slot"))
+}
+
+fn increment(db: &mut Database, req: &Request) -> Result<Response, Response> {
+    db.execute("INSERT INTO counters(slot,hits) VALUES (?,1) ON CONFLICT(slot) DO UPDATE SET hits=hits+1", vec![slot(req)?])?;
+    Ok(Response::empty(204))
+}
+
+#[unconfined]
+fn interrupt(db: &mut Database, req: &Request) -> Result<Response, Response> {
+    let reply = increment(db, req)?;
+    // The host hasn't received a handler response or committed. Signal the
+    // driver out of band; a second dispatch also produces a second marker.
+    OpenOptions::new().create(true).append(true).open("attempts").and_then(|mut f| f.write_all(b"x"))
+        .map_err(|_| Response::error(500, "Cannot mark interrupt boundary"))?;
+    std::thread::sleep(Duration::from_secs(15));
+    Ok(reply)
+}
+
+fn main() -> std::io::Result<()> {
+    let mut app = Router::new(Database::new());
+    app.try_post("/count/:slot", increment);
+    app.try_post("/interrupt/:slot", interrupt);
+    app.try_read("/count/:slot", |db, req| {
+        let rows = db.query("SELECT hits FROM counters WHERE slot = ?", vec![slot(req)?])?;
+        Ok(Response::json(200, Json::Array(rows)))
+    });
+    app.run_sql(SCHEMA)
+}

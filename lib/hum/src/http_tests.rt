@@ -270,6 +270,9 @@ fn trace_fields_do_not_replace_authentication_or_enable_spoofed_metadata() {
     let mut app = Router::new(());
     app.read("/", |_, req| Response::text(200, req.request_id().unwrap_or("none")));
     let id = "a0123456789abcdef0123456789abcde";
+    app.read("/browser", |_, req| Response::empty(if req.has_browser_session() { 204 } else { 403 }));
+    assert_eq!(app.receive("GET\t/browser\tlee\t\t\tsession").unwrap().status(), 204);
+    assert_eq!(app.receive(&format!("GET\t/browser\tlee\t\t\ttrace={}", id)).unwrap().status(), 403);
     let request = format!("GET\t/\tlee\t\t\tsession\ttrace={}", id);
     assert_eq!(app.receive(&request).unwrap().body(), id);
     assert_eq!(app.handle("GET", "/", "", "").body(), "none");

@@ -3,18 +3,25 @@
 # or printing the rendered Compose model (it may contain credentials).
 set -euo pipefail
 fail() { printf '%s\n' "$1" >&2; exit 2; }
-usage() { fail 'Usage: ./hum deploy IMAGE [--keys|--identity] [--apply]'; }
+usage() { fail 'Usage: ./hum deploy IMAGE [--keys|--identity] [--rollback-from CURRENT_IMAGE_ID] [--apply]'; }
+full_id() { [[ $1 =~ ^sha256:[0-9a-f]{64}$ ]]; }
 [[ $# -ge 1 && $1 =~ ^[a-zA-Z0-9][a-zA-Z0-9_./:@-]*$ ]] || usage
 export HUM_IMAGE=$1
 shift
 apply=false
 overlay=''
-for flag in "$@"; do
-    case $flag in
-        --keys|--identity) [[ -z $overlay ]] || usage; overlay=${flag#--} ;;
+from=''
+while (( $# )); do
+    case $1 in
+        --keys|--identity) [[ -z $overlay ]] || usage; overlay=${1#--} ;;
         --apply) [[ $apply = false ]] || usage; apply=true ;;
+        --rollback-from)
+            [[ $# -ge 2 && -z $from ]] || usage
+            from=$2; shift
+            full_id "$from" && full_id "$HUM_IMAGE" || fail 'Rollback requires a full image ID (sha256: plus 64 lowercase hex digits) for both images.' ;;
         *) usage ;;
     esac
+    shift
 done
 [[ ${HUM_SECRETS_DIR:-} = /* && -d $HUM_SECRETS_DIR ]] || fail 'Set HUM_SECRETS_DIR to an absolute private directory.'
 files=(proxy users)
@@ -37,41 +44,93 @@ fi
 # a liveness endpoint, or a shell command that only mentions /readyz.
 probe="fetch('http://127.0.0.1:4317/readyz').then(r => process.exit(r.ok ? 0 : 1), () => process.exit(1))"
 candidate=$(docker image inspect -f '{{.Id}}' "$HUM_IMAGE")
+full_id "$candidate" || fail 'Could not resolve the local candidate image ID.'
+[[ -z $from || $candidate = "$HUM_IMAGE" ]] || fail 'The local image does not match the requested previous image ID.'
 test_cmd=$(docker image inspect -f '{{with .Config.Healthcheck}}{{if eq (len .Test) 4}}{{range .Test}}{{println .}}{{end}}{{end}}{{end}}' "$candidate")
 [[ $test_cmd = $'CMD\nnode\n-e\n'"$probe" ]] || fail 'Use a local Hum release with the standard readiness health check.'
 current=$("${compose[@]}" ps --all --quiet app)
+previous=''
+recorded=''
 if [[ -n $current ]]; then
     # Include stopped releases. Never silently drop a second factor when a
     # subsequent invocation accidentally omits the matching overlay.
     mounts=$(docker container inspect -f '{{range .Mounts}}{{println .Destination}}{{end}}' "$current")
-    # Select only the storage path and login mode. Never dump the environment
-    # (which can also contain a database URL or a provider client secret).
-    login=$(docker container inspect -f '{{range .Config.Env}}{{$k := index (split . "=") 0}}{{if or (eq $k "HUM_ACCOUNTS") (eq $k "HUM_AUTH_MODE")}}{{println .}}{{end}}{{end}}' "$current")
+    # Never print selected values: the database URL may contain credentials.
+    database=/var/lib/hum/app.sqlite
+    settings=$(docker container inspect -f '{{range .Config.Env}}{{$k := index (split . "=") 0}}{{if or (eq $k "HUM_ACCOUNTS") (eq $k "HUM_AUTH_MODE") (eq $k "HUM_MAIL_DIR") (eq $k "HUM_DATABASE")}}{{println .}}{{end}}{{end}}' "$current")
     while IFS= read -r setting; do
         case $setting in
             HUM_ACCOUNTS=*) [[ $setting = "HUM_ACCOUNTS=${HUM_ACCOUNTS-}" && -n ${HUM_ACCOUNTS:-} ]] || fail 'Preserve the existing HUM_ACCOUNTS path. Review authentication changes separately.' ;;
             HUM_AUTH_MODE=*) [[ $setting = "HUM_AUTH_MODE=${HUM_AUTH_MODE-}" && -n ${HUM_AUTH_MODE:-} ]] || fail 'Preserve the existing HUM_AUTH_MODE. Review authentication changes separately.' ;;
+            HUM_MAIL_DIR=*) [[ $setting = "HUM_MAIL_DIR=${HUM_MAIL_DIR-}" && -n ${HUM_MAIL_DIR:-} ]] || fail 'Preserve the existing HUM_MAIL_DIR. Review email verification changes separately.' ;;
+            HUM_DATABASE=*) database=${setting#*=} ;;
         esac
-    done <<<"$login"
+    done <<<"$settings"
+    [[ $database = "${HUM_DATABASE-/var/lib/hum/app.sqlite}" ]] || fail 'Preserve the existing HUM_DATABASE configuration. Review storage changes separately.'
     for name in keys identity; do
         if grep -Fxq "/run/secrets/hum_$name" <<<"$mounts" && [[ $overlay != "$name" ]]; then
             fail "The existing app requires --$name. Review authentication changes separately."
         fi
     done
-    docker container inspect -f 'Previous app image: {{.Image}}' "$current"
+    previous=$(docker container inspect -f '{{.Image}}' "$current")
+    full_id "$previous" || fail 'Expected exactly one existing app.'
+    recorded=$(docker container inspect -f '{{index .Config.Labels "org.hum.previous-image"}}' "$current")
+    printf 'Previous app image: %s\n' "$previous"
+fi
+# Include the project, environment, mounts and mounted secret contents; a renamed
+# key file can have the same path but a different inode than the running mount.
+# Normalize only the image. No rendered model or individual secret digest is stored.
+if command -v sha256sum >/dev/null; then digest=(sha256sum); else digest=(shasum -a 256); fi
+model=$({
+    HUM_IMAGE=hum-model:local "${compose[@]}" config --format json || exit 1
+    for file in "${files[@]}"; do
+        path=$HUM_SECRETS_DIR/$file
+        # Local Compose secrets preserve host ownership and mode on the bind mount.
+        if [[ $OSTYPE = darwin* ]]; then stat -f '%u:%g:%Lp' "$path" || exit 1
+        else stat -c '%u:%g:%a' -- "$path" || exit 1; fi
+        "${digest[@]}" < "$path" || exit 1
+    done
+} | "${digest[@]}")
+model=${model%% *}
+[[ $model =~ ^[0-9a-f]{64}$ ]] || fail 'Could not fingerprint the Compose configuration.'
+if [[ -n $from ]]; then
+    [[ $previous = "$from" ]] || fail 'The current image does not match --rollback-from.'
+    [[ $candidate = "$recorded" && $candidate != "$previous" ]] || fail 'The app has no matching recorded previous image.'
+    saved=$(docker container inspect -f '{{index .Config.Labels "org.hum.deployment-model"}}' "$current")
+    [[ $saved = "$model" ]] || fail 'The deployment configuration or secret files changed; review settings and credentials separately.'
+    proxy=$("${compose[@]}" ps --status running --quiet proxy)
+    [[ -n $proxy ]] || echo 'The private proxy is not running. App-only rollback leaves it stopped; restore it separately.'
+    echo 'Rollback preflight: app image only. Confirm schema compatibility or restore your verified backup separately.'
 fi
 printf 'Project: %s\nCandidate: %s\nOverlay: %s\n' "${COMPOSE_PROJECT_NAME:-hum}" "$candidate" "${overlay:-none}"
 if [[ $apply = false ]]; then
     echo 'Preview only. Back up persistent data and review migrations before repeating with --apply.'
     exit 0
 fi
-# Only Caddy may be pulled. Always recreate to reload mounted credentials.
-"${compose[@]}" pull --policy missing proxy
-if ! "${compose[@]}" up -d --no-build --pull never --force-recreate --wait --wait-timeout 90; then
+# Record the predecessor on the new container (including an unhealthy replacement).
+# Re-applying an identical image must not overwrite the last distinct predecessor.
+if [[ $previous = "$candidate" ]]; then
+    previous=''; if full_id "$recorded"; then previous=$recorded; fi
+fi
+metadata="services:
+  app:
+    labels:
+      org.hum.previous-image: '$previous'
+      org.hum.deployment-model: '$model'"
+# A tag moving after inspection must not select what Compose actually starts.
+export HUM_IMAGE=$candidate
+up=(up -d --no-build --pull never --force-recreate --wait --wait-timeout 90)
+if [[ -n $from ]]; then
+    up+=(--no-deps app)
+else
+    "${compose[@]}" pull --policy missing proxy
+fi
+[[ $("${compose[@]}" ps --all --quiet app) = "$current" ]] || fail 'The app changed during preflight. Run a fresh preview.'
+if ! "${compose[@]}" -f - "${up[@]}" <<<"$metadata"; then
     echo 'Deployment not confirmed. Inspect app and proxy status; check database compatibility before rollback.' >&2
     exit 1
 fi
 id=$("${compose[@]}" ps --quiet app)
 actual=$(docker container inspect -f '{{.Image}} {{if .State.Health}}{{.State.Health.Status}}{{end}}' "$id")
 [[ $actual = "$candidate healthy" ]] || fail 'The healthy app does not match the candidate. Check the deployment.'
-echo 'Candidate ready. Verify HTTPS and login through the private proxy.'
+echo 'App ready. Verify HTTPS and login through the private proxy.'

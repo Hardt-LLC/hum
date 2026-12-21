@@ -1,3 +1,6 @@
+import { modelRole, deskBindings, deskShared, deskControls, deskFetch, deskPager, bulkHandler } from './generate-desk.mjs';
+import { pageSelect, sortCase } from './generate-query.mjs';
+
 // Schema identifiers have already been validated by the model generator. Defaults
 // are data: quote them for Rattle here and let the typed view escape them for HTML.
 function literal(value) {
@@ -8,17 +11,8 @@ const title = name => name[0].toUpperCase() + name.slice(1).replaceAll('_', ' ')
 const count = (n, singular) => `${n} ${singular}${n === 1 ? '' : 's'}`;
 const path = model => `/admin/${model.name}`;
 
-export function adminRoot(name, models) {
-  const entries = models.map(({name, fields, refs}) => {
-    const schema = fields.map(f => f.name).join(', ');
-    return `                directory_entry(ui, ${literal(title(name))}, "/admin/${name}", ${literal(schema)}, "${count(fields.length, 'field')} · ${count(refs.length, 'reference')}");`;
-  }).join('\n');
-  return `
-// Shared server-rendered components. All dynamic text and attributes pass through Hum's typed view.
-mod admin_ui {
-    use hum::{Attr, Json, Page, Request, Response, Tag::*};
-
-    fn shell(ui: &mut Page, req: &Request, content: impl FnOnce(&mut Page)) {
+function shell(name, exported = false) {
+  return `    ${exported ? 'pub(super) ' : ''}fn shell(ui: &mut Page, req: &Request, content: impl FnOnce(&mut Page)) {
         ui.el(A).class("skip").href("#main").text("Skip to content");
         ui.el(Header).class("mast").with(|ui| {
             ui.el(Div).class("mast-inner").with(|ui| {
@@ -27,7 +21,7 @@ mod admin_ui {
                     ui.el(Span).text(${literal(title(name))});
                 });
                 ui.el(Span).class("mast-label").text("Administration");
-                if req.has_session() { ui.post("/_hum/session").class("account").with(|ui| {
+                if req.${exported ? 'has_browser_session' : 'has_session'}() { ui.post("/_hum/session").class("account").with(|ui| {
                     ui.el(Button).attr(Attr::Name, "logout").attr(Attr::Value, "1").text("Sign out");
                 }); }
             });
@@ -38,6 +32,28 @@ mod admin_ui {
             ui.el(A).href("/").text("Model directory");
         });
     }
+`;
+}
+
+export function adminLayout(name) {
+  return `//! Application-owned dashboard layout. Keep the content callback and the local sign-out form.
+use hum::{Attr, Page, Request, Tag::*};
+
+${shell(name, true).replace(/^    /gm, '')}`;
+}
+
+export function adminRoot(name, models, modern) {
+  const entries = models.map(m => {
+    const schema = m.fields.map(f => m.admin?.labels?.[f.name] ?? f.name).join(', ');
+    const entry = `directory_entry(ui, ${literal(m.admin?.title ?? title(m.name))}, "/admin/${m.name}", ${literal(schema)}, "${count(m.fields.length, 'field')} · ${count(m.refs.length, 'reference')}");`;
+    return '                ' + (modern ? `if req.has_role("${modelRole(m)}") { ${entry} }` : entry);
+  }).join('\n');
+  return `
+${modern ? 'mod admin_layout;\n' : ''}// Shared server-rendered components. All dynamic text and attributes pass through Hum's typed view.
+mod admin_ui {
+    use hum::{Attr, Json, Page, Request, Response, Tag::*};
+
+${modern ? '    use super::admin_layout::shell;\n' + deskShared : shell(name)}\
     pub(super) fn page(req: &Request, status: u16, title: &str, content: impl FnOnce(&mut Page)) -> Response {
         Response::html(status, &format!("{} · {}", title, ${literal(title(name))}), |ui| shell(ui, req, content))
     }
@@ -72,7 +88,7 @@ mod admin_ui {
         page(req, 200, "Model directory", |ui| {
             heading(ui, "Workspace overview", "Model directory", "Choose a model to browse its records, follow relationships, or make changes.");
             ui.el(Section).class("panel").with(|ui| {
-                ui.el(H2).class("section-label").text("Collections / ${count(models.length, 'model')}");
+                ui.el(H2).class("section-label").text("${modern ? 'Your collections' : 'Collections / ' + count(models.length, 'model')}");
                 ui.el(Ul).class("directory").with(|ui| {
 ${entries}
                 });
@@ -98,20 +114,20 @@ ${models.some(m => m.fields.some(f => f.type === 'text')) ? `    // Browsers sub
         Ok(value)
     }
 ` : ''}
-    pub(super) enum Kind { Text, Integer, Bool, Reference(&'static str, &'static str) }
+    pub(super) enum Kind { Text, Integer, Bool, Reference(&'static str, &'static str${modern ? ", &'static str" : ''}) }
     pub(super) struct Field {
         pub(super) key: &'static str, pub(super) label: &'static str, pub(super) initial: &'static str,
         pub(super) kind: Kind,
     }
     impl Field {
-        pub(super) fn display(&self, ui: &mut Page, value: &str) {
+        pub(super) fn display(&self, ui: &mut Page, value: &str${modern ? ', req: &Request' : ''}) {
             match self.kind {
-                Kind::Reference(parent, url) => { ui.el(A).href(&format!("{}/{}", url, value)).text(&format!("{} #{}", parent, value)); }
+                Kind::Reference(parent, url${modern ? ', role' : ''}) => { ${modern ? 'if req.has_role(role) { ' : ''}ui.el(A).href(&format!("{}/{}", url, value)).text(&format!("{} #{}", parent, value));${modern ? ' } else { ui.text(value); }' : ''} }
                 Kind::Bool => { ui.el(Span).class("value-bool").text(if value == "true" { "Yes" } else { "No" }); }
                 _ => ui.text(value),
             }
         }
-        pub(super) fn input(&self, ui: &mut Page, value: &str, bad: &str) {
+        pub(super) fn input(&self, ui: &mut Page, value: &str, bad: &str${modern ? ', req: &Request' : ''}) {
             let id = format!("field-{}", self.key);
             let help = format!("hint-{}", self.key);
             ui.el(Div).class("field").with(|ui| {
@@ -129,13 +145,13 @@ ${models.some(m => m.fields.some(f => f.type === 'text')) ? `    // Browsers sub
                         }
                     }),
                     _ => control.attr(Attr::Type, "number").attr(Attr::Step, "1").attr(Attr::Value, value)
-                        .attr(Attr::Min, if matches!(self.kind, Kind::Reference(_, _)) { "1" } else { "-2147483648" })
+                        .attr(Attr::Min, if matches!(self.kind, Kind::Reference(_, _${modern ? ', _' : ''})) { "1" } else { "-2147483648" })
                         .attr(Attr::Max, "2147483647").empty(),
                 }
                 ui.el(P).class("hint").attr(Attr::Id, &help).with(|ui| {
                     if is_bad { ui.el(Strong).text("Check this field. "); }
                     match self.kind {
-                        Kind::Reference(parent, url) => { ui.text("Enter an existing record ID. "); ui.el(A).href(url).text(&format!("Browse {}", parent)); }
+                        Kind::Reference(parent, url${modern ? ', role' : ''}) => { ui.text("Enter an existing record ID. "); ${modern ? 'if req.has_role(role) { ' : ''}ui.el(A).href(url).text(&format!("Browse {}", parent));${modern ? ' }' : ''} }
                         Kind::Integer => ui.text("Use a whole number from −2,147,483,648 to 2,147,483,647."),
                         Kind::Text => ui.text("Enter 1 to 200 characters."),
                         Kind::Bool => ui.text("Choose Yes or No."),
@@ -175,15 +191,17 @@ fn register_overview(app: &mut Router<Database>) {
 const wireValue = (f, row) => f.type === 'bool' ? `if ${row}.${f.name} == 1 { "true" } else { "false" }`
   : f.type === 'text' ? `&${row}.${f.name}` : `&${row}.${f.name}.to_string()`;
 
-export function adminSource(model, models) {
-  const {fields, refs, name} = model, base = path(model), label = title(name);
+export function adminSource(model, models, modern) {
+  const {fields, refs, name} = model, base = path(model), label = model.admin?.title ?? title(name);
+  const req = modern ? ', req' : '';
   const children = models.flatMap(m => m.refs.filter(f => f.parent.name === name).map(f => [m, f]));
-  const previews = fields.slice(0, 2);
+  const previews = model.admin?.columns ? model.admin.columns.map(k => fields.find(f => f.name === k)) : fields.slice(0, 2);
   const text = fields.filter(f => f.type === 'text');
   const types = {text:'Text', integer:'Integer', bool:'Bool'};
   const specs = fields.map(f => {
-    const kind = f.parent ? `Reference(${literal(title(f.parent.name))}, ${literal(path(f.parent))})` : types[f.type];
-    return `    desk::Field { key: "${f.name}", label: ${literal(title(f.name))}, initial: ${literal(f.default ?? '')}, kind: desk::Kind::${kind} },`;
+    const parent = f.parent && models.find(m => m.name === f.parent.name);
+    const kind = parent ? `Reference(${literal(parent.admin?.title ?? title(parent.name))}, ${literal(path(parent))}${modern ? ', ' + literal(modelRole(parent)) : ''})` : types[f.type];
+    return `    desk::Field { key: "${f.name}", label: ${literal(model.admin?.labels?.[f.name] ?? title(f.name))}, initial: ${literal(f.default ?? '')}, kind: desk::Kind::${kind} },`;
   }).join('\n');
   return `
 use super::admin_ui as desk;
@@ -205,45 +223,55 @@ fn admin_row(db: &Database, req: &HtmlRequest) -> Result<Record, Response> {
     let key = req.bind_params::<Key>()?;
     db.select(Record::select().filter(ID.eq(key.0)))?.pop().ok_or_else(missing)
 }
+${modern ? deskBindings(model,sortCase) + bulkHandler : ''}\
 fn admin_list(db: &Database, req: &HtmlRequest) -> HttpResult {
     use HtmlTag::{A, Div, H2, Nav, P, Tbody, Td, Th, Thead, Tr};
-    let page = req.bind_query::<Page>()?;
+${modern ? deskFetch(model, pageSelect) : `    let page = req.bind_query::<Page>()?;
     let ${refs.length ? 'mut ' : ''}query = Record::select();
     let ${refs.length ? 'mut ' : ''}first = format!("{}?size={}", ADMIN_PATH, page.size);
 ${refs.map(f => `    if let Some(id) = page.${f.name} { query = query.filter(${f.col}.eq(id)); first.push_str(&format!("&${f.name}={}", id)); }`).join('\n')}
     let mut rows = db.select(query.page(Keyset::Id(ID, page.after), Order::Asc, page.size + 1))?;
     let more = rows.len() > page.size as usize;
-    if more { rows.pop(); }
+    if more { rows.pop(); }`}
     Ok(desk::page(req, 200, ADMIN_MODEL, |ui| {
         desk::trail(ui, ADMIN_MODEL, ADMIN_PATH, None);
-        desk::heading(ui, "Collection", ADMIN_MODEL, "Browse records by ID. Open a record to see all fields and its current revision.");
+        desk::heading(ui, "Collection", ADMIN_MODEL, "${modern ? 'Filter and sort the collection, or open a record to see all fields and its current revision.' : 'Browse records by ID. Open a record to see all fields and its current revision.'}");
         ui.el(Div).class("toolbar").with(|ui| {
             ui.el(H2).text("Records"); desk::action(ui, "${base}/new", "Create record");
         });
-${refs.map(f => `        if let Some(id) = page.${f.name} { ui.el(P).class("filter").with(|ui| {
+${modern ? deskControls(model) : refs.map(f => `        if let Some(id) = page.${f.name} { ui.el(P).class("filter").with(|ui| {
             ui.text("${title(f.name)}: "); ui.el(A).href(&format!("${path(f.parent)}/{}", id)).text(&format!("${title(f.parent.name)} #{}", id));
         }); }`).join('\n')}
         if rows.is_empty() { ui.el(Div).class("empty").with(|ui| {
             ui.el(H2).text("No records on this page"); ui.el(P).text("Browse from the beginning, or create a record to add it to this collection.");
         }); } else {
+${modern ? `            ui.post("${base}/_bulk/delete").class("bulk-action").with(|ui| {\n` : ''}\
             ui.el(Div).class("table-scroll").attr(HtmlAttr::Role, "region").label("Scrollable record list").attr(HtmlAttr::TabIndex, "0").with(|ui| {
                 ui.el(HtmlTag::Table).label(ADMIN_MODEL).with(|ui| {
                     ui.el(Thead).with(|ui| { ui.el(Tr).with(|ui| {
+${modern ? '                        ui.el(Th).text("Select");\n' : ''}\
                         ui.el(Th).text("Record");
-${previews.map((_,i) => `                        ui.el(Th).text(ADMIN_FIELDS[${i}].label);`).join('\n')}
+${previews.map(f => `                        ui.el(Th).text(ADMIN_FIELDS[${fields.indexOf(f)}].label);`).join('\n')}
                         ui.el(Th).text("Revision");
                     }); });
                     ui.el(Tbody).with(|ui| { for row in &rows { ui.el(Tr).with(|ui| {
+${modern ? `                        ui.el(Td).with(|ui| { ui.el(HtmlTag::Label).class("row-check").with(|ui| { ui.el(HtmlTag::Input).attr(HtmlAttr::Type, "checkbox").attr(HtmlAttr::Name, "row").attr(HtmlAttr::Value, &format!("{}:{}", row.id, row.revision)).label(&format!("Select record #{}", row.id)).empty(); }); });\n` : ''}\
                         ui.el(Th).with(|ui| { ui.el(A).href(&admin_path(row.id)).text(&format!("#{}", row.id)); });
-${previews.map((f,i) => `                        ui.el(Td).with(|ui| ADMIN_FIELDS[${i}].display(ui, ${wireValue(f,'row')}));`).join('\n')}
+${previews.map(f => `                        ui.el(Td).with(|ui| ADMIN_FIELDS[${fields.indexOf(f)}].display(ui, ${wireValue(f,'row')}${req}));`).join('\n')}
                         ui.el(Td).class("number").text(&row.revision.to_string());
                     }); } });
                 });
             });
-        }
+${modern ? `            ui.el(HtmlTag::Details).class("removal").with(|ui| {
+                ui.el(HtmlTag::Summary).text("Delete selected records");
+                ui.el(P).text("Select up to 16 records on this page. All must still have the displayed revisions. Deletion cannot be undone.");
+                ui.el(HtmlTag::Button).class("danger").text("Confirm selected deletions");
+            });
+            });\n` : ''}        }
         ui.el(Nav).class("pager").label("Record list navigation").with(|ui| {
-            if page.after.is_some() { ui.el(A).href(&first).text("First page"); }
+${modern ? deskPager : `            if page.after.is_some() { ui.el(A).href(&first).text("First page"); }
 ${refs.length ? `            if ${refs.map(f => `page.${f.name}.is_some()`).join(' || ')} { ui.el(A).href(ADMIN_PATH).text("Clear filters"); }\n` : ''}            if more { if let Some(last) = rows.last() { ui.el(A).href(&format!("{}&after={}", first, last.id)).text("Next page"); } }
+`}\
             ui.el(P).text(&format!("{} {} on this page", rows.len(), if rows.len() == 1 { "record" } else { "records" }));
         });
     }))
@@ -257,12 +285,12 @@ fn admin_detail(req: &HtmlRequest, row: &Record) -> Response {
         desk::heading(ui, "Record detail", &name, &format!("Current revision: {}", row.revision));
         ui.el(Div).class("toolbar").with(|ui| { ui.el(H2).text("Fields"); desk::action(ui, &format!("{}/edit", path), "Edit record"); });
         ui.el(Dl).class("properties").with(|ui| { row.admin_values(|field, value| {
-            ui.el(Div).with(|ui| { ui.el(Dt).text(field.label); ui.el(Dd).with(|ui| field.display(ui, value)); });
+            ui.el(Div).with(|ui| { ui.el(Dt).text(field.label); ui.el(Dd).with(|ui| field.display(ui, value${req})); });
         }); });
 ${children.length ? `        ui.el(Section).class("related").with(|ui| {
             ui.el(H2).text("Related records");
             ui.el(HtmlTag::Ul).with(|ui| {
-${children.map(([m,f]) => `                ui.el(HtmlTag::Li).with(|ui| { ui.el(HtmlTag::A).href(&format!("${path(m)}?${f.name}={}", row.id)).text("${title(m.name)} · ${title(f.name)}"); });`).join('\n')}
+${children.map(([m,f]) => `                ${modern ? `if req.has_role("${modelRole(m)}") { ` : ''}ui.el(HtmlTag::Li).with(|ui| { ui.el(HtmlTag::A).href(&format!("${path(m)}?${modern ? 'eq_' : ''}${f.name}={}", row.id)).text(${literal((m.admin?.title ?? title(m.name)) + ' · ' + (m.admin?.labels?.[f.name] ?? title(f.name)))}); });${modern ? ' }' : ''}`).join('\n')}
             });
         });\n` : ''}        ui.el(Details).class("removal").with(|ui| {
             ui.el(Summary).text("Delete this record");
@@ -297,11 +325,11 @@ fn admin_form(req: &HtmlRequest, id: Option<i64>, row: Option<&Record>, error: O
             ui.el(H2).class("section-label").text("Record fields");
             if let Some(data) = req.form() {
                 if id.is_some() { desk::revision(ui, data.single("revision").unwrap_or("")); }
-                for field in ADMIN_FIELDS { field.input(ui, data.single(field.key).unwrap_or(""), bad); }
+                for field in ADMIN_FIELDS { field.input(ui, data.single(field.key).unwrap_or(""), bad${req}); }
             } else if let Some(row) = row {
                 desk::revision(ui, &row.revision.to_string());
-                row.admin_values(|field, value| field.input(ui, value, bad));
-            } else { for field in ADMIN_FIELDS { field.input(ui, field.initial, bad); } }
+                row.admin_values(|field, value| field.input(ui, value, bad${req}));
+            } else { for field in ADMIN_FIELDS { field.input(ui, field.initial, bad${req}); } }
             ui.el(Div).class("form-actions").with(|ui| {
                 ui.el(Button).class("action").text(if id.is_some() { "Save changes" } else { "Create record" });
                 ui.el(A).href(url.as_deref().unwrap_or(ADMIN_PATH)).text("Cancel");
@@ -358,6 +386,7 @@ pub(super) fn register_admin(app: &mut Router<Database>) {
     app.read("${base}/:id/edit", |db, req| match admin_row(db, req) {
         Ok(row) => admin_form(req, Some(row.id), Some(&row), None), Err(e) => admin_error(req, e),
     });
+${modern ? `    app.post("${base}/_bulk/delete", admin_bulk);\n` : ''}\
     app.post(ADMIN_PATH, admin_create);
     app.post("${base}/:id/edit", admin_edit);
     app.post("${base}/:id/delete", admin_delete);

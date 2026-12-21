@@ -33,6 +33,8 @@ cd my-reports
 
 With the reports server running, open `http://127.0.0.1:4317/reports`. It starts with an empty list. [Submit a report and check its job status](jobs.html#reports). Edit `app/src/main.rt` to change the handler.
 
+Run `hum new --list` to see the choices. To serve HTTP without the Node host, use `hum new --native listener` or the [native starter](../hum-native.tar.gz), then [build and launch the listener](native.html#start).
+
 A generated project has its own `./hum` and does not depend on the installed CLI. In a framework checkout, use `./hum new` instead. Or unpack the [jobs starter](../hum-jobs.tar.gz) in an empty directory and start at `./hum doctor`.
 
 ## Build prerequisites {#prerequisites}

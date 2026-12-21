@@ -95,3 +95,35 @@ Use `GET /healthz` from loopback for **liveness** and `GET /readyz` for **readin
 After a **successful first probe**, a SQL router using PostgreSQL or a SQLite file, or a snapshot router using a file, can replace its pool. Hum retires the failed pool, closes its streams and connections, and waits for outstanding work to settle. New application exchanges get `503` during the outage. Re-probes start after 250 ms and back off to at most 10 seconds between attempts. Each tries a fresh worker greeting and compatible protocol, the configured resources and the database startup checks; only a complete pool returns to service. Keep the same database, configuration and worker binary. Recovery requires the original local application and account database files, even when only the accounts use SQLite. It does not initialize missing files. Account-backed local sessions can require sign-in after recovery; Redis-backed sessions depend on their records still existing.
 
 Restore the failing dependency first. Watch the two probes, the dependency gauges and the recovery counters. Persistent readiness failure warrants checking connectivity, certificate trust, locks and migration history, **not** clearing the database. If authentication needs the unavailable service, the protected metrics endpoint may be unavailable too; Hum does not bypass it for a scrape. In an embedded host, HTTP-only settings keep readiness closed until `server.probe()` succeeds. If startup never succeeded, fix the configuration and start the host again. A volatile router or `:memory:` database stays unavailable after pool loss rather than silently starting from empty state. An already-dispatched write may have committed without a reply: **inspect the stored result before retrying**. Recovery never re-runs that request or transfers already-queued writes to a new worker.
+
+## Rehearse load and recovery {#drill}
+
+Run this drill from a framework checkout on an x86-64-v3 Linux Docker runner. It starts its own release host, compiled Rattle worker and file-backed SQLite database. No port is published, there is no external network, and the anonymous data volume is removed with the container. It does not take a deployment URL or use an existing database.
+
+```sh
+./hum build bench/reliability/app
+./hum release examples/server hum-server:local
+bash bench/reliability/run.sh smoke         # two seconds of traffic, then both faults
+bash bench/reliability/run.sh 900 8         # fifteen minutes, eight clients
+```
+
+The benchmark workflow runs the 900-second, eight-client drill independently of the PostgreSQL comparison and archives `recovery.jsonl`. The duration is 1–86400 seconds; the client count is 1–32 (default 4). Set `HUM_SERVER_IMAGE` to use a different local Hum release runtime. Each client repeatedly increments its own SQL counter over HTTP and reads the exact expected value. Each request has a 10-second timeout. The driver retains counters and latency buckets, not a list of responses. JSON lines report throughput, a p95 latency bucket upper bound, maximum latency, sampled process count, combined server/worker RSS and open descriptor counts. The container has a two-CPU quota and a 512 MiB memory limit including the driver. The drill app reserves 32 MiB for Rattle’s generic type tables; application builds keep the compiler default. A load sample above 384 MiB combined server RSS or 256 combined descriptors fails the run. RSS can count shared pages more than once; these budgets are for this fixture, not production sizing recommendations.
+
+After the load, the drill waits for a real increment to execute **inside an uncommitted transaction** before killing the Rattle worker. It repeats the interruption with the SQLite subprocess, temporarily taking the database directory and its journal offline. While storage is missing, the host must stay live, refuse writes, remain unready through a recovery attempt and not create replacement data. The drill restores the original directory, checks the recovery counters, and issues a fresh write. A zero exit and final `type: pass` require SQLite's integrity check, exactly two fault-handler dispatches and an exact match between acknowledged counts and the database after host shutdown. This tests process loss and missing storage, not power loss, backup restoration or PostgreSQL failover.
+
+## Roll back the app image only {#rollback}
+
+For an experimental [private Compose deployment](deployment.html#deploy), keep the full **local image IDs** printed by the rollout preview and retain both images. Use the same Docker daemon, project name, checkout, exported settings, secret files and authentication overlay. Do not use a tag, shortened ID or registry manifest digest. Stop competing deploys, secret rotations and manual Compose changes during preflight and apply.
+
+With `PREVIOUS` and `CURRENT` set to the reviewed `sha256:…` IDs from the rollout, for a deployment using access keys:
+
+```sh
+./hum deploy "$PREVIOUS" --rollback-from "$CURRENT" --keys
+# Confirm the previous binary can use the current schema and data, or restore
+# and verify a compatible backup under a separate maintenance procedure.
+./hum deploy "$PREVIOUS" --rollback-from "$CURRENT" --keys --apply
+```
+
+Use `--identity` or no overlay instead if that is how the installation runs. Preview is read-only. It refuses a source other than the installed app, a target other than the previous distinct image recorded on that container, a missing image, a changed deployment configuration or a change in secret contents, ownership or file mode. A container created outside the managed rollout may have no record: do not guess a predecessor. Keep your normal release inventory and verified backups separately. If settings or secrets actually changed, plan a reviewed deployment; do not restore revoked credentials just to pass preflight.
+
+Apply recreates **only the app**, pinned to that exact ID, and checks its readiness and image. It does not pull or restart the proxy, restore secret files, remove a volume, or reverse a migration. Application startup still runs normal database checks; incompatibility can leave the app unavailable. Local sessions can be lost. Verify that the private proxy is running, that anonymous access is challenged, that the normal factors are required, and that a known committed record is still present. No automated database recovery or zero-downtime guarantee is implied.

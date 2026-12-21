@@ -216,7 +216,7 @@ fn page(board: &Board, req: &Request, draft: &str, error: Option<&str>) -> Respo
             ui.el(Header).with(|ui| {
                 if let Some(user) = req.user() {
                     ui.el(Small).text(&format!("Signed in as {}", user));
-                    if req.has_session() {
+                    if req.has_browser_session() {
                         ui.post("/_hum/session").with(|ui| {
                             ui.el(Button).attr(Attr::Name, "logout").attr(Attr::Value, "1").text("Sign out");
                         });

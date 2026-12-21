@@ -23,6 +23,7 @@ fn increment(value: &mut u32, req: &Request) -> Response {
 }
 
 fn main() -> io::Result<()> {
+    let native = Native::from_args()?;
     let mut app = Router::new(0u32);
     app.read("/", home);
     app.read("/api/count", count);
@@ -33,6 +34,11 @@ fn main() -> io::Result<()> {
     }, |access| access.read("/", |_, req| Response::json(200, Json::object(vec![
         ("user", Json::string(req.user().unwrap())), ("session", Json::Bool(req.has_session())),
     ]))));
+    // A native handle carries the key's roles, but only a session passes this policy.
+    app.group("/api/session", |account| {
+        account.require(Policy::Session);
+        account.read("/", |_, req| Response::json(200, Json::string(req.user().unwrap())));
+    });
     // Only the numeric bounds are constant. Never cache the current count or identity.
     app.group("/api/limits", |limits| {
         limits.require(Policy::AllRoles(&["operator"]));
@@ -41,5 +47,5 @@ fn main() -> io::Result<()> {
             ("min", Json::u32(0)), ("max", Json::u32(u32::MAX)),
         ])));
     });
-    match Native::from_args()? { Some(native) => native.serve(app), None => app.run() }
+    match native { Some(native) => native.serve(app), None => app.run() }
 }

@@ -2,7 +2,8 @@ import { chmodSync, closeSync, constants, fstatSync, linkSync, lstatSync, mkdirS
 import { join, resolve } from 'node:path';
 import { migrationsValid, staticStatement } from './database.mjs';
 import { createProject } from './new.mjs';
-import { adminRoot, adminSource } from './generate-admin.mjs';
+import { adminRoot, adminSource, adminLayout } from './generate-admin.mjs';
+import { deskConfig, modelRole, deskExercise, deskPolicyTests } from './generate-desk.mjs';
 import { querySource, querySupport, queryTests } from './generate-query.mjs';
 
 const usage = `Usage: hum generate resource <name> <field>:<type>... [--ci] [--dry-run]
@@ -15,7 +16,7 @@ Create a new directory named <name> under the current directory. Supply 1–12
 required fields: text (1–200 trimmed characters), integer (signed 32-bit), or
 bool (true/false). Use lowercase ASCII identifiers, at most 40 characters.
 Hum supplies id and revision. --ci adds a test workflow; --dry-run writes nothing.
---admin creates a dashboard and requires the admin role for all pages and data routes.
+--admin creates a dashboard. Each model requires its configured admin.role (default: admin).
 Add model indexes as lists of 1–3 field names, e.g. "indexes":[["project_id","done"]].
 --update previews additive model changes. --apply edits generated files, never the database.
 New scalar fields on existing models need typed backfills, e.g. "defaults":{"priority":0}.
@@ -46,7 +47,7 @@ function safeDefault(model, {name, type}, value) {
   if (!valid) throw new Error(`Invalid ${type} default for ${model}.${name}; supply a valid typed scalar literal.`);
 }
 
-function model(name, declarations, previous, defaults = {}, indexes = []) {
+function model(name, declarations, previous, defaults = {}, indexes = [], admin) {
   identifier(name, true);
   if (!Array.isArray(declarations) || declarations.length < 1 || declarations.length > 12) throw new Error('Supply between 1 and 12 field definitions per model.');
   if (defaults === null || typeof defaults !== 'object' || Array.isArray(defaults)) throw new Error(`Expected a defaults object for ${name}.`);
@@ -87,7 +88,7 @@ function model(name, declarations, previous, defaults = {}, indexes = []) {
   // A page fetches one lookahead row. Bound the worst encoded row (including
   // a six-byte JSON escape per text character) below the 64 KiB SQL reply.
   const bytes = fields.reduce((n, f) => n + Math.max(3, f.name.length) + 6 + (f.type === 'text' ? 1200 : 16), 64);
-  return {name, fields, indexes, table:`resource_${name}`, sequence:`sequence_${name}`, module:`model_${name}`,
+  return {name, fields, indexes, admin:deskConfig(admin, names), table:`resource_${name}`, sequence:`sequence_${name}`, module:`model_${name}`,
     pageSize:Math.min(64, Math.floor(60000 / bytes) - 1), refs:fields.filter(f => f.parent)};
 }
 
@@ -135,7 +136,7 @@ function parseJson(bytes) {
 
 function creation(entry) {
   return exactKeys(entry, ['name','fields', ...(Object.hasOwn(entry ?? {}, 'defaults') ? ['defaults'] : []),
-    ...(Object.hasOwn(entry ?? {}, 'indexes') ? ['indexes'] : [])]);
+    ...(Object.hasOwn(entry ?? {}, 'indexes') ? ['indexes'] : []), ...(Object.hasOwn(entry ?? {}, 'admin') ? ['admin'] : [])]);
 }
 
 function readModels(path) {
@@ -145,9 +146,9 @@ function readModels(path) {
   }
   const previous = new Map();
   return doc.models.map(entry => {
-    if (!creation(entry)) throw new Error('Every model needs name, fields and optionally defaults and indexes.');
+    if (!creation(entry)) throw new Error('Every model needs name, fields and optionally defaults, indexes and admin settings.');
     if (previous.has(entry.name)) throw new Error(`Duplicate model '${entry.name}'.`);
-    const spec = model(entry.name, entry.fields, previous, entry.defaults, entry.indexes);
+    const spec = model(entry.name, entry.fields, previous, entry.defaults, entry.indexes, entry.admin);
     previous.set(spec.name, spec);
     return spec;
   });
@@ -174,8 +175,11 @@ function parse([command, name, ...args]) {
   if (update && flags.has('--admin')) throw new Error('--admin is a creation option. Updates keep the project’s original access policy.');
   if (update && (flags.has('--ci') || flags.has('--dry-run'))) throw new Error('--update is already a preview; use --apply to edit files, without --ci or --dry-run.');
   if (command === 'models' && values.length !== 1) throw new Error('Supply exactly one schema.json path.');
-  return {name, command, models:command === 'models' ? readModels(values[0]) : [model(name, values)],
-    ci:flags.has('--ci'), admin:flags.has('--admin'), dryRun:flags.has('--dry-run'), update, apply, previous};
+  const models = command === 'models' ? readModels(values[0]) : [model(name, values)];
+  if (!update && !flags.has('--admin') && models.some(m => m.admin)) throw new Error('Model admin settings require --admin.');
+  // undefined = alpha.14/15; false/true = alpha.16 APIs/admin; 2 = new dashboard.
+  return {name, command, models, ci:flags.has('--ci'), admin:flags.has('--admin') ? 2 : false,
+    dryRun:flags.has('--dry-run'), update, apply, previous};
 }
 
 function column(f) {
@@ -252,10 +256,14 @@ fn missing() -> Response { Response::error(404, "Record not found") }
 fn exists(db: &Database, table: Table, column: Integer, value: i64) -> Result<bool, Response> {
     Ok(!db.select(table.select(&[column.column()]).filter(column.eq(value)).limit(1))?.is_empty())
 }
-${admin !== undefined && multi ? querySupport(hasText) : ''}${admin ? adminRoot(name, models) : multi ? '' : '\n' + modelSource(models[0], models, false)}
+${admin !== undefined && multi ? querySupport(hasText) : ''}${admin ? adminRoot(name, models, admin === 2) : multi ? '' : '\n' + modelSource(models[0], models, false)}
 fn main() -> std::io::Result<()> {
     let mut app = Router::new(Database::new());
-${admin ? `    let mut ops = Vec::new();
+${admin === 2 ? `    let mut ops = Vec::new();
+${models.map(m => `    app.scope(|app| { app.require(hum::Policy::AllRoles(&["${modelRole(m)}"])); ${m.module}::register(app, &mut ops); });`).join('\n')}
+    app.openapi("${name} API", "1.0", ops);
+    app.scope(|app| { app.require(hum::Policy::AnyRole(&[${[...new Set(models.map(modelRole))].map(JSON.stringify).join(', ')}])); register_overview(app); });
+${models.map(m => `    app.scope(|app| { app.require(hum::Policy::AllRoles(&["${modelRole(m)}"])); ${m.module}::register_admin(app); });`).join('\n')}` : admin ? `    let mut ops = Vec::new();
     let policy = hum::Policy::AllRoles(&["admin"]);
     app.scope(|app| {
         app.require(policy);
@@ -561,7 +569,7 @@ test('invalid JSON fields cannot create a row or be supplied from a query string
 `;
 }
 
-const adminFixture = `import {execFileSync} from 'node:child_process';
+const adminFixture = modern => `import {execFileSync} from 'node:child_process';
 import {mkdtempSync, rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
@@ -574,7 +582,8 @@ async function adminClient(t, options) {
     const key = execFileSync('./hum', ['key','operator',keys,...flags], {encoding:'utf8'}).trim();
     return {headers:{Authorization:'Bearer ' + key}};
   }
-  const admin = issue('--roles','admin'), viewer = issue();
+  const admin = issue('--roles',${modern ? "[...new Set(models.map(m => m.role))].join(',')" : "'admin'"}), viewer = issue();${modern ? `
+  const roleKeys = new Map([...new Set(models.map(m => m.role))].map(role => [role,issue('--roles',role)]));` : ''}
   const client = await testClient(t, {...options, keys});
   const collection = '/' + models[0].name;
   for (const target of ['/', '/admin' + collection, collection, collection + '/_query/rows']) {
@@ -584,10 +593,11 @@ async function adminClient(t, options) {
   assert.equal((await client.json('POST', collection, models[0].drafts[0], viewer)).status, 403);
   assert.equal((await client.form('/admin' + collection, models[0].drafts[0], viewer)).status, 403);
   assert.equal((await client.request('/', admin)).status, 200);
-  return {
+${modern ? deskPolicyTests : ''}  return {
     request: target => client.request(target, admin),
     json: (method, target, body) => client.json(method, target, body, admin),
-    form: (target, body) => client.form(target, body, admin),
+    form: (target, body) => client.form(target, body, admin),${modern ? `
+    asRole: (target, role) => client.request(target, roleKeys.get(role)),` : ''}
   };
 }
 
@@ -635,12 +645,13 @@ const adminExercise = `    // HTML and JSON share the same record, revision and 
 `;
 
 function modelTests(models, admin) {
-  const fixtures = models.map(({name, fields, refs}) => ({name, drafts:[sample(fields, false),sample(fields, true)],
-    parents:Object.fromEntries(refs.map(f => [f.name,f.parent.name]))}));
+  const fixtures = models.map(m => ({name:m.name,
+    ...(admin === 2 ? {role:modelRole(m), ...(m.admin ? {screen:m.admin} : {})} : {}),
+    drafts:[sample(m.fields, false),sample(m.fields, true)], parents:Object.fromEntries(m.refs.map(f => [f.name,f.parent.name]))}));
   return `import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { testClient } from '../host/testing.mjs';
-${admin ? adminFixture : ''}
+${admin ? adminFixture(admin === 2) : ''}
 // Two independent families let a filtered list prove it excluded another parent's rows.
 const models = ${JSON.stringify(fixtures, null, 2)};
 
@@ -660,7 +671,7 @@ if (process.env.HUM_TEST_MODELS) test('PostgreSQL: create, filter, reparent and 
 });
 
 async function exercise(t, options) {
-  const ${admin ? '{request, json, form} = await adminClient' : '{request, json} = await testClient'}(t, options);
+  const ${admin ? `{request, json, form${admin === 2 ? ', asRole' : ''}} = await adminClient` : '{request, json} = await testClient'}(t, options);
   const spec = await (await request('/openapi.json')).json();
   const families = new Map();
   for (const {name, drafts, parents} of models) {
@@ -738,7 +749,7 @@ ${models.some(m => m.fields.some(f => Object.hasOwn(f,'default'))) ? `    // A d
         assert.equal((await json('DELETE', collection + '/' + item.id, {revision:item.revision})).status, 204);
       }
     }
-${admin ? adminExercise : ''}  }
+${admin ? adminExercise : ''}${admin === 2 ? deskExercise : ''}  }
 ${admin !== undefined ? queryTests(models) + '\n' : ''}  // Remove children first: restrictions must not outlive the referencing rows.
   for (const {name} of models.toReversed()) {
     for (const {id, revision} of families.get(name)) {
@@ -768,7 +779,7 @@ const describeField = f => declaration(f) + (Object.hasOwn(f, 'default') ? ` (de
 function createEvent(m) {
   const defaults = m.fields.filter(f => Object.hasOwn(f, 'default'));
   return {name:m.name, fields:m.fields.map(declaration), ...(defaults.length ?
-    {defaults:Object.fromEntries(defaults.map(f => [f.name, f.default]))} : {}), ...(m.indexes.length ? {indexes:m.indexes} : {})};
+    {defaults:Object.fromEntries(defaults.map(f => [f.name, f.default]))} : {}), ...(m.indexes.length ? {indexes:m.indexes} : {}), ...(m.admin ? {admin:m.admin} : {})};
 }
 
 // This is an instruction history, not a list of writable paths or executable SQL.
@@ -779,21 +790,28 @@ function replay(name, events, admin) {
   for (const event of events) {
     if (creation(event)) {
       if (byName.size >= 8 || byName.has(event.name)) throw new Error('Invalid model creation in manifest.');
-      const m = model(event.name, event.fields, byName, event.defaults, event.indexes);
+      if (event.admin !== undefined && admin !== 2) throw new Error('This project cannot apply model admin settings.');
+      const m = model(event.name, event.fields, byName, event.defaults, event.indexes, event.admin);
       byName.set(m.name, m);
       migrations({command:'models', models:[m]}, steps);
+    } else if (exactKeys(event, ['name','screen'])) {
+      const prior = byName.get(event.name);
+      if (admin !== 2 || !prior) throw new Error('Invalid screen update in manifest.');
+      const next = deskConfig(event.screen, new Set(prior.fields.map(f => f.name)));
+      if ((next?.role ?? 'admin') !== modelRole(prior)) throw new Error('An update cannot change a model role.');
+      prior.admin = next;
     } else if (exactKeys(event, ['name','index'])) {
       const prior = byName.get(event.name);
       if (!prior) throw new Error('Index on unknown model in manifest.');
       const shape = createEvent(prior);
-      const m = model(prior.name, shape.fields, byName, shape.defaults, [...prior.indexes, event.index]);
+      const m = model(prior.name, shape.fields, byName, shape.defaults, [...prior.indexes, event.index], prior.admin);
       searchIndex(m, event.index, prior.indexes.length, steps);
       byName.set(m.name, m);
     } else if (exactKeys(event, ['name','add','default'])) {
       const prior = byName.get(event.name);
       if (!prior || typeof event.add !== 'string') throw new Error('Invalid field addition in manifest.');
       const key = event.add.split(':')[0], shape = createEvent(prior);
-      const m = model(prior.name, [...shape.fields,event.add], byName, {...shape.defaults, [key]:event.default}, prior.indexes);
+      const m = model(prior.name, [...shape.fields,event.add], byName, {...shape.defaults, [key]:event.default}, prior.indexes, prior.admin);
       const f = m.fields.at(-1), number = steps.length + 1, id = `add-${number}-${f.name}`;
       byName.set(m.name, m);
       steps.push({id, file:`migrations/${String(number).padStart(3,'0')}-${id}.sql`, sql:`ALTER TABLE ${m.table} ADD COLUMN ${column(f)}`});
@@ -813,7 +831,7 @@ function validateSteps(steps) {
 // v1 projects carry their own older runtime, without typed text cursors or role keys.
 // Preserve their CRUD templates when appending migrations, never silently swap libraries.
 function manifest(name, events, admin) {
-  const doc = admin === undefined ? {version:1, name, events} : {version:2, name, admin, events};
+  const doc = admin === undefined ? {version:1, name, events} : {version:admin === 2 ? 3 : 2, name, admin:Boolean(admin), events};
   const text = JSON.stringify(doc, null, 2) + '\n';
   if (Buffer.byteLength(text) > manifestLimit) throw new Error('Model history exceeds the 128 KiB manifest limit.');
   return text;
@@ -824,7 +842,7 @@ function modelFiles(spec) {
   return new Map([
     ['app/BUILD.bazel', build], ...steps.map(s => ['app/src/' + s.file, s.sql]),
     ...models.map(m => [`app/src/${m.module}.rt`, modelSource(m, models, true, queries, admin) +
-      (queries ? querySource(m, models) : '') + (admin ? adminSource(m, models) : '')]),
+      (queries ? querySource(m, models, admin === 2) : '') + (admin ? adminSource(m, models, admin === 2) : '')]),
     ['app/src/main.rt', application(spec, steps)], ['tests/models.test.mjs', modelTests(models, admin)],
   ]);
 }
@@ -834,6 +852,7 @@ function additions(oldModels, newModels) {
   for (const old of oldModels) {
     const next = newModels.find(m => m.name === old.name);
     if (!next) { errors.push(`- model ${old.name} (removal or rename)`); continue; }
+    if (modelRole(old) !== modelRole(next)) errors.push(`~ ${old.name}: keep the existing admin role when updating`);
     for (const f of old.fields) {
       const replacement = next.fields.find(r => r.name === f.name), label = `${old.name}.${f.name}`;
       if (!replacement) errors.push(`- ${label} (removal or rename)`);
@@ -856,6 +875,13 @@ function additions(oldModels, newModels) {
       changes.push({name:old.name, index:keys});
     }
     for (const keys of current) errors.push(`- index ${old.name} (${keys},id) (removal or replacement)`);
+    if (JSON.stringify(old.admin) !== JSON.stringify(next.admin) && modelRole(old) === modelRole(next)) {
+      if (!next.admin) errors.push(`~ ${old.name}: keep or explicitly replace the existing admin settings`);
+      else {
+        diff.push(`~ ${old.name}: update screen settings`);
+        changes.push({name:old.name, screen:next.admin});
+      }
+    }
     if (next.pageSize < old.pageSize) diff.push(`~ GET /${old.name}: maximum page size ${old.pageSize} -> ${next.pageSize}`);
   }
   for (const m of newModels.filter(m => !oldModels.some(old => old.name === m.name))) {
@@ -902,6 +928,7 @@ function updateProject(spec, root) {
     if (!state.isFile() || state.nlink !== 1) throw new Error(`Expected a regular model manifest, not a link: ${file}`);
     const bytes = boundedRead(file, manifestLimit, 'model manifest'), doc = parseJson(bytes);
     if (exactKeys(doc, ['version','name','admin','events']) && doc.version === 2 && typeof doc.admin === 'boolean') admin = doc.admin;
+    else if (exactKeys(doc, ['version','name','admin','events']) && doc.version === 3 && doc.admin === true) admin = 2;
     else if (!exactKeys(doc, ['version','name','events']) || doc.version !== 1) throw new Error('Invalid model manifest version or settings.');
     if (doc.name !== spec.name) throw new Error('Model manifest project name does not match.');
     events = doc.events;
@@ -912,6 +939,7 @@ function updateProject(spec, root) {
     events = readModels(spec.previous).map(createEvent);
     if (events.some(e => e.defaults || e.indexes)) throw new Error('An alpha.14 declaration cannot contain defaults or indexes.');
   }
+  if (admin !== 2 && spec.models.some(m => m.admin)) throw new Error('This project cannot apply model admin settings.');
   const old = replay(spec.name, events, admin), before = modelFiles(old);
   if (priorManifest !== undefined) {
     if (manifest(spec.name, events, admin) !== priorManifest) throw new Error('Model manifest was modified; restore the generated version.');
@@ -1027,12 +1055,12 @@ function run(args) {
     const summary = spec.models.map(({name, fields, pageSize}) => `GET, POST /${name}; GET, PUT, DELETE /${name}/:id\nFields: ${fields.map(describeField).join(', ')}\nPage size: 1–${pageSize}`);
     if (multi) for (const m of spec.models) {
       summary.push(`GET /${m.name}/_query/rows, /${m.name}/_query/summary`);
-      if (spec.admin) summary.push(`Admin only: /admin/${m.name} (list, show, create, edit, delete)`);
+      if (spec.admin) summary.push(`Role ${modelRole(m)}: /admin/${m.name} (search, filter, sort, create, edit, delete, bulk delete)`);
       for (const keys of m.indexes) summary.push(`Index: ${m.name} (${keys.join(', ')}, id)`);
     }
     console.log([`Would create ${dest}.`, ...summary, 'app/BUILD.bazel', 'app/app.css', 'app/src/main.rt',
       ...(multi ? spec.models.map(m => `app/src/${m.module}.rt`) : []), ...steps.filter(s => s.file).map(s => 'app/src/' + s.file),
-      testFile, ...(multi ? [manifestPath] : []), ...(spec.ci ? ['.github/workflows/hum.yml'] : [])].join('\n'));
+      ...(spec.admin === 2 ? ['app/src/admin_layout.rt'] : []), testFile, ...(multi ? [manifestPath] : []), ...(spec.ci ? ['.github/workflows/hum.yml'] : [])].join('\n'));
     return;
   }
   // The server starter supplies the reference stylesheet and its native include link.
@@ -1040,6 +1068,7 @@ function run(args) {
     if (multi) {
       mkdirSync(join(project, 'app/src/migrations'));
       if (spec.admin) writeFileSync(join(project, 'app/app.css'), readFileSync(new URL('./admin.css', import.meta.url)));
+      if (spec.admin === 2) writeFileSync(join(project, 'app/src/admin_layout.rt'), adminLayout(spec.name), {flag:'wx'});
       for (const [path, text] of modelFiles({...spec, steps})) {
         writeFileSync(join(project, path), text, {flag:['app/src/main.rt','app/BUILD.bazel'].includes(path) ? 'w' : 'wx'});
       }
@@ -1052,7 +1081,7 @@ function run(args) {
     }
     unlinkSync(join(project, 'tests/board.test.mjs'));
   });
-  const start = spec.admin ? `Issue a key outside the project and save the printed value:\nkeys=$(mktemp -d)/keys\n./hum key operator "$keys" --roles admin\nHUM_KEYS="$keys" ./hum watch\nOpen http://hum-4317.localhost:4317/ and sign in.` :
+  const start = spec.admin ? `Issue a key outside the project and save the printed value:\nkeys=$(mktemp -d)/keys\n./hum key operator "$keys" --roles ${[...new Set(spec.models.map(modelRole))].join(',')}\nHUM_KEYS="$keys" ./hum watch\nOpen http://hum-4317.localhost:4317/ and sign in.` :
     `Start with ./hum watch, then GET http://127.0.0.1:4317/${spec.models[0].name}.`;
   console.log(`Created ${dest}\nRun: cd ${spec.name} && ./hum doctor && ./hum test\n${start} SQLite needs Node 24.16+ LTS or 26.1+.`);
 }

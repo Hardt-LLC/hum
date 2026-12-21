@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import {once} from 'node:events';
-import {exchange, expectRows, expectPage, fixture, splitBudget, summary} from './client.mjs';
+import {authenticationEvidence, exchange, expectRows, expectPage, fixture, serverTiming, splitBudget, summary} from './client.mjs';
 
 // Exercise the real HTTP reader, not just assertions on decoded values.
 // A partial successful reply or redirect must never become a latency sample.
@@ -54,6 +54,27 @@ test('split evidence requires exactly two local readers and one local writer, ir
   }
 });
 
+test('session evidence binds each TLS backend PID to its negotiated authentication receipt and the only host rule', () => {
+  const sessions = [11, 12, 13].map(pid => ({pid, usename:'bench', address:'127.0.0.1', ssl:true, version:'TLSv1.3'}));
+  const receipts = sessions.map(({pid}) => ({pid, system_user:'scram-sha-256:bench'}));
+  const rule = {type:'hostssl', database:['native'], user_name:['bench'], address:'127.0.0.1', netmask:'255.255.255.255', auth_method:'scram-sha-256', error:null};
+  assert.equal(authenticationEvidence(sessions, receipts, [rule]).verified_sessions, 3);
+  for (const [rows, records, rules] of [[sessions, receipts.slice(1), [rule]], [sessions, receipts, [rule, {...rule, auth_method:'trust'}]],
+    [sessions.slice(1), receipts, [rule]], [sessions, [...receipts, {...receipts[0],pid:14}], [rule]],
+    [[...sessions.slice(1), {...sessions[0],pid:14}], [...receipts, {...receipts[0],pid:14}], [rule]],
+    [sessions, receipts.map(r => ({...r,system_user:null})), [rule]], [sessions, receipts, [{...rule, database:['all']}]],
+    [[...sessions.slice(1), {...sessions[0], ssl:false}], receipts, [rule]], [[sessions[0], sessions[0], sessions[1]], receipts, [rule]]]) {
+    assert.throws(() => authenticationEvidence(rows, records, rules));
+  }
+});
+
+test('measured hosted timing preserves zero and converts fractional milliseconds to microseconds', () => {
+  const headers = [...Array(18).fill('queue;dur=0, worker;dur=1.245'), 'queue;dur=5, worker;dur=0', 'queue;dur=3, worker;dur=2'];
+  assert.deepEqual(serverTiming(headers), {queue:{p50_us:0, p95_us:3000, p99_us:5000}, worker:{p50_us:1245, p95_us:1245, p99_us:2000}});
+  for (const value of [undefined, 'queue;dur=1', 'queue;dur=-1, worker;dur=2', 'queue;dur=1, worker;dur=NaN']) {
+    assert.throws(() => serverTiming([...headers, value]));
+  }
+});
 test('throughput counts HTTP requests; percentiles use nearest rank', () => {
   assert.deepEqual(summary([50, 5, 20, 10], 0.5), {
     requests: 4, seconds: 0.5, requests_per_second: 8, p50_us: 10, p95_us: 50, p99_us: 50,

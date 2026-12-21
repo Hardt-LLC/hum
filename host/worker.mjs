@@ -24,17 +24,27 @@ export async function readBody(req) {
   const tooLarge = () => error(413, 'Body exceeds 65536 bytes.');
   if (Number(req.headers['content-length']) > bodyLimit) throw tooLarge();
   if (!req.headers['transfer-encoding'] && !Number(req.headers['content-length'])) return '';
-  const chunks = [];
-  let size = 0;
-  // Keep the socket writable so a chunked, oversized body also gets a 413.
-  for await (const chunk of req.iterator({ destroyOnReturn: false })) {
-    size += chunk.length;
-    if (size > bodyLimit) throw tooLarge();
-    chunks.push(chunk);
+  let bytes;
+  // After HTTP admission a small body is often fully buffered. Only drain
+  // it synchronously when the parser has seen the end of this message.
+  if (req.complete) {
+    if (req.readableLength > bodyLimit) throw tooLarge();
+    bytes = req.read();
+    if (!bytes) return '';
+  } else {
+    const chunks = [];
+    let size = 0;
+    // Keep the socket writable so a chunked, oversized body also gets a 413.
+    for await (const chunk of req.iterator({ destroyOnReturn: false })) {
+      size += chunk.length;
+      if (size > bodyLimit) throw tooLarge();
+      chunks.push(chunk);
+    }
+    if (!size) return '';
+    bytes = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, size);
   }
-  if (!size) return '';
   let text;
-  try { text = utf8.decode(chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, size)); }
+  try { text = utf8.decode(bytes); }
   catch { throw error(400, 'Expected a UTF-8 body.'); }
   if (text.includes('\0')) throw error(400, 'Unexpected NUL in body.');
   return text;

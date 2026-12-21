@@ -3,7 +3,7 @@ mod auth;
 mod persistence;
 pub(crate) mod postgres;
 
-use auth::Keys;
+use auth::{Admission, Keys};
 use crate::{Page, Response, Router, Snapshot};
 use crate::http::Routes;
 use std::fmt::Write as FmtWrite;
@@ -55,13 +55,14 @@ impl Native {
 
     fn parse<'a>(mut next: impl FnMut() -> Option<&'a [u8]>) -> io::Result<Option<Self>> {
         let Some(flag) = next() else { return Ok(None); };
-        if flag == b"--hum-probe-native-keys" && next().is_none() {
+        if (flag == b"--hum-probe-native-keys" || flag == b"--hum-probe-native-auth") && next().is_none() {
             let mut out = io::stdout().lock();
-            out.write_all(b"hum-native-keys-v1\n")?;
+            if flag == b"--hum-probe-native-auth" { out.write_all(b"hum-native-auth-v1\n")?; }
+            else { out.write_all(b"hum-native-keys-v1\n")?; }
             out.flush()?;
             std::process::exit(0);
         }
-        let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "Expected --hum-native [WORKERS [--keys] [--store|(--postgres|--postgres-tcp 127.0.0.1:PORT) [POOL [--readers COUNT]]]] (1 <= COUNT < POOL <= WORKERS <= 8)");
+        let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "Expected --hum-native [WORKERS [--keys [--sessions TTL] [--rate-limit REQUESTS]] [--store|(--postgres|--postgres-tcp 127.0.0.1:PORT) [POOL [--readers COUNT]]]] (1 <= COUNT < POOL <= WORKERS <= 8; TTL 1..3600; REQUESTS 1..10000)");
         let count = |s: &[u8]| -> io::Result<usize> {
             if s.len() == 1 && matches!(s[0], b'1'..=b'8') { Ok((s[0] - b'0') as usize) }
             else { Err(invalid()) }
@@ -74,7 +75,18 @@ impl Native {
         let mut native = Self::new(workers)?;
         let mut storage = next();
         let keyed = storage == Some(b"--keys".as_slice());
-        if keyed { storage = next(); }
+        let (mut ttl, mut rate) = (0, 0);
+        if keyed {
+            let bounded = |value: Option<&[u8]>, max: usize| -> io::Result<usize> {
+                let s = value.ok_or_else(invalid)?;
+                if s.is_empty() || s.len() > 5 || s[0] == b'0' || !s.iter().all(|b| b.is_ascii_digit()) { return Err(invalid()); }
+                let n = s.iter().fold(0usize, |n, b| n * 10 + (*b - b'0') as usize);
+                if n > max { Err(invalid()) } else { Ok(n) }
+            };
+            storage = next();
+            if storage == Some(b"--sessions".as_slice()) { ttl = bounded(next(), 3600)?; storage = next(); }
+            if storage == Some(b"--rate-limit".as_slice()) { rate = bounded(next(), 10000)?; storage = next(); }
+        }
         if let Some(flag) = storage {
             if flag == b"--store" { native.store = true; }
             else if flag == b"--postgres" || flag == b"--postgres-tcp" {
@@ -99,7 +111,7 @@ impl Native {
             if next().is_some() { return Err(invalid()); }
         }
         // Authenticate the configuration before opening a store or migrating a database.
-        if keyed { native.keys = Some(Keys::load()?); }
+        if keyed { native.keys = Some(Keys::load(ttl, rate)?); }
         Ok(Some(native))
     }
 
@@ -117,6 +129,8 @@ struct Head<'a> {
     method: &'a str,
     target: &'a str,
     media: &'a str,
+    authorization: &'a str,
+    session: bool,
     user: &'a str,
     roles: &'a str,
     length: usize,
@@ -133,7 +147,7 @@ fn loopback(host: &str) -> bool {
     !port.starts_with('0') && port.len() <= 5 && port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok()
 }
 
-fn parse_head<'a>(input: &'a str, keys: Option<&'a Keys>) -> Result<Head<'a>, u16> {
+fn parse_head<'a>(input: &'a str, keys: Option<&Keys>) -> Result<Head<'a>, u16> {
     if input.len() > MAX_HEAD { return Err(431); }
     let mut lines = input.strip_suffix("\r\n\r\n").ok_or(400u16)?.split("\r\n");
     let mut words = lines.next().ok_or(400u16)?.split(' ');
@@ -196,11 +210,8 @@ fn parse_head<'a>(input: &'a str, keys: Option<&'a Keys>) -> Result<Head<'a>, u1
     let length = length.unwrap_or(0);
     if length != 0 && matches!(method, "GET" | "HEAD" | "OPTIONS") { return Err(400); }
     if length != 0 && media.is_none() { return Err(415); }
-    let (user, roles) = match keys {
-        Some(keys) => keys.principal(authorization.ok_or(401u16)?).ok_or(401u16)?,
-        None => ("", ""),
-    };
-    Ok(Head { method, target, length, media: media.unwrap_or(""), close, user, roles })
+    Ok(Head { method, target, length, media: media.unwrap_or(""), close, authorization: authorization.unwrap_or(""),
+        session: false, user: "", roles: "" })
 }
 
 fn reason(status: u16) -> &'static str {
@@ -316,13 +327,13 @@ trait Handler {
 
 impl<S> Handler for &mut Router<S> {
     fn response(&mut self, head: &Head<'_>, body: &str) -> Response {
-        checked(self.dispatch(head.method, head.target, head.user, false, head.roles, "", head.media, body))
+        checked(self.dispatch(head.method, head.target, head.user, head.session.then_some(crate::http::SessionKind::Native), head.roles, "", head.media, body))
     }
 }
 
 impl<S> Handler for (&Routes<S>, &RwLock<S>) {
     fn response(&mut self, head: &Head<'_>, body: &str) -> Response {
-        checked(self.0.handle_native(self.1, head.method, head.target, head.media, body, head.user, head.roles))
+        checked(self.0.handle_native(self.1, head.method, head.target, head.media, body, head.user, head.roles, head.session))
     }
 }
 
@@ -330,13 +341,6 @@ struct Site<'a, A> {
     app: A,
     styled: bool,
     keys: Option<&'a Keys>,
-}
-
-impl<A: Handler> Site<'_, A> {
-    #[unconfined]
-    fn reply(&mut self, output: &mut String, head: &Head<'_>, body: &str, close: bool) -> Reply {
-        Reply::new(output, head.method == "HEAD", self.app.response(head, body), close, self.styled, self.keys.is_some())
-    }
 }
 
 enum Turn { Wait, Progress, Done }
@@ -405,16 +409,26 @@ impl Client {
                 _ => { self.scanned = bytes.len(); return Ok(Turn::Progress); },
             },
         };
-        let head = parse_head(std::str::from_utf8(&bytes[..end]).map_err(|_| 400u16)?, site.keys)?;
+        let mut head = parse_head(std::str::from_utf8(&bytes[..end]).map_err(|_| 400u16)?, site.keys)?;
         let frame_len = end + head.length;
-        if bytes.len() < frame_len {
+        let complete = bytes.len() >= frame_len;
+        let mut control = None;
+        if let Some(keys) = site.keys {
+            match keys.admit(head.authorization, head.method, head.target, head.length, complete)? {
+                Admission::Principal(user, roles, session) => { head.user = user; head.roles = roles; head.session = session; }
+                Admission::Control(response) => { control = Some(response); }
+            }
+        }
+        if !complete {
             // A fragmented body does not cause a header scan on every read.
             self.body_frame = Some((end, frame_len));
             return Ok(Turn::Progress);
         }
         let body = std::str::from_utf8(&bytes[end..frame_len]).map_err(|_| 400u16)?;
         self.requests += 1;
-        self.phase = Phase::Writing(site.reply(&mut self.output, &head, body, head.close || self.requests == MAX_REQUESTS));
+        let response = match control { Some(response) => response, None => site.app.response(&head, body) };
+        self.phase = Phase::Writing(Reply::new(&mut self.output, head.method == "HEAD", response,
+            head.close || self.requests == MAX_REQUESTS, site.styled, site.keys.is_some()));
         self.since = Instant::now();
         self.start += frame_len;
         self.scanned = 0;
@@ -521,7 +535,9 @@ fn bind(keys: Option<&Keys>) -> io::Result<TcpListener> {
         let _program = args.next_bytes();
         if args.next_bytes() == Some(b"--hum-native".as_slice()) {
             while let Some(arg) = args.next_bytes() {
-                if arg == b"--keys" { return Err(io::Error::new(io::ErrorKind::InvalidInput, "Native keys require Native::from_args")); }
+                if arg == b"--keys" || arg == b"--sessions" || arg == b"--rate-limit" {
+                    return Err(io::Error::new(io::ErrorKind::InvalidInput, "Native access policies require Native::from_args"));
+                }
             }
         }
     }
@@ -529,6 +545,7 @@ fn bind(keys: Option<&Keys>) -> io::Result<TcpListener> {
     let listener = TcpListener::bind(if keys.is_some() { "0.0.0.0:4318" } else { "0.0.0.0:4317" })?;
     // All workers use the same listener. Its blocking mode must never change under an accept.
     listener.set_nonblocking(true)?;
+    if let Some(keys) = keys { keys.listening(); }
     Ok(listener)
 }
 
@@ -707,7 +724,11 @@ mod tests {
                      &["--hum-native", "--store"], &["--hum-native", "8", "--store", "extra"],
                      &["--hum-native", "--keys"], &["--hum-native", "1", "--store", "--keys"],
                      &["--hum-native", "4", "--postgres", "2", "--keys"], &["--hum-native", "1", "--keys", "--keys"],
-                     &["--hum-native", "1", "--keys", "token"]] {
+                     &["--hum-native", "1", "--keys", "token"], &["--hum-native", "1", "--sessions", "60"],
+                     &["--hum-native", "1", "--rate-limit", "2"], &["--hum-native", "1", "--keys", "--sessions", "0"],
+                     &["--hum-native", "1", "--keys", "--sessions", "3601"], &["--hum-native", "1", "--keys", "--sessions", "+60"],
+                     &["--hum-native", "1", "--keys", "--rate-limit", "01"], &["--hum-native", "1", "--keys", "--rate-limit", "10001"],
+                     &["--hum-native", "1", "--keys", "--rate-limit", "10", "--sessions", "2"]] {
             assert!(matches!(parse(args), Err(error) if error.kind() == io::ErrorKind::InvalidInput));
         }
     }
@@ -744,7 +765,7 @@ mod tests {
         let state = RwLock::new(state);
         for (method, path, shared) in [("GET", "/read", true), ("HEAD", "/read", true), ("HEAD", "/increment", false)] {
             thread::scope(|scope| {
-                let worker = scope.spawn(|| routes.handle_native(&state, method, path, "", "", "", "").status());
+                let worker = scope.spawn(|| routes.handle_native(&state, method, path, "", "", "", "", false).status());
                 gate.wait(); // The handler holds its borrow until the next rendezvous.
                 let can_read = state.try_read().is_ok();
                 let can_write = state.try_write().is_ok();

@@ -15,6 +15,9 @@ impl Quota {
         Some(Self { used, remaining: dispatch::quota_remaining(used, limit)? })
     }
 
+    /// Replace the inclusive limit without evicting units already in use.
+    pub fn with_limit(self, limit: u32) -> Option<Self> { Self::new(self.used, limit) }
+
     /// Move a positive number of available units into use.
     pub fn reserve(self, amount: u32) -> Option<Self> {
         let (remaining, used) = dispatch::bounded_transfer(self.remaining, self.used, amount, u32::MAX)?;
@@ -51,6 +54,12 @@ impl Inventory {
     pub fn hold(self, units: u32) -> Option<(Self, Reservation)> {
         let (available, held) = dispatch::bounded_transfer(self.available, self.held, units, u32::MAX)?;
         Some((Self { available, held, ..self }, Reservation { units, status: ReservationStatus::Held }))
+    }
+
+    /// Open a hold whose pending units may be shipped or cancelled in several steps.
+    pub fn hold_partial(self, units: u32) -> Option<(Self, PartialReservation)> {
+        let (stock, claim) = self.hold(units)?;
+        Some((stock, PartialReservation { pending: claim.units, fulfilled: 0, cancelled: 0 }))
     }
 
     pub fn available(self) -> u32 { self.available }
@@ -93,6 +102,43 @@ impl Reservation {
     pub fn status(&self) -> ReservationStatus { self.status }
 }
 
+/// A divisible claim: fulfilled and cancelled are lifetime counters; pending only decreases.
+#[derive(Debug, PartialEq, Eq)]
+pub struct PartialReservation {
+    pending: u32,
+    fulfilled: u32,
+    cancelled: u32,
+}
+
+impl PartialReservation {
+    /// Restore counters from the same stored claim, not from independent client assertions.
+    pub fn restore(units: u32, fulfilled: u32, cancelled: u32) -> Option<Self> {
+        if units == 0 { return None; }
+        let unshipped = dispatch::quota_remaining(fulfilled, units)?;
+        let pending = dispatch::quota_remaining(cancelled, unshipped)?;
+        Some(Self { pending, fulfilled, cancelled })
+    }
+
+    /// Transfer only this many pending units to confirmed stock.
+    pub fn fulfill(self, stock: Inventory, units: u32) -> Option<(Inventory, Self)> {
+        let (pending, fulfilled) = dispatch::draw_claim(self.pending, self.fulfilled, stock.held, units)?;
+        let (held, confirmed) = dispatch::bounded_transfer(stock.held, stock.confirmed, units, u32::MAX)?;
+        Some((Inventory { held, confirmed, ..stock }, Self { pending, fulfilled, ..self }))
+    }
+
+    /// Return only this many pending units to available stock. Never reverses a shipment.
+    pub fn cancel(self, stock: Inventory, units: u32) -> Option<(Inventory, Self)> {
+        let (pending, cancelled) = dispatch::draw_claim(self.pending, self.cancelled, stock.held, units)?;
+        let (held, available) = dispatch::bounded_transfer(stock.held, stock.available, units, u32::MAX)?;
+        Some((Inventory { held, available, ..stock }, Self { pending, cancelled, ..self }))
+    }
+
+    pub fn units(&self) -> u32 { self.pending + self.fulfilled + self.cancelled }
+    pub fn pending(&self) -> u32 { self.pending }
+    pub fn fulfilled(&self) -> u32 { self.fulfilled }
+    pub fn cancelled(&self) -> u32 { self.cancelled }
+}
+
 /// Lifetime capture/refund counters for one fixed authorization, in minor units.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Payment {
@@ -125,6 +171,54 @@ impl Payment {
     pub fn refunded(self) -> u32 { self.refunded }
     pub fn uncaptured(self) -> u32 { self.authorized - self.captured }
     pub fn outstanding(self) -> u32 { self.captured - self.refunded }
+}
+
+/// One fixed-price order line. Capture follows shipments; refunds do not restock goods.
+#[derive(Debug, PartialEq, Eq)]
+pub struct LineOrder {
+    claim: PartialReservation,
+    payment: Payment,
+    unit_cents: u32,
+}
+
+impl LineOrder {
+    /// Reserve the whole line and authorize its price. Return neither replacement on failure.
+    pub fn place(stock: Inventory, units: u32, unit_cents: u32) -> Option<(Inventory, Self)> {
+        if unit_cents == 0 { return None; }
+        let payment = Payment::authorize(unit_cents.checked_mul(units)?);
+        let (stock, claim) = stock.hold_partial(units)?;
+        Some((stock, Self { claim, payment, unit_cents }))
+    }
+
+    /// Restore a single line; authorized and captured totals derive from its fixed price.
+    pub fn restore(units: u32, unit_cents: u32, fulfilled: u32, cancelled: u32, refunded: u32) -> Option<Self> {
+        if unit_cents == 0 { return None; }
+        let claim = PartialReservation::restore(units, fulfilled, cancelled)?;
+        let payment = Payment::new(unit_cents.checked_mul(units)?, unit_cents.checked_mul(fulfilled)?, refunded)?;
+        Some(Self { claim, payment, unit_cents })
+    }
+
+    /// Ship units and capture their exact price together, or return no replacement.
+    pub fn fulfill(self, stock: Inventory, units: u32) -> Option<(Inventory, Self)> {
+        let (stock, claim) = self.claim.fulfill(stock, units)?;
+        let payment = self.payment.capture(self.unit_cents.checked_mul(units)?)?;
+        Some((stock, Self { claim, payment, unit_cents: self.unit_cents }))
+    }
+
+    /// Return unshipped units to stock without charging for them.
+    pub fn cancel(self, stock: Inventory, units: u32) -> Option<(Inventory, Self)> {
+        let (stock, claim) = self.claim.cancel(stock, units)?;
+        Some((stock, Self { claim, ..self }))
+    }
+
+    /// Credit at most the outstanding charge. Never reopens settled units or capture room.
+    pub fn refund(self, cents: u32) -> Option<Self> {
+        Some(Self { payment: self.payment.refund(cents)?, ..self })
+    }
+
+    pub fn claim(&self) -> &PartialReservation { &self.claim }
+    pub fn payment(&self) -> Payment { self.payment }
+    pub fn unit_cents(&self) -> u32 { self.unit_cents }
 }
 
 /// Bind `next()` in SET and `observed()` in WHERE on the same database write.
@@ -248,6 +342,46 @@ mod tests {
         assert_eq!((payment.authorized(), payment.captured(), payment.refunded()), (max, max, max));
         assert!(payment.capture(1).is_none());
         assert!(payment.refund(1).is_none());
+    }
+
+    #[test]
+    fn resizing_never_discards_usage() {
+        let quota = Quota::new(2, 3).unwrap();
+        assert!(quota.with_limit(1).is_none());
+        let exact = quota.with_limit(2).unwrap();
+        assert_eq!((exact.used(), exact.remaining()), (2, 0));
+        assert_eq!(exact.with_limit(u32::MAX).unwrap().remaining(), u32::MAX - 2);
+    }
+
+    #[test]
+    fn partial_claim_requires_backing_for_its_whole_remainder() {
+        let stock = Inventory::new(12, 4, 2).unwrap();
+        assert!(PartialReservation::restore(5, 0, 0).unwrap().fulfill(stock, 1).is_none());
+        assert!(PartialReservation::restore(5, 4, 2).is_none());
+        assert!(PartialReservation::restore(0, 0, 0).is_none());
+        let claim = PartialReservation::restore(5, 2, 1).unwrap();
+        let (stock, claim) = claim.cancel(stock, 1).unwrap();
+        assert_eq!((stock.available(), stock.held()), (7, 3));
+        let (stock, claim) = claim.fulfill(stock, 1).unwrap();
+        assert_eq!((claim.pending(), claim.fulfilled(), claim.cancelled()), (0, 3, 2));
+        assert_eq!((stock.held(), stock.confirmed()), (2, 3));
+        assert!(claim.fulfill(stock, 1).is_none());
+    }
+
+    #[test]
+    fn price_checks_keep_full_width_shipments_and_refunds_exact() {
+        let max = u32::MAX;
+        let stock = Inventory::new(max, 0, 0).unwrap();
+        assert!(LineOrder::place(stock, 2, max).is_none());
+        assert!(LineOrder::place(stock, 1, 0).is_none());
+        assert!(LineOrder::restore(max, 1, max, 1, 0).is_none());
+        assert!(LineOrder::restore(max, 1, max - 1, 0, max).is_none());
+        let (stock, order) = LineOrder::place(stock, max, 1).unwrap();
+        let (stock, order) = order.fulfill(stock, max).unwrap();
+        assert_eq!(stock.confirmed(), max);
+        let order = order.refund(max).unwrap();
+        assert_eq!((order.payment().captured(), order.payment().outstanding()), (max, 0));
+        assert!(order.refund(1).is_none());
     }
 
     #[test]

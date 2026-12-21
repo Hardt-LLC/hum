@@ -75,6 +75,10 @@ This imports the same alpha.10 library as the catalog's `0.1.0-alpha.10`; its `s
 
 Commit `hum-packages.lock` and the app's updated `BUILD.bazel`. Commit `hum_packages/` too for builds without restoring first. If you omit it, retain the bundled catalog snapshots or local inputs needed by the lock. Preserve upstream license and notices when redistributing code. Only Rattle modules are imported, not neighboring license files.
 
+Run `./hum package status` to see which reviewed pins are ready to build. It reads the lock, generated build rules and installed module bytes, not the remote registry or original snapshots. `VERIFIED` means the installed package matches its pin. `MISSING` means the whole directory is absent; `ALTERED` means it exists but does not verify. An unexpected entry under `hum_packages/` is `UNTRACKED`. A bad lock or vendor root is `INVALID`; an existing package write directory is `BUSY`. Status only diagnoses: it never edits, restores or updates a package. A checkout without a lock or vendor tree has no locked packages and passes.
+
+`./hum package status --json` prints `{ "ok": true, "entries": [] }` for that empty checkout. For locked packages, each entry includes `name`, `source` and `state` (lowercase); problems include `detail` and `advice`. Both status formats exit nonzero for problems. `./hum doctor` reports the same package problems alongside the environment checks. Use `./hum package status --json` when automation needs **only** the dependency verdict, independent of Docker availability.
+
 ```
 ./hum package list
 ./hum package restore

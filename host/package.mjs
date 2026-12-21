@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { accessSync, closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, opendirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const lock = 'hum-packages.lock', vendor = 'hum_packages', stage = '.hum-package-write';
 const MiB = 1024 * 1024, maxPackages = 64, maxFiles = 256, maxBytes = 8 * MiB;
@@ -10,7 +10,8 @@ const usage = `Usage: ./hum package search [TEXT]
        ./hum package {install|update} NAME EXACT_VERSION
        ./hum package install NAME github OWNER/REPO COMMIT PACKAGE_PATH
        ./hum package install NAME local PROJECT_RELATIVE_PACKAGE_PATH
-       ./hum package {list|verify|restore}`;
+       ./hum package {list|verify|restore}
+       ./hum package status [--json]`;
 const check = (condition, message) => { if (!condition) throw new Error(message); };
 const info = path => lstatSync(path, { throwIfNoEntry: false });
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -155,19 +156,62 @@ function verifyPackage(pkg, base, retiring = false) {
   sameFiles(paths, pkg.files, pkg.name);
   for (const path of paths) check(digest(readRegular(join(src, path), MiB)) === pkg.files[path], `Integrity mismatch: ${base}/src/${path}`);
 }
-function verify(packages, allowMissing) {
-  const names = new Set(packages.map(pkg => pkg.name));
+// Writers stop at the first failure. Status consumes the same inspection to
+// report independent problems together; it never fetches or repairs inputs.
+function* inspect(packages) {
   if (info(vendor)) {
     directory(vendor);
-    for (const name of readdirSync(vendor)) check(names.has(name), `Untracked entry: ${vendor}/${name}`);
+    const names = new Set(packages.map(pkg => pkg.name));
+    for (const name of readdirSync(vendor).sort()) if (!names.has(name)) {
+      yield {name, state:'untracked', detail:`Untracked entry: ${JSON.stringify(`${vendor}/${name}`)}`,
+        advice:`Review this entry and move it outside ${vendor}/ before restoring.`};
+    }
   }
-  const missing = [];
   for (const pkg of packages) {
-    const base = join(vendor, pkg.name);
-    if (!info(base) && allowMissing) { missing.push(pkg); continue; }
-    verifyPackage(pkg, base);
+    const {name} = pkg, base = join(vendor, name);
+    try {
+      if (!info(base)) {
+        yield {name, pkg, state:'missing', detail:`Missing locked package: ${base}.`, advice:'Run ./hum package restore.'};
+        continue;
+      }
+      verifyPackage(pkg, base);
+    } catch (error) {
+      yield {name, pkg, state:'altered', detail:`${name}: ${error.message}`,
+        advice:`Review the changes. To recover the pin, move ${base} outside ${vendor}/, then run ./hum package restore.`};
+      continue;
+    }
+    yield {name, pkg, state:'verified'};
+  }
+}
+function verify(packages, allowMissing) {
+  const missing = [];
+  for (const entry of inspect(packages)) {
+    if (entry.state === 'missing' && allowMissing) missing.push(entry.pkg);
+    else check(entry.state === 'verified', entry.detail);
   }
   return missing;
+}
+
+export function packageStatus() {
+  const entries = [];
+  try {
+    if (info(stage)) return {ok:false, entries:[{state:'busy', detail:`${stage} exists.`,
+      advice:'Wait for the active writer; if interrupted, confirm it stopped before moving its staging directory aside.'}]};
+    for (const {pkg, ...entry} of inspect(parseLock())) {
+      // Source pins are useful to reviewers; do not duplicate the entire file manifest.
+      if (pkg) entry.source = pkg.source;
+      entries.push(entry);
+    }
+  } catch (error) {
+    entries.push({state:'invalid', detail:error instanceof SyntaxError ? `Invalid JSON in ${lock}.` : error.message,
+      advice:`Inspect ${lock} and ${vendor}/ against the reviewed project; restore the trusted lock before retrying.`});
+  }
+  return {ok:entries.every(entry => entry.state === 'verified'), entries};
+}
+
+export function statusLine(entry) {
+  const detail = entry.detail ? JSON.stringify(entry.detail).slice(1, -1) : describe(entry);
+  return `${entry.state.toUpperCase()} ${detail}${entry.advice ? ' ' + entry.advice : ''}`;
 }
 
 async function download(url, max) {
@@ -239,6 +283,15 @@ async function main([cmd, ...args]) {
     for (const [name, { summary, versions }] of Object.entries(catalog)) {
       if (`${name} ${summary}`.toLowerCase().includes(query)) console.log(`${name}\t${Object.keys(versions)[0]}\t${summary}`);
     }
+    return;
+  }
+  if (cmd === 'status') {
+    check(!args.length || (args.length === 1 && args[0] === '--json'), usage);
+    const status = packageStatus();
+    if (args.length) console.log(JSON.stringify(status));
+    else if (status.entries.length) for (const entry of status.entries) console.log(statusLine(entry));
+    else console.log('No locked packages.');
+    if (!status.ok) process.exitCode = 1;
     return;
   }
   if (cmd === 'versions') {
@@ -317,4 +370,6 @@ async function main([cmd, ...args]) {
     console.log(request ? `${cmd === 'update' ? 'Updated' : 'Installed'} ${describe(request)}` : `Restored ${missing.length} package(s).`);
   } finally { if (!preserve) rmSync(stage, { recursive: true, force: true }); }
 }
-main(process.argv.slice(2)).catch(error => { console.error(`Package error: ${error.message}`); process.exitCode = 1; });
+if (process.argv[1] && import.meta.url === import.meta.resolve(pathToFileURL(process.argv[1]).href)) {
+  main(process.argv.slice(2)).catch(error => { console.error(`Package error: ${error.message}`); process.exitCode = 1; });
+}

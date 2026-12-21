@@ -5,6 +5,8 @@ COPY bench/service/gin/go.mod bench/service/gin/go.sum ./
 RUN go mod download
 COPY bench/service/gin/main.go ./
 RUN go build -mod=readonly -trimpath -o /bin/gin .
+COPY bench/service/gin/connector/main.go bench/service/gin/connector/main_test.go ./connector/
+RUN go test -mod=readonly ./connector && go build -mod=readonly -trimpath -o /bin/pg-connector ./connector
 
 FROM rust:1.93.1-bookworm@sha256:7c4ae649a84014c467d79319bbf17ce2632ae8b8be123ac2fb2ea5be46823f31 AS rust-build
 WORKDIR /src
@@ -20,6 +22,7 @@ COPY web/wire.mjs web/hum.js web/
 COPY bench/service/client*.mjs bench/service/rows.mjs ./
 RUN node --test client.test.mjs
 COPY --from=go-build /bin/gin ./gin
+COPY --from=go-build /bin/pg-connector ./pg-connector
 COPY --from=rust-build /src/target/release/axum-service ./axum
 ENV GOMAXPROCS=1 TOKIO_WORKER_THREADS=1
 USER 1000:1000

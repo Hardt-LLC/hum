@@ -83,6 +83,13 @@ jobs:
             +zadd +zcard +zrem +zremrangebyscore +llen +lpop +rpush
           ./hum doctor
           ./hum test
+      - name: Check worker loss, unavailable storage and guarded app rollback
+        env:
+          HUM_BROWSER: chrome
+        run: |
+          ./hum release examples/server hum-server:local
+          bash bench/reliability/run.sh smoke
+          node --test --test-name-pattern='guarded rollback' tests/release.test.mjs
       - name: Serve the Rattle counter without the Node host
         run: |
           HUM_NATIVE_WORKERS=2 ./hum native examples/native 4322 &
@@ -137,6 +144,9 @@ jobs:
           mkdir -m 700 "$HOME"
           archive=.hum/site/hum-cli.tar.gz
           python3 install-hum.py --archive "$archive" --sha256 "$(sha256sum "$archive" | cut -d' ' -f1)"
+          "$HOME/.local/bin/hum" new --list | grep -F -- --native
+          "$HOME/.local/bin/hum" new --native "$RUNNER_TEMP/listener"
+          (cd "$RUNNER_TEMP/listener" && ./hum build)
           "$HOME/.local/bin/hum" new --jobs "$RUNNER_TEMP/reports"
           cd "$RUNNER_TEMP/reports"
           ./hum build
@@ -172,7 +182,7 @@ jobs:
       - name: Exercise the role-protected HTML and query routes from the installed CLI
         run: |
           cd "$RUNNER_TEMP"
-          jq '.models[1].indexes = [["project_id", "done"]]' models.json > admin.json
+          jq '.models[1] += {indexes:[["project_id","done"]],admin:{role:"stock-team",title:"Work queue",labels:{done:"Completed"},columns:["done","title"]}}' models.json > admin.json
           "$RUNNER_TEMP/installer/.local/bin/hum" generate models office admin.json --admin --ci
           cd office
           ./hum add postgres
@@ -246,7 +256,11 @@ jobs:
           ./hum package install hum_csv 0.1.0
           ./hum package install hum_pagination 0.1.0
           mv hum_packages "$RUNNER_TEMP/inbox-libraries"
+          code=0; ./hum package status --json > missing.json || code=$?
+          test "$code" = 1
+          jq -e '(.ok == false) and (.entries | length == 3) and all(.entries[]; .state == "missing")' missing.json
           ./hum package restore
+          ./hum package status --json | jq -e '.ok and all(.entries[]; .state == "verified")'
           ./hum test
       - name: Exercise the installed WebSocket room with its optional adapter
         run: |

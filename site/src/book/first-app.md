@@ -143,9 +143,34 @@ HUM_KEYS="$keys" ./hum watch
 
 Save the printed key privately. Open `http://hum-4317.localhost:4317/` and sign in. Select **Projects**, then **Create record**. Enter a title, save, and note the allocated ID. In **Tasks**, create a task with that ID. Follow the project link on the task, then the related tasks link on the project. Open the same task in two tabs. After you save the first edit, the second returns `409` with your submitted values, not an overwrite. Delete the task before deleting its project.
 
-The directory at `/` and the pages under `/admin/projects` and `/admin/tasks` render on the server with no scripts. The forms and the JSON endpoints use the same tables, validation and revision checks. New or edited textarea content uses LF line breaks; saving another field preserves the original text, including line endings written via JSON. Customize `app/app.css` independently of future model updates.
+The directory at `/` and the pages under `/admin/projects` and `/admin/tasks` render on the server without scripts. The forms and the JSON endpoints use the same tables, validation and revision checks. New or edited textarea content uses LF line breaks; saving another field preserves the original text, including line endings written via JSON.
 
-The exact `admin` role is required for **both** the screens and the data routes, including queries. Unauthenticated API callers receive `401`. A valid key without the role receives `403`. Without a configured credential source the data stays closed. [Mapped identity roles](identity.html#authorize) also work. The API description at `/docs` and `/openapi.json` lists data operations, not dashboard pages; the host’s sign-in rules apply to these descriptions, not the model role. Keep the server private. The [native listener](native.html#keys) accepts machine bearer keys, not hosted browser sessions.
+Use **Filter and sort** to combine exact field filters. **Search all text fields** matches a substring in any declared text field, even one not displayed in the table. `%`, `_` and `!` are literal characters. Case matching follows the database: SQLite normally ignores ASCII case, while PostgreSQL normally distinguishes case. Search and exact filters apply together. For example, `/admin/tasks?q=stock&eq_done=false&eq_project_id=1&sort=title&dir=asc&size=10` lists open tasks for project `1` containing “stock”. **Next page** keeps the filters and resumes after the last sort value and ID. IDs break ties in the selected direction. This is not a frozen snapshot of a changing collection.
+
+To remove several records, select their checkboxes, open **Delete selected records**, then **Confirm selected deletions**. A request accepts 1–16 distinct records and their displayed revisions. If any record has changed, disappeared, or is still referenced, none are deleted. Refresh the list and review the selection before trying again. Browser-session writes require the session’s own origin; a cross-site or origin-less form cannot submit the action.
+
+### Give one collection its own role and screen
+
+Each model defaults to the exact `admin` role. For an independently managed task queue, replace just the tasks declaration with:
+
+```json
+{
+  "name": "tasks",
+  "fields": ["title:text", "done:bool", "project_id:ref:projects"],
+  "admin": {
+    "role": "stock-team",
+    "title": "Work queue",
+    "labels": {"done": "Completed"},
+    "columns": ["done", "title"]
+  }
+}
+```
+
+These settings are optional and only valid in an admin project. Titles and labels are plain text (1–80 characters); columns are distinct declared field names in display order. ID and revision are always visible. Edit the generated `app/src/admin_layout.rt` to change the common header, navigation or footer for all screens; preserve its content callback and the local sign-out form. Style it in `app/app.css`. These two files belong to you and are not overwritten by `--update`.
+
+`stock-team` **replaces** `admin` on the task model; `admin` is not a bypass. With only `stock-team`, an operator can read and write tasks, but cannot open projects. Issue `./hum key operator "$keys" --roles admin,stock-team` to access both. The directory shows authorized collections only. Each model role guards all its HTML, JSON CRUD, filtered rows and summaries. Parent and child traversal endpoints require both roles. Reference IDs remain fields on the authorized record; the restriction is on reading the other collection, not on hiding identifiers or foreign-key validation. Unauthenticated data callers receive `401`; an authenticated caller without the required role receives `403`. Without a configured credential source, the data stays closed. [Mapped identity roles](identity.html#authorize) also work.
+
+`/docs` and `/openapi.json` describe the API, not dashboard pages; the host’s sign-in rules apply to these descriptions, not the model role. Keep the experimental server private. See [native access](native.html#keys) before choosing a listener.
 
 ## Evolve a generated model {#update-models}
 
@@ -186,7 +211,7 @@ cd tracker
 
 Updates may add models (including references to earlier models), scalar fields and indexes. Keep existing index definitions in the desired schema. An added index can include a field backfilled in the same update. Dropping or replacing an index, omitting or renaming a model or field, changing its type, default or reference target, and adding a required reference to an existing table are not supported. Reordering definitions does not reorder migration history.
 
-`--admin` is a creation option. Updating an admin project keeps its role policy and regenerates pages for new fields and collections. Existing alpha.14 and alpha.15 projects retain their embedded framework and CRUD interface; an additive migration does not install the new query routes or a dashboard.
+`--admin` is a creation option. Repeat each existing model’s configured role in the desired declaration: an update cannot change or silently drop it. New admin projects can update screen titles, labels and column order without a database migration. Updates to older projects keep the renderer compatible with their embedded framework: alpha.16 projects keep their original admin screens or JSON-only interface, and alpha.14/15 projects keep their original CRUD interface. An additive migration does not install a newer dashboard or framework.
 
 Commit `.hum-models.json` with the generated sources. It records the declarations in migration order, not database contents. Hum compares the previous generated build file, main module, model modules, SQL and HTTP tests byte for byte; it refuses edits, missing files, symlinks, unexpected numbered SQL migrations and occupied new paths. Unrelated files, styles, workflows and installed adapters are left alone. If you customize generator-owned files, maintain those changes yourself rather than dropping the manifest to force an update.
 

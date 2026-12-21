@@ -15,6 +15,10 @@ abbrev pub CanTransfer : ℕ → ℕ → ℕ → ℕ → Type 0
 CanTransfer source destination amount ceiling =
   (0 < amount) × (amount ≤ source) × (source ≤ ceiling) × (destination + amount ≤ ceiling)
 
+-- A draw may consume only the pending claim, and all of it must be backed by stock.
+abbrev pub ClaimDraw : ℕ → ℕ → ℕ → Type 0
+ClaimDraw pending held amount = (0 < amount) × (amount ≤ pending) × (pending ≤ held)
+
 -- Uncaptured, outstanding and refunded units partition one authorization.
 abbrev pub PaymentTotals : ℕ → ℕ → ℕ → Type 0
 PaymentTotals authorized captured refunded =

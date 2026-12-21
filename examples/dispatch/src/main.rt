@@ -130,7 +130,7 @@ impl Layout for Shell<'_> {
             ui.el(Strong).text("Dispatch");
             ui.el(Nav).label("Workspace").with(|ui| {
                 ui.el(A).href("/api/notes").text("View JSON");
-                if self.request.has_session() {
+                if self.request.has_browser_session() {
                     ui.post("/_hum/session").with(|ui| {
                         ui.el(Button).attr(Attr::Name, "logout").attr(Attr::Value, "1").text("Sign out");
                     });
