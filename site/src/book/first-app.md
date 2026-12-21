@@ -126,6 +126,27 @@ Open `/docs` to inspect both models' API contracts, or export them with `./hum o
 
 `./hum test` uses in-memory SQLite. To run the same HTTP scenarios on PostgreSQL too, run `./hum add postgres`, then `HUM_TEST_MODELS="$TEST_DATABASE_URL" ./hum test`. Use a **new, empty disposable database** for each run. The test applies the migrations and leaves the tables in place. Do not use an application database.
 
+New projects have [filter, sort and summary endpoints](sql.html#generated-queries). Use `GET /tasks/_query/rows?eq_project_id=1&eq_done=false&sort=title` to list open tasks or `GET /projects/1/_children/tasks/project_id` to follow a relationship. Add `"indexes": [["project_id", "done", "title"]]` to the tasks declaration to index that lookup. Each model allows up to eight additional indexes over one to three distinct declared fields. Hum appends the ID for stable ordering. Do not repeat an automatic reference index.
+
+## Generate an admin site {#admin}
+
+Use the [two-model declaration](#generate-models) above. From the directory containing `schema.json`, create a **new project** with a private dashboard and JSON API:
+
+```sh
+hum generate models office schema.json --admin --ci
+cd office
+./hum test
+keys=$(mktemp -d)/keys
+./hum key operator "$keys" --roles admin
+HUM_KEYS="$keys" ./hum watch
+```
+
+Save the printed key privately. Open `http://hum-4317.localhost:4317/` and sign in. Select **Projects**, then **Create record**. Enter a title, save, and note the allocated ID. In **Tasks**, create a task with that ID. Follow the project link on the task, then the related tasks link on the project. Open the same task in two tabs. After you save the first edit, the second returns `409` with your submitted values, not an overwrite. Delete the task before deleting its project.
+
+The directory at `/` and the pages under `/admin/projects` and `/admin/tasks` render on the server with no scripts. The forms and the JSON endpoints use the same tables, validation and revision checks. New or edited textarea content uses LF line breaks; saving another field preserves the original text, including line endings written via JSON. Customize `app/app.css` independently of future model updates.
+
+The exact `admin` role is required for **both** the screens and the data routes, including queries. Unauthenticated API callers receive `401`. A valid key without the role receives `403`. Without a configured credential source the data stays closed. [Mapped identity roles](identity.html#authorize) also work. The API description at `/docs` and `/openapi.json` lists data operations, not dashboard pages; the host’s sign-in rules apply to these descriptions, not the model role. Keep the server private. The [native listener](native.html#keys) accepts machine bearer keys, not hosted browser sessions.
+
 ## Evolve a generated model {#update-models}
 
 Add a priority to each existing task and let tasks have notes. Save the **complete desired declaration** as `next.json` beside `schema.json`, in the parent of `tracker/`:
@@ -163,7 +184,9 @@ cd tracker
 
 **Applying the plan changes files, not rows.** Review the code and SQL before running them. Back up the intended database, stop its SQLite server if applicable, and make sure `HUM_DATABASE` selects the [right database](sql.html#migrations). `./hum migrate` uses the last built app. The new SQL leaves the old migration IDs, SQL and order intact, gives existing tasks priority `0`, and creates the notes table and relationship index. New `POST` and `PUT` requests still need every field, including `priority`; coordinate the change with clients before deploying the new binary. Repeating the same generator command makes no changes.
 
-Updates may add models (including references to earlier models) and scalar fields. Omitting or renaming a model or field, changing its type, default or reference target, and adding a required reference to an existing table are not supported. Use a manually reviewed migration for changes outside this contract. Reordering the declaration alone does not reorder migration history.
+Updates may add models (including references to earlier models), scalar fields and indexes. Keep existing index definitions in the desired schema. An added index can include a field backfilled in the same update. Dropping or replacing an index, omitting or renaming a model or field, changing its type, default or reference target, and adding a required reference to an existing table are not supported. Reordering definitions does not reorder migration history.
+
+`--admin` is a creation option. Updating an admin project keeps its role policy and regenerates pages for new fields and collections. Existing alpha.14 and alpha.15 projects retain their embedded framework and CRUD interface; an additive migration does not install the new query routes or a dashboard.
 
 Commit `.hum-models.json` with the generated sources. It records the declarations in migration order, not database contents. Hum compares the previous generated build file, main module, model modules, SQL and HTTP tests byte for byte; it refuses edits, missing files, symlinks, unexpected numbered SQL migrations and occupied new paths. Unrelated files, styles, workflows and installed adapters are left alone. If you customize generator-owned files, maintain those changes yourself rather than dropping the manifest to force an update.
 

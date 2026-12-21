@@ -1,6 +1,6 @@
 # Triage
 
-Triage is a team SaaS starter with password signup, private workspaces and a shared issue inbox. Each workspace is a separate team: it has one owner, its own seat budget, delegated admins and an access log. The HTML and JSON routes use the same permissions and database. Signup, administration and issue handoff all work with JavaScript disabled.
+Triage is a team SaaS starter with password signup, private workspaces and a shared issue inbox. Each workspace has its own owner, subscription, monthly issue allowance, payment ledger and access log. HTML forms and JSON clients use the same permissions and transactions. Signup, issue handoff and billing all work with JavaScript disabled.
 
 ## Open your first workspace {#start}
 
@@ -42,6 +42,27 @@ To delegate, find an accepted member under **People and permissions** and choose
 Before removing a member, clear or reassign all their issues, including resolved ones. If they are an admin, the owner must revoke admin access first. Choose **Remove member**, then **Confirm removal**. Removal ends workspace access without erasing reports, revisions or activity.
 
 **Administrative activity** records workspace creation, invitations, acceptances, cancellations, removals and role changes, newest first. Entries retain the acting account, affected account and time after a teammate leaves. Older entries are available through **Earlier activity**. Changes to seats, membership and their log entry commit together: a rejected write does not use a seat or record a successful action. Upgrading an existing inbox keeps its records; the administrative log starts with the first new change and does not invent past events.
+
+## Manage a subscription {#billing}
+
+Open **Workspace billing** from the inbox or admin dashboard. The owner can change the subscription or record external payments. Delegated admins may inspect billing history but cannot make changes. Ordinary members can see the current issue allowance in their inbox, not payment references, amounts or billing history.
+
+New workspaces start **active** on **Starter**: 20 new issues per database calendar month. **Team** allows 200. The period is shown as `YYYY-MM`; configure PostgreSQL with ISO date output and a consistent time zone (UTC to match SQLite). Usage is recorded when an issue is created, not when it is edited, reassigned, closed or reopened. Rejected submissions consume no units. Every accepted member shares the same allowance; the next month starts a new meter. The separate 24-seat policy is unchanged.
+
+To pause intake, set **Subscription status** to **Canceled** and choose **Save subscription**. Existing issues, membership, administration and payment reconciliation remain available. Set it back to **Active** to resume. Changing status or plan does not reset this month's usage. A downgrade below already-used units is rejected. A stale form cannot silently undo a newer change.
+
+**Before upgrading**, back up the database and stop every earlier writer, including all PostgreSQL replicas of the app. Do not run a mixed-version rollout: an older writer can create unmetered issues or workspaces without subscriptions. Check that historical opening timestamps in `triage_activity.recorded` use ISO year-month prefixes. Non-ISO periods abort the migration rather than guessing which month to charge. Normalize old timestamps using the original database date convention and time zone before retrying. Changing PostgreSQL `DateStyle` alone does not rewrite stored text. Resume writes only with the updated app.
+On upgrade, existing workspaces receive the **Legacy** plan with their previous issue-number capacity. The migration counts historical issue creations from each issue's first activity entry, including previous months; later edits do not inflate usage. Existing issues, assignments, seats and revisions are retained. The owner can switch to Starter or Team, but cannot switch back to Legacy. Migration does not invent past subscriptions or payment events.
+
+### Record an external payment {#ledger}
+
+This is a **record of actions completed elsewhere**, not a card processor. It never contacts a payment provider or charges, refunds or validates a card. Do not enter card details or secrets. A plan change is an explicit owner decision, not a consequence of posting a payment.
+
+1. Under **Record an authorization**, enter its external reference (for example, `auth-84`) and its authorized amount in whole USD cents (for example, `1000`). Save the record.
+2. Under **Record a capture or refund**, choose **Capture**. Enter `auth-84` as the original authorization, a **new** external transaction reference (for example, `cap-84-1`) and `700`. The ledger records 700 captured against 1,000 authorized.
+3. Record a **Refund** for `200` against the same authorization using a new reference. Its lifetime totals are now 1,000 authorized, 700 captured and 200 refunded: 300 can still be captured and 500 can still be refunded. A refund never increases the capturable balance.
+
+References are case-sensitive, workspace-local identifiers, 1–64 ASCII letters, digits, hyphens, underscores or periods. A reference can record only one event in a workspace, including across different authorizations. After an ambiguous submission, inspect the ledger before retrying; using a fresh revision does not make a duplicate reference valid. Every committed billing entry includes the verified actor, time and revision. Follow **History for** an authorization to see its activity and balances, newest first. Both successful and rejected operations retain earlier history.
 
 ## Work the inbox {#workflow}
 
@@ -91,10 +112,18 @@ Replace `:team` with the workspace ID and `:issue` with the issue number in that
 : Owner or admin. Send the invitee’s full ID as `account` to cancel a pending invitation.
 `POST /api/workspaces/:team/remove`
 : Owner or admin. Send the full ID of an unassigned ordinary member as `account` to remove them.
+`GET /api/workspaces/:team/billing`
+: Owner or admin. Returns `plan`, `status`, billing `revision`, `period`, `issues_used`, `issue_limit`, `activity` and `next_before`. Filter by `payment` (original authorization reference); pass `before` to page the same filtered history. Payment entries have `payment`, `reference`, `cents` and resulting lifetime `authorized`, `captured` and `refunded` totals. `uncaptured` is still available to capture; `outstanding` is still available to refund. Subscription entries have `plan` and `status` and null payment fields.
+`POST /api/workspaces/:team/billing/subscription`
+: Owner only. Send the billing `revision`, `plan` (`starter`, `team`, or `legacy` only to retain existing Legacy capacity) and `status` (`active` or `canceled`). Returns `204`. An unchanged current subscription is a no-op.
+`POST /api/workspaces/:team/billing/authorize`
+: Owner only. Send the current billing `revision`, an external `reference` and the authorized `cents` (1–2,147,483,647 USD cents). Returns `204`.
+`POST /api/workspaces/:team/billing/settle`
+: Owner only. Send the current billing `revision`, `payment` (original authorization reference), `kind` (`capture` or `refund`), a distinct transaction `reference` and positive integer `cents`. Returns `204`. A missing authorization returns `404`. Out-of-bounds totals, stale revisions and repeated references return `409`. These operations append a new entry; they never edit or delete an old one. After a successful write, read billing again for the next revision.
 `GET /api/workspaces/:team/issues`
-: Returns `issues` and `next_before`. Filter by `status` (`all`, `open`, `active` or `closed`) and `scope` (`all`, `mine` or `unassigned`). Both filters are optional.
+: Returns `issues`, `next_before` and `usage` (`plan`, `status`, `period`, `issues_used`, `issue_limit`). Filter by `status` (`all`, `open`, `active` or `closed`) and `scope` (`all`, `mine` or `unassigned`). Both filters are optional.
 `POST /api/workspaces/:team/issues`
-: Send `title` (one line, 1–100 characters) and `details` (1–1,600 characters). Returns the new issue.
+: Send `title` (one line, 1–100 characters) and `details` (1–1,600 characters). Returns the new issue. Canceled subscriptions and exhausted monthly allowances return `409`; the issue, its activity and one usage unit either all commit or none do.
 `GET /api/workspaces/:team/issues/:issue`
 : Returns `issue`, the latest page of `activity` and `next_before`.
 `PATCH /api/workspaces/:team/issues/:issue`
@@ -110,4 +139,4 @@ The client cannot choose a reporter or audit actor, or submit a role when accept
 
 The starter uses `.hum/data/app.sqlite` by default. To run the example directly from the checkout, use `HUM_DATABASE=.hum/data/triage.sqlite HUM_ACCOUNTS=.hum/data/triage-accounts.sqlite ./hum dev examples/triage`. Use an empty application database, not a database from another example. For [PostgreSQL](postgres.html), set `HUM_DATABASE` to the application database URL. Accounts still use their own SQLite file. Keep both stores when backing up or restoring. Re-registering the same username in a new account store does not recover membership. Restarting requires signing in again, but does not clear invitations, issues or history.
 
-The Rattle package comprises `src/main.rt` (routes, authorization, schema and transactions), `src/pages.rt` (HTML) and `app.css`. From a generated project, run `./hum build` followed by `node --test tests/triage.test.mjs` for isolation, delegation, seats, rollback and restart coverage. Set `HUM_TEST_TRIAGE` only to a **separate empty disposable PostgreSQL database** for the optional concurrent-writer test. From the framework checkout, build with `./hum build examples/triage`. With Chromium installed for Playwright, run `node --test tests/triage-browser.test.mjs` for the real two-account signup, admin handoff, revocation and issue workflow with JavaScript disabled.
+The Rattle package comprises `src/main.rt` (routes, authorization and schema), `src/billing.rt` (subscriptions, issue metering and payment transactions), `src/pages.rt` (HTML) and `app.css`. From a generated project, run `./hum build` followed by `node --test tests/triage.test.mjs` for isolation, delegation, subscription limits, replay protection, additive upgrades, rollback and restart coverage. Set `HUM_TEST_TRIAGE` only to a **separate empty disposable PostgreSQL database** for the optional concurrent-writer test. From the framework checkout, build with `./hum build examples/triage`. With Chromium installed for Playwright, run `node --test tests/triage-browser.test.mjs` for two-account signup, admin handoff, issue intake, cancellation, reactivation and payment reconciliation with JavaScript disabled.

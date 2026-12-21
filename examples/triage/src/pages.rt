@@ -112,6 +112,7 @@ fn recovery(ui: &mut Page, req: &Request) {
 fn back(ui: &mut Page, req: &Request) {
     if let Some(team) = req.params().u32("team") {
         if let Some(issue) = req.params().u32("issue") { ui.el(A).class("button").href(&issue_path(team, issue)).text("Open the latest issue"); }
+        else if req.path().contains("/billing/") { ui.el(A).class("button").href(&format!("{}/billing", workspace_path(team))).text("Open workspace billing"); }
         else { ui.el(A).class("button").href(&workspace_path(team)).text("Open workspace"); }
     } else { ui.el(A).class("button").href("/").text("Open workspaces"); }
 }
@@ -120,8 +121,9 @@ pub(super) fn notice(req: &Request, code: u16, message: &str) -> Response {
         kicker(ui, &format!("Workspace / {}", code));
         ui.el(H1).text(if code == 404 { "Not found" } else if code == 401 { "Sign-in required" } else { "Request not completed" });
         ui.el(P).class("lede").attr(Attr::Role, "alert").text(message);
-        if code == 422 { recovery(ui, req); }
-        if matches!(code, 401 | 403 | 404) { ui.el(A).class("button").href("/").text("Open workspaces"); } else { back(ui, req); }
+        if code == 422 || code == 409 { recovery(ui, req); }
+        if code == 404 && req.path().ends_with("/billing/settle") { back(ui, req); }
+        else if matches!(code, 401 | 403 | 404) { ui.el(A).class("button").href("/").text("Open workspaces"); } else { back(ui, req); }
     })
 }
 fn conflict(ui: &mut Page, req: &Request) {
@@ -236,6 +238,7 @@ pub(super) fn dashboard(req: &Request, space: &Json, people: &[Json], log: &[Jso
         ui.el(Nav).class("section-links").label("On this dashboard").with(|ui| {
             for (target, label) in [("#people", "People"), ("#invite", "Invitations"), ("#admin-activity", "Activity")] { ui.el(A).href(target).text(label); }
             ui.el(A).href(&path).text("Issue inbox");
+            ui.el(A).href(&format!("{}/billing", path)).text("Workspace billing");
         });
         ui.el(Div).class("split").with(|ui| {
             ui.el(Section).class("panel").attr(Attr::Id, "people").with(|ui| {
@@ -286,7 +289,7 @@ pub(super) fn dashboard(req: &Request, space: &Json, people: &[Json], log: &[Jso
         });
     })
 }
-pub(super) fn queue(req: &Request, space: &Json, rows: &[Json], next: Option<u32>, status: &str, scope: &str) -> Response {
+pub(super) fn queue(req: &Request, space: &Json, rows: &[Json], next: Option<u32>, status: &str, scope: &str, meter: &Json) -> Response {
     let team = num(space, "id"); let path = workspace_path(team);
     page(req, 200, txt(space, "name"), |ui| {
         trail(ui, space, "Issue inbox");
@@ -294,7 +297,10 @@ pub(super) fn queue(req: &Request, space: &Json, rows: &[Json], next: Option<u32
             ui.el(Div).with(|ui| { kicker(ui, "Workspace / Shared inbox"); ui.el(H1).text(txt(space, "name")); });
             ui.el(Nav).class("workspace-tools").label("Workspace tools").with(|ui| {
                 ui.el(A).class("button secondary").href(&format!("{}/members", path)).text("Team directory");
-                if manages(space) { admin_link(ui, &path); }
+                if manages(space) {
+                    admin_link(ui, &path);
+                    ui.el(A).class("button secondary").href(&format!("{}/billing", path)).text("Workspace billing");
+                }
             });
         });
         ui.el(Div).class("split").with(|ui| {
@@ -332,9 +338,107 @@ pub(super) fn queue(req: &Request, space: &Json, rows: &[Json], next: Option<u32
             ui.el(Aside).class("rail").with(|ui| {
                 ui.el(Section).class("station").with(|ui| {
                     kicker(ui, "Intake / New issue"); ui.el(H2).text("Report an issue");
-                    ui.el(P).text("Say what happened and what needs attention. Your team can assign it from the inbox.");
-                    ui.post(&format!("{}/issues", path)).class("fields").with(|ui| { copy_fields(ui, "", ""); ui.el(Button).text("Create issue"); });
+                    let used = num(meter, "issues_used"); let limit = billing::limit(txt(meter, "plan"));
+                    ui.el(P).class("meta").text(&format!("{} · {} of {} issue units used", txt(meter, "period"), used, limit));
+                    if txt(meter, "status") != "active" {
+                        ui.el(H3).text("Issue intake is paused."); ui.el(P).text("Ask the owner to reactivate this workspace. Existing issues can still be assigned and resolved.");
+                    } else if used >= limit {
+                        ui.el(H3).text("Monthly allowance reached"); ui.el(P).text("Ask the owner about a larger plan or report your issue next month. Existing issues stay available.");
+                    } else {
+                        ui.el(P).text("Creating an issue uses one monthly unit. Assigning or editing it does not use another.");
+                        ui.post(&format!("{}/issues", path)).class("fields").with(|ui| { copy_fields(ui, "", ""); ui.el(Button).text("Create issue"); });
+                    }
                 });
+            });
+        });
+    })
+}
+fn ledger_input(ui: &mut Page, id: &str, key: &str, label: &str, amount: bool) {
+    ui.el(Label).attr(Attr::For, id).text(label);
+    let input = ui.el(Input).attr(Attr::Id, id).attr(Attr::Name, key).attr(Attr::Required, "");
+    if amount { input.attr(Attr::Type, "number").attr(Attr::Min, "1").attr(Attr::Max, "2147483647").empty(); }
+    else { input.attr(Attr::Type, "text").attr(Attr::MaxLength, "64").empty(); }
+}
+fn billing_select(ui: &mut Page, key: &str, label: &str, current: &str, options: &[(&str,&str)]) {
+    ui.el(Label).attr(Attr::For, key).text(label);
+    ui.el(Select).attr(Attr::Id, key).attr(Attr::Name, key).with(|ui| {
+        for (value, name) in options { option(ui, value, name, current); }
+    });
+}
+pub(super) fn billing_page(req: &Request, space: &Json, meter: &Json, log: &[Json], next: Option<u32>, payment: Option<&str>) -> Response {
+    let path = format!("{}/billing", workspace_path(num(space, "id")));
+    let owner = txt(space, "role") == "owner";
+    let rev = num(meter, "revision").to_string(); let plan = txt(meter, "plan"); let status = txt(meter, "status");
+    page(req, 200, "Workspace billing", |ui| {
+        trail(ui, space, "Workspace billing");
+        hero(ui, "Finance / Workspace account", "Workspace billing", "Track the issue allowance and reconcile payments recorded by your external provider. Triage does not process cards, charge customers or issue refunds.");
+        ui.el(Dl).class("metrics").with(|ui| {
+            metric(ui, "Subscription", status); metric(ui, "Plan", plan);
+            metric(ui, &format!("Issue units · {}", txt(meter, "period")), &format!("{} / {}", num(meter, "issues_used"), billing::limit(plan)));
+        });
+        ui.el(Nav).class("section-links").label("Billing sections").with(|ui| {
+            ui.el(A).href("#billing-log").text("Billing history");
+            if owner { ui.el(A).href("#subscription").text("Subscription"); ui.el(A).href("#payments").text("Record payments"); }
+        });
+        ui.el(Div).class("split").with(|ui| {
+            ui.el(Section).class("history").attr(Attr::Id, "billing-log").with(|ui| {
+                kicker(ui, "Ledger / Newest first"); ui.el(H2).text("Billing history");
+                if let Some(key) = payment {
+                    ui.el(P).class("section-note").text(&format!("Showing authorization {} only.", key));
+                    ui.el(A).href(&path).text("Show all billing history");
+                }
+                if log.is_empty() { empty(ui, "No billing entries on this page", "Only committed subscription changes and external payment records appear here."); }
+                else { ui.el(Ol).with(|ui| { for e in log { ui.el(Li).with(|ui| {
+                    ui.el(Small).text(&format!("Revision {} · {}", num(e,"revision"), txt(e,"recorded")));
+                    ui.el(H3).text(txt(e, "event")); ui.el(P).text(&format!("Recorded by {}", txt(e,"actor")));
+                    if let Some(key) = e.get("payment").and_then(Json::as_str) {
+                        ui.el(P).text(&format!("{} USD cents · Transaction {}", num(e,"cents"), txt(e,"reference")));
+                        ui.el(P).text(&format!("Authorized {} · Captured {} · Refunded {} USD cents", num(e,"authorized"), num(e,"captured"), num(e,"refunded")));
+                        ui.el(P).text(&format!("Available to capture: {} · Available to refund: {} USD cents", num(e,"uncaptured"), num(e,"outstanding")));
+                        ui.el(A).href(&format!("{}?payment={}#billing-log", path,key)).text(&format!("History for {}", key));
+                    } else { ui.el(P).text(&format!("{} plan · {}", txt(e,"plan"), txt(e,"status"))); }
+                }); } }); }
+                if let Some(n) = next {
+                    let url = if let Some(key) = payment { format!("{}?payment={}&before={}#billing-log", path,key,n) } else { format!("{}?before={}#billing-log", path,n) };
+                    pager(ui, &url, "Earlier billing entries");
+                }
+                if req.query().get("before").is_some() {
+                    let url = if let Some(key) = payment { format!("{}?payment={}#billing-log", path,key) } else { format!("{}#billing-log", path) };
+                    pager(ui, &url, "Latest billing entries");
+                }
+            });
+            ui.el(Aside).class("rail").with(|ui| {
+                ui.el(Section).class("station").attr(Attr::Id, "subscription").with(|ui| {
+                    kicker(ui, "Monthly intake"); ui.el(H2).text("Subscription settings");
+                    ui.el(P).text("Starter includes 20 new issues per month; Team includes 200. Canceling pauses new reports immediately. Reactivating or changing plans preserves usage, existing issues and history.");
+                    if owner { ui.post(&format!("{}/subscription", path)).class("fields").with(|ui| {
+                        hidden(ui, "revision", &rev);
+                        if plan == "legacy" {
+                            ui.el(P).text("Your upgraded workspace keeps its original capacity. Switching to a new plan is permanent.");
+                            billing_select(ui,"plan","Subscription plan",plan,&[("legacy","Legacy"),("starter","Starter"),("team","Team")]);
+                        } else { billing_select(ui,"plan","Subscription plan",plan,&[("starter","Starter"),("team","Team")]); }
+                        billing_select(ui,"status","Subscription status",status,&[("active","Active"),("canceled","Canceled")]); ui.el(Button).text("Save subscription");
+                    }); } else { ui.el(P).text("You have read-only billing access. Only the workspace owner can change the subscription or record payments."); }
+                });
+                if owner {
+                    ui.el(Section).class("panel").attr(Attr::Id,"payments").with(|ui| {
+                        kicker(ui,"Payment records / USD"); ui.el(H2).text("Record an authorization");
+                        ui.el(P).class("section-note").text("Use the unique reference from the external authorization. Use letters, digits, hyphens, periods or underscores. Do not enter card details.");
+                        ui.post(&format!("{}/authorize",path)).class("fields").with(|ui| {
+                            hidden(ui,"revision",&rev); ledger_input(ui,"auth-ref","reference","Authorization reference",false);
+                            ledger_input(ui,"auth-cents","cents","Authorized amount in USD cents",true); ui.el(Button).text("Record authorization");
+                        });
+                    });
+                    ui.el(Section).class("panel").with(|ui| {
+                        kicker(ui,"Payment records / Settlement"); ui.el(H2).text("Record a capture or refund");
+                        ui.el(P).class("section-note").text("Record a completed external transaction against its original authorization. Give each capture or refund its own unused reference.");
+                        ui.post(&format!("{}/settle",path)).class("fields").with(|ui| {
+                            hidden(ui,"revision",&rev); billing_select(ui,"kind","Transaction type","capture",&[("capture","Capture"),("refund","Refund")]);
+                            ledger_input(ui,"payment","payment","Original authorization",false); ledger_input(ui,"txn-ref","reference","Transaction reference",false);
+                            ledger_input(ui,"txn-cents","cents","Transaction amount in USD cents",true); ui.el(Button).text("Record transaction");
+                        });
+                    });
+                }
             });
         });
     })

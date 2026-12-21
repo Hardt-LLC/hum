@@ -112,6 +112,18 @@ cd tracker
 
 Create a project, add a task, then request `GET /tasks?project_id=1`. A missing parent or an attempt to delete a project with tasks returns `409`. The [generated service](https://hardt-llc.github.io/hum/docs/first-app.html#generate-models) includes typed models, migrations, foreign keys, indexes, OpenAPI and HTTP tests.
 
+For [an admin site](https://hardt-llc.github.io/hum/docs/first-app.html#admin) on the same schema, start from the directory containing `models.json`:
+
+```sh
+hum generate models office models.json --admin --ci
+cd office && ./hum test
+keys=$(mktemp -d)/keys
+./hum key operator "$keys" --roles admin
+HUM_KEYS="$keys" ./hum watch
+```
+
+Sign in at [the session host](http://hum-4317.localhost:4317/) with the printed key. Both the dashboard and data routes require the `admin` role. Follow references, edit a record, or use [the query API](https://hardt-llc.github.io/hum/docs/sql.html#generated-queries) at `/tasks/_query/rows?eq_done=false&sort=title`. For a compound index, add `"indexes":[["project_id","done","title"]]` to the tasks model.
+
 To [add a field or a related table](https://hardt-llc.github.io/hum/docs/first-app.html#update-models), save the complete desired schema as `next.json` alongside `models.json`. Supply a typed default for each new scalar on an existing table. With the watcher stopped, run these from the parent of `tracker/`:
 
 ```sh
@@ -208,6 +220,8 @@ HUM_PAGE_SCRIPT="$PWD/app/app.js" ./hum dev
 ```
 
 Open [the room](http://127.0.0.1:4317/) in two tabs. Post a decision, pause one tab and reconnect. [Relay](https://hardt-llc.github.io/hum/docs/streams.html#relay) recovers the newest 24 messages without resending an uncertain write. With scripts disabled you can still read the server-rendered history.
+
+In Triage, open [Workspace billing](https://hardt-llc.github.io/hum/docs/triage.html#billing) to change a subscription, review monthly issue usage and record authorizations, captures and refunds. Hum checks payment amounts and records external references; it does not charge a card or contact a payment processor.
 
 ### Choose a service example
 
@@ -319,7 +333,7 @@ HUM_BROWSER=chrome npm run test:export
 
 If you don't have Chrome, run `npx playwright install chromium` and omit `HUM_BROWSER=chrome`.
 
-Set `HUM_BROWSER=chrome` on `./hum test` for browser-based OIDC. For the full integration run, use **six separate empty disposable PostgreSQL databases** (`HUM_TEST_POSTGRES`, `HUM_TEST_DISPATCH`, `HUM_TEST_CATALOG`, `HUM_TEST_FIELDNOTES`, `HUM_TEST_TRIAGE`, `HUM_TEST_JOBS`) and a disposable Redis server (`HUM_TEST_REDIS`). Supply connection URLs, never application databases: the tests create and drop tables and write expiring Redis keys. Set `HUM_TEST_NATIVE_PG=1` and `HUM_TEST_NATIVE_TLS=1` for isolated local and TLS Docker clusters. For S3, set `HUM_TEST_S3_GATEWAY` to the full path of [VersityGW v1.12.0](https://github.com/versity/versitygw/releases/tag/v1.12.0). Tests run a private instance on loopback. CI includes these services and Chrome. Set `HUM_TEST_PACKAGE_GITHUB=1` to also check a pinned public GitHub dependency.
+Set `HUM_BROWSER=chrome` on `./hum test` for browser-based OIDC. For the full integration run, use **seven separate empty disposable PostgreSQL databases** (`HUM_TEST_POSTGRES`, `HUM_TEST_RECOVERY_POSTGRES`, `HUM_TEST_DISPATCH`, `HUM_TEST_CATALOG`, `HUM_TEST_FIELDNOTES`, `HUM_TEST_TRIAGE`, `HUM_TEST_JOBS`) and a disposable Redis server (`HUM_TEST_REDIS`). Supply connection URLs, never application databases: the tests create and drop tables and write expiring Redis keys. Set `HUM_TEST_NATIVE_PG=1` and `HUM_TEST_NATIVE_TLS=1` for isolated local and TLS Docker clusters. Set `HUM_TEST_OTLP_TLS=1` to test collector certificate checks with OpenSSL. For S3, set `HUM_TEST_S3_GATEWAY` to the full path of [VersityGW v1.12.0](https://github.com/versity/versitygw/releases/tag/v1.12.0). Tests run a private instance on loopback. CI includes these services and Chrome. Set `HUM_TEST_PACKAGE_GITHUB=1` to also check a pinned public GitHub dependency.
 
 After `./hum test`, run `./hum worker bench/routes` for a [routing microbenchmark](bench/routes/src/main.rt). It times `Router::handle` over five batches of 500 GETs after warmup, with one or 64 literal paths and one overlapping capture. The median includes target parsing and an empty response, not sockets, worker startup, authentication or SQLite. It does not measure HTTP throughput.
 
@@ -464,6 +478,8 @@ The `users` file has one `ID bcrypt_hash` pair per line. Sharing an account also
 
 ### Start and check the service
 
+Preview the [private deployment](https://hardt-llc.github.io/hum/docs/deployment.html#deploy) with `./hum deploy hum-desk:local`. Add `--apply` to replace the services and verify the running app image and readiness. For an HTTP app with the second credential below use `./hum deploy hum-server:local --keys`. Back up the database first. To run Compose manually instead:
+
 ```sh
 docker compose -f deploy/compose.yaml up -d --wait
 docker compose -f deploy/compose.yaml cp proxy:/data/caddy/pki/authorities/local/root.crt "$HUM_SECRETS_DIR/root.crt"
@@ -508,11 +524,12 @@ Methods other than `GET`, `HEAD` and `OPTIONS` require an `Origin` matching `HUM
 | `HUM_MAIL_DIR` | unset | Require verified email and enable password reset for local accounts. Mount an existing private, writable outbox and configure a relay. |
 | `HUM_REDIS`, `HUM_REDIS_NAMESPACE` | unset | Configure both for shared HTTP sessions or PostgreSQL job dispatch. Connection loss withdraws readiness. |
 | `HUM_JOB_ROLE` | both | With Redis jobs, use `producer` to reserve work or `consumer` to execute it. |
+| `HUM_OTLP_TRACES_URL` | unset | Send [completed spans](https://hardt-llc.github.io/hum/docs/operations.html#otlp) to a trusted collector reachable from the host. Export failure does not fail requests. |
 | `HUM_REQUESTS_PER_MINUTE` | 240 | App requests share a 60-second window starting at the user's first request. Excess requests get `429` with `Retry-After`. |
 | `HUM_IDLE_TIMEOUT_MS` | 900000 | The idle document worker exits. Further events get `410`. |
 | `HUM_FRAME_TIMEOUT_MS` | 30000 | The host stops the unresponsive worker and returns `504`. |
 
-The idle timeout applies only to live documents. A router admits up to 32 requests, including bodies in transit. Overload returns `503`. A failed worker or uncertain database commit makes `/readyz` return `503` until restart. The host never replays writes or silently resets the application.
+The idle timeout applies only to live documents. A router admits up to 32 requests, including bodies in transit. Overload returns `503`. A failed worker or uncertain database commit makes `/readyz` return `503`. Established file-backed and PostgreSQL routers [rebuild the pool](https://hardt-llc.github.io/hum/docs/operations.html#recovery) once dependencies recover. Volatile state and snapshots on Node 22.13–22.14 or 23.0–23.9 require an explicit restart. The host never replays writes or silently resets the application.
 
 The browser asks the host to close a document on navigation. If the document enters the back/forward cache or the request never arrives, the worker can live until the idle timeout.
 

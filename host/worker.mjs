@@ -109,6 +109,11 @@ export class Worker {
     return frame;
   }
 
+  sameProtocol(other) {
+    return this.stored === other.stored && this.traced === other.traced && this.sessionField === other.sessionField &&
+      this.roles === other.roles && this.jobs === other.jobs && JSON.stringify(this.migrations) === JSON.stringify(other.migrations);
+  }
+
   async probe() {
     const first = await this.startup();
     if (first === 'http') return 'http';

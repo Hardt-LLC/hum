@@ -81,6 +81,27 @@ test('only a verified key or current session enters a handler; login rotates the
   for (const secret of [alice, bob, next.id, first.id]) assert.ok(!(home.text + JSON.stringify(logs)).includes(secret));
 });
 
+test('hosted roles belong to a single key and its session, not all keys with the same user ID', async t => {
+  const {keys, alice} = credentials(t);
+  const issue = roles => execFileSync('./hum', ['key', 'alice', keys, '--roles', roles], {encoding:'utf8', stdio:'pipe'}).trim();
+  const editor = issue('editor'), writer = issue('editor,publisher');
+  const original = readFileSync(keys);
+  for (const roles of ['', 'editor,', 'editor,editor', 'not a role', 'a'.repeat(49), 'x\ny', Array.from({length:17}, (_, i) => `r${i}`).join(',')]) {
+    assert.throws(() => issue(roles), /cannot issue/i);
+    assert.deepEqual(readFileSync(keys), original);
+  }
+  const {send, origin} = await privateApp(t, {keys, args:['worker', 'examples/gateway']});
+  const path = '/staff/events';
+  assert.equal((await send('HEAD', path, {...bearer(alice), 'X-Hum-Roles':'editor,publisher'})).status, 403);
+  assert.equal((await send('HEAD', path, bearer(editor))).status, 200);
+  for (const [key, expected] of [[editor, 403], [writer, 204], [alice, 403]]) {
+    const login = await send('POST', session, {Origin:origin, ...bearer(key)});
+    assert.equal(login.status, 204);
+    const result = await send('POST', path, {Origin:origin, Cookie:login.id, 'Content-Type':'text/plain'}, 'Release');
+    assert.equal(result.status, expected);
+  }
+});
+
 test('an existing v1 worker still receives the account after a cookie login', async t => {
   const {send, alice, origin, port} = await privateApp(t, {command: process.execPath, args: ['-e', `
     process.stdout.write('http\\t1\\n');
@@ -518,7 +539,8 @@ test('malformed or missing access key configuration never starts an anonymous se
   const {keys} = credentials(t);
   const create = path => createServer({command: 'hum', keys: path});
   assert.throws(() => create(keys + '.missing'));
-  for (const contents of ['', 'alice secret\n', `a ${'1'.repeat(64)}\nb ${'1'.repeat(64)}\n`]) {
+  for (const contents of ['', 'alice secret\n', `a ${'1'.repeat(64)}\nb ${'1'.repeat(64)}\n`,
+    ...['admin,admin', 'role,', 'root admin', '', 'a'.repeat(49)].map(roles => `alice ${'1'.repeat(64)} ${roles}\n`)]) {
     writeFileSync(keys, contents);
     assert.throws(() => create(keys));
   }

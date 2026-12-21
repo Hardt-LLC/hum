@@ -8,7 +8,7 @@ import {spawnSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
 
 const tool = fileURLToPath(new URL('./regression.mjs', import.meta.url));
-const sha = 'a09dd2888121eb104b2a57f1f65df46e2d642ed5';
+const sha = '7dd8b184b1989e94207b30420778f66a328db735';
 const digest = 'b'.repeat(64);
 const operations = {'postgres-crud': ['create', 'read-created', 'update', 'read-updated', 'delete', 'read-deleted'],
   'postgres-list': ['list'], 'postgres-ssr': ['render'], 'postgres-write': ['update']};
@@ -41,8 +41,10 @@ function evidence(profile = 'measure') {
       }
       trial('native-sql', 'hum-native', scenario, 'after-pool', pos);
       trial('native-split', 'hum-split', scenario, 'after-native', {...pos, writer_connections: 1, reader_connections: 2, database_transport: 'unix'});
-      if (round <= 3) for (const framework of ['hum', 'hum-native', 'hum-split']) {
-          const budget = framework === 'hum-split' ? {reader_connections:2, writer_connections:1, database_transport:'unix'} : {};
+      if (round <= 3) for (const framework of ['hum', 'hum-native', 'hum-split', 'hum-tcp']) {
+        const budget = framework === 'hum-tcp' ? {reader_connections:2, writer_connections:1, database_transport:'tcp',
+          locked_reader_role:'hum-native-reader', locked_writer_role:'hum-native-writer'} :
+          framework === 'hum-split' ? {reader_connections:2, writer_connections:1, database_transport:'unix'} : {};
         trial('paired', framework, scenario, round % 2 ? 1 : 2, {...pos, ...budget, revision: 'baseline'});
         trial('paired', framework, scenario, round % 2 ? 2 : 1, {...pos, ...budget, revision: 'candidate'});
       }
@@ -82,7 +84,7 @@ test('one slow round or batch is not a regression; measurements on the good side
   e.codec = e.codec.replace('. 16 rows, 879 bytes: 100 ns/decode', '. 16 rows, 879 bytes: 900 ns/decode');
   const {status, json} = run(t, e, '--enforce');
   assert.equal(status, 0); assert.equal(json.status, 'ok'); assert.deepEqual(json.warnings, []);
-  assert.equal(json.metrics.length, 21);
+  assert.ok(json.metrics.some(m => m.workload === 'hum-tcp/postgres-list' && m.metric === 'p95_us'));
 });
 
 test('matches by round, not file order or ratios of independent medians; boundary regressions warn and enforce', t => {
@@ -144,6 +146,9 @@ test('a split trial is mandatory and must match the shared budget, socket transp
     e => { delete e.rows.find(r => r.type === 'trial' && r.framework === 'hum').reader_connections; },
     e => { e.rows.find(r => r.type === 'paired' && r.framework === 'hum-split' && r.revision === 'baseline').database_transport = 'tcp'; },
     e => { delete e.rows.find(r => r.type === 'paired' && r.framework === 'hum-split' && r.revision === 'candidate').reader_connections; },
+    e => { e.rows.find(r => r.framework === 'hum-tcp' && r.revision === 'baseline').database_transport = 'unix'; },
+    e => { delete e.rows.find(r => r.framework === 'hum-tcp' && r.revision === 'candidate').locked_writer_role; },
+    e => { e.rows.find(r => r.framework === 'hum-tcp' && r.revision === 'candidate').reader_connections = 1; },
     e => { delete e.rows.find(r => r.framework === 'hum-tcp').locked_reader_role; },
     e => { e.rows.find(r => r.framework === 'hum-tcp').locked_writer_role = 'hum-native-reader'; },
     e => { e.rows.find(r => r.framework === 'hum-tcp').position = 1; },

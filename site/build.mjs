@@ -27,10 +27,10 @@ function archive(chapters, output) {
   const source = [
     ...template.flatMap(([dir, files]) => files.map(file => join(dir, file))),
     'README.md', 'package.json', 'package-lock.json', 'host/new.mjs', 'host/generate.mjs', 'install-hum.py',
-    'host/ci.yml', 'tests/records.test.mjs',
+    'host/generate-admin.mjs', 'host/admin.css', 'host/generate-query.mjs', 'host/ci.yml', 'tests/records.test.mjs',
     ...['counter', 'desk', 'server', 'api', 'gateway', 'ledger', 'native', 'jobs', 'dispatch', 'catalog', 'fieldnotes', 'relay', 'triage'].flatMap(app =>
       ['BUILD.bazel', 'src/main.rt'].map(file => `examples/${app}/${file}`)),
-    'examples/relay/app.js', 'examples/triage/src/pages.rt',
+    'examples/relay/app.js', 'examples/triage/src/pages.rt', 'examples/triage/src/billing.rt',
     ...['counter', 'desk', 'server', 'gateway', 'dispatch', 'fieldnotes', 'relay', 'triage'].map(app => `examples/${app}/app.css`),
     ...['Dockerfile', '.dockerignore', 'bench.sh', 'client/main.go', 'client/main_test.go', 'gin/go.mod', 'gin/go.sum',
       'gin/main.go', 'axum/Cargo.toml', 'axum/Cargo.lock', 'axum/src/main.rs'].map(file => `bench/http/${file}`),

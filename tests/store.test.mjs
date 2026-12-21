@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -60,6 +60,28 @@ test('exclusive ownership lasts across commits and failed opens in the same proc
   assert.ok(result.signal === 'SIGKILL' || (process.platform === 'win32' && result.status !== 0));
   const next = openStore(path);
   try { assert.equal(next.load(), '2'); } finally { next.close(); }
+});
+
+test('a rename at the native read/write open cannot recreate a missing database', t => {
+  const path = join(workspace(t), 'state #%.db');
+  const store = openStore(path), expected = store.file;
+  store.close();
+  const result = child(path, `
+    const {default:fs} = await import('node:fs');
+    const stat = fs.lstatSync;
+    let moved = false;
+    // SQLite must not create a file just because the host observed it a moment ago.
+    fs.lstatSync = (name, options) => {
+      const entry = stat(name, options);
+      if (!moved && name === path) { fs.renameSync(path, path + '.saved'); moved = true; }
+      return entry;
+    };
+    (await import('node:module')).syncBuiltinESMExports();
+    try { openStore(path, ${JSON.stringify(expected)}).close(); process.exitCode = 10; } catch {}
+  `);
+  assert.equal(result.status, 0, result.stderr);
+  // Legacy Node refuses a replacement before calling SQLite at all.
+  assert.notEqual(existsSync(path), existsSync(path + '.saved'));
 });
 
 test('an interrupted first transaction cannot leave an empty database at the public path', t => {

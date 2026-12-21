@@ -80,7 +80,8 @@ button:hover,.button:hover { background:#30465c; color:white; }
 .metrics div { padding:clamp(.85rem,2.5vw,1.65rem); border-inline-start:1px solid #52616d; }
 .metrics div:first-child { border:0; }
 .metrics dt { font-size:.85rem; color:#d4dee5; }
-.metrics dd { margin:.3rem 0 0; font:650 clamp(1.3rem,3.5vw,2.4rem)/1.15 var(--mono); letter-spacing:-.055em; }
+.metrics dd { margin:.3rem 0 0; font:650 clamp(1.3rem,3.5vw,2.4rem)/1.15 var(--mono); letter-spacing:-.055em; overflow-wrap:anywhere; }
+#billing-log li > a { display:inline-flex; align-items:center; min-height:44px; max-width:100%; overflow-wrap:anywhere; font-size:.85rem; }
 .section-note { margin-block:.8rem; color:var(--muted); max-width:58ch; }
 .person,.person-actions { min-width:0; max-width:100%; }
 .removal { max-width:22rem; }

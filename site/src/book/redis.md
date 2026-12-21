@@ -45,7 +45,7 @@ A Redis lease allows one selection or execution at a time per namespace. Gracefu
 
 ## Recover after interruption {#recovery}
 
-A failed connection or Redis command withdraws the host from service. Restore Redis, restart the affected host and check `/readyz` on its loopback interface. Hum does not switch to process-local authentication, replay an unfinished command or migrate local sessions. Losing Redis records can require a new login.
+A failed connection or Redis command withdraws the host from service. Restore Redis and check `/readyz` on the loopback interface. [Established durable routers](operations.html#recovery) re-probe automatically; restart explicitly after a failed initial probe or loss of volatile state. Hum does not switch to process-local authentication, replay an unfinished command or migrate local sessions. Losing Redis records can require a new login.
 
 A crash between SQL commit and publication, or after a consumer pops a ticket, consumes the reserved attempt. A producer can recover it once both the lease and the [SQL retry deadline](jobs.html#recovery) have expired. A failed handler may run again. External work still needs an idempotency key. Do not mix local and distributed schedulers on the same database.
 

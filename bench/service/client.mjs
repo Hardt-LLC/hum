@@ -239,7 +239,7 @@ async function trial() {
     if (split) splitBudget(await sessions());
     const nativeTcp = framework === 'hum-tcp';
     if (nativeTcp) splitBudget(await sessions(), 'tcp');
-    const tcp = !revision && !native && !split ? await tcpBudget(db, nativeTcp) : undefined;
+    const tcp = nativeTcp || (!revision && !native && !split) ? await tcpBudget(db, nativeTcp) : undefined;
     const scenarios = ['postgres-crud', 'postgres-list', 'postgres-ssr'];
     for (let i = 0; i < scenarios.length; i++) {
       const scenario = scenarios[(round - 1 + i) % scenarios.length];

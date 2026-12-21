@@ -1,6 +1,7 @@
-import { closeSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, readSync, rmSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { closeSync, openSync, readSync } from 'node:fs';
+import { resolve } from 'node:path';
 import * as sqlite from 'node:sqlite';
+import { existingFile, openSqliteFile } from './sqlite-file.mjs';
 
 import { appliedPrefix, changes, invalid, maxCalls, migrationsValid, parseCall, rowEncoder, staticStatement } from './database.mjs';
 
@@ -52,71 +53,37 @@ export function appliedMigrations(path, steps) {
   } finally { db.close(); }
 }
 
-function connect(path, fresh, steps) {
-  const db = new DatabaseSync(path);
-  try {
-    // Older node:sqlite releases silently stop at the first NUL in TEXT.
-    if (!db.setAuthorizer || db.prepare('SELECT char(65,0,66) AS sample').get().sample !== 'A\0B') {
-      throw new Error('SQL routers require Node 24.16+ LTS or 26.1+.', {cause: 'unsupported'});
-    }
-    // SQLite SUM can overflow before later rows cancel. Keep the accumulator
-    // exact; reject non-integer inputs and unsafe totals at the typed boundary.
-    db.aggregate('hum_sum', {
-      directOnly: true, useBigIntArguments: true, start: null,
-      step(total, value) {
-        if (value === null) return total;
-        if (total === false || typeof value !== 'bigint') return false;
-        return (total ?? 0n) + value;
-      },
-      result: total => typeof total === 'bigint' && total >= -9007199254740991n && total <= 9007199254740991n ? total : null,
-    });
-    db.exec('PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL; PRAGMA fullfsync=ON; PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE');
-    if (fresh) db.exec(`PRAGMA application_id=${appId}; ${ledger}`);
-    let next = fresh ? 0 : history(db, steps);
-    const record = db.prepare('INSERT INTO hum_migrations(step,id,sql) VALUES (?,?,?)');
-    while (next < steps.length) {
-      const {id, sql} = steps[next++];
-      // Schema changes require SQLite's own internal catalog reads.
-      const ddl = /^(?:CREATE|DROP|ALTER)\b/i.test(sql.trimStart());
-      db.setAuthorizer(ddl ? (action, a, b) => a === 'sqlite_master' ? constants.SQLITE_OK : authorize(action, a, b) : authorize);
-      statement(db, 'migrate', sql, 0).run();
-      db.setAuthorizer(null);
-      record.run(next, id, sql);
-    }
-    db.exec('COMMIT');
-    db.setAuthorizer(authorize);
-    return db;
-  } catch (error) {
-    db.close(); // SQLite rolls back pending migrations as a unit.
-    throw error;
+function configure(db, fresh, steps) {
+  // Older node:sqlite releases silently stop at the first NUL in TEXT.
+  if (!db.setAuthorizer || db.prepare('SELECT char(65,0,66) AS sample').get().sample !== 'A\0B') {
+    throw new Error('SQL routers require Node 24.16+ LTS or 26.1+.', {cause: 'unsupported'});
   }
-}
-
-function existingFile(path) {
-  const stat = file => lstatSync(file, {throwIfNoEntry:false});
-  if (stat(`${path}-wal`) || stat(`${path}-shm`)) throw invalid();
-  const existing = stat(path);
-  if (existing ? !existing.isFile() || existing.size < 100 : stat(`${path}-journal`)) throw invalid();
-  return !!existing;
-}
-
-function open(path, steps) {
-  migrationsValid(steps);
-  if (path === ':memory:') return connect(path, true, steps);
-  if (typeof path !== 'string' || !path || path.includes('\0')) throw invalid();
-  path = resolve(path);
-  mkdirSync(dirname(path), {recursive:true, mode:0o700});
-  if (!existingFile(path)) {
-    // Neither partial initialization nor an empty file is visible at path.
-    const dir = mkdtempSync(`${path}.init-`);
-    const temp = join(dir, 'db');
-    try {
-      closeSync(openSync(temp, 'wx', 0o600));
-      connect(temp, true, steps).close();
-      linkSync(temp, path);
-    } finally { rmSync(dir, {recursive:true, force:true}); }
+  // SQLite SUM can overflow before later rows cancel. Keep the accumulator
+  // exact; reject non-integer inputs and unsafe totals at the typed boundary.
+  db.aggregate('hum_sum', {
+    directOnly: true, useBigIntArguments: true, start: null,
+    step(total, value) {
+      if (value === null) return total;
+      if (total === false || typeof value !== 'bigint') return false;
+      return (total ?? 0n) + value;
+    },
+    result: total => typeof total === 'bigint' && total >= -9007199254740991n && total <= 9007199254740991n ? total : null,
+  });
+  db.exec('PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL; PRAGMA fullfsync=ON; PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE');
+  if (fresh) db.exec(`PRAGMA application_id=${appId}; ${ledger}`);
+  let next = fresh ? 0 : history(db, steps);
+  const record = db.prepare('INSERT INTO hum_migrations(step,id,sql) VALUES (?,?,?)');
+  while (next < steps.length) {
+    const {id, sql} = steps[next++];
+    // Schema changes require SQLite's own internal catalog reads.
+    const ddl = /^(?:CREATE|DROP|ALTER)\b/i.test(sql.trimStart());
+    db.setAuthorizer(ddl ? (action, a, b) => a === 'sqlite_master' ? constants.SQLITE_OK : authorize(action, a, b) : authorize);
+    statement(db, 'migrate', sql, 0).run();
+    db.setAuthorizer(null);
+    record.run(next, id, sql);
   }
-  return connect(path, false, steps);
+  db.exec('COMMIT');
+  db.setAuthorizer(authorize);
 }
 
 function query(stmt, fields, params) {
@@ -125,10 +92,12 @@ function query(stmt, fields, params) {
   return rows.result();
 }
 
-export function openSql(path, migrations) {
-  let db;
-  try { db = open(path, migrations); }
-  catch (err) {
+export function openSql(path, migrations, expectedFile) {
+  let db, file;
+  try {
+    migrationsValid(migrations);
+    ({db, file} = openSqliteFile(path, expectedFile, (conn, fresh) => configure(conn, fresh, migrations)));
+  } catch (err) {
     if (err.cause === 'unsupported') throw err;
     throw new Error('Could not open or migrate SQL database');
   }
@@ -152,6 +121,7 @@ export function openSql(path, migrations) {
     return plan;
   }
   return {
+    file,
     begin(read) {
       if (!db || active || typeof read !== 'boolean') throw invalid();
       db.exec(read ? 'PRAGMA query_only=ON; BEGIN' : 'PRAGMA query_only=OFF; BEGIN IMMEDIATE');

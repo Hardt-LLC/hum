@@ -466,7 +466,9 @@ test('native PostgreSQL requires an explicit loopback binding and reconnects ove
 test('the native launcher refuses ambiguous storage and hosted identity modes before publishing', async () => {
   const clean = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('HUM_')));
   for (const settings of [{HUM_AUTH_MODE:'local-oidc'}, {HUM_NATIVE_PG_TCP_CONTAINER:''},
-    {HUM_NATIVE_PG_TCP_CONTAINER:'pg', HUM_NATIVE_PG_SOCKET:'other'}, {HUM_NATIVE_PG_TCP_CONTAINER:'pg', HUM_NATIVE_STORE:'/data'}]) {
+    {HUM_NATIVE_PG_TCP_CONTAINER:'pg', HUM_NATIVE_PG_SOCKET:'other'}, {HUM_NATIVE_PG_TCP_CONTAINER:'pg', HUM_NATIVE_STORE:'/data'},
+    {HUM_NATIVE_PG_TUNNEL:''}, {HUM_NATIVE_PG_TUNNEL:'one', HUM_NATIVE_PG_SOCKET:'other'},
+    {HUM_NATIVE_PG_TUNNEL:'one', HUM_NATIVE_PG_TCP_CONTAINER:'pg'}, {HUM_OTLP_TRACES_URL:'http://127.0.0.1:4318/v1/traces'}]) {
     await assert.rejects(docker('./hum', ['native', 'examples/api'], {env:{...clean, ...settings}, timeout:5000}),
       e => e.code === 2 && !e.stderr.includes('Experimental native HTTP'));
   }
@@ -532,7 +534,26 @@ test('native PostgreSQL binds text, rolls back refused moves and checks history 
     const fields = `Content-Type: application/x-www-form-urlencoded\r\nContent-Length: ${note.length}\r\n`;
     assert.equal((await exchange(port, 'POST', fields, note, '/notes')).status, 303);
     assert.match((await exchange(port, 'GET', '', '', '/')).body, /Check &lt;gate&gt;/);
-    assert.ok(JSON.parse((await exchange(port, 'GET', '', '', '/api/notes')).body).some(n => n.body === 'Check <gate>'));
+    const baseline = JSON.parse((await exchange(port, 'GET', '', '', '/api/notes')).body);
+    assert.ok(baseline.some(n => n.body === 'Check <gate>'));
+    // Exercise short, coalesced rows on both sides of a row larger than a socket read buffer.
+    await db(`INSERT INTO notes(id,body,author,status) SELECT i, repeat('雪' || chr(9), CASE WHEN i=105 THEN 3300 ELSE i-99 END),
+      NULL, 'open' FROM generate_series(100,111) AS i`);
+    const extras = Array.from({length:12}, (_, n) => {
+      const id = 111 - n;
+      return {id, body:'雪\t'.repeat(id === 105 ? 3300 : id - 99), author:null, status:'open'};
+    });
+    const list = () => exchange(port, 'GET', '', '', '/api/notes');
+    for (let i = 0; i < 2; i++) {
+      const reply = await list();
+      assert.equal(reply.status, 200);
+      assert.deepEqual(JSON.parse(reply.body), [...extras, ...baseline]);
+    }
+    // Small enough on the wire, but not once tabs are escaped. No partial list or stale rows.
+    await db("UPDATE notes SET body=repeat(chr(9),32768) WHERE id=105");
+    assert.equal((await list()).status, 503);
+    await db('DELETE FROM notes WHERE id BETWEEN 100 AND 111');
+    assert.deepEqual(JSON.parse((await list()).body), baseline);
     const session = "SELECT pid FROM pg_stat_activity WHERE application_name='hum-native'";
     const original = await db(session);
     assert.match(original, /^\d+$/);

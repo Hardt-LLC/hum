@@ -13,23 +13,31 @@ const token = () => randomBytes(32).toString('base64url');
 const digest = key => createHash('sha256').update(key).digest('hex');
 const configError = () => new Error('Invalid Hum access key file.');
 
+function keyRoles(field) {
+  if (field === undefined) return noRoles;
+  const roles = field.split(',');
+  if (roles.length > 16 || new Set(roles).size !== roles.length || roles.some(role => !/^[A-Za-z0-9_-]{1,48}$/.test(role))) throw configError();
+  return Object.freeze(roles);
+}
+
 function accounts(text) {
   const keys = new Map();
   if (!text.endsWith('\n')) throw configError();
   for (const line of text.slice(0, -1).split('\n')) {
-    const [user, hash, ...extra] = line.split(' ');
+    const [user, hash, roles, ...extra] = line.split(' ');
     if (!principal.test(user) || !/^[0-9a-f]{64}$/.test(hash) || extra.length || keys.has(hash)) throw configError();
-    keys.set(hash, user);
+    keys.set(hash, {user, roles:keyRoles(roles)});
   }
   return keys;
 }
 
 // Keys are random credentials, never passwords. Only the digest is stored.
-function issue(user, path) {
+function issue(user, path, roles) {
   if (!principal.test(user)) throw configError();
+  keyRoles(roles);
   if (existsSync(path)) accounts(readFileSync(path, 'utf8'));
   const key = token();
-  appendFileSync(path, `${user} ${digest(key)}\n`, {mode: 0o600});
+  appendFileSync(path, `${user} ${digest(key)}${roles ? ' ' + roles : ''}\n`, {mode: 0o600});
   return key;
 }
 
@@ -84,8 +92,8 @@ export function createAccess({keys, identity, accounts: accountPath, authMode, m
     (entry.expires === undefined || Date.now() < entry.expires);
   function lookup(key, proxyUser) {
     if (!users || !key || !/^[A-Za-z0-9_-]{43}$/.test(key)) return;
-    const user = users.get(digest(key));
-    if (user && (!secure || user === proxyUser)) return {user, roles: noRoles};
+    const account = users.get(digest(key));
+    if (account && (!secure || account.user === proxyUser)) return account;
   }
 
   // Called only after Host, Origin and any release proxy principal are verified.
@@ -283,18 +291,18 @@ export function createAccess({keys, identity, accounts: accountPath, authMode, m
       : account.expires === undefined ? undefined : () => Date.now() < account.expires;
     return {user: account.principal ?? user, roles, session: !auth, active};
   }
-  if (local) access.open = async () => { passwords = await openAccounts(accountPath, {mailDir, staticDir, uploadDir}); return passwords.close; };
+  if (local) access.open = async expectedFile => passwords = await openAccounts(accountPath, {mailDir, staticDir, uploadDir, expectedFile});
   access.callback = !!provider?.oauth;
   access.account = path => path === endpoint || access.callback && path === callbackEndpoint;
   return access;
 }
 
 if (process.argv[1] && import.meta.url === import.meta.resolve(pathToFileURL(process.argv[1]).href)) {
-  if (process.argv.length !== 4) {
-    console.error('Usage: ./hum key USER KEY_FILE');
+  if (process.argv.length !== 4 && !(process.argv.length === 6 && process.argv[4] === '--roles')) {
+    console.error('Usage: ./hum key USER KEY_FILE [--roles ROLE[,ROLE...]]');
     process.exitCode = 2;
   } else {
-    try { process.stdout.write(issue(process.argv[2], process.argv[3]) + '\n'); }
-    catch { console.error('Cannot issue an access key. Check the user ID and key file.'); process.exitCode = 1; }
+    try { process.stdout.write(issue(process.argv[2], process.argv[3], process.argv[5]) + '\n'); }
+    catch { console.error('Cannot issue an access key. Check the user ID, roles and key file.'); process.exitCode = 1; }
   }
 }

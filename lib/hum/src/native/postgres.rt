@@ -76,18 +76,27 @@ fn statement(op: &str, sql: &str, count: usize) -> Option<String> {
 }
 
 fn fits(op: &str, sql: &str, params: &[Json]) -> bool {
-    let mut bytes = 6 + wire::quoted_size(op) + wire::quoted_size(sql);
-    for (i, value) in params.iter().enumerate() {
-        if i > 0 { bytes += 1; }
-        bytes += match value {
-            Json::String(s) if s.len() <= 65536 => wire::quoted_size(s),
-            Json::Number(number) => number.as_str().len(),
-            Json::Null => 4,
+    // Most calls fit even if every string byte becomes a six-byte JSON escape.
+    // Count actual escapes only when that upper bound is inconclusive.
+    let mut fixed = 10 + params.len().saturating_sub(1); // delimiters, commas and op/SQL quotes
+    let mut text = op.len() + sql.len();
+    for value in params {
+        match value {
+            Json::String(s) => { text += s.len(); fixed += 2; },
+            Json::Number(number) => fixed += number.as_str().len(),
+            Json::Null => fixed += 4,
             _ => return false,
-        };
-        if bytes > 65536 { return false; }
+        }
     }
-    bytes <= 65536
+    let bytes = fixed + text;
+    if bytes > 65536 { return false; }
+    if bytes + 5 * text <= 65536 { return true; }
+    let mut exact = bytes + wire::escape_extra(op) + wire::escape_extra(sql);
+    for value in params {
+        if let Json::String(s) = value { exact += wire::escape_extra(s); }
+        if exact > 65536 { return false; }
+    }
+    exact <= 65536
 }
 
 impl Connection {
@@ -349,6 +358,17 @@ impl Native {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn request_budget_includes_actual_utf8_and_escape_bytes() {
+    // ["query","SELECT ?",["..."]] costs 25 bytes before the parameter contents.
+    let text = "a".repeat(65511);
+    assert!(fits("query", "SELECT ?", &[Json::string(&text)]));
+    assert!(!fits("query", "SELECT ?", &[Json::string(&(text + "a"))]));
+    let escaped = "\t".repeat(32755);
+    assert!(fits("query", "SELECT ?", &[Json::string(&(escaped.clone() + "a"))]));
+    assert!(!fits("query", "SELECT ?", &[Json::string(&(escaped + "雪"))]));
+}
 #[cfg(test)]
 #[test]
 fn parameters_never_change_the_sql_program() {

@@ -200,6 +200,66 @@ test('model evolution preserves two migration prefixes and backfills only when S
   assert.equal(readFileSync(unrelated, 'utf8'), 'custom');
 });
 
+test('a compound index can follow a backfill and survive subsequent plans without rebuilding historical indexes', t => {
+  const {dir, save, generate} = evolution(t);
+  const folder = join(dir, 'app/src/migrations');
+  const files = () => readdirSync(folder).sort().map(file => readFileSync(join(folder, file), 'utf8'));
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  const initial = files();
+  for (const sql of initial) db.exec(sql);
+  db.exec("INSERT INTO resource_projects VALUES(1,1,'First'); INSERT INTO resource_tasks VALUES(1,1,'T',0,1)");
+  const tasks = {...models.models[1], fields:[...models.models[1].fields,'priority:integer'], defaults:{priority:2}};
+  const update = indexes => save({models:[models.models[0], {...tasks, indexes}]});
+  const keys = ['project_id','done','priority'];
+  update([keys]);
+  const preview = generate('--update');
+  assert.equal(preview.status, 0, preview.stderr);
+  assert.match(preview.stdout, /tasks.*project_id, done, priority/);
+  assert.deepEqual(files(), initial);
+  const apply = generate('--update','--apply');
+  assert.equal(apply.status, 0, apply.stderr);
+  const indexed = files();
+  assert.deepEqual(indexed.slice(0, initial.length), initial);
+  for (const sql of indexed.slice(initial.length)) db.exec(sql);
+  const query = 'SELECT field_priority,id FROM resource_tasks WHERE field_project_id=1 AND field_done=0 ORDER BY field_priority,id';
+  assert.deepEqual({...db.prepare(query).get()}, {field_priority:2,id:1});
+  const plan = db.prepare('EXPLAIN QUERY PLAN ' + query).all();
+  assert.ok(plan.some(row => /USING COVERING INDEX/i.test(row.detail)), JSON.stringify(plan));
+  update([['title'],keys]);
+  assert.equal(generate('--update','--apply').status, 0);
+  assert.deepEqual(files().slice(0, indexed.length), indexed);
+  const unchanged = filesIn(dir);
+  update([keys,['title']]);
+  assert.match(generate('--update','--apply').stdout, /No model changes/);
+  for (const bad of [[], [keys], [keys, keys], [['title','title']], [['missing']], [['id']], [['project_id']],
+    [['done','title','priority','project_id']], [null], [['title)']], null, 'title']) {
+    update(bad);
+    assert.notEqual(generate('--update','--apply').status, 0, JSON.stringify(bad));
+    assert.deepEqual(filesIn(dir), unchanged);
+  }
+});
+
+test('admin mode belongs to a new project; an update cannot silently add it or replace a custom stylesheet', t => {
+  const cwd = workspace(t);
+  const file = join(cwd,'models.json'), dir = join(cwd,'desk');
+  const generate = (...flags) => cli(cwd,'models','desk',file,...flags);
+  writeFileSync(file, JSON.stringify(models));
+  const plan = generate('--dry-run','--admin');
+  assert.equal(plan.status, 0, plan.stderr);
+  assert.match(plan.stdout, /\/admin\/tasks/);
+  assert.equal(existsSync(dir), false);
+  assert.equal(generate('--admin').status, 0);
+  const css = join(dir,'app/app.css');
+  writeFileSync(css, 'body { color: navy; }');
+  writeFileSync(file, JSON.stringify({models:[...models.models,{name:'labels',fields:['name:text'], indexes:[['name']]}]}));
+  assert.notEqual(generate('--update','--apply','--admin').status, 0);
+  assert.equal(generate('--update','--apply').status, 0);
+  assert.equal(readFileSync(join(dir,'app/src/app.css'), 'utf8'), 'body { color: navy; }');
+  assert.match(generate('--update').stdout, /No model changes/);
+  assert.notEqual(cli(cwd, ...tickets, '--admin').status, 0);
+});
+
 test('model evolution reports incompatible declarations without changing any project files', t => {
   const {dir, file, save, generate} = evolution(t), before = filesIn(dir);
   const [project, task] = models.models;
@@ -271,7 +331,7 @@ test('model evolution rolls back an earlier migration and generated module after
   assert.equal(again.status, 0, again.stderr);
 });
 
-test('legacy projects require an explicit matching previous declaration before adoption', t => {
+test('deleting a current manifest cannot downgrade a generated service to legacy templates', t => {
   const {dir, cwd, generate, save} = evolution(t), manifest = join(dir, '.hum-models.json');
   rmSync(manifest);
   const old = join(cwd, 'previous.json');
@@ -280,13 +340,12 @@ test('legacy projects require an explicit matching previous declaration before a
   assert.notEqual(generate('--update','--apply').status, 0);
   assert.notEqual(generate('--update','--apply','--previous','schema.json').status, 0);
   const before = filesIn(dir);
-  const plan = generate('--update','--previous',old);
-  assert.equal(plan.status, 0, plan.stderr);
-  assert.deepEqual(filesIn(dir), before);
-  const apply = generate('--update','--previous',old,'--apply');
-  assert.equal(apply.status, 0, apply.stderr);
-  assert.ok(existsSync(manifest));
-  assert.notEqual(generate('--update','--previous',old).status, 0);
+  for (const flags of [[], ['--apply']]) {
+    const plan = generate('--update','--previous',old,...flags);
+    assert.notEqual(plan.status, 0);
+    assert.match(plan.stderr, /modified generated file/);
+    assert.deepEqual(filesIn(dir), before);
+  }
 });
 
 test('the installed CLI creates an independent service with HTTP tests and a constrained schema', t => {

@@ -105,7 +105,8 @@ export async function httpApplication(worker, render, pageCsp, options) {
   const {access, streams, operations, admit} = options;
   const files = createFiles(options);
   // Reject unsafe public assets before committing an account-store migration.
-  if (access?.open) worker.closed.then(await access.open());
+  const accounts = access?.open && await access.open(options.expectedFiles?.accounts);
+  if (accounts) worker.closed.then(accounts.close);
   const engine = await startEngine(worker, decodeReply, options);
   // Only the primary writer schedules ticks, even with parallel HTTP writes.
   let clock, ticking = false;
@@ -154,6 +155,7 @@ export async function httpApplication(worker, render, pageCsp, options) {
     });
   }
   return {
+    files:{database:engine.file, accounts:accounts?.file},
     get available() { return engine.available(); },
     saturation: () => ({admitted, limit:admissionLimit}),
     settled: () => Promise.all([engine.settled(), Promise.allSettled(accountTasks)]),

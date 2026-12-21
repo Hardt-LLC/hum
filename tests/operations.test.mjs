@@ -1,14 +1,20 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import { once } from 'node:events';
-import { request } from 'node:http';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { createServer as httpServer, request } from 'node:http';
+import { createServer as httpsServer } from 'node:https';
+import { connect } from 'node:net';
+import { promisify } from 'node:util';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { setTimeout as delay } from 'node:timers/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { serve } from './serve.mjs';
 import { testClient } from '../host/testing.mjs';
 import { createServer } from '../host/server.mjs';
+import { startEngine } from '../host/engine.mjs';
+import { Worker } from '../host/worker.mjs';
 
 const endpoint = '/_hum/metrics';
 const upstream = '00-0123456789abcdef0123456789abcdef-fedcba9876543210-01';
@@ -67,6 +73,255 @@ test('only an explicitly trusted, authenticated proxy can continue one valid tra
     assert.equal(entry.parentSpanId, undefined);
   }
   assert.doesNotMatch(JSON.stringify(log), /private-|vendor-value/);
+});
+
+async function collector(t, handle) {
+  const server = httpServer(handle);
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => { server.closeAllConnections(); return new Promise(resolve => server.close(resolve)); });
+  return `http://127.0.0.1:${server.address().port}/v1/traces`;
+}
+
+test('OTLP exports completed child and root spans without logging or request data', async t => {
+  const batches = [];
+  const url = await collector(t, async (req, res) => {
+    assert.equal(req.method, 'POST');
+    assert.equal(req.url, '/v1/traces');
+    assert.equal(req.headers['content-type'], 'application/json');
+    let text = '';
+    for await (const chunk of req) text += chunk;
+    batches.push(JSON.parse(text));
+    res.writeHead(200, {'Content-Type':'application/json'}).end('{}');
+  });
+  const secret = 'c'.repeat(64), proxy = {origin:'https://app.example.test', secret};
+  const server = createServer({command:process.execPath, proxy, otlpTracesUrl:url, trustTraceparent:true});
+  const base = await listen(t, server);
+  const headers = {host:'app.example.test', origin:proxy.origin, traceparent:upstream, 'X-Hum-User':'private-owner', baggage:'private-data'};
+  const responses = [];
+  for (const credential of [secret, 'denied']) {
+    const req = request(base + '/private-item?q=private-query', {method:'POST', headers:{...headers, 'X-Hum-Proxy':credential}});
+    const result = once(req, 'response');
+    req.end('private-body');
+    const [res] = await result;
+    res.resume(); await once(res, 'end'); responses.push(res);
+  }
+  await fetch(base + '/healthz');
+  await server.drain();
+  const spans = batches.flatMap(b => b.resourceSpans.flatMap(r => r.scopeSpans.flatMap(s => s.spans)));
+  assert.equal(spans.length, 2);
+  for (const [i, res] of responses.entries()) {
+    const match = context.exec(res.headers.traceparent);
+    assert.ok(match);
+    const span = spans.find(s => s.spanId === match[2]);
+    assert.equal(span.kind, 2);
+    assert.equal(span.traceId, i ? res.headers['x-request-id'] : upstream.split('-')[1]);
+    assert.equal(span.parentSpanId, i ? undefined : upstream.split('-')[2]);
+    assert.equal(Number(span.attributes.find(a => a.key === 'http.response.status_code').value.intValue), i ? 403 : 404);
+    assert.ok(BigInt(span.startTimeUnixNano) > 0n && BigInt(span.endTimeUnixNano) >= BigInt(span.startTimeUnixNano));
+  }
+  assert.doesNotMatch(JSON.stringify(batches), /private-|cccccccccccccccc|denied/);
+});
+
+test('OTLP rejects remote plaintext and credentials without echoing the URL', () => {
+  for (const url of ['http://example.com/v1/traces', 'http://localhost.example.com/v1/traces',
+    'https://private-user:private-password@example.com/v1/traces', 'https://example.com/?key=private-secret',
+    'file:///private-secret', 'https://example.com/#private-secret', '']) {
+    assert.throws(() => createServer({command:'hum', otlpTracesUrl:url}), e => /OTLP/.test(e.message) && !/private-/.test(e.message));
+  }
+});
+
+test('OTLP HTTPS verifies the collector CA and hostname', {skip:process.env.HUM_TEST_OTLP_TLS !== '1'}, async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'hum-collector-ca-'));
+  t.after(() => rmSync(dir, {recursive:true, force:true}));
+  const run = promisify(execFile), key = join(dir, 'key.pem'), cert = join(dir, 'cert.pem');
+  await run('openssl', ['req','-x509','-newkey','ec','-pkeyopt','ec_paramgen_curve:P-256','-nodes','-days','1',
+    '-subj','/CN=localhost','-addext','subjectAltName=DNS:localhost','-keyout',key,'-out',cert]);
+  let received = 0;
+  const receiver = httpsServer({key:readFileSync(key), cert:readFileSync(cert)}, (req, res) => {
+    received++; req.resume(); res.writeHead(200, {'Content-Type':'application/json'}).end('{}');
+  });
+  receiver.listen(0, '127.0.0.1'); await once(receiver, 'listening');
+  t.after(() => new Promise(resolve => receiver.close(resolve)));
+  const port = receiver.address().port;
+  const source = `import {createServer} from ${JSON.stringify(new URL('../host/server.mjs', import.meta.url).href)};
+    const host = createServer({command:process.execPath, otlpTracesUrl:process.argv[1]});
+    await new Promise(resolve => host.listen(0,'127.0.0.1',resolve));
+    await (await fetch('http://127.0.0.1:'+host.address().port+'/miss')).text(); await host.drain();`;
+  for (const [name, trusted, accepted] of [['localhost',false,0], ['127.0.0.1',true,0], ['localhost',true,1]]) {
+    const env = {...process.env}; delete env.NODE_EXTRA_CA_CERTS;
+    if (trusted) env.NODE_EXTRA_CA_CERTS = cert;
+    await run(process.execPath, ['--dns-result-order=ipv4first','--input-type=module','-e',source, `https://${name}:${port}/v1/traces`], {env});
+    assert.equal(received, accepted);
+  }
+});
+
+const sqlRouter = `
+  const fs = require('node:fs');
+  const [journal, gate] = process.argv.slice(1);
+  if (gate && fs.existsSync(gate)) process.exit();
+  console.log('http\\t3\\t' + JSON.stringify([{id:'notes', sql:'CREATE TABLE notes(value INTEGER NOT NULL)'}]));
+  let awaitingSql = false;
+  const reply = body => console.log(JSON.stringify({status:200, kind:'text', body, title:'', allow:'', location:''}));
+  require('node:readline').createInterface({input:process.stdin}).on('line', line => {
+    if (awaitingSql) { awaitingSql = false; reply(line); return; }
+    const [method, path] = line.split('\\t');
+    if (path === '/stored') {
+      awaitingSql = true;
+      console.log('SQL\\t' + JSON.stringify(method === 'PUT' ? ['execute','INSERT INTO notes VALUES (?)',[71]] : ['query','SELECT value FROM notes',[]]));
+      return;
+    }
+    if (method === 'POST') {
+      fs.appendFileSync(journal, 'attempt\\n');
+      fs.writeFileSync(gate, 'down');
+      process.exit(1);
+    }
+    reply('ok');
+  });`;
+
+async function until(fn, timeout = 5000) {
+  const end = Date.now() + timeout;
+  do { if (await fn()) return; await delay(20); } while (Date.now() < end);
+  assert.fail('Timed out waiting for the dependency transition');
+}
+
+test('OTLP rejects protocol switches and invalid acknowledgements, then exports the next batch', {timeout:5000}, async t => {
+  const replies = [
+    [101, {Connection:'Upgrade', Upgrade:'example'}, ''],
+    [200, {}, '{}'], [200, {'Content-Type':'text/plain'}, '{}'],
+    ...['', 'not json', 'null', '[]', '{"partialSuccess":false}', '{"partialSuccess":{"rejectedSpans":[0]}}']
+      .map(body => [200, {'Content-Type':'application/json'}, body]),
+    [200, {'Content-Type':'Application/JSON; charset=utf-8'}, '{}'],
+  ];
+  let submitted = 0;
+  const url = await collector(t, (req, res) => {
+    req.resume();
+    const [status, headers, body] = replies[submitted++];
+    res.writeHead(status, headers).end(body);
+  });
+  const server = createServer({command:process.execPath, args:['-e',sqlRouter], database:':memory:',
+    metrics:true, otlpTracesUrl:url, shutdownTimeoutMs:100});
+  const base = await listen(t, server);
+  await server.probe();
+  for (let i = 1; i <= replies.length; i++) {
+    assert.equal((await fetch(base + '/app.css', {method:'HEAD'})).status, 404);
+    const failed = Math.min(i, replies.length - 1);
+    await until(async () => {
+      // Keep scrapes independent of fetch's connection pool for the HEAD requests.
+      const scrape = request(base + endpoint, {agent:false});
+      const response = once(scrape, 'response');
+      scrape.end();
+      const [res] = await response;
+      let metrics = '';
+      for await (const chunk of res) metrics += chunk;
+      return metrics.includes(`hum_otlp_export_failures_total ${failed}\n`) &&
+        metrics.includes(`hum_otlp_spans_dropped_total ${failed}\n`) &&
+        metrics.includes(`hum_otlp_spans_exported_total ${i - failed}\n`);
+    }, 1500);
+  }
+  assert.equal(submitted, replies.length);
+});
+
+test('OTLP failure and overload do not affect readiness; drain abandons a stalled export', {timeout:5000}, async t => {
+  let mode = 'reject', submitted = 0;
+  const url = await collector(t, (req, res) => {
+    req.resume();
+    submitted++;
+    if (mode === 'reject') res.writeHead(307, {Location:'/do-not-follow'}).end();
+    if (mode === 'accept') res.writeHead(200, {'Content-Type':'application/json'}).end('{}');
+    if (mode === 'partial') res.writeHead(200, {'Content-Type':'application/json'}).end('{"partialSuccess":{"rejectedSpans":"1"}}');
+  });
+  const server = createServer({command:process.execPath, args:['-e', sqlRouter], database:':memory:',
+    metrics:true, otlpTracesUrl:url, shutdownTimeoutMs:100});
+  const base = await listen(t, server);
+  await server.probe();
+  const metrics = async () => (await fetch(base + endpoint)).text();
+  assert.equal(await (await fetch(base + '/')).text(), 'ok');
+  await until(async () => /^hum_otlp_export_failures_total 1$/m.test(await metrics()));
+  assert.equal(submitted, 1);
+  mode = 'accept';
+  assert.equal(await (await fetch(base + '/')).text(), 'ok');
+  await until(async () => /^hum_otlp_spans_exported_total 1$/m.test(await metrics()));
+  mode = 'partial';
+  assert.equal(await (await fetch(base + '/')).text(), 'ok');
+  await until(async () => /^hum_otlp_spans_dropped_total 2$/m.test(await metrics()));
+  mode = 'stall';
+  // One pipelined burst of short host responses: fill the bounded queue without
+  // timing 160 subprocess round trips against the collector's own deadline.
+  const {host, port} = new URL(base), socket = connect(Number(port), '127.0.0.1');
+  t.after(() => socket.destroy());
+  let replies = '';
+  socket.setEncoding('latin1').on('data', chunk => { replies += chunk; });
+  const ended = once(socket, 'end');
+  const head = `HEAD /app.css HTTP/1.1\r\nHost: ${host}\r\n`;
+  socket.write(`${head}\r\n`.repeat(159) + head + 'Connection: close\r\n\r\n');
+  await ended;
+  assert.equal(replies.match(/HTTP\/1\.1 404/g)?.length, 160);
+  assert.equal(await (await fetch(base + '/')).text(), 'ok');
+  assert.equal((await fetch(base + '/readyz')).status, 200);
+  const snapshot = await metrics();
+  assert.ok(Number(snapshot.match(/^hum_otlp_spans_dropped_total (\d+)$/m)[1]) > 2);
+  assert.ok(Number(snapshot.match(/^hum_otlp_spans_pending (\d+)$/m)[1]) <= 128);
+  await until(() => submitted >= 4);
+  await server.drain();
+});
+
+test('readiness withdraws a live worker whose idle SQLite connection stops answering', {skip:process.platform === 'win32'}, async t => {
+  const worker = new Worker({command:process.execPath, args:['-e', sqlRouter], frameTimeoutMs:500});
+  let sql, health;
+  t.after(async () => {
+    sql?.signal('SIGCONT'); worker.stop(); sql?.stop(); await Promise.all([worker.closed, sql?.closed]);
+  });
+  await worker.probe();
+  await startEngine(worker, JSON.parse, {database:':memory:', startWorker:options => sql = new Worker(options),
+    observeDependencies:value => { health = value; }});
+  sql.signal('SIGSTOP');
+  assert.equal(health.snapshot().worker, true);
+  assert.equal(await health.ready(), false);
+  assert.equal(health.snapshot().sql, false);
+});
+
+test('readiness stays closed before a required preflight and after a failed first probe', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'hum-first-probe-'));
+  t.after(() => rmSync(dir, {recursive:true, force:true}));
+  const gate = join(dir, 'down'); writeFileSync(gate, '');
+  const server = createServer({command:process.execPath, args:['-e', sqlRouter, join(dir,'attempts'), gate],
+    metrics:true, database:join(dir, 'app.sqlite')});
+  const base = await listen(t, server);
+  assert.equal((await fetch(base + '/healthz')).status, 200);
+  assert.equal((await fetch(base + '/readyz')).status, 503);
+  const first = server.probe();
+  await assert.rejects(first);
+  rmSync(gate);
+  assert.equal(server.probe(), first);
+  assert.equal((await fetch(base + '/readyz')).status, 503);
+});
+
+test('a durable router recovers after failed re-probes without replaying an interrupted write', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'hum-recover-'));
+  t.after(() => rmSync(dir, {recursive:true, force:true}));
+  const journal = join(dir, 'attempts'), gate = join(dir, 'outage');
+  const server = createServer({command:process.execPath, args:['-e', sqlRouter, journal, gate],
+    database:join(dir, 'app.sqlite'), metrics:true});
+  const base = await listen(t, server);
+  assert.equal(await server.probe(), 'http');
+  assert.equal((await fetch(base + '/readyz')).status, 200);
+  assert.equal(await (await fetch(base + '/stored', {method:'PUT'})).text(), '1');
+  assert.ok((await fetch(base + '/write', {method:'POST'})).status >= 500);
+  assert.equal((await fetch(base + '/healthz')).status, 200);
+  assert.equal((await fetch(base + '/readyz')).status, 503);
+  await until(async () => /^hum_recovery_attempts_total [2-9]/m.test(await (await fetch(base + endpoint)).text()));
+  const down = await (await fetch(base + endpoint)).text();
+  assert.match(down, /^hum_dependency_up\{dependency="worker"\} 0$/m);
+  assert.match(down, /^hum_dependency_up\{dependency="sql"\} 0$/m);
+  assert.equal((await fetch(base + '/write', {method:'POST'})).status, 503);
+  rmSync(gate);
+  await until(async () => (await fetch(base + '/readyz')).status === 200);
+  assert.deepEqual(await (await fetch(base + '/stored')).json(), [{value:71}]);
+  const up = await (await fetch(base + endpoint)).text();
+  assert.match(up, /^hum_dependency_up\{dependency="sql"\} 1$/m);
+  assert.match(up, /^hum_recoveries_total 1$/m);
+  assert.equal(readFileSync(journal, 'utf8'), 'attempt\n');
 });
 
 test('a preflight continues the trace only after authenticating the proxy', async t => {
@@ -233,8 +488,15 @@ test('extension methods share one series without leaking targets or IDs', async 
 });
 
 test('upgrade closes one HTTP span at acceptance; drain closes an open event stream', async t => {
-  const log = [];
-  const server = createServer({command: resolve('hum'), args: ['worker', 'examples/gateway'], metrics: true, log: e => log.push(e)});
+  const log = [], spans = [];
+  const url = await collector(t, async (req, res) => {
+    let text = '';
+    for await (const chunk of req) text += chunk;
+    spans.push(...JSON.parse(text).resourceSpans[0].scopeSpans[0].spans);
+    res.writeHead(200, {'Content-Type':'application/json'}).end('{}');
+  });
+  const server = createServer({command: resolve('hum'), args: ['worker', 'examples/gateway'], metrics: true,
+    otlpTracesUrl:url, log: e => log.push(e)});
   const origin = await listen(t, server);
   await server.probe();
   const req = request(origin + '/socket', {headers: {Connection: 'Upgrade', Upgrade: 'websocket',
@@ -248,10 +510,20 @@ test('upgrade closes one HTTP span at acceptance; drain closes an open event str
   assert.equal(upgraded.length, 1);
   assert.equal(upgraded[0].status, 101);
   assert.equal(upgraded[0].outcome, 'success');
+  const pending = request(origin + '/private-target?q=private-query', {method:'POST', headers:{
+    Expect:'100-continue', 'Content-Type':'application/json', 'Content-Length':20}});
+  const abortedRequest = once(pending, 'error');
+  const accepted = once(pending, 'continue');
+  pending.flushHeaders();
+  await accepted;
+  pending.destroy();
+  await abortedRequest;
+  await until(() => log.some(e => e.outcome === 'disconnected' && e.method === 'POST'));
   const stream = await fetch(origin + '/events');
   assert.equal(stream.status, 200);
   const metrics = await (await fetch(origin + endpoint)).text();
   assert.match(metrics, /^hum_http_requests_in_flight 1$/m);
+  assert.match(metrics, /^hum_http_requests_total\{method="POST",status="499"\} 1$/m);
   assert.match(metrics, /^hum_http_admitted 0$/m);
   await server.drain();
   const ended = log.filter(e => e.requestId === stream.headers.get('x-request-id'));
@@ -259,4 +531,15 @@ test('upgrade closes one HTTP span at acceptance; drain closes an open event str
   assert.equal(ended[0].outcome, 'disconnected');
   assert.equal(ended[0].status, 499);
   assert.equal(log.filter(e => e.status === 101).length, 1);
+  const spanFor = id => spans.find(s => s.attributes.some(a => a.key === 'hum.request_id' && a.value.stringValue === id));
+  const statusOf = span => span.attributes.find(a => a.key === 'http.response.status_code')?.value.intValue;
+  const streamSpan = spanFor(ended[0].requestId);
+  const aborted = spanFor(log.find(e => e.method === 'POST' && e.outcome === 'disconnected').requestId);
+  assert.equal(statusOf(spanFor(upgraded[0].requestId)), '101');
+  assert.equal(statusOf(streamSpan), '200');
+  assert.equal(statusOf(aborted), undefined);
+  for (const span of [streamSpan, aborted]) {
+    assert.equal(span.attributes.find(a => a.key === 'hum.outcome').value.stringValue, 'disconnected');
+  }
+  assert.doesNotMatch(JSON.stringify(spans), /private-|\/events|\/socket/);
 });

@@ -2,7 +2,7 @@
 //! Reuse a socket only after the server reports ReadyForQuery.
 use super::Endpoint;
 use crate::Json;
-use std::io::{self, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
 use std::os::unix::net::UnixStream;
 use std::time::Duration;
@@ -51,11 +51,34 @@ impl Socket {
     }
 }
 
+// A frame already in the read buffer can be decoded in place. Delay consume
+// until the next frame so the returned slice remains valid for its caller.
+struct Input<R: Read> { socket: BufReader<R>, fragment: Vec<u8>, consumed: usize }
+
+impl<R: Read> Input<R> {
+    fn receive(&mut self) -> Option<(u8, Frame<'_>)> {
+        self.socket.consume(self.consumed);
+        self.consumed = 0;
+        let mut head = [0u8; 5];
+        self.socket.read_exact(&mut head).ok()?;
+        let size = u32::from_be_bytes([head[1], head[2], head[3], head[4]]) as usize;
+        if size < 4 || size > LIMIT + 4096 { return None; }
+        let length = size - 4;
+        if length <= self.socket.buffer().len() {
+            self.consumed = length;
+            return Some((head[0], Frame { bytes: &self.socket.buffer()[..length] }));
+        }
+        self.fragment.resize(length, 0);
+        self.socket.read_exact(&mut self.fragment).ok()?;
+        Some((head[0], Frame { bytes: &self.fragment }))
+    }
+}
+
 pub(crate) struct Connection {
-    socket: BufReader<Socket>,
-    input: Vec<u8>,
+    input: Input<Socket>,
     output: Vec<u8>,
     plans: Plans,
+    metadata: Option<(Vec<u8>, Columns)>,
     // I: idle, T: in transaction, E: aborted transaction, 0: unsynchronized.
     pub(super) state: u8,
     pub(super) conflict: bool,
@@ -97,7 +120,7 @@ impl Columns {
     fn new(fields: Vec<(String, u32)>) -> Self {
         // Braces, separators and the escaped keys are identical for every row.
         let mut overhead = 2 + fields.len().saturating_sub(1);
-        for (name, _) in &fields { overhead += quoted_size(name) + 1; }
+        for (name, _) in &fields { overhead += name.len() + escape_extra(name) + 3; }
         Self { fields, overhead }
     }
 }
@@ -121,37 +144,62 @@ fn description(mut f: Frame<'_>) -> Option<Columns> {
 
 // Bound the same escaped representation as the hosted driver, without
 // allocating a JSON document just to parse it back into the original rows.
-pub(super) fn quoted_size(text: &str) -> usize {
-    let mut size = 2;
-    for byte in text.bytes() {
-        size += match byte { 8 | 9 | 10 | 12 | 13 | 34 | 92 => 2, 0..=31 => 6, _ => 1 };
-    }
-    size
+pub(super) fn escape_extra(text: &str) -> usize {
+    text.bytes().map(|byte| match byte { 8 | 9 | 10 | 12 | 13 | 34 | 92 => 1, 0..=31 => 5, _ => 0 }).sum()
 }
 
-fn row(mut f: Frame<'_>, columns: &Columns, size: &mut usize) -> Option<Json> {
+// `bytes` always includes keys, delimiters and the unescaped value bytes.
+// Unless the worst case can cross the limit, no text field needs a second
+// traversal after UTF-8 validation. Switch to exact accounting at most once.
+struct RowBudget { bytes: usize, possible_extra: usize, exact: bool }
+
+impl RowBudget {
+    fn new() -> Self { Self { bytes: 2, possible_extra: 0, exact: false } }
+
+    fn text(&mut self, value: &str) {
+        self.bytes += value.len() + 2;
+        if self.exact { self.bytes += escape_extra(value); }
+        else { self.possible_extra += 5 * value.len(); }
+    }
+
+    fn fits(&mut self, rows: &[Json]) -> bool {
+        if !self.exact && self.bytes + self.possible_extra > LIMIT {
+            self.exact = true;
+            for row in rows {
+                let Json::Object(fields) = row else { return false; };
+                for (_, value) in fields {
+                    if let Json::String(s) = value { self.bytes += escape_extra(s); }
+                }
+                if self.bytes > LIMIT { return false; }
+            }
+        }
+        self.bytes <= LIMIT
+    }
+}
+
+fn row(mut f: Frame<'_>, columns: &Columns, budget: &mut RowBudget) -> Option<Json> {
     if f.word()? as usize != columns.fields.len() { return None; }
-    *size += columns.overhead;
-    if *size > LIMIT { return None; }
+    budget.bytes += columns.overhead;
+    if budget.bytes > LIMIT { return None; }
     let mut values = Vec::with_capacity(columns.fields.len());
     for (name, oid) in &columns.fields {
         let len = f.int()?;
         let value = if len == u32::MAX {
-            *size += 4;
+            budget.bytes += 4;
             Json::Null
         } else {
             let text = std::str::from_utf8(f.take(len as usize)?).ok()?;
             if matches!(*oid, 20 | 21 | 23) {
                 let n = text.parse::<i64>().ok()?;
                 if n < -SAFE || n > SAFE { return None; }
-                *size += text.len();
+                budget.bytes += text.len();
                 Json::i64(n)
             } else {
-                *size += quoted_size(text);
+                budget.text(text);
                 Json::string(text)
             }
         };
-        if *size > LIMIT { return None; }
+        if budget.bytes > LIMIT { return None; }
         values.push((name.clone(), value));
     }
     if !f.bytes.is_empty() { return None; }
@@ -220,7 +268,7 @@ fn parse(out: &mut Vec<u8>, name: &str, sql: &str, types: &[u8]) -> Option<()> {
     Some(())
 }
 
-fn bind(out: &mut Vec<u8>, name: &str, params: &[Json]) -> Option<()> {
+fn bind(out: &mut Vec<u8>, name: &str, params: &[Json], describe: bool) -> Option<()> {
     let start = begin(out, b'B');
     out.push(0); // unnamed portal
     string(out, name);
@@ -239,13 +287,14 @@ fn bind(out: &mut Vec<u8>, name: &str, params: &[Json]) -> Option<()> {
     out.extend_from_slice(&[0; 2]);
     end(out, start);
     // The whole batch shares a single Sync, appended by send().
-    out.extend_from_slice(b"D\0\0\0\x06P\0E\0\0\0\x09\0\0\0\0\0");
+    if describe { out.extend_from_slice(b"D\0\0\0\x06P\0"); }
+    out.extend_from_slice(b"E\0\0\0\x09\0\0\0\0\0");
     Some(())
 }
 
 fn packet(out: &mut Vec<u8>, sql: &str, params: &[Json]) -> Option<()> {
     parse(out, "", sql, signature(params, &mut [0; 64])?)?;
-    bind(out, "", params)
+    bind(out, "", params, true)
 }
 
 fn prepare(out: &mut Vec<u8>, plans: &Plans, op: &str, sql: &str, params: &[Json]) -> Option<Preparation> {
@@ -254,7 +303,7 @@ fn prepare(out: &mut Vec<u8>, plans: &Plans, op: &str, sql: &str, params: &[Json
     let types = signature(params, &mut buffer)?;
     for plan in &plans.active {
         if query == plan.query && plan.source == sql && plan.types.as_slice() == types {
-            bind(out, &plan.name, params)?;
+            bind(out, &plan.name, params, true)?;
             return Some(Preparation::Reuse);
         }
     }
@@ -262,29 +311,20 @@ fn prepare(out: &mut Vec<u8>, plans: &Plans, op: &str, sql: &str, params: &[Json
     // PostgreSQL can turn a literal such as 'now' into a constant at Parse.
     let name = if plans.next_name < 64 && !sql.contains('\'') { plans.next_name.to_string() } else { String::new() };
     parse(out, &name, &program, types)?;
-    bind(out, &name, params)?;
+    bind(out, &name, params, true)?;
     if name.is_empty() { return Some(Preparation::Unnamed); }
     Some(Preparation::New(Plan { query, source: sql.to_string(), types: types.to_vec(), name }))
 }
 
 impl Connection {
-    fn receive(&mut self) -> Option<u8> {
-        let mut head = [0u8; 5];
-        self.socket.read_exact(&mut head).ok()?;
-        let size = u32::from_be_bytes([head[1], head[2], head[3], head[4]]) as usize;
-        if size < 4 || size > LIMIT + 4096 { return None; }
-        self.input.resize(size - 4, 0);
-        self.socket.read_exact(&mut self.input).ok()?;
-        Some(head[0])
-    }
-
     pub(super) fn open(endpoint: Endpoint, user: &str, database: &str, application: &str) -> Option<Self> {
         for name in [user, database] {
             if name.is_empty() || name.len() > 63 || name.contains('\0') { return None; }
         }
         let socket = Socket::connect(endpoint).ok()?;
         let plans = Plans { active: Vec::new(), next_name: 0 };
-        let mut conn = Self { socket: BufReader::new(socket), input: Vec::new(), output: Vec::new(), plans, state: 0, conflict: false };
+        let input = Input { socket: BufReader::new(socket), fragment: Vec::new(), consumed: 0 };
+        let mut conn = Self { input, output: Vec::new(), plans, metadata: None, state: 0, conflict: false };
         let out = &mut conn.output;
         let start = begin(out, 0);
         out.extend_from_slice(&196608u32.to_be_bytes());
@@ -294,13 +334,14 @@ impl Connection {
         }
         out.push(0);
         end(out, start);
-        conn.socket.get_mut().write_all(out).ok()?;
+        conn.input.socket.get_mut().write_all(out).ok()?;
         let mut authenticated = false;
         for _ in 0..128 {
-            match conn.receive()? {
-                b'R' if !authenticated && conn.input.as_slice() == &[0u8; 4] => authenticated = true,
+            let (tag, frame) = conn.input.receive()?;
+            match tag {
+                b'R' if !authenticated && frame.bytes == &[0u8; 4] => authenticated = true,
                 b'S' | b'K' | b'N' => {},
-                b'Z' if authenticated && conn.input.as_slice() == b"I" => { conn.state = b'I'; return Some(conn); },
+                b'Z' if authenticated && frame.bytes == b"I" => { conn.state = b'I'; return Some(conn); },
                 _ => return None, // Never answer password challenges or switch transports.
             }
         }
@@ -313,7 +354,8 @@ impl Connection {
         let opening = self.state == b'I';
         if opening {
             let isolation = if read { "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY" } else { "BEGIN ISOLATION LEVEL SERIALIZABLE" };
-            packet(&mut self.output, isolation, &[])?;
+            parse(&mut self.output, "", isolation, &[])?;
+            bind(&mut self.output, "", &[], false)?; // BEGIN has no row metadata.
         }
         let prepared = prepare(&mut self.output, &self.plans, op, sql, params)?;
         self.send(opening, prepared)
@@ -342,19 +384,17 @@ impl Connection {
     fn send(&mut self, mut opening: bool, prepared: Preparation) -> Option<ResultSet> {
         if !matches!(prepared, Preparation::Control) { self.output.extend_from_slice(b"S\0\0\0\x04"); }
         self.state = 0;
-        self.socket.get_mut().write_all(&self.output).ok()?;
-        let mut fields = None;
+        self.input.socket.get_mut().write_all(&self.output).ok()?;
         let mut result = ResultSet { command: String::new(), rows: Vec::new(), columns: false };
         let mut rejected = false;
-        let mut size = 2;
+        let mut budget = RowBudget::new();
         // Extended statements start at ParseComplete (or BindComplete for a
         // saved plan). A simple transaction command starts at its tag.
         let first = match prepared { Preparation::Control => 3, Preparation::Reuse => 1, _ => 0 };
         let mut pending = match prepared { Preparation::New(plan) => Some(plan), _ => None };
         let mut step = if opening { 0 } else { first };
         for _ in 0..384 {
-            let tag = self.receive()?;
-            let mut frame = Frame { bytes: &self.input };
+            let (tag, mut frame) = self.input.receive()?;
             match tag {
                 b'N' | b'S' => {},
                 b'1' if step == 0 => {
@@ -368,17 +408,24 @@ impl Connection {
                     }
                     step = 1;
                 },
-                b'2' if step == 1 => step = 2,
+                b'2' if step == 1 => step = if opening { 3 } else { 2 },
                 b'n' if step == 2 => step = 3,
                 b'T' if step == 2 && !opening => {
-                    fields = Some(description(frame)?);
+                    // Always Describe application portals. Reuse the decoding, not an
+                    // assumption that a prepared plan's column names or types are stable.
+                    let raw = frame.bytes;
+                    if self.metadata.as_ref().map(|(bytes, _)| bytes.as_slice()) != Some(raw) {
+                        let columns = description(frame)?;
+                        self.metadata = Some((raw.to_vec(), columns));
+                    }
                     result.columns = true;
                     step = 3;
                 },
                 b'D' if step == 3 && result.columns => {
                     if result.rows.len() >= 256 { return None; }
-                    if !result.rows.is_empty() { size += 1; }
-                    result.rows.push(row(frame, fields.as_ref()?, &mut size)?);
+                    if !result.rows.is_empty() { budget.bytes += 1; }
+                    result.rows.push(row(frame, &self.metadata.as_ref()?.1, &mut budget)?);
+                    if !budget.fits(&result.rows) { return None; }
                 },
                 b'C' if step == 3 && opening => {
                     if frame.bytes != b"BEGIN\0" { return None; }
@@ -410,11 +457,47 @@ impl Connection {
 
 #[cfg(test)]
 #[test]
+fn adjacent_frames_survive_every_read_buffer_boundary() {
+    let data = b"1\0\0\0\x04D\0\0\0\x0cabcdefghZ\0\0\0\x05T";
+    for capacity in 1..=data.len() {
+        let mut input = Input { socket: BufReader::with_capacity(capacity, &data[..]), fragment: Vec::new(), consumed: 0 };
+        for (tag, body) in [(b'1', &b""[..]), (b'D', &b"abcdefgh"[..]), (b'Z', &b"T"[..])] {
+            let (actual, frame) = input.receive().unwrap();
+            assert_eq!((actual, frame.bytes), (tag, body));
+        }
+        assert!(input.receive().is_none());
+    }
+    for bad in [&b"D\0\0\0\x03"[..], &b"D\xff\xff\xff\xff"[..], &b"D\0\0\0\x08abc"[..], &b"D\0\0"[..]] {
+        let mut input = Input { socket: BufReader::new(bad), fragment: Vec::new(), consumed: 0 };
+        assert!(input.receive().is_none());
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn late_wide_row_counts_escapes_in_earlier_rows() {
+    let columns = Columns::new(vec![("v".to_string(), 25)]);
+    // The array, row keys, delimiters and quotes cost 19 bytes total. The
+    // first row's 1,200 tabs consume 2,400 bytes, not 1,200.
+    for (width, fits) in [(63117, true), (63118, false)] {
+        let mut budget = RowBudget::new();
+        let mut rows = Vec::new();
+        for (len, byte) in [(1200usize, b'\t'), (width, b'x')] {
+            let mut data = vec![0, 1];
+            data.extend_from_slice(&(len as u32).to_be_bytes());
+            data.resize(len + 6, byte);
+            if !rows.is_empty() { budget.bytes += 1; }
+            rows.push(row(Frame { bytes: &data }, &columns, &mut budget).unwrap());
+            assert_eq!(budget.fits(&rows), rows.len() == 1 || fits);
+        }
+    }
+}
+#[cfg(test)]
+#[test]
 fn invalid_types_and_incomplete_frames_never_yield_rows() {
     let fields = Columns { fields: vec![("id".to_string(), 20)], overhead: 7 };
-    let mut size = 2;
     for bytes in [b"\0\x01\0\0\0\x101234".as_slice(), b"\0\x01\0\0\0\x109007199254740992", b"\0\x01\0\0\0\x011x"] {
-        assert!(row(Frame { bytes }, &fields, &mut size).is_none());
+        assert!(row(Frame { bytes }, &fields, &mut RowBudget::new()).is_none());
     }
     assert!(packet(&mut Vec::new(), "SELECT $1", &[Json::Bool(true)]).is_none());
     assert!(packet(&mut Vec::new(), "SELECT $1", &[Json::i64(9007199254740992)]).is_none());
@@ -456,8 +539,10 @@ fn row_budget_includes_escaped_names_empty_rows_and_nulls() {
     let fields = Columns::new(vec![("a\"".to_string(), 25), ("雪".to_string(), 23)]);
     let bytes = b"\0\x02\0\0\0\x02\n\t\xff\xff\xff\xff";
     let expected = r#"{"a\"":"\n\t","雪":null}"#;
-    let mut size = LIMIT - expected.len();
-    assert_eq!(row(Frame { bytes }, &fields, &mut size).unwrap().encode(), expected);
-    assert_eq!(size, LIMIT);
-    assert!(row(Frame { bytes: b"\0\0" }, &Columns::new(Vec::new()), &mut size).is_none());
+    let mut budget = RowBudget { bytes: LIMIT - expected.len(), ..RowBudget::new() };
+    let value = row(Frame { bytes }, &fields, &mut budget).unwrap();
+    assert_eq!(value.encode(), expected);
+    assert!(budget.fits(&[value]));
+    assert_eq!(budget.bytes, LIMIT);
+    assert!(row(Frame { bytes: b"\0\0" }, &Columns::new(Vec::new()), &mut budget).is_none());
 }

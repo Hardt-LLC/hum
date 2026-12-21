@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
 import { testClient } from '../host/testing.mjs';
+import { openSql } from '../host/sql.mjs';
 
 const pkg = existsSync(new URL('../host/new.mjs', import.meta.url)) ? 'examples/triage' : 'app';
 const spaces = '/api/workspaces';
@@ -248,6 +249,148 @@ test('filtered pages retain their boundary and duplicate invitations do not cons
   ]);
 });
 
+test('billing is tenant-local, revisioned and replay-safe after restart', async t => {
+  const {alice,bob,kim,keys,database} = fixture(t);
+  let team, other;
+  await t.test('only owners record real external events; delegated admins may inspect them', async t => {
+    const app = await testClient(t, {pkg,keys,database});
+    const create = async (name,actor) => `${spaces}/${(await json(await app.json('POST', spaces, {name}, actor), 201)).id}`;
+    team = await create('Books',alice); other = await create('Unrelated',kim);
+    const post = (path, fields, actor=alice) => app.json('POST',team+path,fields,actor);
+    const auth = {reference:'external-1',revision:1,cents:500};
+    assert.equal((await post('/invites',{account:'bob'})).status,201);
+    assert.equal((await post('/accept',{},bob)).status,204);
+    assert.equal((await app.request(team+'/billing',bob)).status,403);
+    assert.equal((await app.request(team+'/billing',kim)).status,404);
+    assert.equal((await post('/billing/authorize',auth,kim)).status,404);
+    assert.equal((await post('/grant',{account:'bob'})).status,204);
+    assert.equal((await app.request(team+'/billing',bob)).status,200);
+    for (const path of ['/billing/authorize','/billing/settle','/billing/subscription']) assert.equal((await post(path,auth,bob)).status,403);
+    assert.equal((await post('/billing/authorize',{...auth,cents:0})).status,422);
+    const invalid = await app.form(team.slice(4)+'/billing/authorize',{revision:'1',reference:'embedded space',cents:'10'},alice);
+    assert.equal(invalid.status,422); assert.match(await invalid.text(), /external reference/i);
+    const missing = {revision:1,kind:'refund',payment:'foreign-ref',reference:'refund',cents:100};
+    assert.equal((await app.json('POST',other+'/billing/authorize',{...auth,reference:'foreign-ref'},kim)).status,204);
+    assert.equal((await post('/billing/settle',missing)).status,404);
+    assert.equal((await post('/billing/authorize',auth)).status,204);
+    assert.equal((await post('/billing/authorize',{...auth,revision:2})).status,409);
+    // Identifiers belong to the recording workspace, not a global lookup.
+    assert.equal((await app.json('POST',other+'/billing/authorize',{...auth,revision:2,cents:900},kim)).status,204);
+    const settle = (revision,kind,cents,reference) => post('/billing/settle',{payment:'external-1',revision,kind,cents,reference});
+    assert.equal((await settle(2,'refund',1,'too-early')).status,409);
+    assert.equal((await settle(2,'capture',501,'too-large')).status,409);
+    assert.equal((await settle(2,'capture',400,'capt-1')).status,204);
+    assert.equal((await settle(2,'capture',100,'late')).status,409);
+    assert.equal((await settle(3,'capture',100,'capt-1')).status,409);
+    assert.equal((await settle(3,'refund',401,'too-large')).status,409);
+    assert.equal((await settle(3,'refund',250,'refund-1')).status,204);
+    assert.equal((await settle(4,'capture',101,'reuse-refund')).status,409);
+    assert.equal((await post('/revoke',{account:'bob'})).status,204);
+    assert.equal((await app.request(team+'/billing?payment=external-1',bob)).status,403);
+  });
+  await t.test('ledger keeps the signed actor and exact lifetime balances; competing refunds do not both apply', async t => {
+    const app = await testClient(t, {pkg,keys,database});
+    const write = reference => app.json('POST',team+'/billing/settle',{payment:'external-1',revision:4,kind:'refund',cents:150,reference},alice);
+    const results = await Promise.all(['last-a','last-b'].map(write));
+    assert.deepEqual(results.map(r => r.status).sort(), [204,409]);
+    const snapshot = await json(await app.request(team+'/billing?payment=external-1',alice));
+    assert.deepEqual(snapshot.activity.map(r => [r.actor,r.event,r.cents,r.authorized,r.captured,r.refunded]), [
+      ['alice','Payment refunded',150,500,400,400], ['alice','Payment refunded',250,500,400,250],
+      ['alice','Payment captured',400,500,400,0], ['alice','Payment authorized',500,500,0,0],
+    ]);
+    assert.deepEqual(snapshot.activity.map(r => [r.uncaptured,r.outstanding]),[[100,0],[100,150],[100,400],[500,0]]);
+    assert.deepEqual((await json(await app.request(other+'/billing?payment=external-1',kim))).activity.map(r => [r.actor,r.authorized,r.captured]), [['kim',900,0]]);
+  });
+});
+
+test('the last monthly issue unit is consumed only by a committed issue; cancellation and plan changes do not reset usage', async t => {
+  const {alice,keys} = fixture(t);
+  const app = await testClient(t,{pkg,keys});
+  const team = `${spaces}/${(await json(await app.json('POST',spaces,{name:'Intake'},alice),201)).id}`;
+  const issue = n => app.json('POST',team+'/issues',{title:`Request ${n}`,details:'Check stock.'},alice);
+  const billing = async () => json(await app.request(team+'/billing',alice));
+  const sub = (revision,plan,status) => app.json('POST',team+'/billing/subscription',{revision,plan,status},alice);
+  const {issue_limit:limit} = await billing();
+  for (let n=1;n<limit;n++) assert.equal((await issue(n)).status,201);
+  const final = await Promise.all([issue('A'),issue('B')]);
+  assert.deepEqual(final.map(r => r.status).sort(),[201,409]);
+  assert.equal((await billing()).issues_used,limit);
+  assert.equal((await sub(1,'team','active')).status,204);
+  assert.equal((await sub(1,'starter','active')).status,409);
+  assert.equal((await issue('next')).status,201);
+  assert.equal((await sub(2,'starter','active')).status,409);
+  assert.equal((await sub(2,'team','canceled')).status,204);
+  assert.equal((await issue('canceled')).status,409);
+  assert.equal((await app.request(team+'/issues/1',alice)).status,200);
+  assert.equal((await sub(3,'team','active')).status,204);
+  const finalState = await billing();
+  assert.equal(finalState.issues_used,limit+1);
+  assert.equal(finalState.revision,4);
+  assert.deepEqual(finalState.activity.slice(0,3).map(r => [r.plan,r.status]),[['team','active'],['team','canceled'],['team','active']]);
+});
+
+test('an older workspace retains its issue numbers, local access and historical monthly usage after migration', async t => {
+  const {alice,kim,keys,database} = fixture(t);
+  // Create the pre-subscription schema using the host's real migration ledger,
+  // then populate it without invoking any new application logic.
+  const catalog = database + '.catalog';
+  await t.test('obtain the legacy migration prefix', async t => { await testClient(t,{pkg,keys,database:catalog}); });
+  const snapshot = new DatabaseSync(catalog,{readOnly:true});
+  let prefix, steps;
+  try {
+    steps = snapshot.prepare('SELECT id,sql FROM hum_migrations ORDER BY step').all();
+    prefix = steps.slice(0, steps.findIndex(step => step.id === 'admin-activity') + 1);
+  }
+  finally { snapshot.close(); }
+  openSql(database,prefix).close();
+  const old = new DatabaseSync(database);
+  try {
+    old.exec(`BEGIN; UPDATE triage_sequence SET next_id=2;
+      INSERT INTO triage_workspaces(id,name,next_issue,seats) VALUES(1,'Existing desk',3,1);
+      INSERT INTO triage_members(team_id,account,role) VALUES(1,'alice','owner');
+      INSERT INTO triage_issues(team_id,id,title,details,reporter,status,revision) VALUES (1,1,'Original','Retain me.','alice','closed',2),(1,2,'Current','Count me.','alice','open',1);
+      INSERT INTO triage_activity(team_id,issue_id,revision,actor,event,status,recorded) VALUES
+        (1,1,1,'alice','Opened the issue','open','03/01/2001 00:00:00'),(1,1,2,'alice','Resolved the issue','closed',CURRENT_TIMESTAMP),(1,2,1,'alice','Opened the issue','open',CURRENT_TIMESTAMP);
+      COMMIT`);
+  } finally { old.close(); }
+  assert.throws(() => openSql(database,steps), /migrate|constraint/i);
+  const repair = new DatabaseSync(database);
+  try {
+    assert.equal(repair.prepare('SELECT COUNT(*) AS n FROM hum_migrations').get().n,prefix.length);
+    assert.equal(repair.prepare("SELECT name FROM sqlite_master WHERE name='triage_subscriptions'").get(),undefined);
+    repair.exec("UPDATE triage_activity SET recorded = '2001-03-01 00:00:00' WHERE issue_id=1 AND revision=1");
+  } finally { repair.close(); }
+  await t.test('current usage counts new issues, not edits from this month', async t => {
+    const app = await testClient(t,{pkg,keys,database});
+    const team = spaces+'/1';
+    const before = await json(await app.request(team+'/billing',alice));
+    assert.equal(before.plan,'legacy'); assert.equal(before.issues_used,1); assert.deepEqual(before.activity,[]);
+    assert.equal((await app.request(team+'/billing',kim)).status,404);
+    const previous = await json(await app.request(team+'/issues/1',alice));
+    assert.equal(previous.issue.details,'Retain me.'); assert.equal(previous.issue.revision,2);
+    const next = await json(await app.json('POST',team+'/issues',{title:'Third',details:'Still accepting reports.'},alice),201);
+    assert.equal(next.id,3);
+    assert.equal((await app.json('POST',team+'/billing/subscription',{plan:'starter',status:'active',revision:1},alice)).status,204);
+    assert.equal((await app.json('POST',team+'/billing/subscription',{plan:'legacy',status:'active',revision:2},alice)).status,409);
+  });
+  const offline = new DatabaseSync(database);
+  try {
+    assert.equal(offline.prepare("SELECT issues_used FROM triage_usage WHERE team_id=1 AND period='2001-03'").get().issues_used,1);
+    offline.exec("CREATE TRIGGER stop_billing BEFORE INSERT ON triage_billing_activity BEGIN SELECT RAISE(ABORT,'ledger unavailable'); END; CREATE TRIGGER stop_intake BEFORE INSERT ON triage_activity BEGIN SELECT RAISE(ABORT,'audit unavailable'); END");
+  } finally { offline.close(); }
+  await t.test('failed audit inserts roll back the billing revision, issue and usage together', async t => {
+    const app = await testClient(t,{pkg,keys,database});
+    const team = spaces+'/1', dashboard = async () => json(await app.request(team+'/billing',alice));
+    const before = await dashboard();
+    assert.equal((await app.json('POST',team+'/billing/subscription',{plan:'team',status:'canceled',revision:2},alice)).status,500);
+    assert.equal((await app.json('POST',team+'/billing/authorize',{reference:'must-not-commit',revision:2,cents:10},alice)).status,500);
+    assert.equal((await app.json('POST',team+'/issues',{title:'Fourth',details:'Will not persist.'},alice)).status,500);
+    assert.deepEqual(await dashboard(),before);
+    assert.equal(before.issues_used,2);
+    assert.equal((await app.request(team+'/issues/4',alice)).status,404);
+  });
+});
+
 test('a PostgreSQL revision race commits only the winner and a removed member loses access immediately', {
   skip: !process.env.HUM_TEST_TRIAGE,
 }, async t => {
@@ -257,7 +400,7 @@ test('a PostgreSQL revision race commits only the winner and a removed member lo
   await admin.connect();
   let disposable = false;
   t.after(async () => {
-    try { if (disposable) await admin.query('DROP TABLE IF EXISTS public.triage_admin_activity, public.triage_activity, public.triage_issues, public.triage_members, public.triage_workspaces, public.triage_sequence, public.hum_migrations'); }
+    try { if (disposable) await admin.query('DROP TABLE IF EXISTS public.triage_billing_activity, public.triage_usage, public.triage_subscriptions, public.triage_admin_activity, public.triage_activity, public.triage_issues, public.triage_members, public.triage_workspaces, public.triage_sequence, public.hum_migrations'); }
     finally { await admin.end(); }
   });
   assert.equal((await admin.query("SELECT 1 FROM pg_class WHERE relnamespace='public'::regnamespace LIMIT 1")).rowCount, 0,
@@ -314,5 +457,21 @@ test('a PostgreSQL revision race commits only the winner and a removed member lo
     assert.equal(overview.seats_used, 24);
     assert.deepEqual(overview.members.filter(m => m.account.startsWith('last-')).map(m => m.account), [winner]);
     assert.deepEqual(overview.activity.filter(e => e.subject.startsWith('last-')).map(e => [e.event,e.subject]), [['Invitation sent', winner]]);
+    const auth = {revision:1,reference:'receipt-42',cents:500};
+    assert.equal((await app.json('POST',team+'/billing/authorize',auth,alice)).status,204);
+    const captures = await overlap('SELECT team_id FROM triage_subscriptions WHERE team_id=$1 FOR UPDATE',[id],
+      'UPDATE triage_subscriptions SET revision%', () => ['cap-a','cap-b'].map(reference =>
+        app.json('POST',team+'/billing/settle',{revision:2,kind:'capture',payment:auth.reference,reference,cents:400},alice)));
+    assert.deepEqual(captures.map(r => r.status).sort(),[204,409]);
+    const ledger = await json(await app.request(team+'/billing?payment=receipt-42',alice));
+    assert.deepEqual(ledger.activity.map(r => [r.event,r.captured]),[['Payment captured',400],['Payment authorized',0]]);
+    for (let n=2;n<20;n++) assert.equal((await app.json('POST',team+'/issues',{title:'Request '+n,details:'Intake.'},alice)).status,201);
+    const lastUnit = await overlap('SELECT team_id FROM triage_usage WHERE team_id=$1 FOR UPDATE',[id],
+      'UPDATE triage_usage SET issues_used%', () => ['Intake A','Intake B'].map(title => app.json('POST',team+'/issues',{title,details:'Last unit.'},alice)));
+    assert.deepEqual(lastUnit.map(r => r.status).sort(),[201,409]);
+    const accepted = await json(lastUnit.find(r => r.status === 201),201);
+    const inbox = await json(await app.request(team+'/issues',alice));
+    assert.equal(inbox.usage.issues_used,20); assert.equal(accepted.id,20);
+    assert.deepEqual(inbox.issues.filter(r => r.title.startsWith('Intake ')).map(r => r.title),[accepted.title]);
   });
 });
