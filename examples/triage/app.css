@@ -73,6 +73,16 @@ button:hover,.button:hover { background:#30465c; color:white; }
 .directory,.queue,.history ol { list-style:none; padding:0; }
 .directory li { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:.7rem; padding:1rem .1rem; border-bottom:1px solid var(--rule); }
 .directory li .kicker { margin-bottom:.12rem; }
+.workspace-tools,.section-links,.person-actions { display:flex; flex-wrap:wrap; align-items:center; gap:.6rem; }
+.section-links { gap:.3rem 1.2rem; margin:0 0 1.3rem; }
+.section-links a { display:inline-flex; align-items:center; min-height:44px; font-size:.9rem; }
+.metrics { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); margin:0; background:var(--night); color:var(--sheet); }
+.metrics div { padding:clamp(.85rem,2.5vw,1.65rem); border-inline-start:1px solid #52616d; }
+.metrics div:first-child { border:0; }
+.metrics dt { font-size:.85rem; color:#d4dee5; }
+.metrics dd { margin:.3rem 0 0; font:650 clamp(1.3rem,3.5vw,2.4rem)/1.15 var(--mono); letter-spacing:-.055em; }
+.section-note { margin-block:.8rem; color:var(--muted); max-width:58ch; }
+.person,.person-actions { min-width:0; max-width:100%; }
 .removal { max-width:22rem; }
 .removal summary { cursor:pointer; color:var(--rust); min-height:44px; padding-block:.6rem; font-size:.85rem; }
 .removal p { margin-bottom:.6rem; color:var(--muted); }
@@ -119,4 +129,6 @@ button:hover,.button:hover { background:#30465c; color:white; }
   .queue .chip { grid-column:2; } .twin { grid-template-columns:minmax(0,1fr); gap:0; }
   .filters { align-items:stretch; } .filters > div { min-width:min(100%,7.5rem); }
   .directory li { align-items:start; } .foot { gap:.4rem; }
+  .metrics dt { font-size:.8rem; } .metrics div { padding:.75rem .55rem; }
+  .person-actions { width:100%; }
 }

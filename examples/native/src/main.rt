@@ -1,7 +1,8 @@
 //! The same route table can run as a host worker or as a native TCP server.
 #![dialect(Rust)]
 
-use hum::{Json, Native, Request, Response, Router, Tag};
+use hum::{Json, Native, Policy, Request, Response, Router, Tag};
+use hum::middleware::RateLimit;
 use std::io;
 
 fn home(count: &u32, _: &Request) -> Response {
@@ -32,5 +33,13 @@ fn main() -> io::Result<()> {
     }, |access| access.read("/", |_, req| Response::json(200, Json::object(vec![
         ("user", Json::string(req.user().unwrap())), ("session", Json::Bool(req.has_session())),
     ]))));
+    // Only the numeric bounds are constant. Never cache the current count or identity.
+    app.group("/api/limits", |limits| {
+        limits.require(Policy::AllRoles(&["operator"]));
+        limits.rate_limit(RateLimit::new(2, 60, 64));
+        limits.cached_read("/", 60, 1, |_| Response::json(200, Json::object(vec![
+            ("min", Json::u32(0)), ("max", Json::u32(u32::MAX)),
+        ])));
+    });
     match Native::from_args()? { Some(native) => native.serve(app), None => app.run() }
 }

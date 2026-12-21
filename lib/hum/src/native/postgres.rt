@@ -91,10 +91,6 @@ fn fits(op: &str, sql: &str, params: &[Json]) -> bool {
 }
 
 impl Connection {
-    fn control(&mut self, sql: &str, expected: &str, ready: u8) -> Option<()> {
-        let reply = self.exchange(sql, &[])?;
-        if reply.command == expected && self.state == ready { Some(()) } else { None }
-    }
 
     pub(crate) fn request(&mut self, read: bool, op: &str, sql: &str, params: &[Json]) -> Option<Json> {
         if !fits(op, sql, params) { return None; }
@@ -181,11 +177,13 @@ fn migrate(conn: &mut Connection, steps: &[(&str, &str)]) -> Option<()> {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct Config { user: &'static str, database: &'static str, steps: &'static [(&'static str, &'static str)] }
+pub(crate) struct Config {
+    user: &'static str, database: &'static str, steps: &'static [(&'static str, &'static str)], application: &'static str,
+}
 
 impl Config {
     fn connect(&self) -> Option<Connection> {
-        let mut conn = Connection::open(self.user, self.database)?;
+        let mut conn = Connection::open(self.user, self.database, self.application)?;
         migrate(&mut conn, self.steps)?;
         Some(conn)
     }
@@ -209,6 +207,13 @@ pub(crate) struct Pool {
 }
 
 impl Pool {
+    fn open(config: Config, size: usize, workers: usize) -> io::Result<Arc<Self>> {
+        let mut slots = VecDeque::with_capacity(size);
+        for _ in 0..size { slots.push_back(Some(config.startup()?)); }
+        Ok(Arc::new(Self { config, changed: Condvar::new(),
+            available: Mutex::new(Available { slots, waiters: Vec::with_capacity(workers) }) }))
+    }
+
     fn take(&self, worker: usize, wait: Duration) -> Option<Option<Connection>> {
         let mut state = self.available.lock().unwrap();
         if state.waiters.is_empty() && !state.slots.is_empty() { return state.slots.pop_front(); }
@@ -276,15 +281,17 @@ impl Supply {
 struct Lane<'a> {
     routes: &'a Routes<Database>,
     supply: Supply,
+    readers: Option<Supply>,
 }
 
 impl Handler for Lane<'_> {
     fn response(&mut self, head: &Head<'_>, body: &str) -> Response {
         // A new request may reconnect on its first SQL call. Static routes do
         // not depend on recovery and an ambiguous write is never replayed.
-        let current = self.supply.session();
         let read = matches!(head.method, "GET" | "HEAD" | "OPTIONS");
-        let session = Rc::new(Cell::new(Some(current)));
+        // Select once: a lease must go back to its own queue, even after a failed commit.
+        let supply = if read { self.readers.as_mut().unwrap_or(&mut self.supply) } else { &mut self.supply };
+        let session = Rc::new(Cell::new(Some(supply.session())));
         let guard = Rc::new(Cell::new(false));
         let mut db = Database { blocked: guard.clone(), read_only: read, calls: Cell::new(0), postgres: Some(session.clone()) };
         let response = checked(self.routes.handle_local(&mut db, head.method, head.target, head.media, body, head.user, head.roles));
@@ -298,7 +305,7 @@ impl Handler for Lane<'_> {
             },
             Some(Session::Ready(mut connection)) => {
                 let reply = connection.finish(response, failed, read);
-                self.supply.release(connection);
+                supply.release(connection);
                 reply
             },
         }
@@ -314,16 +321,19 @@ impl Native {
         crate::sql::migration_steps(&[Migration::History(steps)], false)?;
         self.mount(&mut app)?;
         let (_, routes) = app.into_parts();
-        let config = Config { user, database, steps };
+        let config = Config { user, database, steps, application: if self.pg_readers == 0 { "hum-native" } else { "hum-native-writer" } };
         let mut lanes = Vec::with_capacity(self.workers);
         if let Some(size) = self.pg_pool {
-            let mut slots = VecDeque::with_capacity(size);
-            for _ in 0..size { slots.push_back(Some(config.startup()?)); }
-            let pool = Arc::new(Pool { config, changed: Condvar::new(),
-                available: Mutex::new(Available { slots, waiters: Vec::with_capacity(self.workers) }) });
-            for worker in 0..self.workers { lanes.push(Lane { routes: &routes, supply: Supply::Shared(pool.clone(), worker) }); }
+            let pool = Pool::open(config, size - self.pg_readers, self.workers)?;
+            let reserved = if self.pg_readers == 0 { None } else {
+                Some(Pool::open(Config { application: "hum-native-reader", ..config }, self.pg_readers, self.workers)?)
+            };
+            for worker in 0..self.workers {
+                lanes.push(Lane { routes: &routes, supply: Supply::Shared(pool.clone(), worker),
+                    readers: reserved.as_ref().map(|pool| Supply::Shared(pool.clone(), worker)) });
+            }
         } else {
-            for _ in 0..self.workers { lanes.push(Lane { routes: &routes, supply: Supply::Dedicated(config, Some(config.startup()?)) }); }
+            for _ in 0..self.workers { lanes.push(Lane { routes: &routes, supply: Supply::Dedicated(config, Some(config.startup()?)), readers: None }); }
         }
         self.workers(lanes)
     }

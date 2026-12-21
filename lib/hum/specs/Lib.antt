@@ -6,6 +6,10 @@ abbrev pub Current : ℕ → ℕ → ℕ → ℕ → Type 0
 Current revision seen slot count =
   (seen ≡ revision) × (revision < 4294967295) × (slot < count)
 
+-- A quota partitions one fixed capacity; neither account can be negative.
+abbrev pub QuotaSize : ℕ → ℕ → ℕ → Type 0
+QuotaSize used room limit = used + room ≡ limit
+
 -- Bounds apply to each account, not to their mathematical sum.
 abbrev pub CanTransfer : ℕ → ℕ → ℕ → ℕ → Type 0
 CanTransfer source destination amount ceiling =

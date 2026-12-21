@@ -7,4 +7,14 @@ pub transfer_sum : (source destination amount : ℕ) → amount ≤ source →
     (source - amount) + (destination + amount) ≡ source + destination
 transfer_sum source destination amount funded = omega
 
-pub ruleset dispatch-bounded_transfer-default_tactic = (default_tactic, transfer_sum)
+-- For two halves of one quota, any funded move fits on the other side.
+pub quota_room : (source destination amount ceiling : ℕ) → source + destination ≤ ceiling →
+    amount ≤ source → amount ≤ ceiling - destination
+quota_room source destination amount ceiling fits funded = omega
+
+pub ruleset dispatch-bounded_transfer-default_tactic = (default_tactic, transfer_sum, quota_room)
+
+pub quota_split : (used limit : ℕ) → used ≤ limit → used + (limit - used) ≡ limit
+quota_split used limit fits = omega
+
+pub ruleset dispatch-quota_remaining-default_tactic = (default_tactic, quota_split)

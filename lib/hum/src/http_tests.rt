@@ -343,6 +343,90 @@ fn empty_all_roles_cannot_accidentally_authorize_every_user() {
 }
 
 #[test]
+fn rate_windows_share_across_routes_but_never_evict_an_active_identity() {
+    use crate::middleware::RateLimit;
+    let mut app = Router::new(());
+    let quota = RateLimit::new(2, 3600, 1);
+    for prefix in ["/first", "/second"] {
+        app.group(prefix, |group| {
+            group.rate_limit(quota.clone());
+            group.read("/", |_, _| Response::empty(204));
+        });
+    }
+    let unauthenticated = "/first?user=alex";
+    assert_eq!(app.handle("GET", unauthenticated, "", "").status(), 204);
+    assert_eq!(app.receive("GET\t/second\talex\t\t").unwrap().status(), 204);
+    assert_eq!(app.receive("GET\t/first\tsam\t\t").unwrap().status(), 429);
+    assert_eq!(app.handle("HEAD", "/second?user=sam", "", "").status(), 204);
+    assert_eq!(app.handle("GET", "/second", "", "").status(), 429);
+    assert_eq!(app.receive("HEAD\t/first\talex\t\t").unwrap().status(), 204);
+    assert_eq!(app.receive("GET\t/second\talex\t\t").unwrap().status(), 429);
+}
+
+#[test]
+fn cached_public_reads_keep_checks_and_response_hooks_request_local() {
+    use crate::middleware::{AuditEvent, RateLimit};
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static RENDERS: AtomicUsize = AtomicUsize::new(0);
+    static LOG: Mutex<Vec<(String, String, u16, bool)>> = Mutex::new(Vec::new());
+    fn audit(event: AuditEvent<'_>) {
+        LOG.lock().unwrap().push((event.method.to_string(), event.pattern.to_string(), event.status, event.denied));
+    }
+    let mut app = Router::new(());
+    app.group("/guide", |guide| {
+        guide.require(Policy::User);
+        guide.rate_limit(RateLimit::new(2, 3600, 2));
+        guide.middleware(|_, _| None, |_, req, reply| {
+            Response::text(203, &format!("{}:{}", req.user().unwrap(), reply.body()))
+        });
+        guide.audit(audit);
+        guide.cached_read("/:topic", 3600, 2, |path| {
+            RENDERS.fetch_add(1, Ordering::SeqCst);
+            Response::text(200, path)
+        });
+    });
+    let target = "/guide/private-segment?token=secret";
+    assert_eq!(app.receive(&format!("GET\t{}\talex\t\t", target)).unwrap().body(), "alex:/guide/private-segment");
+    assert_eq!(app.handle("GET", target, "", "").status(), 401);
+    assert_eq!(app.receive("HEAD\t/guide/private-segment\tsam\t\t").unwrap().body(), "sam:/guide/private-segment");
+    assert_eq!(app.receive("GET\t/guide/second\talex\t\t").unwrap().body(), "alex:/guide/second");
+    assert_eq!(app.receive(&format!("GET\t{}\talex\t\t", target)).unwrap().status(), 429);
+    assert_eq!(app.handle("OPTIONS", target, "", "").status(), 204);
+    assert_eq!(RENDERS.load(Ordering::SeqCst), 2);
+    let events = LOG.lock().unwrap();
+    assert_eq!(events.len(), 5);
+    for (event, expected) in events.iter().zip([("GET", 203, false), ("GET", 401, true), ("HEAD", 203, false), ("GET", 203, false), ("GET", 429, true)]) {
+        assert_eq!((event.0.as_str(), event.1.as_str(), event.2, event.3), (expected.0, "/guide/:topic", expected.1, expected.2));
+    }
+}
+
+#[test]
+fn nonrepresentations_errors_and_oversized_replies_never_enter_the_public_cache() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static RENDERS: AtomicUsize = AtomicUsize::new(0);
+    let mut app = Router::new(());
+    app.cached_read("/:topic", 3600, 1, |path| {
+        RENDERS.fetch_add(1, Ordering::SeqCst);
+        match path {
+            "/missing" => Response::error(404, "No topic"),
+            "/large" => Response::text(200, &"x".repeat(16 * 1024 + 1)),
+            "/conflict" => Response::text(200, "ok").on_conflict(|page| page.text("Retry")),
+            "/download" => Response::download("file"),
+            _ => Response::text(200, "public"),
+        }
+    });
+    assert_eq!(app.handle("GET", "/page", "", "").body(), "public");
+    for (path, status) in [("/missing", 404), ("/large", 200), ("/conflict", 200), ("/download", 200)] {
+        let before = RENDERS.load(Ordering::SeqCst);
+        for _ in 0..2 { assert_eq!(app.handle("GET", path, "", "").status(), status); }
+        assert_eq!(RENDERS.load(Ordering::SeqCst), before + 2);
+        assert_eq!(app.handle("GET", "/page", "", "").body(), "public");
+        assert_eq!(RENDERS.load(Ordering::SeqCst), before + 2);
+    }
+}
+
+#[test]
 fn only_a_current_draft_can_be_published_by_its_owner_or_a_moderator() {
     let mut app = Router::new(());
     app.read("/", |_, req| {

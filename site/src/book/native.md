@@ -48,6 +48,8 @@ awk '$1 == "buildbot" { print "Authorization: Bearer " $3; exit }' "$keys" |
 
 The counter’s `/api/access/:owner` guard allows the named owner or a key with the `operator` role. The reply here is `{"user":"buildbot","session":false}`. A valid key without authority gets `403` on that route. A valid key by itself is **not** a per-resource permission check: use `req.user()`, `req.has_role(...)` or `req.can_manage(stored_owner, role)` in your guards. A cookie, forwarded identity header, form field or query parameter cannot supply a principal. Missing, unknown or ambiguous bearer credentials get a closing `401` with a Bearer challenge, not a login page.
 
+Try the same header with `GET /api/limits` three times in a single minute-long window. The `operator` policy and [rate limiter](http.html#service-layers) run even when the answer comes from cache. The first two responses show the numeric bounds, the third is `429`. Native workers share one allowance per user. Another key for the same user without the role still gets `403`. The counter value itself is never cached.
+
 **File format:** one to 64 lines of `USER ROLES KEY`, exactly one ASCII space between fields, each line ending with LF. No blank lines, comments, extra columns or CRLF. A user ID is 1–128 ASCII letters, digits or `_.@+-`. Use `-` for no roles; otherwise list up to 16 distinct comma-separated roles. Each role is 1–48 ASCII letters, digits, `_` or `-`; the single dash is reserved. Each key is exactly 64 lowercase hex digits from 32 random bytes and must be unique in the file. Each line maps only that key. Never substitute a password or paste a digest from a hosted `HUM_KEYS` file: this is a separate format containing **live credentials**, not digests. `./hum key` is for the hosted server only.
 
 Use an absolute path to a regular file owned by the launching user, mode `0400` or `0600`, at most 16,384 bytes. Hum rejects symbolic links, additional hard links and macOS ACLs. Rebuild older applications before enabling this setting. The launcher first runs the executable with `--hum-probe-native-keys` in a network-disabled container without credentials or storage. Call `Native::from_args()` before opening resources or performing startup writes: it answers the probe and exits. A missing or incompatible answer stops the launch. The launcher mounts it read-only at `/run/secrets/hum_native_keys` under the same UID policy as a native snapshot. Do not share the mapping with clients; give each client only its own key through a private channel. Protect logs, shell tracing and backups. The process reads the file once before opening storage or binding the port; invalid configuration stops startup. To revoke or rotate a key, replace the file and restart Hum. Restarting alone does not revoke a key.
@@ -129,6 +131,8 @@ By default each worker owns one connection for both reads and writes. To use few
 
 A checked response below `400` can commit only if the transaction is active and no SQL call failed. A confirmed serialization, deadlock or lock conflict returns `409`. Loss of synchronization discards the connection and returns `503`. A deferred constraint rejection with a confirmed rollback returns `500` and leaves the session usable. Only a **later request that uses SQL** may reconnect. Routes such as the compiled stylesheet keep working without a connection. A missing reply or connection loss during commit does not tell you whether the write succeeded. Read the current state before acting again; Hum never replays the write.
 
+Hum sends `BEGIN` and the first bound statement together, followed by one `Sync`. A failed `BEGIN` skips that statement. Only fixed, standalone transaction commands such as `COMMIT` use PostgreSQL’s simple query protocol. Hum still waits for the command result and `ReadyForQuery` before releasing a session.
+
 Each PostgreSQL session keeps up to 64 named application statements. A plan belongs to one operation, SQL text and parameter type sequence: a 32-bit integer, a larger integer and inferred text do not share a slot. Every execution validates and binds fresh values. Extra shapes and SQL with quoted literals use unnamed statements, so a timestamp literal such as `'now'` is parsed afresh. If PostgreSQL rejects a cached result type after a schema change, that request fails without replay. A later request can prepare the statement again. Reconnecting starts with an empty cache. The cache never stores rows or changes transaction boundaries.
 
 ## Share PostgreSQL sessions {#pool}
@@ -142,6 +146,18 @@ HUM_NATIVE_WORKERS=4 HUM_NATIVE_PG_SOCKET="$socket" HUM_NATIVE_PG_POOL=2 ./hum n
 `HUM_NATIVE_PG_POOL` is optional. Set it to a single digit from `1` through the worker count. The launcher passes `--hum-native 4 --postgres 2` for this example; omit the pool size to keep one dedicated session per worker. Pooling limits database connections, not accepted HTTP sockets.
 
 The first SQL call checks out a session. Every statement in that request, including the final `COMMIT` or `ROLLBACK`, uses the same session. Once PostgreSQL confirms it is idle, another worker can reuse it, even while the first client is still receiving its response. Requests that do not call SQL need no lease. When all sessions are leased, workers queue in arrival order for up to two seconds; a checkout timeout returns `503` without issuing SQL. A lost session leaves a vacant slot that a later SQL request can reconnect and validate against the migration history. A failed reconnect leaves that slot available for another request; no failed or uncertain write is replayed.
+
+## Reserve read capacity {#readers}
+
+To stop writes from using every database session, split the existing pool. This example budgets **three total sessions**, not five:
+
+```
+HUM_NATIVE_WORKERS=8 HUM_NATIVE_PG_SOCKET="$socket" HUM_NATIVE_PG_POOL=3 HUM_NATIVE_PG_READERS=2 ./hum native examples/api 4317
+```
+
+`HUM_NATIVE_PG_READERS` must be a positive single digit smaller than `HUM_NATIVE_PG_POOL`. This runs `--hum-native 8 --postgres 3 --readers 2`. GET and HEAD use two repeatable-read, read-only connections; writes share one serializable connection. OPTIONS and static responses that never use SQL take no lease. Both queues keep the same timeout and reconnect rules. A writer cannot borrow a reader, even if a reader is idle. Leave the setting unset for a single shared queue.
+
+Check `pg_stat_activity.application_name` for `hum-native-reader` and `hum-native-writer` (unsplit sessions remain `hum-native`). Both use the same database, user and migration history. These are not replicas or separate privileges. A slow SQL call still occupies its HTTP worker. Reserving sessions does not reserve HTTP workers or guarantee a latency bound.
 
 ## Use an existing router {#router}
 

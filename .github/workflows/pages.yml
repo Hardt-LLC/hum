@@ -149,6 +149,23 @@ jobs:
           ./hum test
           ./hum openapi > schema.json
           jq -e '.paths["/tickets"].post and .paths["/tickets"].get' schema.json
+      - name: Generate and exercise a project with related models
+        run: |
+          cd "$RUNNER_TEMP"
+          cli="$RUNNER_TEMP/installer/.local/bin/hum"
+          cat > models.json <<'JSON'
+          {"models":[{"name":"projects","fields":["title:text"]},
+                     {"name":"tasks","fields":["title:text","done:bool","project_id:ref:projects"]},
+                     {"name":"links","fields":["origin:ref:tasks","destination:ref:tasks"]}]}
+          JSON
+          "$cli" generate models tracker models.json --dry-run --ci
+          test ! -e tracker
+          "$cli" generate models tracker models.json --ci
+          cd tracker
+          docker exec ${{ job.services.postgres.id }} createdb -U postgres hum_models
+          ./hum add postgres
+          HUM_TEST_MODELS=postgres://postgres:hum-ci-only@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/hum_models ./hum test
+          ./hum openapi | jq -e '.paths["/projects"].post and .paths["/tasks/{id}"].put and any(.paths["/tasks"].get.parameters[]; .name == "project_id" and .in == "query")'
       - name: Build and test the installed records API with its local library
         run: |
           "$RUNNER_TEMP/installer/.local/bin/hum" new --api --ci "$RUNNER_TEMP/records"

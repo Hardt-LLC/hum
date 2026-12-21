@@ -50,30 +50,37 @@ func configure() (*pgconn.Config, error) {
 
 // Consume exactly the bounded startup frame, leaving even a pipelined query in the socket.
 // Reject client-controlled settings rather than ignoring them or passing them to migrations.
-func accepts(c net.Conn, cfg *pgconn.Config) bool {
+func startup(c net.Conn, cfg *pgconn.Config) *pgconn.Config {
 	var length [4]byte
 	if _, err := io.ReadFull(c, length[:]); err != nil {
-		return false
+		return nil
 	}
 	n := binary.BigEndian.Uint32(length[:])
 	if n < 8 || n > 1024 {
-		return false
+		return nil
 	}
 	body := make([]byte, n-4)
 	var start pgproto3.StartupMessage
 	if _, err := io.ReadFull(c, body); err != nil || start.Decode(body) != nil || start.ProtocolVersion != pgproto3.ProtocolVersion30 {
-		return false
+		return nil
 	}
 	p := start.Parameters
 	if len(p) != len(cfg.RuntimeParams)+2 || p["user"] != cfg.User || p["database"] != cfg.Database {
-		return false
+		return nil
+	}
+	// One immutable default config is shared by every local socket. Only
+	// the two reserved pool names can override its application label.
+	switch name := p["application_name"]; name {
+	case "hum-native-reader", "hum-native-writer":
+		cfg = cfg.Copy()
+		cfg.RuntimeParams["application_name"] = name
 	}
 	for k, v := range cfg.RuntimeParams {
 		if p[k] != v {
-			return false
+			return nil
 		}
 	}
-	return true
+	return cfg
 }
 
 func connect(cfg *pgconn.Config) (*pgconn.HijackedConn, error) {
@@ -97,7 +104,8 @@ func connect(cfg *pgconn.Config) (*pgconn.HijackedConn, error) {
 func serve(local net.Conn, cfg *pgconn.Config) {
 	defer local.Close()
 	local.SetDeadline(time.Now().Add(timeout))
-	if !accepts(local, cfg) {
+	cfg = startup(local, cfg)
+	if cfg == nil {
 		return
 	}
 	remote, err := connect(cfg)

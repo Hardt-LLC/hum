@@ -2,6 +2,7 @@
 #![dialect(Rust)]
 
 use hum::{Attr, Policy, Request, Response, Router, Tag::*};
+use hum::middleware::{AuditEvent, RateLimit};
 
 fn main() -> std::io::Result<()> {
     let mut app = Router::new(());
@@ -12,8 +13,14 @@ fn main() -> std::io::Result<()> {
     app.read("/socket", socket);
     app.try_post("/socket", publish);
     app.try_read("/trace/:value", trace);
+    app.group("/help", |help| {
+        help.audit(audit);
+        help.rate_limit(RateLimit::new(3, 60, 128));
+        help.cached_read("/:topic", 300, 2, public_help);
+    });
     app.group("/staff", |staff| {
         staff.require(Policy::AnyRole(&["reader", "editor"]));
+        staff.audit(audit);
         staff.read("/events", |_, _| Response::events("staff"));
         staff.scope(|writers| {
             writers.require(Policy::Session);
@@ -22,6 +29,18 @@ fn main() -> std::io::Result<()> {
         });
     });
     app.run()
+}
+
+fn public_help(path: &str) -> Response {
+    match path {
+        "/help/upload" => Response::text(200, "Upload one file at a time using the form on the home page."),
+        "/help/download" => Response::text(200, "Open /files/<id> with the ID from the upload receipt."),
+        _ => Response::error(404, "Unknown help topic"),
+    }
+}
+
+fn audit(event: AuditEvent<'_>) {
+    eprintln!("{} {} status={} denied={}", event.method, event.pattern, event.status, event.denied);
 }
 
 fn home(_: &(), _: &Request) -> Response {
@@ -45,6 +64,7 @@ fn home(_: &(), _: &Request) -> Response {
                 ui.text(" to download the original bytes.");
             });
             ui.el(Footer).with(|ui| {
+                ui.el(A).href("/help/upload").text("Upload help");
                 ui.el(A).href("https://hardt-llc.github.io/hum/docs/files.html#send").text("Set up file storage");
                 ui.el(A).href("https://hardt-llc.github.io/hum/docs/streams.html#subscribe").text("Send live updates");
             });

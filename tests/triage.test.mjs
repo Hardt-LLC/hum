@@ -67,6 +67,9 @@ test('invitations, issue revisions and audit history survive restart without cro
     assert.equal((await app.request(path, kim)).status, 200);
     assert.equal((await app.json('POST', team + '/remove', {account:'kim'}, alice)).status, 204);
     assert.equal((await app.request(path, kim)).status, 404);
+    for (const actor of [bob, kim]) {
+      assert.equal((await app.request(team + '/admin', actor)).status, actor === bob ? 403 : 404);
+    }
     const roster = await json(await app.request(team + '/members', alice));
     assert.deepEqual(roster.members.map(r => [r.account, r.role]), [['alice','owner'],['bob','member']]);
   });
@@ -107,6 +110,67 @@ test('invitations, issue revisions and audit history survive restart without cro
     const {issue: current, activity} = await json(await app.request(path, alice));
     assert.equal(current.title, 'Fix receipt'); assert.equal(current.status, 'closed'); assert.equal(current.revision, 3);
     assert.deepEqual(activity.map(r => r.revision), [3,2,1]);
+  });
+});
+
+test('delegated access is local, revocable and recorded with the authenticated actor', async t => {
+  const {alice, bob, kim, keys, database} = fixture(t);
+  let team;
+  await t.test('only the owner delegates and admins cannot change their peers or owner', async t => {
+    const app = await testClient(t, {pkg, keys, database});
+    const create = async name => `${spaces}/${(await json(await app.json('POST', spaces, {name}, alice), 201)).id}`;
+    team = await create('Dispatch');
+    const other = await create('Returns');
+    const post = (action, account, actor) => app.json('POST', team + '/' + action, {account}, actor);
+    for (const [who, actor] of [['bob',bob], ['kim',kim]]) {
+      assert.equal((await post('invites', who, alice)).status, 201);
+      assert.equal((await post('grant', who, alice)).status, 409);
+      assert.equal((await app.request(team + '/admin', actor)).status, 404);
+      assert.equal((await app.json('POST', team + '/accept', {}, actor)).status, 204);
+    }
+    assert.equal((await post('grant', 'bob', bob)).status, 403);
+    assert.equal((await post('grant', 'bob', alice)).status, 204);
+    for (const action of ['grant','revoke','remove']) assert.equal((await post(action, 'alice', alice)).status, 409);
+    assert.equal((await post('grant', 'kim', bob)).status, 403);
+    assert.equal((await post('revoke', 'bob', bob)).status, 403);
+    assert.equal((await post('grant', 'kim', alice)).status, 204);
+    assert.equal((await post('remove', 'kim', bob)).status, 409);
+    assert.equal((await post('remove', 'alice', bob)).status, 409);
+    assert.equal((await post('revoke', 'kim', alice)).status, 204);
+    assert.equal((await post('invites', 'pending', bob)).status, 201);
+    assert.equal((await app.json('POST', other + '/invites', {account:'bob'}, alice)).status, 201);
+    assert.equal((await app.json('POST', other + '/accept', {}, bob)).status, 204);
+    assert.deepEqual((await json(await app.request(spaces, bob))).workspaces.map(w => [w.name,w.role]), [['Returns','member'],['Dispatch','admin']]);
+    assert.equal((await app.json('POST', other + '/invites', {account:'pending'}, bob)).status, 403);
+    assert.equal((await app.request(other + '/admin', bob)).status, 403);
+    assert.equal((await post('invites', 'temporary', bob)).status, 201);
+    assert.equal((await post('cancel', 'temporary', bob)).status, 204);
+    assert.equal((await app.request(team + '/admin', kim)).status, 403);
+    assert.ok(!(await json(await app.request(team + '/members', kim))).members.some(m => m.account === 'pending'));
+    assert.equal((await post('remove', 'kim', bob)).status, 204);
+    assert.equal((await post('revoke', 'bob', alice)).status, 204);
+    const denied = await app.form(team.slice(4) + '/cancel', {account:'pending'}, bob);
+    assert.equal(denied.status, 403);
+    assert.equal((await app.request(team + '/admin', bob)).status, 403);
+    assert.equal((await app.request(team + '/issues', bob)).status, 200);
+    assert.equal((await app.request(team + '/issues', kim)).status, 404);
+  });
+  const db = new DatabaseSync(database);
+  try { db.exec("CREATE TRIGGER block_team_log BEFORE INSERT ON triage_admin_activity BEGIN SELECT RAISE(ABORT,'activity unavailable'); END"); }
+  finally { db.close(); }
+  await t.test('a failed history write rolls back membership, quota and delegation after restart', async t => {
+    const app = await testClient(t, {pkg, keys, database});
+    const dashboard = async () => json(await app.request(team + '/admin', alice));
+    const before = await dashboard();
+    assert.equal(before.seats_used, 3);
+    assert.deepEqual(before.activity.slice(0,4).map(e => [e.actor,e.event,e.subject]), [
+      ['alice','Admin access revoked','bob'], ['bob','Member removed','kim'], ['bob','Invitation canceled','temporary'], ['bob','Invitation sent','temporary'],
+    ]);
+    for (const [action,account] of [['invites','new'], ['cancel','pending'], ['grant','bob'], ['remove','bob']]) {
+      assert.equal((await app.json('POST', team + '/' + action, {account}, alice)).status, 500);
+    }
+    assert.deepEqual(await dashboard(), before);
+    assert.equal((await app.request(team + '/admin', bob)).status, 403);
   });
 });
 
@@ -168,6 +232,20 @@ test('filtered pages retain their boundary and duplicate invitations do not cons
   assert.equal((await app.json('POST', team + '/invites', {account:'replacement'}, alice)).status, 409);
   assert.equal((await app.json('POST', team + '/cancel', {account:'reader-1'}, alice)).status, 204);
   assert.equal((await app.json('POST', team + '/invites', {account:'replacement'}, alice)).status, 201);
+  const latest = await json(await app.request(team + '/admin', alice));
+  assert.equal(latest.seats_used, 24);
+  let page = latest;
+  const events = [...page.activity];
+  while (page.next_before !== null) {
+    assert.equal(page.next_before, page.activity.at(-1).revision);
+    page = await json(await app.request(`${team}/admin?before=${page.next_before}`, alice));
+    assert.ok(page.activity.length > 0 && page.activity[0].revision < events.at(-1).revision);
+    events.push(...page.activity);
+  }
+  assert.deepEqual(events.map(e => [e.event,e.subject]), [
+    ['Invitation sent','replacement'], ['Invitation canceled','reader-1'],
+    ...Array.from({length:23}, (_,i) => ['Invitation sent',`reader-${23-i}`]), ['Workspace created','alice'],
+  ]);
 });
 
 test('a PostgreSQL revision race commits only the winner and a removed member loses access immediately', {
@@ -179,7 +257,7 @@ test('a PostgreSQL revision race commits only the winner and a removed member lo
   await admin.connect();
   let disposable = false;
   t.after(async () => {
-    try { if (disposable) await admin.query('DROP TABLE IF EXISTS public.triage_activity, public.triage_issues, public.triage_members, public.triage_workspaces, public.triage_sequence, public.hum_migrations'); }
+    try { if (disposable) await admin.query('DROP TABLE IF EXISTS public.triage_admin_activity, public.triage_activity, public.triage_issues, public.triage_members, public.triage_workspaces, public.triage_sequence, public.hum_migrations'); }
     finally { await admin.end(); }
   });
   assert.equal((await admin.query("SELECT 1 FROM pg_class WHERE relnamespace='public'::regnamespace LIMIT 1")).rowCount, 0,
@@ -194,24 +272,28 @@ test('a PostgreSQL revision race commits only the winner and a removed member lo
     assert.equal((await app.json('POST', team + '/accept', {}, bob)).status, 204);
     const first = await json(await app.json('POST', team + '/issues', {title:'Receipt', details:'Investigate exporter.'}, alice), 201);
     const path = `/workspaces/${id}/issues/${first.id}`;
-    await admin.query('BEGIN');
-    let writes;
-    try {
-      await admin.query('SELECT id FROM triage_issues WHERE team_id=$1 AND id=$2 FOR UPDATE', [id,first.id]);
-      writes = ['First <copy>', 'Second <copy>'].map(title => app.form(path + '/edit', {
+    async function overlap(lock, values, pattern, submit) {
+      await admin.query('BEGIN');
+      let writes;
+      try {
+        await admin.query(lock, values);
+        writes = submit();
+        const deadline = Date.now() + 3500;
+        for (;;) {
+          const locks = await admin.query(`SELECT count(*)::int AS n FROM pg_stat_activity WHERE datname=current_database()
+            AND application_name='hum' AND wait_event_type='Lock' AND query LIKE $1`, [pattern]);
+          if (locks.rows[0].n === 2) break;
+          assert.ok(Date.now() < deadline, 'expected two waiting writers: ' + pattern);
+          await admin.query('SELECT pg_stat_clear_snapshot()');
+          await new Promise(resolve => setTimeout(resolve, 20));
+        }
+      } finally { await admin.query('ROLLBACK'); }
+      return Promise.all(writes);
+    }
+    const replies = await overlap('SELECT id FROM triage_issues WHERE team_id=$1 AND id=$2 FOR UPDATE',
+      [id, first.id], 'UPDATE triage_issues SET title%', () => ['First <copy>', 'Second <copy>'].map(title => app.form(path + '/edit', {
         title, details:'Changed text', status:'active', assignee:'', revision:'1',
-      }, bob));
-      const deadline = Date.now() + 3500;
-      for (;;) {
-        const locks = await admin.query(`SELECT count(*)::int AS n FROM pg_stat_activity WHERE datname=current_database()
-          AND application_name='hum' AND wait_event_type='Lock' AND query LIKE 'UPDATE triage_issues SET title%'`);
-        if (locks.rows[0].n === 2) break;
-        assert.ok(Date.now() < deadline, 'expected both issue updates to wait on the row');
-        await admin.query('SELECT pg_stat_clear_snapshot()');
-        await new Promise(resolve => setTimeout(resolve, 20));
-      }
-    } finally { await admin.query('ROLLBACK'); }
-    const replies = await Promise.all(writes);
+      }, bob)));
     assert.deepEqual(replies.map(r => r.status).sort(), [303,409]);
     const lost = replies.findIndex(r => r.status === 409);
     assert.match(await replies[lost].text(), lost ? /Second &lt;copy&gt;/ : /First &lt;copy&gt;/);
@@ -223,5 +305,14 @@ test('a PostgreSQL revision race commits only the winner and a removed member lo
     assert.equal((await app.request(path, bob)).status, 404);
     assert.deepEqual((await json(await app.request(spaces, bob))).workspaces, []);
     assert.equal((await json(await app.request('/api' + path, alice))).activity[0].actor, 'bob');
+    for (let i = 0; i < 22; i++) assert.equal((await app.json('POST', team + '/invites', {account:'seat-' + i}, alice)).status, 201);
+    const lastSeat = await overlap('SELECT id FROM triage_workspaces WHERE id=$1 FOR UPDATE', [id],
+      'UPDATE triage_workspaces SET seats%', () => ['last-a','last-b'].map(account => app.json('POST', team + '/invites', {account}, alice)));
+    assert.deepEqual(lastSeat.map(r => r.status).sort(), [201,409]);
+    const winner = (await lastSeat.find(r => r.status === 201).json()).account;
+    const overview = await json(await app.request(team + '/admin', alice));
+    assert.equal(overview.seats_used, 24);
+    assert.deepEqual(overview.members.filter(m => m.account.startsWith('last-')).map(m => m.account), [winner]);
+    assert.deepEqual(overview.activity.filter(e => e.subject.startsWith('last-')).map(e => [e.event,e.subject]), [['Invitation sent', winner]]);
   });
 });

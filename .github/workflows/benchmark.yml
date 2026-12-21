@@ -90,7 +90,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: 9f2994eb5501d2cdd3130180899be1142ef72e28 # v0.1.0-alpha.12
+          ref: 0127d68b5ceabf4d93c6afc9d2f68a97e540cc6d # v0.1.0-alpha.13
           path: prior
           persist-credentials: false
       - name: Test the paired regression detector

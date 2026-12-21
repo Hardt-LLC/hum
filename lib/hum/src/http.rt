@@ -1,6 +1,7 @@
 //! One router and one state per process. The host owns sockets, deadlines and
 //! authentication. Rattle owns the route table, decoded inputs and responses.
 use crate::{Data, Json, Route, View, dispatch, json, route, view, wire};
+use crate::middleware::{AuditEvent, RateLimit, ReadCache};
 use std::borrow::CowStr;
 use std::collections::HashMap;
 use std::io::{self, Write};
@@ -273,6 +274,7 @@ enum ReadAction<S> {
     Plain(fn(&S, &Request) -> Response),
     Fallible(fn(&S, &Request) -> Result<Response, Response>),
     Document(Box<Response>),
+    Public(Box<ReadCache>),
 }
 
 enum WriteAction<S> { Plain(Handler<S>), Fallible(FallibleHandler<S>) }
@@ -295,6 +297,7 @@ impl<S> Call<'_, S> {
             Self::Read(s, ReadAction::Plain(handler)) => (*handler)(*s, request),
             Self::Read(s, ReadAction::Fallible(handler)) => (*handler)(*s, request).unwrap_or_else(|error| error),
             Self::Read(_, ReadAction::Document(page)) => (**page).clone(),
+            Self::Read(_, ReadAction::Public(cache)) => cache.read(request.path()),
             Self::Write(s, WriteAction::Plain(handler)) => (*handler)(&mut **s, request),
             Self::Write(s, WriteAction::Fallible(handler)) => (*handler)(&mut **s, request).unwrap_or_else(|error| error),
         }
@@ -302,10 +305,12 @@ impl<S> Call<'_, S> {
 }
 
 type Provider<S> = fn(&S, &Request) -> Result<ContextValue, Response>;
+type Audit = fn(AuditEvent<'_>);
 
 enum Layer<S> {
     Check(Guard<S>, Option<After<S>>),
     Require(Policy),
+    Limit(RateLimit),
     Provide(&'static str, Provider<S>),
 }
 
@@ -314,6 +319,7 @@ impl<S> Clone for Layer<S> {
         match self {
             Self::Check(before, after) => Self::Check(*before, *after),
             Self::Require(policy) => Self::Require(*policy),
+            Self::Limit(limit) => Self::Limit(limit.clone()),
             Self::Provide(key, derive) => Self::Provide(*key, *derive),
         }
     }
@@ -324,23 +330,25 @@ struct Endpoint<S> {
     method: u8,
     action: Action<S>,
     layers: Vec<Layer<S>>,
+    audits: Vec<Audit>,
 }
 
 pub(crate) struct Routes<S> {
     fixed: HashMap<String, Vec<Endpoint<S>>>,
     patterns: Vec<(String, Endpoint<S>)>,
     global: Vec<Layer<S>>,
+    audits: Vec<Audit>,
 }
 
 // Only multithreaded native dispatch needs a lock. Select and decode before taking it.
 enum State<'a, S> { Local(&'a mut S), Shared(&'a RwLock<S>) }
 
 impl<S> State<'_, S> {
-    fn read(self, call: impl FnOnce(&S) -> Response) -> Response {
+    fn read(self, call: impl FnOnce(&S) -> (Response, bool)) -> (Response, bool) {
         match self { Self::Local(s) => call(s), Self::Shared(s) => call(&*s.read().unwrap()) }
     }
 
-    fn write(self, call: impl FnOnce(&mut S) -> Response) -> Response {
+    fn write(self, call: impl FnOnce(&mut S) -> (Response, bool)) -> (Response, bool) {
         match self { Self::Local(s) => call(s), Self::Shared(s) => call(&mut *s.write().unwrap()) }
     }
 }
@@ -350,6 +358,7 @@ pub struct Router<S> {
     routes: Routes<S>,
     prefix: String,
     scoped: Vec<Layer<S>>,
+    audits: Vec<Audit>,
     in_scope: bool,
 }
 
@@ -393,8 +402,8 @@ fn allow(methods: u8) -> String {
 
 impl<S> Router<S> {
     pub fn new(state: S) -> Self {
-        Router { state, routes: Routes { fixed: HashMap::new(), patterns: Vec::new(), global: Vec::new() },
-                 prefix: String::new(), scoped: Vec::new(), in_scope: false }
+        Router { state, routes: Routes { fixed: HashMap::new(), patterns: Vec::new(), global: Vec::new(), audits: Vec::new() },
+                 prefix: String::new(), scoped: Vec::new(), audits: Vec::new(), in_scope: false }
     }
 
     pub(crate) fn into_parts(self) -> (S, Routes<S>) { (self.state, self.routes) }
@@ -403,10 +412,12 @@ impl<S> Router<S> {
     pub fn scope(&mut self, register: impl FnOnce(&mut Self)) {
         let previous = self.in_scope;
         let layers = self.scoped.len();
+        let audits = self.audits.len();
         self.in_scope = true;
         register(self);
         self.in_scope = previous;
         self.scoped.truncate(layers);
+        self.audits.truncate(audits);
     }
 
     /// Register a path prefix. A child `/` names the group root, not a trailing slash.
@@ -446,6 +457,15 @@ impl<S> Router<S> {
         self.layer(Layer::Require(policy));
     }
 
+    /// Charge each request reaching this layer, including HEAD and a public cache hit.
+    pub fn rate_limit(&mut self, limit: RateLimit) { self.layer(Layer::Limit(limit)); }
+
+    /// Observe the status after all entered after hooks, even when a guard denied entry.
+    /// Not a guard: its registration order relative to guards cannot hide denials.
+    pub fn audit(&mut self, observe: fn(AuditEvent<'_>)) {
+        if self.in_scope { self.audits.push(observe); } else { self.routes.audits.push(observe); }
+    }
+
     /// Root guards apply to all routes. In a group, register guards before its routes.
     pub fn guard(&mut self, guard: Guard<S>) { self.layer(Layer::Check(guard, None)); }
 
@@ -457,7 +477,7 @@ impl<S> Router<S> {
         let pattern = if path == "/" && !self.prefix.is_empty() { self.prefix.clone() }
                       else { format!("{}{}", self.prefix, path) };
         let rank = pattern_rank(&pattern).expect("invalid HTTP route pattern");
-        let endpoint = Endpoint { rank, method, action, layers: self.scoped.clone() };
+        let endpoint = Endpoint { rank, method, action, layers: self.scoped.clone(), audits: self.audits.clone() };
         if !pattern.contains("/:") {
             let methods = self.routes.fixed.entry(pattern).or_default();
             assert!(!methods.iter().any(|route| route.method == method), "duplicate HTTP route");
@@ -471,6 +491,14 @@ impl<S> Router<S> {
             }
         }
         self.routes.patterns.push((pattern, endpoint));
+    }
+
+    /// Opt a public, pure GET representation into a per-route TTL cache (1..=256 entries).
+    /// The noncapturing function receives only the decoded path. Never use private data,
+    /// secrets in paths, clocks or other external inputs. Only ordinary 200 pages/data fit.
+    pub fn cached_read(&mut self, path: &str, ttl_seconds: u32, capacity: usize, handler: fn(&str) -> Response) {
+        let cache = ReadCache::new(ttl_seconds, capacity, handler);
+        self.add(0, path, Action::Read(ReadAction::Public(Box::new(cache))));
     }
 
     pub fn read(&mut self, path: &str, handler: fn(&S, &Request) -> Response) { self.add(0, path, Action::Read(ReadAction::Plain(handler))); }
@@ -514,16 +542,16 @@ impl<S> Router<S> {
 impl<S> Routes<S> {
     // A literal match has the maximum possible rank. Only a miss for this method
     // needs a search through captures, including the union of methods for Allow.
-    fn select(&self, method: &str, route: &Route) -> Result<(&Endpoint<S>, Data, Option<&str>), Response> {
+    fn select(&self, method: &str, route: &Route) -> Result<(&Endpoint<S>, Data, &str), Response> {
         let requested = if method == "HEAD" { 0 } else {
             METHODS.iter().position(|m| *m == method).unwrap_or(METHODS.len()) as u8
         };
         let mut methods = 0u8;
-        if let Some(fixed) = self.fixed.get(route.path()) {
+        if let Some((pattern, fixed)) = self.fixed.get_key_value(route.path()) {
             for entry in fixed {
                 methods |= 1 << entry.method;
                 if let Some(winner) = dispatch::prefer(requested, entry.method, 0, entry.rank, entry) {
-                    return Ok((winner, Data::new(), None));
+                    return Ok((winner, Data::new(), pattern));
                 }
             }
         }
@@ -537,7 +565,7 @@ impl<S> Routes<S> {
                 best = entry.rank;
             }
         }
-        if let Some((endpoint, pattern)) = selected { return Ok((endpoint, route.at(pattern).unwrap(), Some(pattern))); }
+        if let Some((endpoint, pattern)) = selected { return Ok((endpoint, route.at(pattern).unwrap(), pattern)); }
         let mut response = match dispatch::method_miss(methods, method == "OPTIONS") {
             None => return Err(Response::error(404, "Not found")),
             Some(204) => Response::empty(204),
@@ -601,20 +629,22 @@ impl<S> Routes<S> {
         let method = if method == "HEAD" { "HEAD" } else { METHODS[endpoint.method as usize] };
         let mut request = Request { method, route, params, user: user.to_string(), roles: roles.to_string(),
             session, request_id: id.to_string(), body, context: Context { values: Vec::new() } };
-        let mut response = match &endpoint.action {
+        let (mut response, denied) = match &endpoint.action {
             Action::Read(action) => state.read(|s| endpoint.invoke(&self.global, Call::Read(s, action), &mut request)),
             Action::Write(action) => state.write(|s| endpoint.invoke(&self.global, Call::Write(s, action), &mut request)),
         };
-        // Only a registered literal or a route pattern can reach the log.
-        // Never substitute the requested path for a captured parameter.
-        if !id.is_empty() { response.pattern = pattern.unwrap_or(request.path()).to_string(); }
+        // Observe the registered pattern, never the target. The router state borrow has ended.
+        for observe in self.audits.iter().chain(endpoint.audits.iter()) {
+            observe(AuditEvent { method, pattern, status: response.status(), denied });
+        }
+        if !id.is_empty() { response.pattern = pattern.to_string(); }
         response
     }
 }
 
 impl<S> Endpoint<S> {
     // Keep guards, handler and after hooks on the same borrow, including on denial.
-    fn invoke(&self, global: &[Layer<S>], mut call: Call<'_, S>, request: &mut Request) -> Response {
+    fn invoke(&self, global: &[Layer<S>], mut call: Call<'_, S>, request: &mut Request) -> (Response, bool) {
         let layers = global.iter().chain(self.layers.iter());
         let mut remaining = global.len() + self.layers.len();
         let mut denied = None;
@@ -623,6 +653,7 @@ impl<S> Endpoint<S> {
             denied = match layer {
                 Layer::Check(before, _) => before(call.state(), request),
                 Layer::Require(policy) => request.authorize(*policy),
+                Layer::Limit(limit) => if limit.admits(request.user()) { None } else { Some(Response::error(429, "Too many requests")) },
                 Layer::Provide(key, derive) => match derive(call.state(), request) {
                     Ok(value) => request.context.insert(*key, value),
                     Err(response) => Some(response),
@@ -630,11 +661,12 @@ impl<S> Endpoint<S> {
             };
             if denied.is_some() { break; }
         }
+        let stopped = denied.is_some();
         let mut response = match denied { Some(response) => response, None => call.handle(request) };
         for layer in layers.rev().skip(remaining) {
             if let Layer::Check(_, Some(after)) = layer { response = after(call.state(), request, response); }
         }
-        response
+        (response, stopped)
     }
 }
 

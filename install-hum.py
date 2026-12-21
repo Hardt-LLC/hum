@@ -13,7 +13,7 @@ import tarfile
 import tempfile
 from urllib.request import build_opener, HTTPRedirectHandler
 
-VERSION = 'v0.1.0-alpha.13'
+VERSION = 'v0.1.0-alpha.14'
 URL = 'https://github.com/Hardt-LLC/hum/releases/download/' + VERSION + '/hum-cli.tar.gz'
 MIB = 1024 * 1024
 
@@ -72,7 +72,7 @@ def unpack(source, directory):
             target.parent.mkdir(parents=True, exist_ok=True)
             with tar.extractfile(entry) as src, target.open('xb') as dest:
                 shutil.copyfileobj(src, dest)
-    for path in ('hum', 'host/new.mjs', 'host/doctor.mjs', 'package-lock.json'):
+    for path in ('hum', 'host/new.mjs', 'host/generate.mjs', 'host/doctor.mjs', 'package-lock.json'):
         if not (directory / path).is_file():
             raise ValueError(f'Incomplete CLI archive: missing {path}')
     (directory / 'hum').chmod(0o700)
@@ -108,7 +108,7 @@ def install(args):
 case "${{1:-}}" in
   new|generate|doctor) exec {shlex.quote(str(payload / 'hum'))} "$@" ;;
   --version) echo {VERSION} ;;
-  --help|-h|'') echo 'Usage: hum new [--server|--api|--sql|--jobs|--fieldnotes|--relay|--triage] [--ci] <destination> | hum generate resource <name> <field>:<text|integer|bool>... [--ci] [--dry-run] | hum doctor | hum --version' ;;
+  --help|-h|'') echo 'Usage: hum new [--server|--api|--sql|--jobs|--fieldnotes|--relay|--triage] [--ci] <destination> | hum generate resource <name> <field>:<text|integer|bool>... [--ci] [--dry-run] | hum generate models <name> <schema.json> [--ci] [--dry-run] | hum doctor | hum --version' ;;
   *) echo 'Use hum new or hum generate to create a project, then run ./hum inside it.' >&2; exit 2 ;;
 esac
 ''')

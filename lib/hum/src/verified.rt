@@ -1,0 +1,112 @@
+//! Checked quota changes and revision pairs for conditional writes.
+use crate::{dispatch, Response};
+
+/// Used and available units of one fixed, inclusive capacity.
+/// Operations return replacement values; they never mutate the original quota.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Quota {
+    used: u32,
+    remaining: u32,
+}
+
+impl Quota {
+    /// Open a quota, rejecting a usage count above its limit.
+    pub fn new(used: u32, limit: u32) -> Option<Self> {
+        Some(Self { used, remaining: dispatch::quota_remaining(used, limit)? })
+    }
+
+    /// Move a positive number of available units into use.
+    pub fn reserve(self, amount: u32) -> Option<Self> {
+        let (remaining, used) = dispatch::bounded_transfer(self.remaining, self.used, amount, u32::MAX)?;
+        Some(Self { used, remaining })
+    }
+
+    /// Return a positive number of used units to the available balance.
+    pub fn release(self, amount: u32) -> Option<Self> {
+        let (used, remaining) = dispatch::bounded_transfer(self.used, self.remaining, amount, u32::MAX)?;
+        Some(Self { used, remaining })
+    }
+
+    pub fn used(self) -> u32 { self.used }
+    pub fn remaining(self) -> u32 { self.remaining }
+}
+
+/// Bind `next()` in SET and `observed()` in WHERE on the same database write.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Revision {
+    observed: u32,
+    next: u32,
+}
+
+impl Revision {
+    /// Compare the stored revision with the caller's expectation, then advance it
+    /// by one within the positive signed SQL INTEGER range.
+    pub fn advance(observed: u32, expected: u32) -> Result<Self, RevisionConflict> {
+        let next = dispatch::next_revision(observed, expected).ok_or(RevisionConflict)?;
+        Ok(Self { observed, next })
+    }
+
+    pub fn observed(self) -> u32 { self.observed }
+    pub fn next(self) -> u32 { self.next }
+}
+
+/// The revision was stale, invalid, or out of room for another write.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RevisionConflict;
+
+impl From<RevisionConflict> for Response {
+    fn from(_: RevisionConflict) -> Response {
+        Response::error(409, "Revision conflict")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exact_reservations_and_releases_preserve_capacity() {
+        let initial = Quota::new(2, 5).unwrap();
+        let full = initial.reserve(3).unwrap();
+        assert_eq!((full.used(), full.remaining()), (5, 0));
+        assert!(full.reserve(1).is_none());
+        let empty = full.release(5).unwrap();
+        assert_eq!((empty.used(), empty.remaining()), (0, 5));
+        assert!(empty.release(1).is_none());
+        assert_eq!((initial.used(), initial.remaining()), (2, 3));
+    }
+
+    #[test]
+    fn zero_capacity_is_valid_but_zero_changes_are_not() {
+        assert!(Quota::new(1, 0).is_none());
+        let empty = Quota::new(0, 0).unwrap();
+        assert_eq!((empty.used(), empty.remaining()), (0, 0));
+        assert!(empty.reserve(1).is_none());
+        let quota = Quota::new(1, 2).unwrap();
+        assert!(quota.reserve(0).is_none());
+        assert!(quota.release(0).is_none());
+    }
+
+    #[test]
+    fn maximum_capacity_neither_wraps_nor_loses_the_last_unit() {
+        let max = u32::MAX;
+        assert!(Quota::new(max, max - 1).is_none());
+        let quota = Quota::new(max - 1, max).unwrap();
+        assert!(quota.reserve(2).is_none());
+        let full = quota.reserve(1).unwrap();
+        assert_eq!((full.used(), full.remaining()), (max, 0));
+        let empty = full.release(max).unwrap();
+        assert_eq!((empty.used(), empty.remaining()), (0, max));
+        assert_eq!(empty.reserve(max).unwrap().used(), max);
+    }
+
+    #[test]
+    fn revision_advance_pairs_sql_bindings_and_rejects_conflicts() {
+        let revision = Revision::advance(2147483646, 2147483646).unwrap();
+        assert_eq!((revision.observed(), revision.next()), (2147483646, 2147483647));
+        for (observed, expected) in [(7, 6), (0, 0), (2147483647, 2147483647), (u32::MAX, u32::MAX)] {
+            let error = Revision::advance(observed, expected).unwrap_err();
+            assert_eq!(Response::from(error).status(), 409);
+        }
+    }
+}

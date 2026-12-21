@@ -76,6 +76,23 @@ test('public gateway clients cannot read or publish staff announcements by namin
     assert.equal(reply.status, 401);
   }
 });
+test('gateway help charges cache hits and HEAD to the same anonymous window', async t => {
+  const base = await serve(t, 'gateway');
+  const path = '/help/upload';
+  const first = await fetch(base + path);
+  assert.equal(first.status, 200);
+  const help = await first.text();
+  assert.match(help, /upload/i);
+  assert.equal(await (await fetch(base + path + '?user=reader')).text(), help);
+  const head = await fetch(base + path, {method: 'HEAD'});
+  assert.equal(head.status, 200);
+  assert.equal(await head.text(), '');
+  const limited = await fetch(base + '/help/download', {headers: {'X-Hum-User': 'another'}});
+  assert.equal(limited.status, 429);
+  assert.equal(typeof (await limited.json()).error, 'string');
+  assert.equal((await fetch(base + '/')).status, 200);
+});
+
 test('invalid socket messages return validation errors rather than publishing', async t => {
   const base = await serve(t, 'gateway');
   for (const [type, body] of [['application/json', '{"message":"hello"}'], ['text/plain', ''],

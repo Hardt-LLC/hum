@@ -80,7 +80,7 @@ const EXAMPLES: &[Example] = &[
         task: "Leave a note for the next shift, resolve it through the API, then reload the board to see what changed.",
         guide: "dispatch-app.html", command: "hum new --sql shift", archive: Some("sql"), demo: true },
     Example { app: "triage", name: "Triage", topic: "SaaS · Issue inbox",
-        task: "Invite a teammate, assign an issue and review the changes. Switch workspaces to see which issues each account can read.",
+        task: "Create a workspace, invite a teammate and grant admin access. Review seat usage, role changes and issue history.",
         guide: "triage.html", command: "hum new --triage inbox", archive: Some("triage"), demo: false },
     Example { app: "relay", name: "Relay", topic: "WebSockets · Live updates",
         task: "Open two browser tabs on one local server. Send an update from one and watch it arrive in the other without refreshing.",

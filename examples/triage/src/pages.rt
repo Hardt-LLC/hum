@@ -175,52 +175,113 @@ pub(super) fn home(req: &Request, who: &str, rows: &[Json], next: Option<u32>) -
                 });
                 ui.el(Section).class("identity").with(|ui| {
                     kicker(ui, "Invitation address"); ui.el(H2).text("Your account ID");
-                    ui.el(P).text("Share this ID with the workspace owner. It is an address, not a password.");
+                    ui.el(P).text("Share this ID with a workspace owner or admin. It is an address, not a password.");
                     ui.el(Code).attr(Attr::Id, "account-id").text(who);
                 });
             });
         });
     })
 }
+fn person(ui: &mut Page, row: &Json) {
+    let who = txt(row, "account");
+    ui.el(Div).class("person").with(|ui| {
+        kicker(ui, match txt(row, "role") { "invited" => "Invitation pending", "admin" => "Workspace admin", role => role });
+        ui.el(H3).text(display(who));
+        if display(who) != who { ui.el(Code).class("meta").text(who); }
+    });
+}
+fn admin_link(ui: &mut Page, path: &str) { ui.el(A).class("button").href(&format!("{}/admin", path)).text("Workspace admin"); }
 pub(super) fn members(req: &Request, space: &Json, rows: &[Json]) -> Response {
     let path = workspace_path(num(space, "id"));
-    let owner = txt(space, "role") == "owner";
     page(req, 200, "Team directory", |ui| {
         trail(ui, space, "Team directory");
-        hero(ui, "Workspace / People", "Team directory", "Owners invite people. Members work the queue, assign issues and record resolutions.");
+        hero(ui, "Workspace / People", "Team directory", "These teammates can report, assign and resolve issues in this workspace.");
         ui.el(Div).class("split").with(|ui| {
             ui.el(Section).class("panel").with(|ui| {
-                ui.el(H2).class("panel-title").text(if owner { "Members and invitations" } else { "Workspace members" });
-                ui.el(Ul).class("directory").with(|ui| { for row in rows {
+                ui.el(H2).class("panel-title").text("Workspace members");
+                ui.el(Ul).class("directory").with(|ui| { for row in rows { ui.el(Li).with(|ui| person(ui, row)); } });
+            });
+            ui.el(Aside).class("rail").with(|ui| {
+                if manages(space) { ui.el(Section).class("station").with(|ui| {
+                    kicker(ui, "Team access"); ui.el(H2).text("Manage this workspace");
+                    ui.el(P).text("Invite people, review seats and see recent administrative activity."); admin_link(ui, &path);
+                }); }
+                ui.el(A).class("back").href(&path).text("Back to the inbox");
+            });
+        });
+    })
+}
+fn member_action(ui: &mut Page, path: &str, action: &str, who: &str, label: &str) {
+    ui.post(&format!("{}/{}", path, action)).with(|ui| {
+        hidden(ui, "account", who); ui.el(Button).class("secondary").text(label);
+    });
+}
+fn metric(ui: &mut Page, label: &str, value: &str) {
+    ui.el(Div).with(|ui| { ui.el(Dt).text(label); ui.el(Dd).text(value); });
+}
+pub(super) fn dashboard(req: &Request, space: &Json, people: &[Json], log: &[Json], next: Option<u32>) -> Response {
+    let path = workspace_path(num(space, "id"));
+    let owner = txt(space, "role") == "owner";
+    let used = num(space, "seats");
+    let pending = people.iter().filter(|p| txt(p, "role") == "invited").count();
+    page(req, 200, "Workspace admin", |ui| {
+        trail(ui, space, "Workspace admin");
+        hero(ui, if owner { "Workspace / Owner access" } else { "Workspace / Delegated access" }, "Workspace admin",
+            &format!("Manage access to {}. Invitations reserve seats until accepted or canceled.", txt(space, "name")));
+        ui.el(Dl).class("metrics").with(|ui| {
+            metric(ui, "Accepted members", &(people.len() - pending).to_string());
+            metric(ui, "Pending invitations", &pending.to_string());
+            metric(ui, "Seats reserved", &format!("{} / {}", used, SEAT_LIMIT));
+        });
+        ui.el(Nav).class("section-links").label("On this dashboard").with(|ui| {
+            for (target, label) in [("#people", "People"), ("#invite", "Invitations"), ("#admin-activity", "Activity")] { ui.el(A).href(target).text(label); }
+            ui.el(A).href(&path).text("Issue inbox");
+        });
+        ui.el(Div).class("split").with(|ui| {
+            ui.el(Section).class("panel").attr(Attr::Id, "people").with(|ui| {
+                ui.el(H2).class("panel-title").text("People and permissions");
+                ui.el(P).class("section-note").text(if owner { "Admins can invite people and remove unassigned members. Only you can grant or revoke admin access. Your owner seat is permanent." }
+                    else { "You can manage invitations and remove unassigned members. Only the owner can change admin access." });
+                ui.el(Ul).class("directory").with(|ui| { for row in people {
                     let who = txt(row, "account"); let role = txt(row, "role");
                     ui.el(Li).with(|ui| {
-                        ui.el(Div).with(|ui| {
-                            kicker(ui, if role == "invited" { "Invitation pending" } else { role });
-                            ui.el(H3).text(display(who));
-                            if display(who) != who { ui.el(Code).class("meta").text(who); }
-                        });
-                        if role == "invited" && owner {
-                            ui.post(&format!("{}/cancel", path)).with(|ui| { hidden(ui, "account", who); ui.el(Button).class("secondary").text("Cancel invitation"); });
-                        } else if owner && role == "member" {
-                            ui.el(Details).class("removal").with(|ui| {
-                                ui.el(Summary).text("Remove member");
-                                ui.el(P).text("This person will lose workspace access. Clear or reassign their issues first.");
-                                ui.post(&format!("{}/remove", path)).with(|ui| { hidden(ui, "account", who); ui.el(Button).class("secondary").text("Confirm removal"); });
+                        person(ui, row);
+                        if role == "invited" { member_action(ui, &path, "cancel", who, "Cancel invitation"); }
+                        else if role == "admin" && owner { member_action(ui, &path, "revoke", who, "Revoke admin access"); }
+                        else if role == "member" {
+                            ui.el(Div).class("person-actions").with(|ui| {
+                                if owner { member_action(ui, &path, "grant", who, "Grant admin access"); }
+                                ui.el(Details).class("removal").with(|ui| {
+                                    ui.el(Summary).text("Remove member");
+                                    ui.el(P).text(&format!("Remove {} from this workspace? Clear their assigned issues first. Their history will remain.", display(who)));
+                                    member_action(ui, &path, "remove", who, "Confirm removal");
+                                });
                             });
                         }
                     });
                 } });
             });
             ui.el(Aside).class("rail").with(|ui| {
-                if owner { ui.el(Section).class("station").with(|ui| {
+                ui.el(Section).class("station").attr(Attr::Id, "invite").with(|ui| {
                     kicker(ui, "Membership"); ui.el(H2).text("Invite a teammate");
-                    ui.el(P).text("Ask for the account ID on their Workspaces page. The invitation will appear there, ready to accept.");
-                    ui.post(&format!("{}/invites", path)).class("fields").with(|ui| {
-                        input(ui, "account", "Account ID", "", "128"); ui.el(Button).text("Send invitation");
-                    });
-                    ui.el(Small).text(&format!("{} of 24 seats reserved, including pending invitations.", rows.len()));
-                }); }
-                ui.el(A).class("back").href(&path).text("Back to the inbox");
+                    if used < SEAT_LIMIT {
+                        ui.el(P).text("Ask for the account ID on their Workspaces page. The invitation appears there; no email is sent.");
+                        ui.post(&format!("{}/invites", path)).class("fields").with(|ui| {
+                            input(ui, "account", "Account ID", "", "128"); ui.el(Button).text("Send invitation");
+                        });
+                    } else { ui.el(P).text("All seats are reserved. Cancel an unused invitation or remove an unassigned member before inviting someone new."); }
+                });
+                ui.el(Section).class("history").attr(Attr::Id, "admin-activity").with(|ui| {
+                    kicker(ui, "Access log / Newest first"); ui.el(H2).text("Administrative activity");
+                    if log.is_empty() { ui.el(P).class("section-note").text("No administrative changes on this page."); }
+                    else { ui.el(Ol).with(|ui| { for e in log { ui.el(Li).with(|ui| {
+                        ui.el(Small).text(txt(e, "recorded")); ui.el(H3).text(txt(e, "event"));
+                        ui.el(P).text(&format!("By {}", txt(e, "actor")));
+                        if txt(e, "actor") != txt(e, "subject") { ui.el(P).text(&format!("For {}", txt(e, "subject"))); }
+                    }); } }); }
+                    if let Some(n) = next { pager(ui, &format!("{}/admin?before={}#admin-activity", path, n), "Earlier activity"); }
+                    if req.query().get("before").is_some() { pager(ui, &format!("{}/admin#admin-activity", path), "Latest activity"); }
+                });
             });
         });
     })
@@ -231,7 +292,10 @@ pub(super) fn queue(req: &Request, space: &Json, rows: &[Json], next: Option<u32
         trail(ui, space, "Issue inbox");
         ui.el(Header).class("queue-head").with(|ui| {
             ui.el(Div).with(|ui| { kicker(ui, "Workspace / Shared inbox"); ui.el(H1).text(txt(space, "name")); });
-            ui.el(A).class("button secondary").href(&format!("{}/members", path)).text("Team directory");
+            ui.el(Nav).class("workspace-tools").label("Workspace tools").with(|ui| {
+                ui.el(A).class("button secondary").href(&format!("{}/members", path)).text("Team directory");
+                if manages(space) { admin_link(ui, &path); }
+            });
         });
         ui.el(Div).class("split").with(|ui| {
             ui.el(Section).class("panel").with(|ui| {

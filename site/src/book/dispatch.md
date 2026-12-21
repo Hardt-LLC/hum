@@ -54,6 +54,41 @@ These total functions check decisions at the boundary between an HTTP worker and
 
 These are predicates over the values passed to them. They do not prove that the host verified a credential, supplied the right roles, or committed the requested database operation. Check [identity policy](identity.html) and [transaction behavior](sql.html#transactions) separately.
 
+## Reserving capacity in a handler {#verified}
+
+`hum::verified::Quota` tracks **used** units, not free units. `Quota::new(used, limit)` returns `None` only if usage already exceeds the inclusive limit. `reserve(amount)` spends available units; `release(amount)` gives used units back. Both return a replacement quota or `None`, without changing the old one. Read either balance with `used()` or `remaining()`.
+
+For example, `Quota::new(2, 5)` has three units available. Reserving all three succeeds; reserving four does not. Releasing two from the original quota succeeds; releasing three does not. A zero limit is valid, but a zero reservation or release never is. All of this works through `u32::MAX`, even if adding the requested amount to usage would wrap. Choose a database column that can hold your application's limit: a PostgreSQL `INTEGER` cannot store the full `u32` range.
+
+## Writing with a checked revision {#revision}
+
+Two requests can both read the last available seat. To prevent both from taking it, pair the quota calculation with a conditional database write. Here the caller has authorized access to `team` and read `used`, `limit` and `observed` from **the same team row**. Only `expected` comes from the submitted revision. Every change to this row's usage or limit must advance its revision.
+
+```rust
+use hum::{Database, HttpResult, Json, Response};
+use hum::verified::{Quota, Revision, RevisionConflict};
+
+fn reserve_seat(db: &mut Database, team: u32, used: u32, limit: u32,
+                observed: u32, expected: u32) -> HttpResult {
+    let revision = Revision::advance(observed, expected)?;
+    let quota = Quota::new(used, limit)
+        .ok_or_else(|| Response::error(500, "Invalid stored seat count"))?;
+    let booked = quota.reserve(1)
+        .ok_or_else(|| Response::error(409, "No seats left"))?;
+    let changed = db.execute(
+        "UPDATE teams SET seats_used = ?, revision = ? WHERE id = ? AND revision = ?",
+        vec![Json::u32(booked.used()), Json::u32(revision.next()),
+             Json::u32(team), Json::u32(revision.observed())],
+    )?;
+    if changed == 0 { return Err(RevisionConflict.into()); }
+    Ok(Response::empty(204))
+}
+```
+
+With `id` as the primary key, the update can affect at most one row. `Revision::advance` rejects a stale expectation, revision zero, or a value with no signed SQL `INTEGER` successor. Its error converts to a `409 Conflict` response through `?`. A write that loses a race *after* this check changes zero rows; return the same conflict rather than claiming a booking. Database errors still propagate separately.
+
+**Proof boundary.** The total function `quota_remaining` accepts exactly `used ≤ limit` and proves that the two opening balances sum to the limit. Both changes use `bounded_transfer` in opposite directions. Its contract proves the exact debit and credit, conservation of their mathematical sum, and success for every positive, funded move within a quota. `next_revision` proves equality with the expectation and an exact, representable successor. The public types package these results; the proofs do not inspect the handler's SQL, authorize the team, control other writers, or establish that a transaction committed.
+
 ## What the proof covers {#scope}
 
 The event proof covers the lookup, not authorization, field validation, the HTML renderer, or the host and browser runtimes. A user can still send an action for any binding in their current view. Check access to the underlying resource in your application.

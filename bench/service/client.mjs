@@ -135,12 +135,58 @@ async function batch(scenario, units, clients, measure, offset = 0) {
   } finally { stopped = true; for (const a of agents) a.destroy(); }
 }
 
+// The audit query excludes its own backend, not unexpected application names.
+export function splitBudget(sessions) {
+  let readers = 0, writers = 0;
+  for (const {application_name, local} of sessions) {
+    assert.equal(local, true, 'Native split database connections must use a Unix socket');
+    if (application_name === 'hum-native-reader') readers++;
+    else if (application_name === 'hum-native-writer') writers++;
+    else assert.fail(`Unexpected native split session: ${application_name}`);
+  }
+  assert.equal(readers, 2, 'Expected two native reader connections');
+  assert.equal(writers, 1, 'Expected one native writer connection');
+  return {writer_connections: writers, reader_connections: readers, database_transport: 'unix'};
+}
+
+// Outside the clock, fill the lazy TCP pools and observe simultaneous work,
+// rather than inferring a read/write split from the number of idle connections.
+async function tcpBudget(db) {
+  const probes = Array.from({length: 5}, agent);
+  await db.query('BEGIN');
+  let pending;
+  try {
+    await db.query('LOCK TABLE notes IN ACCESS EXCLUSIVE MODE');
+    pending = Promise.allSettled(probes.map((a, i) => i < 3
+      ? exchange(a, 'GET', '/notes', 200, rows(fixture))
+      : exchange(a, 'PATCH', `/notes/${900 + i}`, 404, {draft:{body:'missing'}, ...ignoreErrorBody})));
+    const deadline = performance.now() + 1500;
+    for (;;) {
+      const {rows: locks} = await db.query(`SELECT mode FROM pg_locks WHERE locktype='relation' AND NOT granted
+        AND database=(SELECT oid FROM pg_database WHERE datname=current_database()) AND relation='notes'::regclass`);
+      if (locks.length >= 3) {
+        const readers = locks.filter(l => l.mode === 'AccessShareLock').length;
+        const writers = locks.filter(l => l.mode === 'RowExclusiveLock').length;
+        assert.deepEqual([locks.length, readers, writers], [3, 2, 1], 'Expected two concurrent reads and one write');
+        return {reader_connections: readers, writer_connections: writers, database_transport: 'tcp'};
+      }
+      assert.ok(performance.now() < deadline, 'Database connection budget not reached');
+      await delay(10);
+    }
+  } finally {
+    await db.query('ROLLBACK');
+    const results = pending && await pending;
+    for (const a of probes) a.destroy();
+    for (const result of results ?? []) if (result.status === 'rejected') throw result.reason;
+  }
+}
+
 async function trial() {
   const {Client} = await import('pg');
   const [framework, roundText, positionText, clientsText, warmText, unitsText, writerText, revision, pair] = process.argv.slice(2);
   const [round, clients, warm, units] = [roundText, clientsText, warmText, unitsText].map(Number);
-  const native = framework === 'hum-native';
-  const position = revision ? Number(pair) : native ? 'after-pool' : Number(positionText);
+  const native = framework === 'hum-native', split = framework === 'hum-split';
+  const position = revision ? Number(pair) : split ? 'after-native' : native ? 'after-pool' : Number(positionText);
   const db = new Client({connectionString: process.env.HUM_DATABASE});
   await db.connect();
   try {
@@ -178,18 +224,24 @@ async function trial() {
         database, clients, warmup_units: warm, measured_units: units, ...m}));
       return;
     }
-    if (native) {
-      const sessions = await db.query(`SELECT client_addr IS NULL AS local FROM pg_stat_activity
-        WHERE datname=current_database() AND application_name='hum-native'`);
-      assert.deepEqual(sessions.rows, [{local: true}]);
-    }
+    const sessions = async () => (await db.query(`SELECT application_name, client_addr IS NULL AS local
+      FROM pg_stat_activity WHERE datname=current_database() AND backend_type='client backend' AND pid<>pg_backend_pid()`)).rows;
+    if (native) assert.deepEqual(await sessions(), [{application_name: 'hum-native', local: true}]);
+    if (split) splitBudget(await sessions());
+    const tcp = !revision && !native && !split ? await tcpBudget(db) : undefined;
     const scenarios = ['postgres-crud', 'postgres-list', 'postgres-ssr'];
     for (let i = 0; i < scenarios.length; i++) {
       const scenario = scenarios[(round - 1 + i) % scenarios.length];
       await batch(scenario, warm, clients, false); await verify();
       const m = await batch(scenario, units, clients, true); await verify();
-      console.log(JSON.stringify({type: revision ? 'paired' : native ? 'native-sql' : 'trial', revision: revision || undefined,
-        framework, scenario, round, position, scenario_position: i + 1,
+      const budget = split ? splitBudget(await sessions()) : tcp;
+      if (tcp) {
+        const open = await sessions();
+        assert.ok(open.length > 0 && open.length <= tcp.reader_connections + tcp.writer_connections && open.every(s => !s.local),
+          'Unexpected session count or transport in TCP comparison');
+      }
+      console.log(JSON.stringify({type: revision ? 'paired' : split ? 'native-split' : native ? 'native-sql' : 'trial', revision: revision || undefined,
+        framework, scenario, round, position, scenario_position: i + 1, ...budget,
         database, clients, warmup_units: warm, measured_units: units, ...m}));
     }
   } finally { await db.end(); }

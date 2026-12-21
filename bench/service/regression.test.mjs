@@ -8,7 +8,7 @@ import {spawnSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
 
 const tool = fileURLToPath(new URL('./regression.mjs', import.meta.url));
-const sha = '9f2994eb5501d2cdd3130180899be1142ef72e28';
+const sha = '0127d68b5ceabf4d93c6afc9d2f68a97e540cc6d';
 const digest = 'b'.repeat(64);
 const operations = {'postgres-crud': ['create', 'read-created', 'update', 'read-updated', 'delete', 'read-deleted'],
   'postgres-list': ['list'], 'postgres-ssr': ['render'], 'postgres-write': ['update']};
@@ -17,7 +17,10 @@ function evidence(profile = 'measure') {
   const smoke = profile === 'smoke', rounds = smoke ? 1 : 3;
   const load = {clients: smoke ? 2 : 8, warmup_units: smoke ? 2 : 256, measured_units: smoke ? 4 : 2048};
   const rows = [{type: 'baseline', revision: sha, app_sha256: digest}, {type: 'environment', ...load,
-    profile: smoke ? 'smoke' : 'run', rounds, platform: 'linux/x64', sha256: {app: digest, gin: digest, axum: digest}, client_sha256: digest}];
+    profile: smoke ? 'smoke' : 'run', rounds, platform: 'linux/x64', sha256: {app: digest, gin: digest, axum: digest}, client_sha256: digest,
+    server_cpu: 0, database_cpu: 1, client_cpu: 1, server_memory_mib: 1024, database_memory_mib: 1024, client_memory_mib: 1024,
+    writer_connections: 1, reader_connections: 2, hum_native_connections: 1, hum_native_transport: 'unix', hum_pool_writers: [1,4],
+    hum_native_split: {workers: 8, writer_connections: 1, reader_connections: 2, database_transport: 'unix'}}];
   for (const revision of ['baseline', 'candidate']) rows.push({type: 'adapter', revision, scenario: 'sqlite-list',
     rows: 16, bytes: 879, queries_per_batch: 100, ns_per_query: Array(10).fill(1000)});
   for (let round = 1; round <= rounds; round++) {
@@ -30,8 +33,10 @@ function evidence(profile = 'measure') {
     }
     for (let i = 0; i < 3; i++) {
       const scenario = scenarios[(round - 1 + i) % 3], pos = {scenario_position: i + 1};
-      for (let j = 0; j < 3; j++) trial('trial', ['hum', 'gin', 'axum'][(round - 1 + j) % 3], scenario, j + 1, pos);
+      for (let j = 0; j < 3; j++) trial('trial', ['hum', 'gin', 'axum'][(round - 1 + j) % 3], scenario, j + 1,
+        {...pos, writer_connections: 1, reader_connections: 2, database_transport: 'tcp'});
       trial('native-sql', 'hum-native', scenario, 'after-pool', pos);
+      trial('native-split', 'hum-split', scenario, 'after-native', {...pos, writer_connections: 1, reader_connections: 2, database_transport: 'unix'});
       for (const framework of ['hum', 'hum-native']) {
         trial('paired', framework, scenario, round % 2 ? 1 : 2, {...pos, revision: 'baseline'});
         trial('paired', framework, scenario, round % 2 ? 2 : 1, {...pos, revision: 'candidate'});
@@ -72,6 +77,7 @@ test('one slow round or batch is not a regression; measurements on the good side
   e.codec = e.codec.replace('. 16 rows, 879 bytes: 100 ns/decode', '. 16 rows, 879 bytes: 900 ns/decode');
   const {status, json} = run(t, e, '--enforce');
   assert.equal(status, 0); assert.equal(json.status, 'ok'); assert.deepEqual(json.warnings, []);
+  assert.equal(json.metrics.length, 15);
 });
 
 test('matches by round, not file order or ratios of independent medians; boundary regressions warn and enforce', t => {
@@ -107,6 +113,27 @@ test('complete smoke validates the actual one-round workload without issuing a p
   assert.equal(status, 0); assert.equal(json.status, 'smoke'); assert.deepEqual(json.metrics, []); assert.match(markdown, /correctness only/i);
   e.rows.splice(e.rows.findIndex(r => r.type === 'native-sql'), 1);
   assert.equal(run(t, e).status, 2);
+});
+
+test('a split trial is mandatory and must match the shared budget, socket transport and rotated workloads', t => {
+  for (const damage of [
+    (e, row) => e.rows.splice(e.rows.indexOf(row), 1), (e, row) => e.rows.push(row),
+    (_, row) => { row.framework = 'hum-native'; }, (_, row) => { row.reader_connections = 1; },
+    (_, row) => { row.writer_connections = 2; }, (_, row) => { row.database_transport = 'tcp'; },
+    (_, row) => { row.position = 'after-pool'; }, (_, row) => { row.scenario_position = 3; },
+    (e) => { e.rows[1].hum_native_split.workers = 4; }, (e) => { delete e.rows[1].hum_native_split; },
+    (e) => { e.rows[1].hum_native_split.reader_connections = 3; }, (e) => { e.rows[1].hum_native_split.database_transport = 'tcp'; },
+    (e) => { e.rows[1].reader_connections = 1; }, (e) => { e.rows[1].server_cpu = 1; },
+    (e) => { e.rows[1].database_memory_mib = 2048; },
+    e => { e.rows.find(r => r.type === 'trial' && r.framework === 'gin').writer_connections = 4; },
+    e => { delete e.rows.find(r => r.type === 'trial' && r.framework === 'hum').reader_connections; },
+    e => { e.rows.find(r => r.type === 'trial' && r.framework === 'axum').database_transport = 'unix'; },
+  ]) {
+    const e = evidence('smoke'); damage(e, e.rows.find(r => r.type === 'native-split'));
+    const {status, json} = run(t, e);
+    assert.equal(status, 2, String(damage)); assert.equal(json.status, 'invalid');
+    assert.deepEqual(json.metrics, []);
+  }
 });
 
 test('invalid, truncated or incomparable evidence fails even without enforcement and leaves reports', t => {

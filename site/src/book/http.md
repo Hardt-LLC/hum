@@ -254,6 +254,54 @@ Root middleware applies to all routes. Inside a group, register middleware befor
 
 Automatic OPTIONS, routing failures and malformed bodies bypass this chain. Authentication does not grant access to any particular record. Check permissions before reading or changing it.
 
+## Limit, audit and cache a group {#service-layers}
+
+The native listener and the Node host run the same route middleware. In the [gateway example](https://github.com/Hardt-LLC/hum/blob/main/examples/gateway/src/main.rt), public help pages have a small quota and cache; staff routes use the same audit callback with stricter authorization. Run `./hum dev examples/gateway` from the checkout. In another terminal, make four requests in one minute:
+
+```
+for n in 1 2 3 4; do
+  curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:4317/help/upload
+done
+```
+
+Starting with a fresh worker, the first three return `200`; the fourth returns `429`. A cached response still costs one request. Here's how to attach the layers to your own routes:
+
+```rt One scope for public help
+use hum::{Response, Router};
+use hum::middleware::{AuditEvent, RateLimit};
+
+fn audit(event: AuditEvent<'_>) {
+    eprintln!("{} {} status={} denied={}", event.method, event.pattern, event.status, event.denied);
+}
+
+fn help(path: &str) -> Response {
+    match path {
+        "/help/upload" => Response::text(200, "Choose one file in the upload form."),
+        _ => Response::error(404, "Unknown topic"),
+    }
+}
+
+fn help_routes(app: &mut Router<()>) {
+    app.group("/help", |group| {
+        group.audit(audit);
+        group.rate_limit(RateLimit::new(3, 60, 128));
+        group.cached_read("/:topic", 300, 2, help);
+    });
+}
+```
+
+**Choose who gets charged.** `RateLimit::new(requests, window_seconds, max_users)` gives each verified `req.user()` its own fixed window. Anonymous callers share one separate allowance; a query parameter or identity header cannot buy another. The window boundaries are measured from creation on a monotonic clock. At most `max_users` (1–4,096) distinct verified IDs are tracked per window. A new ID at capacity gets `429`; existing IDs keep their remaining allowance. All buckets reset at the next window. To share one quota between disjoint groups, pass `limit.clone()` to each. Two calls to `new` create separate allowances.
+
+Use `group.require(Policy::User)` before `rate_limit` if anonymous requests should get `401` without spending quota. Add `Policy::Session`, `Policy::AnyRole(&[...])` or `Policy::AllRoles(&[...])` for narrower groups; a signed-in principal missing the requirement gets `403`. Guards, quota and providers run in registration order, including on HEAD. A denial skips later layers and the handler, not the after hooks of already-entered layers.
+
+**Cache public representations only.** `cached_read(pattern, ttl_seconds, capacity, render)` takes a noncapturing function of the decoded path alone. It receives no state, database, request, identity, query, request ID or context. Register only content safe for *every* caller to see: do not read globals, files, external services or other mutable inputs, and do not put credentials or private values in the path. Use `read` for account pages, SQL results, personalized responses or anything that varies by query. No ordinary `read` handler is cached automatically.
+
+The per-route cache uses the decoded path as its key. Only `200` HTML, JSON or text with at most 16 KiB of body and title combined is retained; errors, redirects, conflict alternatives and host actions such as downloads or streams are never stored. Each registration holds 1–256 entries; a fill at capacity evicts the oldest. Hits do not renew the TTL. Concurrent misses can both render. GET and HEAD use the same representation **after** all entry checks; each request still runs its own after hooks. Those hooks' responses are never cached. This buffer is internal to Rattle, not an HTTP cache directive.
+
+**Observe a dispatch, not a commit.** `audit` receives only the method, registered route pattern (such as `/staff/:team`), status after response hooks and `denied` (whether an entry check stopped the handler). It sees denials even if its registration follows the denying guard, and sees cache hits too. A handler's own `403` is not a guard denial. Automatic OPTIONS, routing misses, invalid bodies and requests rejected by the listener or host before dispatch do not trigger it. The event does not certify database commit, snapshot persistence, successful transport or receipt by the client. Use a transactional audit record for durable business events.
+
+Callbacks run synchronously: keep them short, and never use stdout in a hosted worker. The worker may suppress stderr; the example prints there for local development, not durable logging. The limiter and cache do not hold their locks across application callbacks or start background threads. Both are in memory: native workers sharing one router share its budgets, but separate hosted worker processes, replicas and routers with independently constructed limiters do not. A process restart discards its cache and counters. Enforce any fleet-wide quota at a shared boundary.
+
 ## Validate once and share the result {#context}
 
 `scope` applies middleware to a set of registrations without adding a path prefix. A policy is just a function that registers layers: call it in any scope or group that needs the same checks. Here two URLs accept `?limit=3`, while a third route needs no query parameter:

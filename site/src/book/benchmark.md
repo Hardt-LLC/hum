@@ -17,7 +17,7 @@ bench/service/bench.sh run > .hum/service-bench.jsonl
 
 ## What the service workloads do {#service-method}
 
-Every server starts against a new PostgreSQL 17.12 cluster on ordinary Docker volume storage. No tmpfs, relaxed durability, bulk requests or response caches. The driver creates 17 numbered notes in descending order through HTTP. The list and board must return only the first 16 in ascending order. Each body includes non-ASCII text, quotes and HTML metacharacters.
+Each position in the Hum/Gin/Axum rotation starts a new PostgreSQL 17.12 cluster on ordinary Docker volume storage. The extra Hum deployments use fresh databases on that position's cluster. No tmpfs, relaxed durability, bulk requests or response caches. The driver creates 17 numbered notes in descending order through HTTP. The list and board must return only the first 16 in ascending order. Each body includes non-ASCII text, quotes and HTML metacharacters.
 
 - **`postgres-crud`:** One unit creates a uniquely keyed note with `POST`, reads it back, updates it with `PATCH`, reads the new value, deletes it and reads the key again. Each of the six requests is a separate committed transaction. Reads return an array: a single exact row before deletion and an empty array afterwards.
 - **`postgres-list`:** One unit fetches the first 16 rows ordered by primary key. The client checks every key and body in order after decoding the JSON. JSON encoders can differ in escaping or field order without changing the values.
@@ -26,6 +26,8 @@ Every server starts against a new PostgreSQL 17.12 cluster on ordinary Docker vo
 Hum runs `node host/server.mjs --port 4317 -- /bench/app` with `HUM_DATABASE` set and `HUM_READERS=2`. The built Rattle executable runs directly as the application worker, not through a per-request container or QEMU. The host's normal worker protocol and SQL adapter remain in the measured path. Gin uses pgx pools; Axum uses deadpool-postgres and tokio-postgres. All three have one writer connection and two reader connections, execute parameterized SQL, use serializable writes and repeatable-read, read-only reads, and send successful replies only after commit. Each has a single logical server CPU; the client and PostgreSQL share another. Each container has a 1 GiB memory limit. Builds use the pinned compilers and optimized configurations, not development servers.
 
 Before timing, the driver checks field validation, duplicate keys and missing mutations. A **separate PostgreSQL session** confirms that inserts, updates and deletes committed and that rejected writes did not alter the row. Every response in warm-up and measurement must pass its workload checks. The driver also verifies the complete table outside each timed batch. A timeout, unexpected result or process failure invalidates the run; do not use partially written JSON lines.
+
+For each of the three TCP servers, the auditor briefly locks `notes` outside the timed batches. It sends three reads and two updates to missing IDs, observes two waiting read locks and one waiting write lock in `pg_locks`, then releases the lock and checks all five responses. This exercises lazy pools without assuming all their connections stay open. After each scenario it checks that at most three application sessions are open, all over TCP. Each `trial` row records the observed read/write concurrency and transport; the report rejects missing or mismatched budgets.
 
 Each closed-loop client sends one HTTP/1.1 request at a time over keep-alive. Batches start with fresh sockets. Server order rotates by round, as does scenario order; startup, seeding, correctness probes, warm-up and final database checks are not timed. A service result is not framework-only overhead: it includes network, pooling, serialization, validation, PostgreSQL, storage and the service's runtime. CPU contention between database and client, shared VM hardware, warm caches and durable-write latency can affect the results. A growing production dataset, a remote database and open-loop arrivals are different workloads.
 
@@ -47,9 +49,17 @@ After each Hum pool pair, the script creates another empty database and starts t
 jq -r 'select(.type == "native-sql") | [.round,.scenario,.requests_per_second,.p95_us] | @tsv' .hum/service-bench.jsonl
 ```
 
+The next trial starts `/bench/app --hum-native 8 --postgres 3 --readers 2` on a fresh database named `native`. Eight HTTP workers share one writer and two reserved readers. This matches the database connection limits, workload, CPU placement and memory limits of hosted Hum, Gin and Axum, **not** their transport or scheduling: split native uses a Unix socket instead of TCP and always follows single-connection native, outside the three-server rotation.
+
+Before timing and after each measured scenario, the separate audit session checks `pg_stat_activity` for exactly two `hum-native-reader` sessions and one `hum-native-writer`, all over the Unix socket, with no other client sessions besides the auditor. The `hum_native_split` environment field records the configured budget. Each round (including smoke) adds three `native-split` rows for `hum-split`: CRUD, list and SSR. Each records the observed reader and writer counts and database transport. Compare those rows to `trial` rows for the same scenario and round, not to `pool` or `paired` rows:
+
+```
+jq -r 'select((.type == "native-split" or .type == "trial") and .scenario == "postgres-list") | [.round,.framework,.requests_per_second,.p95_us] | @tsv' .hum/service-bench.jsonl
+```
+
 ## Compare two Hum revisions {#paired}
 
-The benchmark workflow checks out the shipped [alpha.12 revision](https://github.com/Hardt-LLC/hum/tree/9f2994eb5501d2cdd3130180899be1142ef72e28) and builds the same SQL app and codec probe at both revisions. It measures both versions on the same machine and PostgreSQL cluster with fresh databases, switching which revision goes first by round. Each pair uses the same client, workload, installed dependencies, CPU placement and durability checks. Compare hosted to hosted, and native to native. These rows are not additional Gin or Axum trials, and the baseline is not a set of old timings from another VM.
+The benchmark workflow checks out the shipped [alpha.13 revision](https://github.com/Hardt-LLC/hum/tree/0127d68b5ceabf4d93c6afc9d2f68a97e540cc6d) and builds the same SQL app and codec probe at both revisions. It measures both versions on the same machine and PostgreSQL cluster with fresh databases, switching which revision goes first by round. Each pair uses the same client, workload, installed dependencies, CPU placement and durability checks. Compare hosted to hosted, and single-connection native to single-connection native. Split native has no alpha.13 pair: its evidence is required, but it does not add a regression metric. These rows are not additional Gin or Axum trials, and the baseline is not a set of old timings from another VM.
 
 To reproduce, build `bench/service/app` in both trusted checkouts and pass the absolute path of the older checkout in `HUM_BENCH_BASELINE` when running the current script. The `baseline` record identifies its commit and executable digest. The `paired` rows record the version, transport, position, throughput and latency for each of CRUD, the JSON list and the HTML board.
 
@@ -72,13 +82,13 @@ A smoke run checks evidence completeness but never gives a performance verdict, 
 
 ## Read service evidence {#service-results}
 
-The [alpha.12 release](https://github.com/Hardt-LLC/hum/releases/tag/v0.1.0-alpha.12) includes raw trials and runner details. Filter by `type`: `trial` for the three hosted service stacks, `pool` for writer scaling, `native-sql` for direct PostgreSQL and `paired` for the two versions of each Hum deployment. The counter baseline is a different workload. Different runner hardware can change the numbers even when the code is unchanged.
+Filter by `type`: `trial` for hosted Hum, Gin and Axum; `pool` for writer scaling; `native-sql` for single-connection native; `native-split` for the native one-writer/two-reader deployment; and `paired` for the two matched Hum revisions. The counter baseline is a different workload. Different runner hardware can change the numbers even when the code is unchanged.
 
 With a baseline, the `adapter` rows isolate the SQLite query and JSON result path. Both versions read the same 16 rows from an in-memory database in one Node process. The harness alternates the order of execution, discards four warm-up batches and reports nanoseconds per query for ten batches of 100. It checks the exact JSON result outside each timed batch. These times exclude HTTP, process communication, disk and transaction setup.
 
 For a narrower measurement, build `./hum build bench/service/codec` and run `./hum worker bench/service/codec`. It checks a 16-row JSON round trip, then times decoding and encoding separately over five batches of 100 operations. The medians include allocation and dropping the decoded rows or encoded string, not the database, process communication or HTTP. The service artifact includes this output as `codec.txt`. See [request timings](operations.html#timing) to separate SQL calls and finalization on a running server.
 
-`service-bench.jsonl` starts with an environment record (image IDs/digests, executable hashes, Node and driver versions, CPU placement, limits and load). HTTP trial rows identify the framework, scenario, round and position. Throughput counts **HTTP requests**, not CRUD cycles. The aggregate p50, p95 and p99 are nearest-rank **microseconds per HTTP request**, including body consumption and validation; `operations` breaks these out by CRUD step. Compare one scenario at a time and retain the individual trials:
+The environment record in `service-bench.jsonl` identifies image IDs/digests, executable hashes, Node and driver versions, CPU placement, limits and load. HTTP trial rows identify the framework, scenario, round and position. Throughput counts **HTTP requests**, not CRUD cycles. The aggregate p50, p95 and p99 are nearest-rank **microseconds per HTTP request**, including body consumption and validation; `operations` breaks these out by CRUD step. Compare one scenario at a time and retain the individual trials:
 
 ```
 jq -r 'select(.type == "trial" and .scenario == "postgres-crud") | [.round,.framework,.requests,.requests_per_second,.p95_us] | @tsv' .hum/service-bench.jsonl
