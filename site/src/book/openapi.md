@@ -45,6 +45,23 @@ app.openapi("Release tasks", "1.0", vec![]);
 
 The title and version describe your API. Hum puts each registered method under its path, converts `:id` to `{id}`, and supplies a required string parameter for each unannotated capture. It does not guess whether a handler returns JSON, HTML, a redirect or an empty response. Until you document a status, readers see an unspecified `default` response.
 
+## Register a route and its contract together {#api-route}
+
+For JSON endpoints, use the [runnable `api_route!` example](http.html#api-route) instead of registering a route and describing it separately. For example, given an `Open<'a>` input and an `Incident` output:
+
+```rt Register a JSON-only endpoint
+let open = api_route!(app, post, "/api/incidents", "Open an incident", json: Open<'_> => 201, Incident, create);
+app.openapi("On-call", "1", vec![open]);
+```
+
+This calls `create(&mut state, input)` after validation and serializes `Ok(incident)` at `201`. The same types supply the closed request and response schemas. `query:` produces one parameter per field; `Option<T>` is optional, not nullable. `body:` advertises JSON **and** URL-encoded forms; `json:` and `form:` advertise only their own media type. A `path:` type must have one required scalar field per capture **including group prefixes**, with the exact capture names. Use local patterns inside groups: `"/"` documents the group root. Collect the returned operations and publish them once on the root router.
+
+The operation includes `400` for malformed input and invalid path or query fields. A body adds `413` for size, `415` for media type, and `422` for field validation. These responses use the `ApiError` schema. A JSON success needs a `2xx` status that permits a body (not `204` or `205`). Document additional domain outcomes on the returned value: `let open = open.response(409, "An incident with that key is already open");`. Error responses returned by your handler are not converted to the success type.
+
+If a handler also returns plain text for a status already documented as JSON, use `open.also_response(422, "text/plain", ApiSchema::String, "Invalid fields or unavailable service")`. This sets the shared description and adds the text schema without dropping the JSON binding error. The other supported additional types are `text/html` and `application/octet-stream`. Register each status and each representation only once.
+
+Use `json:` for nested lists. A query string or URL-encoded form can bind scalars and repeated scalars, not arrays of arrays. Hum rejects incompatible declarations at startup, including `body:` routes that promise both formats.
+
 ## Describe what a handler accepts and returns {#operations}
 
 Derive `ApiInput` on a request struct and `ApiObject` on a response struct. The field names and types drive both the schema and the code that reads or writes those fields. For example, the task board uses these declarations for `PATCH /api/tasks/:id`:
@@ -85,7 +102,7 @@ The handler reads `req.bind_json::<Status>()` and returns `Response::json(200, t
 
 Both derives support named structs with no type parameters and at most one borrow lifetime. Object schemas reject extra properties. An `ApiObject` can contain another `ApiObject`; `Vec::<Task>::api_schema()` describes a list of tasks. Schemas expand inline. Recursive types and more than 32 levels of arrays and objects are rejected at schema construction. Represent links to other nodes with IDs instead.
 
-Input fields accept the scalar types above and their list/optional forms. The schema describes the wire shape; describe normalization and application rules in the operation text. For instance, a limit on trimmed text is not a `maxLength` constraint on the raw JSON string.
+Input fields accept the scalar types above and their list/optional forms. A derived input string schema describes trimming, rejection of empty text and NUL, and any `max_chars` limit. It does not publish the trimmed limit as `maxLength`: surrounding whitespace can make a valid raw string longer. Document additional application rules in the operation text.
 
 Use `.form_body(Status::api_schema(), description)` for the same type bound with `req.bind_form::<Status>()`. Use `.query("state", String::api_schema(), false, description)` for an optional query field and `.response(204, "Task deleted")` when there is no payload. Path parameters are always required.
 

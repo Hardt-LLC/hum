@@ -28,10 +28,10 @@ function archive(chapters, output) {
     ...template.flatMap(([dir, files]) => files.map(file => join(dir, file))),
     'README.md', 'package.json', 'package-lock.json', 'host/new.mjs', 'host/generate.mjs', 'install-hum.py',
     'host/generate-admin.mjs', 'host/generate-desk.mjs', 'host/admin.css', 'host/generate-query.mjs', 'host/ci.yml', 'tests/records.test.mjs',
-    ...['counter', 'desk', 'server', 'api', 'gateway', 'ledger', 'native', 'jobs', 'dispatch', 'catalog', 'fieldnotes', 'relay', 'triage'].flatMap(app =>
+    ...['counter', 'desk', 'server', 'api', 'gateway', 'ledger', 'native', 'jobs', 'dispatch', 'catalog', 'fieldnotes', 'relay', 'triage', 'oncall'].flatMap(app =>
       ['BUILD.bazel', 'src/main.rt'].map(file => `examples/${app}/${file}`)),
     'examples/relay/app.js', 'examples/triage/src/pages.rt', 'examples/triage/src/billing.rt',
-    ...['counter', 'desk', 'server', 'gateway', 'dispatch', 'fieldnotes', 'relay', 'triage'].map(app => `examples/${app}/app.css`),
+    ...['counter', 'desk', 'server', 'gateway', 'dispatch', 'fieldnotes', 'relay', 'triage', 'oncall'].map(app => `examples/${app}/app.css`),
     ...['Dockerfile', '.dockerignore', 'bench.sh', 'client/main.go', 'client/main_test.go', 'gin/go.mod', 'gin/go.sum',
       'gin/main.go', 'axum/Cargo.toml', 'axum/Cargo.lock', 'axum/src/main.rs'].map(file => `bench/http/${file}`),
     ...['Dockerfile', 'bench.sh', 'client.mjs', 'client.test.mjs', 'regression.mjs', 'regression.test.mjs', 'rows.mjs',
@@ -42,7 +42,7 @@ function archive(chapters, output) {
     ...['app/BUILD.bazel', 'app/src/main.rt', 'run.sh', 'drill.mjs', 'postgres.sh', 'postgres.mjs'].map(file => `bench/reliability/${file}`),
     ...['auth', 'board', 'browser', 'catalog', 'export', 'fieldnotes', 'files', 'gateway', 'generate', 'http', 'ledger', 'live', 'new', 'operations', 'policy', 'release', 'security', 'tools',
       'service', 'site', 'sql', 'state', 'store', 'streams', 'watch', 'dispatch', 'identity', 'jobs', 'native', 'postgres', 'redis',
-      'package', 'pg-tunnel', 'relay', 'relay-browser', 's3', 'triage', 'triage-browser'].map(name => `tests/${name}.test.mjs`),
+      'package', 'pg-tunnel', 'relay', 'relay-browser', 's3', 'triage', 'triage-browser', 'visits', 'oncall', 'oncall-browser'].map(name => `tests/${name}.test.mjs`),
     'site/build.mjs', 'site/demo.mjs', 'site/dispatch.js', 'site/dispatch-worker.js', 'site/BUILD.bazel', ...assets.map(file => `site/assets/${file}`),
     ...['main', 'home', 'docs', 'book', 'prose', 'listing'].map(name => `site/src/${name}.rt`),
     ...chapters.map(slug => `site/src/book/${slug}.md`),
@@ -64,7 +64,7 @@ function archive(chapters, output) {
   execFileSync('tar', ['-czf', join(output, 'hum-cli.tar.gz'), '--', ...cliFiles], {cwd: root, env});
   const temp = mkdtempSync(join(tmpdir(), 'hum-download-'));
   try {
-    for (const [name, example] of [['starter', 'counter'], ['server', 'server'], ['api', 'api'], ['sql', 'dispatch'], ['jobs', 'jobs'], ['fieldnotes', 'fieldnotes'], ['relay', 'relay'], ['triage', 'triage'], ['native', 'native']]) {
+    for (const [name, example] of [['starter', 'counter'], ['server', 'server'], ['api', 'api'], ['sql', 'dispatch'], ['jobs', 'jobs'], ['fieldnotes', 'fieldnotes'], ['relay', 'relay'], ['triage', 'triage'], ['oncall', 'oncall'], ['native', 'native']]) {
       const cwd = createProject(join(temp, name), example);
       execFileSync('tar', ['-czf', join(output, `hum-${name}.tar.gz`), '.'], {cwd, env});
     }
@@ -113,7 +113,7 @@ function build(bundleDir) {
     return;
   }
   const files = [...assets.map(name => '/assets/' + name), '/hum.tar.gz', '/hum-starter.tar.gz', '/hum-server.tar.gz',
-    '/hum-api.tar.gz', '/hum-sql.tar.gz', '/hum-jobs.tar.gz', '/hum-fieldnotes.tar.gz', '/hum-relay.tar.gz', '/hum-triage.tar.gz', '/hum-native.tar.gz', '/hum-cli.tar.gz'];
+    '/hum-api.tar.gz', '/hum-sql.tar.gz', '/hum-jobs.tar.gz', '/hum-fieldnotes.tar.gz', '/hum-relay.tar.gz', '/hum-triage.tar.gz', '/hum-oncall.tar.gz', '/hum-native.tar.gz', '/hum-cli.tar.gz'];
   const manifest = pathToFileURL(join(output, 'routes.json'));
   writeFileSync(manifest, JSON.stringify({pages: [...pages], assets: files.map(path => [path, types[extname(path)]])}));
   return manifest;

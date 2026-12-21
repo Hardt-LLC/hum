@@ -63,6 +63,7 @@ jobs:
           HUM_TEST_OTLP_TLS: '1'
           HUM_TEST_S3_GATEWAY: ${{ runner.temp }}/versitygw_v1.12.0_Linux_x86_64/versitygw
           HUM_TEST_TRIAGE: postgres://postgres:hum-ci-only@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/hum_triage
+          HUM_TEST_ONCALL: postgres://postgres:hum-ci-only@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/hum_oncall
           HUM_TEST_POSTGRES: postgres://postgres:hum-ci-only@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/hum_test
           HUM_TEST_RECOVERY_POSTGRES: postgres://postgres:hum-ci-only@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/hum_recovery
           HUM_TEST_DISPATCH: postgres://postgres:hum-ci-only@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/hum_dispatch
@@ -76,6 +77,7 @@ jobs:
           docker exec ${{ job.services.postgres.id }} createdb -U postgres hum_catalog
           docker exec ${{ job.services.postgres.id }} createdb -U postgres hum_journal
           docker exec ${{ job.services.postgres.id }} createdb -U postgres hum_triage
+          docker exec ${{ job.services.postgres.id }} createdb -U postgres hum_oncall
           docker exec ${{ job.services.postgres.id }} createdb -U postgres hum_jobs
           # Exercise fresh logins and rotation without access to keys outside Hum.
           docker exec ${{ job.services.redis.id }} redis-cli -e ACL SETUSER hum-ci reset on '>hum-ci-only' '~hum:*' \
@@ -87,7 +89,9 @@ jobs:
         env:
           HUM_BROWSER: chrome
         run: |
-          ./hum release examples/server hum-server:local
+          if HUM_VISITS=1 ./hum release examples/desk hum-invalid:local 2> "$RUNNER_TEMP/visits-error"; then exit 1; fi
+          grep -F 'requires a hosted HTTP router' "$RUNNER_TEMP/visits-error"
+          HUM_VISITS=1 ./hum release examples/server hum-server:local
           bash bench/reliability/run.sh smoke
           bash bench/reliability/postgres.sh smoke
           node --test --test-name-pattern='guarded rollback' tests/release.test.mjs
@@ -269,6 +273,19 @@ jobs:
           ./hum package restore
           ./hum package status --json | jq -e '.ok and all(.entries[]; .state == "verified")'
           ./hum test
+      - name: Run the installed incident desk and its progressive HTML client
+        run: |
+          "$RUNNER_TEMP/installer/.local/bin/hum" new --oncall --ci "$RUNNER_TEMP/incidents"
+          cd "$RUNNER_TEMP/incidents"
+          ./hum test
+          ./hum openapi | jq -e '.paths["/api/incidents"].post.responses["201"].content["application/json"].schema'
+          HUM_VISITS=1 ./hum serve app 4324 &
+          pid=$!
+          trap 'kill "$pid"; wait "$pid" || true' EXIT
+          base=http://127.0.0.1:4324
+          curl -fsS --retry 10 --retry-delay 1 --retry-connrefused "$base/readyz"
+          curl -fsS "$base/" | grep -q 'src="/app.js" nonce="'
+          curl -fsS "$base/app.js" | cmp - web/visit.js
       - name: Exercise the installed WebSocket room with its optional adapter
         run: |
           "$RUNNER_TEMP/installer/.local/bin/hum" new --relay --ci "$RUNNER_TEMP/relay"

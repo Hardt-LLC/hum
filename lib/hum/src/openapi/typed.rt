@@ -61,10 +61,19 @@ impl<T: ApiValue> ApiProperty for Option<T> {
 pub trait ApiInputField<'a>: Sized {
     type Limit: Copy;
     fn read(fields: &Fields<'a>, name: &'static str, max_chars: Option<Self::Limit>) -> Result<Self, Invalid>;
+
+    fn describe(_schema: &mut ApiSchema, _max_chars: Option<Self::Limit>) {}
+
+    fn input_property(name: &'static str, max_chars: Option<Self::Limit>) -> (&'static str, ApiSchema, bool) where Self: ApiProperty {
+        let (_, mut schema, required) = Self::property(name, 1);
+        Self::describe(&mut schema, max_chars);
+        (name, schema, required)
+    }
 }
 
 impl<'a> ApiInputField<'a> for &'a str {
     type Limit = usize;
+    fn describe(schema: &mut ApiSchema, limit: Option<usize>) { *schema = ApiSchema::InputText(limit); }
     fn read(fields: &Fields<'a>, name: &'static str, max_chars: Option<usize>) -> Result<Self, Invalid> {
         fields.text(name, max_chars.unwrap_or(usize::MAX))
     }
@@ -72,6 +81,7 @@ impl<'a> ApiInputField<'a> for &'a str {
 
 impl<'a> ApiInputField<'a> for String {
     type Limit = usize;
+    fn describe(schema: &mut ApiSchema, limit: Option<usize>) { *schema = ApiSchema::InputText(limit); }
     fn read(fields: &Fields<'a>, name: &'static str, max_chars: Option<usize>) -> Result<Self, Invalid> {
         fields.text(name, max_chars.unwrap_or(usize::MAX)).map(|text| text.to_string())
     }
@@ -93,6 +103,9 @@ impl<'a> ApiInputField<'a> for u32 {
 
 impl<'a, T: ApiInputField<'a>> ApiInputField<'a> for Vec<T> {
     type Limit = T::Limit;
+    fn describe(schema: &mut ApiSchema, limit: Option<Self::Limit>) {
+        if let ApiSchema::Array(item) = schema { T::describe(item, limit); }
+    }
     fn read(fields: &Fields<'a>, name: &'static str, max_chars: Option<Self::Limit>) -> Result<Self, Invalid> {
         fields.list(name, |item| T::read(item, name, max_chars))
     }
@@ -100,6 +113,7 @@ impl<'a, T: ApiInputField<'a>> ApiInputField<'a> for Vec<T> {
 
 impl<'a, T: ApiInputField<'a>> ApiInputField<'a> for Option<T> {
     type Limit = T::Limit;
+    fn describe(schema: &mut ApiSchema, limit: Option<Self::Limit>) { T::describe(schema, limit); }
     fn read(fields: &Fields<'a>, name: &'static str, max_chars: Option<Self::Limit>) -> Result<Self, Invalid> {
         if fields.has(name) { T::read(fields, name, max_chars).map(Some) } else { Ok(None) }
     }
@@ -141,7 +155,8 @@ macro_rules! ApiInput {
     }) => {
         impl $($generics)* $name $($generics)* {
             pub fn api_schema() -> $crate::ApiSchema {
-                $crate::ApiSchema::object(vec![$(<$ty as $crate::ApiProperty>::property(stringify!($field), 1)),*])
+                $crate::ApiSchema::object(vec![$(<$ty as $crate::ApiInputField<'_>>::input_property(
+                    stringify!($field), $crate::ApiInput!(@limit $($limit)?))),*])
             }
         }
         impl<$life> $crate::Bind<$life> for $name $($generics)* {

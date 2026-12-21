@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { isIP } from 'node:net';
 import { error } from './worker.mjs';
 
-const unavailable = () => error(503, 'Redis is unavailable.');
+const unavailable = () => Object.assign(error(503, 'Redis is unavailable.'), {code:'HUM_REDIS_UNAVAILABLE'});
 const digest = value => createHash('sha256').update(value).digest('hex');
 
 // Only the server can mint IDs. Never use a raw cookie, verifier or access key as a Redis key.
@@ -70,25 +70,57 @@ export function createRedis(value, namespace) {
     options = connection(value);
   } catch { throw new TypeError('Invalid Hum Redis configuration.'); }
   const prefix = `hum:${namespace}:`, queue = prefix + 'jobs';
-  let client;
-  function close() { client?.disconnect(); }
+  const timeout = 3000;
+  let client, lost, up = false, closed = false;
+  // A late command rejection or socket event belongs to its own connection,
+  // never to a replacement. Report each established connection loss only once.
+  function drop(connection) {
+    if (connection !== client) return;
+    client = undefined;
+    const notify = up && !closed ? lost : undefined;
+    lost = undefined; up = false;
+    connection.disconnect();
+    notify?.();
+  }
   async function command(name, ...args) {
-    try { return await client[name](...args); }
-    catch { close(); throw unavailable(); }
+    if (!up) throw unavailable();
+    const connection = client;
+    try {
+      const value = await connection[name](...args);
+      if (connection !== client) throw unavailable();
+      return value;
+    } catch { drop(connection); throw unavailable(); }
+  }
+  async function ping(connection) {
+    if (await connection.ping() !== 'PONG' || connection !== client) throw unavailable();
   }
   return {
+    get available() { return up && client.status === 'ready'; },
     async connect(onClose) {
+      let connection, timer;
       try {
         const {Redis} = await import('ioredis');
-        client = new Redis({...options, lazyConnect: true, enableOfflineQueue: false, retryStrategy: null,
-          autoResendUnfulfilledCommands: false, maxRetriesPerRequest: 0, connectTimeout: 3000, commandTimeout: 3000});
-        client.on('error', close); // Never log credentials or connection details.
-        await client.connect();
-        await client.ping();
-        if (onClose) client.once('close', onClose);
-      } catch { close(); throw unavailable(); }
+        if (closed || client) throw unavailable();
+        connection = client = new Redis({...options, lazyConnect:true, enableOfflineQueue:false, retryStrategy:null,
+          autoResendUnfulfilledCommands:false, maxRetriesPerRequest:0, connectTimeout:timeout, commandTimeout:timeout});
+        const disconnect = () => drop(connection);
+        connection.on('error', disconnect).once('close', disconnect);
+        // Bound the entire handshake, including AUTH, SELECT and loading checks.
+        await Promise.race([connection.connect().then(() => ping(connection)), new Promise((_, reject) => {
+          timer = setTimeout(() => reject(unavailable()), timeout).unref();
+        })]);
+        if (connection !== client) throw unavailable();
+        lost = onClose; up = true;
+      } catch { if (connection) drop(connection); throw unavailable(); }
+      finally { clearTimeout(timer); }
     },
-    close,
+    async check() {
+      if (!up) return false;
+      const connection = client;
+      try { await ping(connection); return true; }
+      catch { drop(connection); return false; }
+    },
+    close() { closed = true; if (client) drop(client); },
     records(scope, total, perUser = total) {
       const index = prefix + digest(scope);
       const key = id => index + ':id:' + digest(id);

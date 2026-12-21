@@ -226,6 +226,144 @@ fn typed_query_and_form_arguments_cannot_fill_each_others_missing_fields() {
     assert_eq!(app.state, 1);
 }
 
+#[derive(crate::ApiInput)]
+struct TicketKey<'a> { team: &'a str, id: u32 }
+#[derive(crate::ApiInput)]
+struct TicketEdit<'a> { #[max_chars(3)] title: &'a str, done: Option<bool> }
+#[derive(crate::ApiObject)]
+struct Ticket<'a> { id: u32, title: &'a str, done: Option<bool> }
+#[derive(crate::ApiObject)]
+struct TeamTicket<'a> { team: &'a str, ticket: Ticket<'a> }
+
+#[test]
+fn declared_api_routes_bind_then_encode_the_same_contract_they_publish() {
+    use crate::{Json, api_route};
+    fn patch<'a>(calls: &mut u32, req: &Request, key: TicketKey<'a>, edit: TicketEdit<'a>) -> Result<TeamTicket<'a>, Response> {
+        assert_eq!(req.method(), "PATCH");
+        if key.id == 0 { return Err(Response::text(409, "reserved")); }
+        if edit.title == "old" { return Err(Response::text(422, "archived")); }
+        *calls += 1;
+        Ok(TeamTicket { team: key.team, ticket: Ticket { id: key.id, title: edit.title, done: edit.done } })
+    }
+    fn lookup<'a>(_: &u32, key: TicketKey<'a>) -> Result<&'a str, Response> { Ok(key.team) }
+    fn search<'a>(_: &u32, edit: TicketEdit<'a>) -> Result<&'a str, Response> { Ok(edit.title) }
+    fn submit(_: &mut u32, edit: TicketEdit<'_>) -> Result<bool, Response> { Ok(edit.done.unwrap_or(false)) }
+    let mut app = Router::new(0u32);
+    let mut ops = vec![api_route!(app, read, "/search", "Search", query: TicketEdit<'_> => 200, &str, search),
+                       api_route!(app, post, "/submit", "Submit", json: TicketEdit<'_> => 201, bool, submit),
+                       api_route!(app, put, "/submit", "Replace", form: TicketEdit<'_> => 200, bool, submit)];
+    app.group("/teams/:team", |teams| teams.group("/tickets/:id", |tickets| {
+        ops.push(api_route!(tickets, read, "/", "Look up", path: TicketKey<'_> => 200, &str, lookup));
+        ops.push(api_route!(tickets, patch, "/", "Edit", request, path: TicketKey<'_>, body: TicketEdit<'_> => 200, TeamTicket<'_>, patch)
+            .response(409, "Reserved ticket")
+            .also_response(422, "text/plain", crate::ApiSchema::String, "Invalid fields or archived ticket"));
+    }));
+    app.openapi("Tickets", "1", ops);
+    let path = "/teams/%C3%A9/tickets/7";
+    let form = "application/x-www-form-urlencoded";
+    let json = "application/json";
+    for (target, media, body, status) in [(path, json, r#"{"title":"a","title":"b"}"#, 400),
+        (path, form, "title=a&title=b", 422), (path, json, r#"{"title":"four"}"#, 422),
+        (path, json, r#"{"title":"a","done":null}"#, 422), (path, "text/plain", "title=a", 415),
+        ("/teams/a/tickets/no", json, "{}", 400)] {
+        assert_eq!(app.handle("PATCH", target, media, body).status(), status);
+    }
+    let conflict = app.handle("PATCH", "/teams/a/tickets/0", form, "title=a");
+    assert_eq!(conflict.status(), 409);
+    assert_eq!(conflict.kind(), "text");
+    assert_eq!(conflict.body(), "reserved");
+    let archived = app.handle("PATCH", path, form, "title=old");
+    assert_eq!((archived.status(), archived.kind(), archived.body()), (422, "text", "archived"));
+    assert_eq!(app.state, 0);
+    for (media, body, expected) in [(form, "title=+a+", r#"{"team":"é","ticket":{"id":7,"title":"a"}}"#),
+        (json, r#"{"title":" 雪 ","done":false}"#, r#"{"team":"é","ticket":{"id":7,"title":"雪","done":false}}"#)] {
+        let reply = app.handle("PATCH", path, media, body);
+        assert_eq!(reply.status(), 200);
+        assert_eq!(Json::parse(reply.body()), Json::parse(expected));
+    }
+    assert_eq!(app.state, 2);
+    assert!(app.reads_only());
+    assert_eq!(app.handle("GET", path, "", "").body(), "\"é\"");
+    assert_eq!(app.handle("GET", "/search?title=a&title=b", "", "").status(), 400);
+    assert_eq!(app.handle("GET", "/search?title=yes", "", "").body(), "\"yes\"");
+    assert_eq!(app.handle("POST", "/submit", form, "title=a").status(), 415);
+    assert_eq!(app.handle("POST", "/submit", json, r#"{"title":"a"}"#).status(), 201);
+    assert_eq!(app.handle("PUT", "/submit", json, r#"{"title":"a"}"#).status(), 415);
+    assert_eq!(app.handle("PUT", "/submit", form, "title=b&done=true").body(), "true");
+
+    fn at<'a>(mut value: &'a Json, keys: &[&str]) -> &'a Json {
+        for key in keys { value = value.get(key).unwrap(); }
+        value
+    }
+    let spec = Json::parse(app.handle("GET", "/openapi.json", "", "").body()).unwrap();
+    assert_eq!(spec.get("openapi").unwrap().as_str(), Some("3.1.0"));
+    let op = at(&spec, &["paths", "/teams/{team}/tickets/{id}", "patch"]);
+    let Json::Array(params) = at(op, &["parameters"]) else { panic!("missing path parameters") };
+    assert_eq!(params.len(), 2);
+    assert_eq!(params[0].get("name").unwrap().as_str(), Some("team"));
+    assert_eq!(at(&params[1], &["schema", "type"]).as_str(), Some("integer"));
+    let schema = at(op, &["requestBody", "content", json, "schema"]);
+    assert_eq!(schema, at(op, &["requestBody", "content", form, "schema"]));
+    assert_eq!(schema.get("required"), Json::parse(r#"["title"]"#).as_ref());
+    assert_eq!(schema.get("additionalProperties").unwrap().as_bool(), Some(false));
+    assert!(at(schema, &["properties", "title", "description"]).as_str().unwrap().contains("3"));
+    assert_eq!(at(op, &["responses", "200", "content", json, "schema", "properties", "ticket", "required"]),
+               &Json::parse(r#"["id","title"]"#).unwrap());
+    for status in ["400", "413", "415", "422"] {
+        assert_eq!(at(op, &["responses", status, "content", json, "schema", "required"]), &Json::parse(r#"["error"]"#).unwrap());
+    }
+    assert!(at(op, &["responses", "409"]).get("content").is_none());
+    assert_eq!(at(op, &["responses", "422", "content", "text/plain", "schema", "type"]).as_str(), Some("string"));
+    assert!(app.handle("GET", "/docs?method=PATCH&path=/teams/%7Bteam%7D/tickets/%7Bid%7D", "", "").body().contains("text/plain schema"));
+    let query = at(&spec, &["paths", "/search", "get"]);
+    let Json::Array(params) = query.get("parameters").unwrap() else { panic!("missing query parameters") };
+    assert_eq!(params[0].get("in").unwrap().as_str(), Some("query"));
+    assert_eq!(params[0].get("required").unwrap().as_bool(), Some(true));
+    assert_eq!(params[1].get("required").unwrap().as_bool(), Some(false));
+    assert!(query.get("requestBody").is_none());
+    assert!(at(query, &["responses"]).get("422").is_none());
+    assert!(at(&spec, &["paths", "/submit", "put", "requestBody", "content"]).get(json).is_none());
+    assert!(at(&spec, &["paths", "/submit", "post", "requestBody", "content"]).get(form).is_none());
+}
+
+#[derive(crate::ApiInput)]
+struct Rows { rows: Vec<Vec<u32>> }
+
+#[test]
+fn nested_values_bind_from_json() {
+    fn rows(_: &mut (), input: Rows) -> Result<Vec<Vec<u32>>, Response> { Ok(input.rows) }
+    let mut app = Router::new(());
+    crate::api_route!(app, post, "/rows", "Read", json: Rows => 200, Vec<Vec<u32>>, rows);
+    assert_eq!(app.handle("POST", "/rows", "application/json", r#"{"rows":[[2,4],[]]}"#).body(), "[[2,4],[]]");
+    assert_eq!(app.handle("POST", "/rows", "application/json", r#"{"rows":[[2],4]}"#).status(), 422);
+}
+
+#[test]
+#[should_panic(expected = "expected scalar or repeated scalar form fields")]
+fn nested_arrays_cannot_advertise_form_support() {
+    fn create(_: &mut (), input: Rows) -> Result<Vec<Vec<u32>>, Response> { Ok(input.rows) }
+    let mut app = Router::new(());
+    crate::api_route!(app, post, "/rows", "Import", body: Rows => 200, Vec<Vec<u32>>, create);
+}
+
+#[test]
+#[should_panic(expected = "expected a scalar or repeated scalar query field")]
+fn nested_arrays_cannot_be_query_parameters() {
+    fn search(_: &(), input: Rows) -> Result<Vec<Vec<u32>>, Response> { Ok(input.rows) }
+    let mut app = Router::new(());
+    crate::api_route!(app, read, "/rows", "Search", query: Rows => 200, Vec<Vec<u32>>, search);
+}
+
+#[test]
+#[should_panic(expected = "missing typed path parameter")]
+fn declared_path_type_cannot_omit_a_group_capture() {
+    fn read(_: &(), key: Slot) -> Result<u32, Response> { Ok(key.slot) }
+    let mut app = Router::new(());
+    app.group("/teams/:team", |teams| {
+        crate::api_route!(teams, read, "/:slot", "Slot", path: Slot => 200, u32, read);
+    });
+}
+
 fn item(_state: &mut (), req: &Request) -> Response {
     Response::text(200, req.params().single("name").unwrap())
 }

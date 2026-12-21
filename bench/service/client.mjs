@@ -253,8 +253,8 @@ async function trial() {
   const [framework, roundText, positionText, clientsText, warmText, unitsText, writerText, revision, pair] = process.argv.slice(2);
   const [round, clients, warm, units] = [roundText, clientsText, warmText, unitsText].map(Number);
   const native = framework === 'hum-native', split = framework === 'hum-split';
-  const diagnostic = positionText === 'timing' || positionText === 'timing-split';
-  const position = diagnostic ? 'diagnostic' : revision ? Number(pair) : split ? 'after-native' : native ? 'after-pool' : Number(positionText);
+  const diagnostic = ['timing', 'timing-split', 'timing-single'].includes(positionText);
+  const position = revision ? Number(pair) : diagnostic ? 'diagnostic' : split ? 'after-native' : native ? 'after-pool' : Number(positionText);
   const authenticated = process.env.HUM_BENCH_AUTHENTICATED === '1';
   const db = new Client(authenticated ? {host:'/var/run/postgresql', database:'native', user:'postgres'} : {connectionString: process.env.HUM_DATABASE});
   await db.connect();
@@ -295,7 +295,12 @@ async function trial() {
     }
     const sessions = async () => (await db.query(`SELECT application_name, client_addr IS NULL AS local
       FROM pg_stat_activity WHERE datname=current_database() AND backend_type='client backend' AND pid<>pg_backend_pid()`)).rows;
-    if (native) assert.deepEqual(await sessions(), [{application_name: 'hum-native', local: true}]);
+    async function singleBudget() {
+      const open = await sessions();
+      assert.deepEqual(open, [{application_name: 'hum-native', local: true}]);
+      return {connections: open.length, database_transport: 'unix'};
+    }
+    if (native) await singleBudget();
     if (split) splitBudget(await sessions());
     const nativeTcp = framework === 'hum-tcp';
     if (nativeTcp) splitBudget(await sessions(), 'tcp');
@@ -315,7 +320,7 @@ async function trial() {
       await batch(scenario, warm, clients, false, 0, false, untimed); await verify();
       const capture = diagnostic ? nativeTiming : framework === 'hum' && scenario === 'postgres-crud' && serverTiming;
       const m = await batch(scenario, units, clients, true, 0, capture, untimed); await verify();
-      const budget = split ? splitBudget(await sessions()) : audit ? {...tcp, authentication:await audit()} : tcp;
+      const budget = native ? await singleBudget() : split ? splitBudget(await sessions()) : audit ? {...tcp, authentication:await audit()} : tcp;
       if (tcp) {
         const open = await sessions();
         if (nativeTcp) splitBudget(open, 'tcp');

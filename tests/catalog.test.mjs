@@ -42,6 +42,14 @@ for (const driver of ['SQLite', 'PostgreSQL']) {
       assert.equal(await previous.request(JSON.stringify(['execute', 'INSERT INTO catalog_brands(id,name) VALUES (?,?)', [7, 'Archive']])), '1');
       assert.equal(await previous.finish(true), true);
     } finally { await previous.close(); }
+    // Upgrade the last published catalog unchanged, including the original seed and indexes.
+    const prior = await openDatabase(database, [...original, ...[
+      ['brand-imprint', "ALTER TABLE catalog_brands ADD COLUMN imprint TEXT NOT NULL DEFAULT 'Independent'"],
+      ['brand-rank-index', 'CREATE INDEX catalog_brand_rank ON catalog_items(brand_id,display_rank)'],
+      ['brand-item-index', 'CREATE INDEX catalog_brand_item ON catalog_items(brand_id,id)'],
+      ['featured-items', 'CREATE TABLE catalog_features(brand_id BIGINT NOT NULL REFERENCES catalog_brands(id),item_id BIGINT NOT NULL REFERENCES catalog_items(id),PRIMARY KEY (brand_id,item_id))'],
+    ].map(([id, sql]) => ({id, sql}))]);
+    await prior.close();
     await t.test('import, join, and seek', async t => {
       const events = [];
       const base = await serve(t, 'catalog', event => events.push(event), { database });
@@ -76,6 +84,21 @@ for (const driver of ['SQLite', 'PostgreSQL']) {
       assert.deepEqual(await list('/items/branded'), [B, C]);
       const first = {id:1, name:'Field Press', imprint:'Independent'};
       const archive = {id:7, name:'Archive', imprint:'Independent'};
+      const matching = '/brands/matching-items';
+      const matched = await fetch(base + matching);
+      assert.equal(matched.status, 200);
+      assert.deepEqual(await matched.json(), [first], 'two matching items still return one brand');
+      assert.equal(events.find(e => e.event === 'request' && e.requestId === matched.headers.get('x-request-id'))?.statements, 1);
+      assert.deepEqual(await list(matching + '?mode=without'), [archive, brand]);
+      assert.deepEqual(await list(matching + '?mode=without&after_id=7&size=1'), [brand]);
+      assert.deepEqual(await list(matching + '?name=Loose%20leaf'), [], 'a NULL foreign key cannot match a parent');
+      assert.deepEqual(await list(matching + '?mode=without&min_rank=3'), [first, archive, brand]);
+      assert.deepEqual(await list(matching + '?name=' + encodeURIComponent(b.name)), [first]);
+      assert.deepEqual(await list(matching + '?name=' + encodeURIComponent(b.name) + '&min_rank=2'), [],
+        'the same child must satisfy both conditions');
+      for (const args of ['mode=unknown', 'min_rank=1.5', 'size=0', 'after_id=1&after_id=2', 'name=', 'table=items']) {
+        assert.equal((await fetch(`${base}${matching}?${args}`)).status, 400, args);
+      }
       assert.deepEqual(await list('/brands/items?size=1'), [{brand:first, items:[c, b]}]);
       const collections = await fetch(base + '/brands/items?size=3');
       assert.equal(collections.status, 200);
@@ -121,6 +144,8 @@ for (const driver of ['SQLite', 'PostgreSQL']) {
       assert.equal(events.find(e => e.event === 'request' && e.requestId === featured.headers.get('x-request-id'))?.statements, 1);
       assert.deepEqual(await list('/brands/featured?after_id=1&size=1'), [{brand:archive, items:[c]}]);
       assert.deepEqual(await list('/brands/featured?after_id=8'), []);
+      assert.equal((await feature(1, 4, 2)).status, 409, 'an already featured replacement must not remove the old item');
+      assert.deepEqual(await list('/brands/featured?size=1'), [{brand:first, items:[a, c]}]);
       assert.equal((await feature(7, 17, 4)).status, 409); // New link was inserted before checking the old one.
       assert.deepEqual(await list('/brands/featured?after_id=1&size=1'), [{brand:archive, items:[c]}]);
       assert.equal((await feature(7, 17, 2)).status, 201);
@@ -183,6 +208,25 @@ for (const driver of ['SQLite', 'PostgreSQL']) {
       assert.equal((await fetch(base + '/brands/items?size=1')).status, 500, 'oversized collections are not partial successes');
       assert.deepEqual(await list('/brands/items?after_id=7'), [{brand, items:[]}]);
     });
+    await t.test('the upgrade indexes named items with a publisher, not unbranded inventory', async () => {
+      if (admin) {
+        const {rows} = await admin.query(`SELECT pg_get_indexdef(indexrelid,1,true) AS publisher,
+          pg_get_indexdef(indexrelid,2,true) AS item, pg_get_expr(indpred,indrelid) AS predicate FROM pg_index
+          WHERE indexrelid='public.catalog_published_name'::regclass AND indrelid='public.catalog_items'::regclass`);
+        assert.equal(rows[0].publisher, 'brand_id');
+        assert.equal(rows[0].item, 'name');
+        assert.match(rows[0].predicate, /^\(?brand_id IS NOT NULL\)?$/i);
+      } else {
+        const {DatabaseSync} = await import('node:sqlite');
+        const db = new DatabaseSync(database, {readOnly:true});
+        try {
+          assert.deepEqual(db.prepare('PRAGMA index_info(catalog_published_name)').all().map(c => c.name), ['brand_id', 'name']);
+          const indexed = 'SELECT id FROM catalog_items INDEXED BY catalog_published_name';
+          assert.deepEqual(db.prepare(`${indexed} WHERE brand_id IS NOT NULL AND name = ?`).all('Almanac').map(r => r.id), [2]);
+          assert.throws(() => db.prepare(indexed).all(), /no query solution/i);
+        } finally { db.close(); }
+      }
+    });
     await t.test('safe stored integers stay exact; an unsafe sum fails only this request', async t => {
       // Model a preexisting DB with legal BIGINTs outside the shipment API's u32 range.
       const seed = `INSERT INTO catalog_brands(id,name) VALUES (-9007199254740991,'South'),(9007199254740991,'North');
@@ -229,6 +273,9 @@ for (const driver of ['SQLite', 'PostgreSQL']) {
       assert.equal((await fetch(base + '/brands/items?after_id=0&size=1')).status, 500, 'more than 256 joined rows cannot be truncated');
       assert.equal((await fetch(base + '/brands/featured?after_id=0&size=1')).status, 500, 'a through page never splits a parent with 257 links');
       assert.deepEqual((await (await fetch(base + '/brands/featured?after_id=1&size=1')).json())[0].items, []);
+      const parents = await fetch(base + '/brands/matching-items?name=Page');
+      assert.equal(parents.status, 200);
+      assert.deepEqual((await parents.json()).map(brand => brand.id), [1], 'a large child set must not exhaust the parent row budget');
       const response = await fetch(base + '/items/stats');
       assert.equal(response.status, 200);
       assert.deepEqual(await response.json(), [{brand_id:1, items:2050, ranked:2050, min:-9007199254740991, max:9007199254740991, total:0}]);

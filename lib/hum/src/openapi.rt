@@ -1,6 +1,11 @@
 //! Snapshot registered HTTP operations into an OpenAPI document and a read-only explorer.
 use crate::{Attr, Data, Json, Page, Response, Router, Tag::*};
 use std::collections::{BTreeMap, HashSet};
+use std::borrow::CowStr;
+
+const JSON: &[&str] = &["application/json"];
+const FORM: &[&str] = &["application/x-www-form-urlencoded"];
+const BOTH: &[&str] = &["application/json", "application/x-www-form-urlencoded"];
 
 mod typed;
 pub use typed::{ApiInputField, ApiProperty, ApiValue};
@@ -19,6 +24,7 @@ impl ApiMethod {
 #[derive(Clone)]
 pub enum ApiSchema {
     String,
+    InputText(Option<usize>),
     Boolean,
     U32,
     Integer(i64, i64),
@@ -32,10 +38,27 @@ impl ApiSchema {
     pub fn array(item: Self) -> Self { Self::Array(Box::new(item)) }
     pub fn object(fields: Vec<(&'static str, Self, bool)>) -> Self { Self::Object(fields) }
 
+    fn scalar(&self) -> bool {
+        matches!(self, Self::String | Self::InputText(_) | Self::Boolean | Self::U32 | Self::Integer(_, _))
+    }
+
+    fn url_field(&self) -> bool {
+        match self { Self::Array(item) => item.scalar(), _ => self.scalar() }
+    }
+
     fn schema(&self) -> Json {
         let mut fields = Vec::new();
         let kind = match self {
             Self::String => "string",
+            Self::InputText(limit) => {
+                let rule = match limit {
+                    Some(n) => format!("Trim surrounding whitespace; require nonempty text without NUL, at most {} Unicode scalar values after trimming.", n),
+                    None => "Trim surrounding whitespace; require nonempty text without NUL.".to_string(),
+                };
+                fields.push(("description", Json::String(rule)));
+                fields.push(("minLength", Json::u32(1)));
+                "string"
+            }
             Self::Boolean => "boolean",
             Self::U32 => {
                 fields.push(("minimum", Json::u32(0)));
@@ -81,18 +104,28 @@ struct Parameter {
     description: &'static str,
 }
 
+struct ResponseSpec {
+    description: &'static str,
+    json: Option<ApiSchema>,
+    additional: Vec<(&'static str, ApiSchema)>,
+}
+
 /// Describes an existing method and its full Hum pattern; never registers a route.
 pub struct ApiOperation {
     method: ApiMethod,
-    pattern: &'static str,
+    pattern: CowStr<'static>,
     summary: &'static str,
     parameters: Vec<Parameter>,
-    body: Option<(&'static str, ApiSchema, &'static str)>,
-    responses: BTreeMap<u16, (&'static str, Option<ApiSchema>)>,
+    body: Option<(&'static [&'static str], ApiSchema, &'static str)>,
+    responses: BTreeMap<u16, ResponseSpec>,
 }
 
 impl ApiOperation {
     pub fn new(method: ApiMethod, pattern: &'static str, summary: &'static str) -> Self {
+        Self::with_pattern(method, pattern.into(), summary)
+    }
+
+    fn with_pattern(method: ApiMethod, pattern: CowStr<'static>, summary: &'static str) -> Self {
         Self { method, pattern, summary, parameters: Vec::new(), body: None, responses: BTreeMap::new() }
     }
 
@@ -104,7 +137,7 @@ impl ApiOperation {
     }
 
     pub fn path(self, name: &'static str, schema: ApiSchema, description: &'static str) -> Self {
-        assert!(self.pattern.split('/').any(|p| p.strip_prefix(':') == Some(name)), "unknown API path parameter");
+        assert!(self.pattern.as_ref().split('/').any(|p| p.strip_prefix(':') == Some(name)), "unknown API path parameter");
         self.parameter(Parameter { name, location: "path", schema, required: true, description })
     }
 
@@ -112,7 +145,7 @@ impl ApiOperation {
         self.parameter(Parameter { name, location: "query", schema, required, description })
     }
 
-    fn with_body(mut self, media: &'static str, schema: ApiSchema, description: &'static str) -> Self {
+    fn with_body(mut self, media: &'static [&'static str], schema: ApiSchema, description: &'static str) -> Self {
         assert!(!matches!(self.method, ApiMethod::Get), "GET has no request body");
         assert!(self.body.is_none(), "duplicate API request body");
         self.body = Some((media, schema, description));
@@ -120,16 +153,69 @@ impl ApiOperation {
     }
 
     pub fn json_body(self, schema: ApiSchema, description: &'static str) -> Self {
-        self.with_body("application/json", schema, description)
+        self.with_body(JSON, schema, description)
     }
 
     pub fn form_body(self, schema: ApiSchema, description: &'static str) -> Self {
-        self.with_body("application/x-www-form-urlencoded", schema, description)
+        self.with_body(FORM, schema, description)
+    }
+
+    pub fn json_or_form_body(self, schema: ApiSchema, description: &'static str) -> Self {
+        self.with_body(BOTH, schema, description)
+    }
+
+    /// Expand the properties of an ApiInput into path or query parameters.
+    pub fn typed_parameters(mut self, schema: ApiSchema, path: bool) -> Self {
+        let ApiSchema::Object(fields) = schema else { panic!("expected an object input schema") };
+        for (name, item, required) in fields {
+            self = if path {
+                assert!(required && item.scalar(), "expected a required scalar path parameter");
+                self.path(name, item, "Route capture")
+            } else {
+                assert!(item.url_field(), "expected a scalar or repeated scalar query field");
+                self.query(name, item, required, "Query field")
+            };
+        }
+        self
+    }
+
+    /// Finish a JSON route's binding and success contract before registering it.
+    pub fn typed_result<T: ApiValue>(self, status: u16) -> Self {
+        assert!((200..300).contains(&status), "expected a success status for a typed result");
+        for name in self.pattern.as_ref().split('/').filter_map(|s| s.strip_prefix(':')) {
+            assert!(self.parameters.iter().any(|p| p.location == "path" && p.name == name), "missing typed path parameter");
+        }
+        if let Some((media, schema, _)) = &self.body {
+            if media.contains(&FORM[0]) {
+                let ApiSchema::Object(fields) = schema else { panic!("expected an object input schema") };
+                assert!(fields.iter().all(|(_, field, _)| field.url_field()), "expected scalar or repeated scalar form fields");
+            }
+        }
+        let body = self.body.is_some();
+        let op = self.json_response(status, T::api_schema(), "Success")
+            .json_response(400, crate::ApiError::api_schema(), "Malformed request or invalid path or query fields");
+        if body {
+            op.json_response(413, crate::ApiError::api_schema(), "Request body too large")
+                .json_response(415, crate::ApiError::api_schema(), "Unsupported request body type")
+                .json_response(422, crate::ApiError::api_schema(), "Invalid request body fields")
+        } else { op }
     }
 
     fn with_response(mut self, status: u16, schema: Option<ApiSchema>, description: &'static str) -> Self {
         assert!((200..=599).contains(&status), "expected a final HTTP status");
-        assert!(self.responses.insert(status, (description, schema)).is_none(), "duplicate API response status");
+        let response = ResponseSpec { description, json: schema, additional: Vec::new() };
+        assert!(self.responses.insert(status, response).is_none(), "duplicate API response status");
+        self
+    }
+
+    /// Document another representation of a JSON response, keeping its original schema.
+    pub fn also_response(mut self, status: u16, media: &'static str, schema: ApiSchema, description: &'static str) -> Self {
+        let spec = self.responses.get_mut(&status).expect("expected an existing response status");
+        assert!(spec.json.is_some(), "expected an existing JSON response");
+        assert!(matches!(media, "text/plain" | "text/html" | "application/octet-stream"), "expected a non-JSON response type");
+        assert!(!spec.additional.iter().any(|(name, _)| *name == media), "duplicate API response type");
+        spec.additional.push((media, schema));
+        spec.description = description;
         self
     }
 
@@ -167,8 +253,10 @@ fn template(pattern: &str, anonymous: bool) -> String {
     out
 }
 
-fn content(media: &str, schema: &ApiSchema) -> Json {
-    Json::object(vec![(media, Json::object(vec![("schema", schema.schema())]))])
+fn content(media: &[&str], schema: &ApiSchema) -> Json {
+    Json::Object(media.iter().map(|name| {
+        (name.to_string(), Json::object(vec![("schema", schema.schema())]))
+    }).collect())
 }
 
 fn parameter(name: &str, location: &str, annotation: Option<&Parameter>) -> Json {
@@ -201,9 +289,16 @@ fn operation(pattern: &str, canonical: &str, metadata: Option<&ApiOperation>) ->
             fields.push(("requestBody", Json::object(vec![("description", Json::string(description)),
                         ("required", Json::Bool(true)), ("content", content(media, schema))])));
         }
-        for (status, (description, schema)) in &op.responses {
-            let mut response = vec![("description", Json::string(description))];
-            if let Some(schema) = schema { response.push(("content", content("application/json", schema))); }
+        for (status, spec) in &op.responses {
+            let mut response = vec![("description", Json::string(spec.description))];
+            if let Some(schema) = &spec.json {
+                let mut types = Vec::with_capacity(1 + spec.additional.len());
+                types.push((JSON[0].to_string(), Json::object(vec![("schema", schema.schema())])));
+                for (name, other) in &spec.additional {
+                    types.push((name.to_string(), Json::object(vec![("schema", other.schema())])));
+                }
+                response.push(("content", Json::Object(types)));
+            }
             responses.push((status.to_string(), Json::object(response)));
         }
     }
@@ -230,6 +325,7 @@ fn show_schema(ui: &mut Page, schema: &Json) {
     }
     let kind = text(schema, "type");
     ui.text(kind);
+    if let Some(rule) = schema.get("description").and_then(Json::as_str) { ui.text(" · "); ui.text(rule); }
     if let (Some(Json::Number(min)), Some(Json::Number(max))) = (schema.get("minimum"), schema.get("maximum")) {
         ui.text(" ");
         ui.text(min.as_str());
@@ -395,12 +491,19 @@ pub(crate) fn explore(spec: &Json, query: &Data) -> Response {
 }
 
 impl<S> Router<S> {
+    /// Supply the fully prefixed operation and local registration path to `api_route!`.
+    pub fn register_api(&mut self, method: ApiMethod, path: &'static str, summary: &'static str,
+                        register: impl FnOnce(&mut Self, &'static str, ApiOperation) -> ApiOperation) -> ApiOperation {
+        let op = ApiOperation::with_pattern(method, self.full_pattern(path), summary);
+        register(self, path, op)
+    }
+
     /// Call once at the root after registration. Catalog entries are authoritative;
     /// a mismatched or repeated annotation is a startup error, not a phantom endpoint.
     pub fn openapi(&mut self, title: &str, version: &str, operations: Vec<ApiOperation>) {
         let mut metadata = BTreeMap::new();
-        for op in operations {
-            assert!(metadata.insert((op.method.name(), op.pattern), op).is_none(), "duplicate API operation metadata");
+        for op in &operations {
+            assert!(metadata.insert((op.method.name(), op.pattern.as_ref()), op).is_none(), "duplicate API operation metadata");
         }
         // OpenAPI forbids separate paths differing only by capture names. Combine
         // these methods and map each handler's names to the shared names by position.
@@ -415,7 +518,7 @@ impl<S> Router<S> {
             let mut methods = Vec::with_capacity(routes.len());
             for (pattern, method) in routes {
                 let op = metadata.remove(&(method, pattern));
-                methods.push((method.to_ascii_lowercase(), operation(pattern, canonical, op.as_ref())));
+                methods.push((method.to_ascii_lowercase(), operation(pattern, canonical, op)));
             }
             paths.push((template(canonical, false), Json::Object(methods)));
         }

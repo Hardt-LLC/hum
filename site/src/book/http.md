@@ -221,6 +221,44 @@ An `ApiInput` rejects unknown fields. All fields are required except `Option<T>`
 `fields.has("page")`
 : Test for an optional field before validating it. A repeated field or an explicit JSON `null` is present, not a default. Return `Invalid::new("page", "Page out of range")` for an application-specific rule.
 
+## Declare a JSON endpoint once {#api-route}
+
+For a typed JSON API, `api_route!` registers a handler **and** returns its `ApiOperation`. The input type controls binding and the request schema; the output type controls encoding and the response schema. Here is a complete `app/src/main.rt` for a server starter:
+
+```rt app/src/main.rt
+#![dialect(Rust)]
+
+use hum::{ApiInput, ApiObject, Response, Router, api_route};
+
+#[derive(ApiInput)]
+struct Draft<'a> { #[max_chars(40)] name: &'a str, urgent: Option<bool> }
+
+#[derive(ApiObject)]
+struct Label<'a> { name: &'a str, urgent: bool }
+
+fn label<'a>(_: &mut (), input: Draft<'a>) -> Result<Label<'a>, Response> {
+    Ok(Label { name: input.name, urgent: input.urgent.unwrap_or(false) })
+}
+
+fn main() -> std::io::Result<()> {
+    let mut app = Router::new(());
+    let op = api_route!(app, post, "/labels", "Make a label", body: Draft<'_> => 201, Label<'_>, label);
+    app.openapi("Labels", "1", vec![op]);
+    app.run()
+}
+```
+
+Run `./hum dev`, then `curl -i --data-urlencode 'name= Review ' http://127.0.0.1:4317/labels`. The result is `201` with `{"name":"Review","urgent":false}`. `--json '{"name":"Review","urgent":true}'` works at the same URL. Repeating the form field `name` gives `422`; the handler never runs. Visit `/docs` to see both media types, the optional `urgent` field and the success and error schemas.
+
+The general call is `api_route!(app, method, pattern, summary, sources => status, Output, handler)`. Choose one of these source lists:
+
+`read`
+: `query: Search<'_>`, `path: Key`, or `path: Key, query: Search<'_>`.
+`post`, `put`, `patch`
+: `json: Edit<'_>`, `form: Edit<'_>`, or `body: Edit<'_>`. Optionally precede any one with `path: Key,`.
+
+The first handler argument is `&State` for `read`, `&mut State` for writes. To inspect identity or middleware context, put `request,` before the sources: `api_route!(app, patch, "/items/:id", "Edit", request, path: Key, json: Edit<'_> => 200, Item, edit)` calls `edit(state, req, key, input)`. Without `request,` it calls `edit(state, key, input)`. Every handler returns `Result<Output, Response>`; `Err(response)` keeps its status, body and kind. Use `typed!` instead if you need other source combinations or a non-JSON success.
+
 ## Return a page or data {#responses}
 
 `Response::html(status, title, render)` gives the render function a `&mut Page`. Use the same [elements and escaping](views.html) as in an interactive view. HTTP pages contain no live session token or Hum script. Link to a real path with `.href("/tasks")`, not `ui.link("/tasks")`, which creates a [fragment link](routing.html).

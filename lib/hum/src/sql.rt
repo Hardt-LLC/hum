@@ -73,6 +73,14 @@ impl Database {
         self.write_rows(sql, params)
     }
 
+    /// Require exactly one affected row. A mismatch vetoes commit even if the caller ignores the conflict.
+    pub fn expect_one(&mut self, changed: u32, conflict: &'static str) -> Result<(), Response> {
+        if self.blocked.get() { return Err(sql_error()); }
+        if changed == 1 { return Ok(()); }
+        self.blocked.set(true);
+        Err(Response::error(409, conflict))
+    }
+
     fn checked(&self, statement: Option<Statement>) -> Result<Statement, Response> {
         statement.ok_or_else(|| { self.blocked.set(true); sql_error() })
     }
@@ -161,6 +169,10 @@ pub(crate) fn migration_steps(migrations: &[Migration<'_>], jobs: bool) -> io::R
             }
             Migration::Index(id, name, table, columns) => {
                 let sql = table.index_sql(name, columns).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Invalid index definition"))?;
+                append(id, &sql)?;
+            }
+            Migration::IndexNotNull(id, name, table, columns, guard) => {
+                let sql = table.index_not_null_sql(name, columns, *guard).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Invalid partial index definition"))?;
                 append(id, &sql)?;
             }
         }
@@ -299,6 +311,43 @@ fn ignored_invalid_builder_call_poisoning_is_request_scoped() {
     router.post("/next", |_, _| Response::empty(204));
     assert_eq!(router.sql_request("POST\t/delete\t\t\t", None).status(), 500);
     assert_eq!(router.sql_request("POST\t/next\t\t\t", None).status(), 204);
+}
+
+#[cfg(test)]
+#[test]
+fn a_cardinality_conflict_vetoes_an_ignored_result_inside_a_successful_scope() {
+    let mut router = Router::new(Database::new());
+    router.post("/ignored", |db, _| Response::from(db.transaction(|tx| {
+        let _ = tx.expect_one(0, "Missing link");
+        Ok(Response::empty(204))
+    })));
+    router.post("/ambiguous", |db, _| Response::from(db.expect_one(2, "Ambiguous link").map(|_| Response::empty(204))));
+    router.post("/next", |db, _| Response::from(db.expect_one(1, "Missing link").map(|_| Response::empty(204))));
+    assert_eq!(router.sql_request("POST\t/ignored\t\t\t", None).status(), 500);
+    assert_eq!(router.sql_request("POST\t/ambiguous\t\t\t", None).status(), 409);
+    assert_eq!(router.sql_request("POST\t/next\t\t\t", None).status(), 204);
+}
+
+#[cfg(test)]
+#[test]
+fn partial_indexes_reject_foreign_guards_and_conflicting_column_types() {
+    let notes = Table::new("notes");
+    let parent = notes.integer("parent_id").column();
+    let body = notes.text("body").column();
+    let index = |columns: &[crate::query::Column], guard| migration_steps(&[
+        Migration::IndexNotNull("v2", "notes_published", notes, columns, guard),
+    ], false);
+    assert!(index(&[parent, body], parent).is_ok());
+    assert!(index(&[parent, body], Table::new("other").integer("parent_id").column()).is_err());
+    assert!(index(&[parent, body], notes.text("parent_id").column()).is_err());
+    assert!(index(&[parent, parent], parent).is_err());
+    assert!(index(&[], parent).is_err());
+    let names = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p",
+        "q", "r", "s", "t", "u", "v", "w", "x", "y", "z", "aa", "ab", "ac", "ad", "ae", "af", "ag"];
+    let keys: Vec<_> = names.iter().map(|name| notes.integer(name).column()).collect();
+    assert!(index(&keys[..32], parent).is_ok());
+    assert!(index(&keys, parent).is_err());
+    assert!(migration_steps(&[Migration::Index("v2", "notes_all", notes, &keys)], false).is_err());
 }
 
 #[cfg(test)]

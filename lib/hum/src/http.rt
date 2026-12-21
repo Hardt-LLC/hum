@@ -511,10 +511,15 @@ impl<S> Router<S> {
     /// A replacement below 400 is ignored.
     pub fn on_error(&mut self, map: OnError<S>) { self.layer(Layer::OnError(map)); }
 
-    fn add(&mut self, method: u8, path: &str, action: Action<S>) {
+    pub(crate) fn full_pattern<'a>(&self, path: &'a str) -> CowStr<'a> {
         assert!(path.starts_with('/'), "expected an absolute HTTP path");
-        let pattern = if path == "/" && !self.prefix.is_empty() { self.prefix.clone() }
-                      else { format!("{}{}", self.prefix, path) };
+        if self.prefix.is_empty() { path.into() }
+        else if path == "/" { self.prefix.clone().into() }
+        else { format!("{}{}", self.prefix, path).into() }
+    }
+
+    fn add(&mut self, method: u8, path: &str, action: Action<S>) {
+        let pattern = self.full_pattern(path).into_owned();
         let rank = pattern_rank(&pattern).expect("invalid HTTP route pattern");
         let endpoint = Endpoint { rank, method, action, layers: self.scoped.clone(), audits: self.audits.clone() };
         if !pattern.contains("/:") {

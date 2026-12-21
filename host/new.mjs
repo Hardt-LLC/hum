@@ -26,11 +26,11 @@ export const template = [
     'identity.mjs', 'accounts.mjs', 'database.mjs', 'postgres.mjs', 'redis.mjs', 'adapters.mjs', 'doctor.mjs', 'migrate.mjs',
     'format.sh', 'diagnostics.mjs', 'openapi.mjs', 'package.mjs', 'pg-tunnel.sh', 'deploy.sh',
     'security.mjs', 'files.mjs', 's3.mjs', 'streams.mjs', 'operations.mjs', 'inspect.mjs', 'export.mjs', 'watch.mjs', 'testing.mjs']],
-  ['web', ['hum.js', 'wire.mjs', 'local.js', 'machine.js', 'process.js', 'elf-license.txt']],
+  ['web', ['hum.js', 'visit.js', 'wire.mjs', 'local.js', 'machine.js', 'process.js', 'elf-license.txt']],
 ];
 
-const flags = new Map([['--server', 'server'], ['--api', 'api'], ['--sql', 'dispatch'], ['--jobs', 'jobs'], ['--fieldnotes', 'fieldnotes'], ['--relay', 'relay'], ['--triage', 'triage'], ['--native', 'native']]);
-const sqlApps = new Set(['api', 'dispatch', 'jobs', 'fieldnotes', 'triage']);
+const flags = new Map([['--server', 'server'], ['--api', 'api'], ['--sql', 'dispatch'], ['--jobs', 'jobs'], ['--fieldnotes', 'fieldnotes'], ['--relay', 'relay'], ['--triage', 'triage'], ['--oncall', 'oncall'], ['--native', 'native']]);
+const sqlApps = new Set(['api', 'dispatch', 'jobs', 'fieldnotes', 'triage', 'oncall']);
 const examples = new Set(['counter', ...flags.values()]);
 function appFiles(example) {
   return [
@@ -39,7 +39,7 @@ function appFiles(example) {
     ...(example === 'server' ? [['tests', ['board.test.mjs']]] : []),
     ...(example === 'relay' ? [['examples/relay', ['app.js'], 'app'], ['tests', ['relay.test.mjs']]] : []),
     ...(example === 'api' ? [['tests', ['records.test.mjs']]] : []),
-    ...(example === 'triage' ? [['tests', ['triage.test.mjs']]] : []),
+    ...(['triage', 'oncall'].includes(example) ? [['tests', [`${example}.test.mjs`]]] : []),
   ];
 }
 // The installed generator reads the same regular files as a checkout. Never package a whole directory.
@@ -105,7 +105,7 @@ export function createProject(destination, example = 'counter', ci = false, cust
 if (process.argv[1] && import.meta.url === import.meta.resolve(pathToFileURL(process.argv[1]).href)) {
   const args = process.argv.slice(2);
   if (args.length === 1 && args[0] === '--list') {
-    console.log('default      Interactive counter\n--server     HTML and task API\n--api        Versioned records\n--sql        Dispatch handoff log\n--jobs       Report queue\n--fieldnotes Community journal\n--relay      WebSocket room\n--triage     Team inbox\n--native     Rattle HTTP counter');
+    console.log('default      Interactive counter\n--server     HTML and task API\n--api        Versioned records\n--sql        Dispatch handoff log\n--jobs       Report queue\n--fieldnotes Community journal\n--relay      WebSocket room\n--triage     Team inbox\n--oncall     Incident desk\n--native     Rattle HTTP counter');
     process.exit(0);
   }
   const destination = args.pop();
@@ -125,6 +125,7 @@ if (process.argv[1] && import.meta.url === import.meta.resolve(pathToFileURL(pro
       } else console.log(`Created Hum project at ${createProject(destination, example, ci, undefined, postgres)}`);
       const start = ['fieldnotes', 'triage'].includes(example) ? 'HUM_ACCOUNTS=.hum/data/accounts.sqlite ./hum watch' :
         example === 'relay' ? './hum add websocket && HUM_PAGE_SCRIPT="$PWD/app/app.js" ./hum watch' :
+        example === 'oncall' ? 'HUM_VISITS=1 ./hum watch' :
         example === 'native' ? './hum build && ./hum native' : './hum watch';
       if (postgres) console.log('Pinned PostgreSQL adapter: run npm ci --prefix host --ignore-scripts and set HUM_DATABASE to a PostgreSQL URL before starting.');
       console.log(`Inside that directory, run ./hum doctor, then ${start}. Edit app/src/main.rt to rebuild.`);

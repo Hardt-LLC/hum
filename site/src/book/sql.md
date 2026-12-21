@@ -124,7 +124,7 @@ const FIELDS: &[Column] = &[ID.column(), BODY.column()];
 const NOTES_V1: &[Definition] = &[ID.column().primary_key(), BODY.column().required()];
 ```
 
-For a **new** table, register `Migration::Create`. Definitions produce `BIGINT` or `TEXT`; choose `primary_key()`, `required()` or `optional()` on each column. A primary key is non-null. Supply its value on insert: this schema does not generate IDs. Use a static migration for engine-specific types, composite keys, constraints or indexes.
+For a **new** table, register `Migration::Create`. Definitions produce `BIGINT` or `TEXT`; choose `primary_key()`, `required()` or `optional()` on each column. A primary key is non-null. Supply its value on insert: this schema does not generate IDs. Use a static migration for engine-specific types, composite keys, constraints or index forms not covered by the builder.
 
 ```rt Inside main, after registering routes
 app.run_schema(&[
@@ -164,6 +164,15 @@ app.run_schema(&[
     Migration::Index("rank-id", "notes_rank_id", NOTES, &[RANK.column(), ID.column()]),
 ])
 ```
+
+`Migration::Index` adds a non-unique index. To leave out rows with a null foreign key, append `Migration::IndexNotNull` instead. For example, the catalog indexes `(brand_id, name)` only for items that have a publisher:
+
+```rt Inside the catalog migration sequence
+Migration::IndexNotNull("published-name-index", "catalog_published_name", ITEMS,
+    &[ITEM_BRAND.column(), NAME.column()], ITEM_BRAND.column()),
+```
+
+Both kinds of index accept 1–32 distinct columns from one table. The final argument names a column on that same table: only rows where it `IS NOT NULL` enter the index. This does not change which values an application can insert. Use a fresh migration ID; never replace a previously applied full index step with a partial one.
 
 ## Query with typed columns {#queries}
 
@@ -334,6 +343,23 @@ let groups = db.select(BRAND_ID.group_stats(RANK)
 
 If you need just one number, use `key.group_value(metric)` instead of `group_stats`. `Aggregate::Rows` counts all joined rows; `Aggregate::Count(column)` counts non-null values. `Aggregate::Min(integer)`, `Max(integer)` and `Sum(integer)` return `None` for an all-null group. `GroupValue<K>` contains `key: Option<K>` and `value: Option<i64>`; counts are always present. Numeric aggregates require safe integer measures and an exact, safe final result. A count does not calculate a sum that it will not use. Try `/brands/feature-stats?metric=count&min_items=1`, or select `min`, `max` or `sum`. The same options work on `/items/stats`.
 
+## Find parents with or without matching children {#exists}
+
+Use a relationship predicate when you need the **parents**, not the child rows. For example, find brands that publish an item named Almanac with a display rank of at least 1:
+
+```rt Inside the catalog
+let filters = [NAME.eq("Almanac"), RANK.ge(1)];
+let key = BRAND_ID.matches(ITEM_BRAND);
+let brands = db.select(Brand::select().filter(Predicate::exists::<Item>(key, &filters))
+    .page(Keyset::Id(BRAND_ID, after_id), Order::Asc, 16))?;
+```
+
+`exists` tests whether **one child** matches the key and all the child filters. Ten matching children still produce one parent in this model query. `not_exists` selects the complement, including parents with no children. An empty filter slice tests whether there are any children at all. Null keys never equal one another. Test a nullable child attribute explicitly with `column().is_null()` when that is what you mean.
+
+Put the parent key first in `matches`. The keys must have the same type and belong to distinct tables. On a model query each key must be declared by its own model; use only child-model columns inside the child filter. Compose either predicate with ordinary `.filter(...)`, `Predicate::any` or `Predicate::all`. The correlated subquery runs in the same statement as the parent filters and page. Each key comparison counts as one of the 64 leaves, each relationship or group as one nesting level (maximum 16), and child values, cursor and limit share the usual 64 bindings.
+
+Try `/brands/matching-items?name=Almanac&min_rank=1` and `/brands/matching-items?mode=without&name=Almanac`. `mode` defaults to `with`; omit both child filters to test for any published item. Supply `size` (1–64) and the last brand’s `id` as exclusive `after_id` to continue in ascending ID order with the same filters. Unbranded items match no brand.
+
 ## Page parents with their children {#collections}
 
 `GET /brands/items?size=1` returns one brand **and all its items**, ordered by item ID. A brand without items has `"items":[]`; an exhausted parent page is `[]`. Pass the last `brand.id` as `after_id` to continue. For example, after importing the shipment above, `/brands/items` returns Field Press with Almanac, not the unbranded Loose leaf.
@@ -399,11 +425,13 @@ Use `db.transaction(|tx| ...)` to make a **domain error** veto the request too. 
 db.transaction(|tx| {
     tx.insert(FEATURES, vec![FEATURE_BRAND.set(brand), FEATURE_ITEM.set(new_item)])?;
     let removed = tx.delete(FEATURES, vec![FEATURE_BRAND.eq(brand), FEATURE_ITEM.eq(old_item)])?;
-    if removed != 1 { return Err(Response::error(409, "Old feature no longer exists")); }
+    tx.expect_one(removed, "Old feature no longer exists")?;
     Ok(())
 })?;
 ```
 
-Propagate the `Err` to keep its error response. Even if the caller discards it and returns success, Hum rolls back the **entire request** and returns `500`. Return the error **from** the closure; the framework cannot see application errors that the closure handles internally and converts to `Ok`. Success returns the closure's value, not a commit receipt. The scope sends no `BEGIN` or `COMMIT`; nested scopes share the same request and cannot recover from an inner failure. There are no savepoints or automatic retries.
+`db.expect_one(changed, message)` checks the affected count from a write without another SQL call. Exactly one row succeeds. Zero (missing or stale) or multiple rows veto the **entire request** and return `409` with your message. Put an expected revision or previous value in the write predicate if you need an optimistic concurrency check. Propagate the error to keep the `409`. Even if code ignores the guard **inside** the closure or outside a `transaction` scope and tries to return success, Hum rolls back and returns `500`.
+
+For other domain checks, return `Err` **from** the transaction closure. The framework cannot see ordinary application errors handled inside the closure and converted to `Ok`. An ignored `Err` from the scope still vetoes commit. Success returns the closure’s value, not a commit receipt. The scope sends no `BEGIN` or `COMMIT`; nested scopes share the same request and cannot recover from an inner failure. There are no savepoints or automatic retries.
 
 Each request may make 128 SQL calls. A statement fits in 8,192 UTF-8 bytes with at most 64 bindings. Each encoded call and reply fits in 65,536 bytes, and a query returns at most 256 rows; exceeding a bound fails the operation instead of truncating a result. Page large lists with an indexed key and `LIMIT`. These are protocol bounds, not a CPU or memory sandbox for SQL: review expensive joins and expressions before using them. Only SQL on this connection participates in rollback, not files or network calls. In-process `Router::handle()` and other router modes do not provide a live database connection.

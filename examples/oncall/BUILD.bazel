@@ -1,0 +1,7 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "oncall",
+    const_eval = True,
+    deps = ["//lib/hum", "@rattle//library/std"],
+)

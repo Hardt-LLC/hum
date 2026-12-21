@@ -22,6 +22,51 @@ macro_rules! typed {
     (@bind $req:ident, body) => { $req.bind_body() };
 }
 
+/// Register a JSON-producing handler and return the OpenAPI operation for the same route.
+/// `request,` optionally passes the original request before the typed arguments.
+#[macro_export]
+macro_rules! api_route {
+    (@method read; query) => { $crate::ApiMethod::Get };
+    (@method read; path $(, query)?) => { $crate::ApiMethod::Get };
+    (@method $method:ident; $(path,)? json) => { $crate::api_route!(@write $method) };
+    (@method $method:ident; $(path,)? form) => { $crate::api_route!(@write $method) };
+    (@method $method:ident; $(path,)? body) => { $crate::api_route!(@write $method) };
+    (@write post) => { $crate::ApiMethod::Post };
+    (@write put) => { $crate::ApiMethod::Put };
+    (@write patch) => { $crate::ApiMethod::Patch };
+    (@input $op:ident, path, $ty:ty) => { $op.typed_parameters(<$ty>::api_schema(), true) };
+    (@input $op:ident, query, $ty:ty) => { $op.typed_parameters(<$ty>::api_schema(), false) };
+    (@input $op:ident, json, $ty:ty) => { $op.json_body(<$ty>::api_schema(), "JSON object") };
+    (@input $op:ident, form, $ty:ty) => { $op.form_body(<$ty>::api_schema(), "URL-encoded fields") };
+    (@input $op:ident, body, $ty:ty) => { $op.json_or_form_body(<$ty>::api_schema(), "JSON object or URL-encoded fields") };
+    (@register [$($context:ident)?] $app:expr, $method:ident, $path:expr, $summary:expr,
+        $($source:ident: $input:ty),+ => $status:expr, $output:ty, $handler:path $(,)?) => {{
+        const STATUS: u16 = $status;
+        ($app).register_api($crate::api_route!(@method $method; $($source),+), $path, $summary, |router, path, op| {
+            $(let op = $crate::api_route!(@input op, $source, $input);)+
+            let op = op.typed_result::<$output>(STATUS);
+            router.$method(path, |state, req| {
+                let result: ::std::result::Result<$output, $crate::Response> = $handler(state,
+                    $($crate::typed!(@arg req, $context),)? $({
+                        let value: $input = $crate::typed!(@arg req, $source);
+                        value
+                    }),+);
+                match result {
+                    ::std::result::Result::Ok(value) => $crate::Response::json(STATUS, <$output as $crate::ApiValue>::to_json(&value)),
+                    ::std::result::Result::Err(response) => response,
+                }
+            });
+            op
+        })
+    }};
+    ($app:expr, $method:ident, $path:expr, $summary:expr, request, $($args:tt)+) => {
+        $crate::api_route!(@register [request] $app, $method, $path, $summary, $($args)+)
+    };
+    ($app:expr, $method:ident, $path:expr, $summary:expr, $($args:tt)+) => {
+        $crate::api_route!(@register [] $app, $method, $path, $summary, $($args)+)
+    };
+}
+
 pub trait Bind<'a>: Sized {
     fn bind(fields: Fields<'a>) -> Result<Self, Invalid>;
 }

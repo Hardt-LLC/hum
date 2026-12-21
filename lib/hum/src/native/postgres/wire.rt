@@ -10,8 +10,11 @@ use std::time::Duration;
 const LIMIT: usize = 65536;
 const SAFE: i64 = 9007199254740991;
 
+#[derive(PartialEq, Eq)]
+pub(super) enum Command { Begin, Commit, Rollback, Selected(u32), Changed(u32), Other }
+
 pub(super) struct ResultSet {
-    pub command: String,
+    pub command: Command,
     pub rows: Vec<Json>,
     pub columns: bool,
 }
@@ -59,18 +62,33 @@ impl<R: Read> Input<R> {
     fn receive(&mut self) -> Option<(u8, Frame<'_>)> {
         self.socket.consume(self.consumed);
         self.consumed = 0;
-        let mut head = [0u8; 5];
-        self.socket.read_exact(&mut head).ok()?;
+        // Most results contain many adjacent DataRow frames. Read both the
+        // header and payload from the same buffer, even at a refill boundary.
+        let mut split = [0u8; 5];
+        let available = loop {
+            match self.socket.fill_buf() {
+                Ok(buffer) => break buffer.len(),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => return None,
+            }
+        };
+        let offset = if available >= 5 { 5 } else {
+            self.socket.read_exact(&mut split).ok()?;
+            0
+        };
+        let head = if offset == 0 { split.as_slice() } else { self.socket.buffer() };
+        let tag = head[0];
         let size = u32::from_be_bytes([head[1], head[2], head[3], head[4]]) as usize;
         if size < 4 || size > LIMIT + 4096 { return None; }
         let length = size - 4;
-        if length <= self.socket.buffer().len() {
-            self.consumed = length;
-            return Some((head[0], Frame { bytes: &self.socket.buffer()[..length] }));
+        if offset + length <= self.socket.buffer().len() {
+            self.consumed = offset + length;
+            return Some((tag, Frame { bytes: &self.socket.buffer()[offset..self.consumed] }));
         }
+        self.socket.consume(offset);
         self.fragment.resize(length, 0);
         self.socket.read_exact(&mut self.fragment).ok()?;
-        Some((head[0], Frame { bytes: &self.fragment }))
+        Some((tag, Frame { bytes: &self.fragment }))
     }
 }
 
@@ -111,6 +129,26 @@ impl<'a> Frame<'a> {
         let n = self.bytes.iter().position(|b| *b == 0)?;
         let bytes = self.take(n + 1)?;
         std::str::from_utf8(&bytes[..n]).ok()
+    }
+}
+
+// Consume exactly one terminated tag. Never allocate a String for transaction
+// acknowledgements or carry an unchecked row count out of the wire decoder.
+fn command(mut frame: Frame<'_>) -> Option<Command> {
+    let tag = frame.string()?;
+    if !frame.bytes.is_empty() { return None; }
+    let count = |n: &str| if n.as_bytes().first()?.is_ascii_digit() { n.parse::<u32>().ok() } else { None };
+    match tag {
+        "BEGIN" => Some(Command::Begin),
+        "COMMIT" => Some(Command::Commit),
+        "ROLLBACK" => Some(Command::Rollback),
+        _ => {
+            if let Some(n) = tag.strip_prefix("SELECT ") { return Some(Command::Selected(count(n)?)); }
+            if let Some(n) = tag.strip_prefix("INSERT 0 ").or_else(|| tag.strip_prefix("UPDATE ")).or_else(|| tag.strip_prefix("DELETE ")) {
+                return Some(Command::Changed(count(n)?));
+            }
+            Some(Command::Other) // Migration DDL.
+        },
     }
 }
 
@@ -193,10 +231,8 @@ fn row(mut f: Frame<'_>, columns: &Columns, budget: &mut RowBudget) -> Option<Js
         } else {
             let text = std::str::from_utf8(f.take(len as usize)?).ok()?;
             if matches!(*oid, 20 | 21 | 23) {
-                let n = text.parse::<i64>().ok()?;
-                if n < -SAFE || n > SAFE { return None; }
                 budget.bytes += text.len();
-                Json::i64(n)
+                Json::safe_decimal(text)?
             } else {
                 budget.text(text);
                 Json::string(text)
@@ -378,7 +414,7 @@ impl Connection {
     // Only fixed, standalone transaction commands use simple Query. It
     // produces CommandComplete or ErrorResponse followed by ReadyForQuery,
     // without parsing, binding and describing a new portal for every commit.
-    pub(super) fn control(&mut self, sql: &'static str, expected: &str, ready: u8) -> Option<()> {
+    pub(super) fn control(&mut self, sql: &'static str, expected: Command, ready: u8) -> Option<()> {
         self.output.clear();
         let start = begin(&mut self.output, b'Q');
         string(&mut self.output, sql);
@@ -393,7 +429,7 @@ impl Connection {
         if !matches!(prepared, Preparation::Control) { self.output.extend_from_slice(b"S\0\0\0\x04"); }
         self.state = 0;
         self.input.socket.get_mut().write_all(&self.output).ok()?;
-        let mut result = ResultSet { command: String::new(), rows: Vec::new(), columns: false };
+        let mut result = ResultSet { command: Command::Other, rows: Vec::new(), columns: false };
         let mut rejected = false;
         let mut budget = RowBudget::new();
         // Extended statements start at ParseComplete (or BindComplete for a
@@ -402,7 +438,7 @@ impl Connection {
         let mut pending = match prepared { Preparation::New(plan) => Some(plan), _ => None };
         let mut step = match opening { Some(index) => if self.starts[index] { 1 } else { 0 }, None => first };
         for _ in 0..384 {
-            let (tag, mut frame) = self.input.receive()?;
+            let (tag, frame) = self.input.receive()?;
             match tag {
                 b'N' | b'S' => {},
                 b'1' if step == 0 => {
@@ -439,7 +475,7 @@ impl Connection {
                     opening = None;
                     step = first;
                 },
-                b'C' if step == 3 => { result.command = frame.string()?.to_string(); step = 4; },
+                b'C' if step == 3 => { result.command = command(frame)?; step = 4; },
                 b'E' => {
                     match error_code(frame)? {
                         "40001" | "40P01" | "55P03" => self.conflict = true,
@@ -465,6 +501,26 @@ impl Connection {
 
 #[cfg(test)]
 #[test]
+fn interrupted_refills_keep_the_commit_and_ready_frames_in_order() {
+    struct Interrupted(bool, &'static [u8]);
+    impl Read for Interrupted {
+        fn read(&mut self, dest: &mut [u8]) -> io::Result<usize> {
+            self.0 = !self.0;
+            if self.0 { return Err(io::Error::new(io::ErrorKind::Interrupted, "interrupted")); }
+            self.1.read(dest)
+        }
+    }
+    let bytes = Interrupted(false, b"C\0\0\0\x0bCOMMIT\0Z\0\0\0\x05I");
+    let mut input = Input { socket: BufReader::with_capacity(12, bytes), fragment: Vec::new(), consumed: 0 };
+    let (tag, frame) = input.receive().unwrap();
+    assert_eq!(tag, b'C');
+    assert!(matches!(command(frame), Some(Command::Commit)));
+    let (tag, frame) = input.receive().unwrap();
+    assert_eq!((tag, frame.bytes), (b'Z', &b"I"[..]));
+}
+
+#[cfg(test)]
+#[test]
 fn adjacent_frames_survive_every_read_buffer_boundary() {
     let data = b"1\0\0\0\x04D\0\0\0\x0cabcdefghZ\0\0\0\x05T";
     for capacity in 1..=data.len() {
@@ -479,6 +535,34 @@ fn adjacent_frames_survive_every_read_buffer_boundary() {
         let mut input = Input { socket: BufReader::new(bad), fragment: Vec::new(), consumed: 0 };
         assert!(input.receive().is_none());
     }
+}
+
+#[cfg(test)]
+#[test]
+fn integer_rows_are_canonical_json_and_never_round() {
+    let fields = Columns::new(vec![("id".to_string(), 20)]);
+    let decode = |text: &str| {
+        let mut bytes = vec![0, 1];
+        bytes.extend_from_slice(&(text.len() as u32).to_be_bytes());
+        bytes.extend_from_slice(text.as_bytes());
+        row(Frame { bytes: &bytes }, &fields, &mut RowBudget::new())
+    };
+    for text in ["0", "-23", "9007199254740991", "-9007199254740991"] {
+        assert_eq!(decode(text).unwrap().encode(), format!("{{\"id\":{}}}", text));
+    }
+    for text in ["", "-", "+7", "-0", "07", "-07", "7.0", "1e3", "9\n", "9007199254740992", "-9007199254740992"] {
+        assert!(decode(text).is_none());
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn partial_or_malformed_completion_tags_cannot_acknowledge_a_write() {
+    for bad in [b"UPDATE 1".as_slice(), b"UPDATE 1\0x", b"DELETE +1\0", b"INSERT 0 -1\0", b"UPDATE 4294967296\0", b"SELECT \0"] {
+        assert!(command(Frame { bytes: bad }).is_none());
+    }
+    assert!(matches!(command(Frame { bytes: b"INSERT 0 2\0" }), Some(Command::Changed(2))));
+    assert!(matches!(command(Frame { bytes: b"SELECT 0\0" }), Some(Command::Selected(0))));
 }
 
 #[cfg(test)]

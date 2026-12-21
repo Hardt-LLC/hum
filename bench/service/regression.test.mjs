@@ -8,7 +8,7 @@ import {spawnSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
 
 const tool = fileURLToPath(new URL('./regression.mjs', import.meta.url));
-const sha = 'd1dea3e5424157cb2fd872396eda5816a73d7b74';
+const sha = '9ff22a8787ee5c11e50c1520f76353d58dcbe700';
 const digest = 'b'.repeat(64);
 const operations = {'postgres-crud': ['create', 'read-created', 'update', 'read-updated', 'delete', 'read-deleted'],
   'postgres-list': ['list'], 'postgres-ssr': ['render'], 'postgres-write': ['update']};
@@ -47,13 +47,16 @@ function evidence(profile = 'measure') {
         trial('authenticated', name, scenario, j + 1, {...budget, authentication: {hba_method:'scram-sha-256',
           system_user:'scram-sha-256:bench', tls_version:'TLSv1.3', verified_sessions:3}});
       }
-      trial('native-sql', 'hum-native', scenario, 'after-pool', pos);
+      const single = {...pos, database_transport:'unix', connections:1};
+      trial('native-sql', 'hum-native', scenario, 'after-pool', single);
+      trial('timing', 'hum-native', scenario, round % 2 ? 1 : 2, {...single, revision:'baseline'});
+      trial('timing', 'hum-native', scenario, round % 2 ? 2 : 1, {...single, revision:'candidate'});
       trial('native-split', 'hum-split', scenario, 'after-native', {...pos, writer_connections: 1, reader_connections: 2, database_transport: 'unix'});
       trial('timing', 'hum-split', scenario, 'diagnostic', {...pos, writer_connections: 1, reader_connections: 2, database_transport: 'unix'});
       if (round <= 3) for (const framework of ['hum', 'hum-native', 'hum-split', 'hum-tcp']) {
         const budget = framework === 'hum-tcp' ? {reader_connections:2, writer_connections:1, database_transport:'tcp',
           locked_reader_role:'hum-native-reader', locked_writer_role:'hum-native-writer'} :
-          framework === 'hum-split' ? {reader_connections:2, writer_connections:1, database_transport:'unix'} : {};
+          framework === 'hum-split' ? {reader_connections:2, writer_connections:1, database_transport:'unix'} : framework === 'hum-native' ? single : {};
         trial('paired', framework, scenario, round % 2 ? 1 : 2, {...pos, ...budget, revision: 'baseline'});
         trial('paired', framework, scenario, round % 2 ? 2 : 1, {...pos, ...budget, revision: 'candidate'});
       }
@@ -144,13 +147,28 @@ test('authenticated comparison is complete and matched but never contributes pai
   }
 });
 
-test('both diagnostic pools need every phase and cannot change the regression verdict', t => {
+test('single-session diagnostics require both versions in alternating order and cannot leak into untimed pairs', t => {
+  const single = e => e.rows.find(r => r.type === 'timing' && r.framework === 'hum-native' && r.scenario === 'postgres-list');
+  for (const damage of [
+    (e,r) => e.rows.splice(e.rows.indexOf(r),1), (_,r) => { r.position = 2; }, (_,r) => { r.revision = 'candidate'; },
+    (_,r) => { r.connections = 2; }, (_,r) => { r.database_transport = 'tcp'; },
+    (_,r) => { delete r.operations.list.server_timing.commit; },
+    (e,r) => { e.rows.find(q => q.type === 'paired' && q.framework === 'hum-native' && q.scenario === r.scenario).operations = r.operations; },
+  ]) {
+    const e = evidence('smoke'); damage(e, single(e));
+    assert.equal(run(t,e).status, 2, String(damage));
+  }
+});
+
+test('all diagnostic deployments need every phase and cannot change the regression verdict', t => {
   const complete = evidence();
   for (const row of complete.rows.filter(r => r.type === 'timing')) rate(row, 1);
   const result = run(t, complete, '--enforce');
   assert.equal(result.status, 0, result.log);
   assert.equal(result.json.metrics.length, 27);
   assert.match(result.markdown, /hum-tcp.*update.*100/);
+  assert.match(result.markdown, /hum-native baseline.*list.*100/);
+  assert.match(result.markdown, /hum-native candidate.*list.*100/);
   for (const damage of [
     (rows,r) => rows.splice(rows.indexOf(r),1), (_,r) => { delete r.operations.update.server_timing.pool; },
     (_,r) => { r.operations['read-updated'].server_timing.commit.p95_us = -1; },

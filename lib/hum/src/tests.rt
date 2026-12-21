@@ -67,6 +67,29 @@ fn local_links_and_images_stay_relative_and_escape_their_attributes() {
 }
 
 #[test]
+fn visit_markers_leave_unsupported_controls_native() {
+    let mut ui = View::<u8>::new();
+    ui.el(Tag::Section).region("task-list").with(|ui| {
+        ui.get("/tasks").visit("task-list").empty();
+        ui.el(Tag::A).href("/all").visit("two names").text("All");
+        ui.get("//outside.test").visit("task-list").empty();
+    });
+    assert_eq!(ui.html(), concat!("<section data-hum-region=\"task-list\">",
+        "<form method=\"get\" action=\"/tasks\" data-hum-visit=\"task-list\"></form>",
+        "<a href=\"/all\">All</a><fieldset disabled=\"\"></fieldset></section>"));
+}
+
+#[test]
+fn rejected_field_links_its_escaped_message_to_the_editable_value() {
+    let mut ui = View::<u8>::new();
+    ui.input_field("item", "Item & size", Some("Use <100 characters"), |input| {
+        input.attr(Attr::Name, "title").attr(Attr::Value, "a\"b").empty();
+    });
+    assert_eq!(ui.html(), concat!("<label for=\"item\">Item &amp; size</label>",
+        "<input id=\"item\" aria-invalid=\"true\" aria-describedby=\"item-error\" name=\"title\" value=\"a&quot;b\">",
+        "<p id=\"item-error\" role=\"alert\">Use &lt;100 characters</p>"));
+}
+#[test]
 fn local_route_links_keep_the_host_and_escape_the_query() {
     let mut ui = View::<u8>::new();
     ui.link("/items/7?a=1&b=2").text("Item");

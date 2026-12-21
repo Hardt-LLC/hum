@@ -6,6 +6,8 @@ Start a website and JSON API, or try an interactive app in a browser tab.
 
 For a website or API, follow [Websites and APIs](http.html). The [server starter](../hum-server.tar.gz) has a native HTML form and a JSON API backed by one SQLite database. Run it locally, read the [generated API reference](openapi.html) at `/docs`, then [require an access key](state.html#keys).
 
+Coming from Go? [Port a Gin handler](gin.html#binding) or run the [On-call incident desk](gin.html#start). Open a report in the browser, change it over HTTP and check what happens when a second operator submits an older revision.
+
 [Try Dispatch](https://hardt-llc.github.io/hum/try/dispatch/) in this tab or [run it as a service](dispatch-app.html#start) on SQLite or PostgreSQL. The [catalog](sql.html#relations) joins tables and pages through tied results, the [SQL ledger](sql.html#ledger) demonstrates rollback, and the [reports example](jobs.html) runs background jobs. The [gateway](files.html#send) shows how to upload files, [send live updates](streams.html) and [trace a request](operations.html).
 
 [Generate a projects and tasks API](first-app.html#generate-models), then [add fields and related tables](first-app.html#update-models) without rewriting earlier migrations. Inspect the contract with `./hum routes` or browse `/docs`. Use SQLite or [connect directly to local PostgreSQL](native.html#postgres) without the Node host. Add [access rules, rate limits and audit events](http.html#service-layers) to a group of routes.
@@ -22,7 +24,7 @@ To change the code without installing a CLI, [download the counter starter](../h
 
 ## Start a project {#new}
 
-[Install the user-local CLI](deployment.html#install) to create projects without a checkout. Choose `hum new my-app` for the counter, `--server` for a website and API, `--api` for versioned records, `--sql` for Dispatch, `--triage` for a team inbox, `--fieldnotes` for a journal, `--relay` for a [live room](streams.html#relay), or `--jobs` for a report queue. The destination must be new; its parent must already exist. [Browse all examples](../index.html#examples) for demos, downloads and source.
+[Install the user-local CLI](deployment.html#install) to create projects without a checkout. Choose `hum new my-app` for the counter, `--server` for a website and API, `--api` for versioned records, `--sql` for Dispatch, `--oncall` for an incident desk, `--triage` for a team inbox, `--fieldnotes` for a journal, `--relay` for a [live room](streams.html#relay), or `--jobs` for a report queue. The destination must be new; its parent must already exist. [Browse all examples](../index.html#examples) for demos, downloads and source.
 
 ```
 hum new --jobs my-reports
