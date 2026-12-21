@@ -28,12 +28,14 @@ With accounts enabled the host signs visitors in before they reach the applicati
 
 Open **Workspace admin** from the inbox. The overview separates accepted members from pending invitations and shows how many seats are reserved. Use **People**, **Invitations** and **Activity** to jump between sections on a small screen.
 
-| Who | What they can do in this workspace |
-| --- | --- |
-| Owner | Work issues, manage invitations and ordinary members, review administrative activity, and grant or revoke admin access. The owner cannot be demoted or removed. |
-| Admin | Work issues, invite people, cancel invitations, remove unassigned ordinary members and review administrative activity. An admin cannot grant roles, revoke roles or remove another admin. |
-| Member | Read the accepted team directory and work issues. No dashboard, pending roster or administrative activity. |
-| Invitee | See and accept their own invitation on **Your workspaces**. No inbox or team directory yet. |
+Owner
+: Can do everything an admin can do, plus grant and revoke admin access. No one can demote or remove the owner.
+Admin
+: Can work on issues, invite people, cancel invitations, remove unassigned members and review administrative activity. Admins cannot change roles or remove other admins.
+Member
+: Can view the team directory and work on issues. Members cannot see the admin dashboard, pending invitations or administrative activity.
+Invitee
+: Can see and accept their own invitation under **Your workspaces**. The inbox and team directory become available only after acceptance.
 
 To delegate, find an accepted member under **People and permissions** and choose **Grant admin access**. Have the teammate reload the inbox and open **Workspace admin**. They can now send an invitation themselves. The owner's **Revoke admin access** button returns them to ordinary membership without changing seat use. Their next administrative request is denied, even from an already-open form; they can still work issues. Neither ownership nor delegation in one workspace grants access in another.
 
@@ -67,20 +69,36 @@ api "$team/issues?status=active&scope=mine"
 api "$team/issues/1"
 ```
 
-| Method and path | Input or response |
-| --- | --- |
-| `GET /api/workspaces` | Your account ID, your workspace and invitation rows, and `next_before`. |
-| `POST /api/workspaces` | `name` (1–64 characters). Returns the workspace with the caller as owner. |
-| `GET /api/workspaces/:team/members` | Accepted people and effective roles. Owners and admins also see pending invitations. |
-| `GET /api/workspaces/:team/admin` | Owner or admin: workspace `id`, `name`, your `role`, `seats_used`, `seat_limit`, `members`, recent `activity` and `next_before`. Each activity entry has `revision`, `actor`, `event`, `subject` and `recorded`. |
-| `POST /api/workspaces/:team/grant` or `…/revoke` | Owner only: `account` identifies an accepted member to promote or a delegated admin to demote. Success returns `204`. |
-| `POST /api/workspaces/:team/invites` | Owner or admin: `account` is the intended recipient’s complete ID. |
-| `POST /api/workspaces/:team/accept` | Submit `{}` as the invited account. |
-| `POST /api/workspaces/:team/cancel` or `…/remove` | Owner or admin: `account` identifies a pending invitation to cancel or an unassigned ordinary member to remove. |
-| `GET /api/workspaces/:team/issues` | `issues` and `next_before`. Optional `status=all\|open\|active\|closed` and `scope=all\|mine\|unassigned`. |
-| `POST /api/workspaces/:team/issues` | `title` (one line, 1–100 characters) and `details` (1–1,600). Returns the new issue. |
-| `GET /api/workspaces/:team/issues/:issue` | `issue`, the latest page of `activity`, and `next_before`. |
-| `PATCH /api/workspaces/:team/issues/:issue` | Send `title`, `details`, `status`, `assignee` and the integer `revision` you read. Use an active member’s full ID or `""` to clear assignment. Returns the saved issue; unassigned reads as `null`. |
+Replace `:team` with the workspace ID and `:issue` with the issue number in that workspace.
+
+`GET /api/workspaces`
+: Returns your account ID, your workspaces and invitations, and `next_before`.
+`POST /api/workspaces`
+: Send a `name` (1–64 characters). Returns the new workspace with you as owner.
+`GET /api/workspaces/:team/members`
+: Lists accepted members and their roles. Owners and admins also see pending invitations.
+`GET /api/workspaces/:team/admin`
+: Owners and admins get the workspace `id`, `name`, their `role`, `seats_used`, `seat_limit`, `members`, recent `activity` and `next_before`. Each activity entry has `revision`, `actor`, `event`, `subject` and `recorded`.
+`POST /api/workspaces/:team/grant`
+: Owner only. Send the accepted member’s full ID as `account` to grant admin access. Returns `204`.
+`POST /api/workspaces/:team/revoke`
+: Owner only. Send the admin’s full ID as `account` to restore ordinary membership. Returns `204`.
+`POST /api/workspaces/:team/invites`
+: Owner or admin. Send the recipient’s full ID as `account` to reserve a seat.
+`POST /api/workspaces/:team/accept`
+: Submit `{}` as the invited account.
+`POST /api/workspaces/:team/cancel`
+: Owner or admin. Send the invitee’s full ID as `account` to cancel a pending invitation.
+`POST /api/workspaces/:team/remove`
+: Owner or admin. Send the full ID of an unassigned ordinary member as `account` to remove them.
+`GET /api/workspaces/:team/issues`
+: Returns `issues` and `next_before`. Filter by `status` (`all`, `open`, `active` or `closed`) and `scope` (`all`, `mine` or `unassigned`). Both filters are optional.
+`POST /api/workspaces/:team/issues`
+: Send `title` (one line, 1–100 characters) and `details` (1–1,600 characters). Returns the new issue.
+`GET /api/workspaces/:team/issues/:issue`
+: Returns `issue`, the latest page of `activity` and `next_before`.
+`PATCH /api/workspaces/:team/issues/:issue`
+: Send `title`, `details`, `status`, `assignee` and the integer `revision` you read. Set `assignee` to an active member’s full ID or `""` to clear it. Returns the saved issue with `null` for an unassigned issue.
 
 For workspace, issue and activity lists, pass `before` equal to the previous response’s `next_before` to read the next page. A null cursor means there are no more results. For an issue detail request, `before` pages through activity revisions, not older copies of the issue body. The activity log is not a full text-version archive.
 
