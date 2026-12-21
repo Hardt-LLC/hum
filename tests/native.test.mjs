@@ -287,10 +287,18 @@ test('native task board serves its compiled stylesheet, forms and API on four wo
   assert.equal((await write('PATCH', `/api/tasks/${apiTask.id}`, json, '{"done":false}', 'http://other.test')).status, 403);
   assert.equal((await write('POST', '/tasks', form, 'title=+')).status, 422);
   assert.equal((await write('POST', '/api/tasks', form, 'title=Wrong')).status, 415);
+  assert.equal((await write('POST', '/api/tasks', 'Application/JSON; charset=latin1', '{"title":"Wrong charset"}')).status, 415);
   const done = JSON.parse((await get('/api/tasks?state=done')).body);
   for (const task of [apiTask, formTask]) assert.deepEqual(done.find(row => row.id === task.id), {...task, done: true});
   assert.deepEqual(JSON.parse((await get('/api/tasks')).body).map(task => task.id), all.map(task => task.id));
   assert.match((await get('/')).body, /Review &amp; ship/);
+
+  const reopenForm = await write('POST', `/tasks/${apiTask.id}`, 'Application/X-WWW-Form-Urlencoded', 'done=false');
+  assert.equal(reopenForm.status, 303);
+  assert.deepEqual(JSON.parse((await get(`/api/tasks/${apiTask.id}`)).body), apiTask);
+  const reopenJson = await write('PATCH', `/api/tasks/${formTask.id}`, 'Application/JSON; Charset=UTF-8', '{"done":false}');
+  assert.equal(reopenJson.status, 200);
+  assert.deepEqual(JSON.parse(reopenJson.body), formTask);
 });
 
 async function tempStore(t) {

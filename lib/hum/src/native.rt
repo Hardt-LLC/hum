@@ -178,8 +178,8 @@ fn parse_head<'a>(input: &'a str, keys: Option<&'a Keys>) -> Result<Head<'a>, u1
             let (bare, params) = value.split_once(';').unwrap_or((value, ""));
             if !params.is_empty() && !params.trim().eq_ignore_ascii_case("charset=utf-8") { return Err(415); }
             let bare = bare.trim();
-            if !matches!(bare, "application/json" | "text/plain" | "application/x-www-form-urlencoded") { return Err(415); }
-            media = Some(bare);
+            media = Some(["application/json", "text/plain", "application/x-www-form-urlencoded"]
+                .into_iter().find(|kind| kind.eq_ignore_ascii_case(bare)).ok_or(415u16)?);
         } else if name.eq_ignore_ascii_case("Transfer-Encoding") || name.eq_ignore_ascii_case("Upgrade") ||
                   name.eq_ignore_ascii_case("Trailer") || name.eq_ignore_ascii_case("Expect") { return Err(400); }
         else if name.eq_ignore_ascii_case("Content-Encoding") { return Err(415); }
@@ -741,6 +741,22 @@ mod tests {
                        "Host: localhost\r\nSec-Fetch-Site: cross-site\r\n"] {
             assert!(parse_head(&format!("POST /api/count HTTP/1.1\r\n{}\r\n", fields), None).is_err());
         }
+    }
+
+    #[test]
+    fn native_content_type_matches_only_supported_media_types_ignoring_ascii_case() {
+        for (value, expected) in [("Application/JSON; Charset=UTF-8", "application/json"),
+                                  ("TEXT/Plain", "text/plain"),
+                                  ("Application/X-WWW-Form-Urlencoded", "application/x-www-form-urlencoded")] {
+            let request = format!("POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: {}\r\nContent-Length: 2\r\n\r\n", value);
+            assert_eq!(parse_head(&request, None).unwrap().media, expected);
+        }
+        for value in ["Hum/Upload", "Application/JSONP", "Application/JSON; charset=latin1", "Application/JSON; charset=utf-8; charset=utf-8"] {
+            let request = format!("POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: {}\r\n\r\n", value);
+            assert!(matches!(parse_head(&request, None), Err(415)));
+        }
+        let duplicate = "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: Application/JSON\r\nContent-Type: application/json\r\n\r\n";
+        assert!(matches!(parse_head(duplicate, None), Err(400)));
     }
 
     #[test]
