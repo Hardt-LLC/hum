@@ -88,13 +88,15 @@ A smoke run checks evidence completeness but never gives a performance verdict, 
 
 ## Read service evidence {#service-results}
 
-The [alpha.15 release](https://github.com/Hardt-LLC/hum/releases/tag/v0.1.0-alpha.15) includes raw results, checksums and per-round ranges. In the [Linux run](https://github.com/Hardt-LLC/hum/actions/runs/50751429344), each TCP server had one CPU, one writer and two readers. Only native Hum used passwordless [isolated loopback](native.html#postgres-tcp). These are medians across four rounds on one machine.
+The [alpha.16 release](https://github.com/Hardt-LLC/hum/releases/tag/v0.1.0-alpha.16) includes raw results, checksums and per-round ranges. In the [Linux run](https://github.com/Hardt-LLC/hum/actions/runs/50775862409), each TCP server had one CPU, one writer and two readers. Only native Hum used passwordless [isolated loopback](native.html#postgres-tcp). This run did not measure the TLS connector. These are medians across four rounds on one machine.
 
-- **CRUD:** Native Hum served 2,498 HTTP requests per second at 5.98 ms p95, Axum 2,349 at 6.64 ms, Gin 2,213 at 6.91 ms and hosted Hum 1,886 at 8.51 ms. Each CRUD cycle took six requests.
-- **JSON list:** Native Hum and Axum were close at 2,818 and 2,808 requests per second. Axum had lower p95 (4.51 vs. 4.71 ms). Native Hum ranged from 2,218 to 2,880 requests per second across rounds, much wider than the gap between medians.
-- **HTML board:** Native Hum served 2,913 requests per second and Axum served 2,695. Axum again had slightly lower p95 (4.56 vs. 4.61 ms). Hosted Hum trailed Gin and Axum in throughput on all three workloads.
+- **CRUD:** Native Hum served 2,617 HTTP requests per second at 5.62 ms p95, Axum 2,574 at 6.07 ms, Gin 2,437 at 6.35 ms and hosted Hum 1,852 at 7.98 ms. The gap to Axum was 1.7% in median throughput. Each led in two rounds. A CRUD cycle took six requests.
+- **JSON list:** Axum served 3,157 requests per second at 4.08 ms p95 and native Hum served 3,117 at 4.37 ms. Native Hum ranged from 2,384 to 3,201 requests per second across rounds, much wider than the gap between medians.
+- **HTML board:** Native Hum served 3,243 requests per second and Axum served 3,106. Axum had lower p95 (4.13 vs. 4.26 ms). Hosted Hum trailed Gin and Axum in throughput on all three workloads.
 
-The [paired comparison](#paired) asks a different question: did the same deployment improve since alpha.14? With eight workers, one writer and two readers over a Unix socket, CRUD p95 fell in all three pairs. The median paired change was a 7.1% decrease. JSON list p95 rose 1.5% in that deployment and 4.3% on hosted Hum. None of the 21 metrics triggered a [regression warning](#regression).
+The [paired comparison](#paired) asks a different question: did the same deployment improve since alpha.15? Over native TCP, median paired HTML p95 fell 3.65%, JSON list p95 rose 0.41% and CRUD throughput fell 9.42%. These are separate trials, not a comparison against the previous release's VM.
+
+**Two of 27 metrics** triggered a [regression warning](#regression). Hosted CRUD throughput fell 13.80% and isolated Rattle JSON decode time rose 10.96%. In the third hosted pair, create p99 rose from 22.04 to 172.19 ms while the following read p99 fell from 6.58 to 5.86 ms. The operation timings show where the long waits occurred, not what caused them. The codec probe runs without HTTP or PostgreSQL.
 
 Filter the current output by `type`: `trial` for hosted Hum, Gin, Axum and `hum-tcp` (48 rows in measure, 12 in smoke); `pool` for writer scaling; `native-sql` for single-connection native; `native-split` for the native one-writer/two-reader Unix deployment; and `paired` for the two matched Hum revisions across four deployments (72 rows in measure, 24 in smoke). The counter baseline is a different workload. Different runner hardware can change the numbers even when the code is unchanged.
 
@@ -163,7 +165,7 @@ Compare medians across rounds for the same framework and workload, keeping the i
 
 The [GitHub Actions benchmark](https://github.com/Hardt-LLC/hum/actions/workflows/benchmark.yml) runs on an x86-64 Ubuntu VM. It uses `bench/http/bench.sh run -warmup 4096 -requests 32768` for three rotating rounds. Download the `http-benchmark` artifact for the trial data and runner details.
 
-In the [alpha.15 release](https://github.com/Hardt-LLC/hum/releases/tag/v0.1.0-alpha.15), Axum served 168,752 requests per second, native Hum 151,299 and Gin 108,402 on this route. The counter ran on a different VM from the [PostgreSQL comparison](#service-results). Compare servers within this run, not absolute rates across releases or workloads.
+In the [alpha.16 release](https://github.com/Hardt-LLC/hum/releases/tag/v0.1.0-alpha.16), Axum served 80,672 requests per second, native Hum 70,617 and Gin 40,072 on this route. The counter ran on a different VM from the [PostgreSQL comparison](#service-results). Compare servers within this run, not absolute rates across releases or workloads.
 
 ## Limits of the native baseline {#limits}
 
