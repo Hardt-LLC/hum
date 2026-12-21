@@ -1,0 +1,167 @@
+//! Process-local middleware for the shared HTTP router. No background workers.
+use crate::Response;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// A matched dispatch after response hooks, before transport or transaction finalization.
+/// The registered pattern contains no capture values. No request or response data is exposed.
+#[derive(Clone, Copy)]
+pub struct AuditEvent<'a> {
+    pub method: &'static str,
+    pub pattern: &'a str,
+    pub status: u16,
+    /// An entry check stopped dispatch; the registered handler was not called.
+    pub denied: bool,
+}
+
+struct Window {
+    number: u64,
+    anonymous: u32,
+    users: HashMap<String, u32>,
+}
+
+impl Window {
+    fn new() -> Self { Self { number: 0, anonymous: 0, users: HashMap::new() } }
+
+    fn take(&mut self, number: u64, user: Option<&str>, requests: u32, max_users: usize) -> bool {
+        if number != self.number {
+            self.number = number;
+            self.anonymous = 0;
+            self.users.clear();
+        }
+        let Some(id) = user else { return Self::charge(&mut self.anonymous, requests); };
+        if let Some(used) = self.users.get_mut(id) { return Self::charge(used, requests); }
+        if self.users.len() >= max_users { return false; }
+        self.users.insert(id.to_string(), 1);
+        true
+    }
+
+    fn charge(used: &mut u32, limit: u32) -> bool {
+        if *used >= limit { return false; }
+        *used += 1;
+        true
+    }
+}
+
+struct Quota {
+    start: Instant,
+    seconds: u64,
+    requests: u32,
+    max_users: usize,
+    window: Mutex<Window>,
+}
+
+/// Clones charge the same fixed windows. Anonymous traffic has a separate shared bucket.
+#[derive(Clone)]
+pub struct RateLimit { quota: Arc<Quota> }
+
+impl RateLimit {
+    /// At most `requests` per verified principal per window; track 1..=4096 principals.
+    /// At capacity, reject new principals until rollover rather than evicting a live quota.
+    pub fn new(requests: u32, window_seconds: u32, max_users: usize) -> Self {
+        assert!(requests > 0 && window_seconds > 0 && (1..=4096).contains(&max_users), "invalid rate limit");
+        Self { quota: Arc::new(Quota { start: Instant::now(), seconds: u64::from(window_seconds),
+            requests, max_users, window: Mutex::new(Window::new()) }) }
+    }
+
+    pub(crate) fn admits(&self, user: Option<&str>) -> bool {
+        let q = &self.quota;
+        let mut window = q.window.lock().unwrap();
+        // Take the timestamp under the lock so contending callers cannot move a window backwards.
+        let number = q.start.elapsed().as_secs() / q.seconds;
+        window.take(number, user, q.requests, q.max_users)
+    }
+}
+
+struct Entries { pages: HashMap<String, (Instant, Response)> }
+
+impl Entries {
+    fn new() -> Self { Self { pages: HashMap::new() } }
+
+    fn get(&self, now: Instant, ttl: Duration, path: &str) -> Option<Response> {
+        let (at, page) = self.pages.get(path)?;
+        if now.duration_since(*at) < ttl { Some(page.clone()) } else { None }
+    }
+
+    fn insert(&mut self, now: Instant, ttl: Duration, capacity: usize, path: &str, page: &Response) {
+        if let Some((at, stored)) = self.pages.get_mut(path) {
+            // A concurrent miss already filled this key. Do not renew a fresh result's TTL.
+            if now.duration_since(*at) >= ttl { *at = now; *stored = page.clone(); }
+            return;
+        }
+        if self.pages.len() == capacity {
+            // The cold insertion path scans at most 256 entries. Keep only one copy of each key.
+            let oldest = self.pages.values().map(|(at, _)| *at).min().unwrap();
+            let _ = self.pages.extract_if(|_, value| value.0 == oldest).next();
+        }
+        self.pages.insert(path.to_string(), (now, page.clone()));
+    }
+}
+
+pub(crate) struct ReadCache {
+    ttl: Duration,
+    capacity: usize,
+    render: fn(&str) -> Response,
+    entries: Mutex<Entries>,
+}
+
+impl ReadCache {
+    pub(crate) fn new(seconds: u32, capacity: usize, render: fn(&str) -> Response) -> Self {
+        assert!(seconds > 0 && (1..=256).contains(&capacity), "invalid public read cache");
+        Self { ttl: Duration::from_secs(u64::from(seconds)), capacity, render, entries: Mutex::new(Entries::new()) }
+    }
+
+    pub(crate) fn read(&self, path: &str) -> Response {
+        {
+            let entries = self.entries.lock().unwrap();
+            if let Some(page) = entries.get(Instant::now(), self.ttl, path) { return page; }
+        }
+        let page = (self.render)(path);
+        if page.status() == 200 && matches!(page.kind(), "text" | "html" | "json") && page.conflict.is_none()
+            && page.body().len().saturating_add(page.title().len()) <= 16 * 1024 {
+            let mut entries = self.entries.lock().unwrap();
+            entries.insert(Instant::now(), self.ttl, self.capacity, path, &page);
+        }
+        page
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rollover_reopens_anonymous_and_authenticated_slots_without_a_burst_on_denial() {
+        let mut window = Window::new();
+        assert!(window.take(0, None, 1, 1));
+        assert!(window.take(0, Some("a"), 1, 1));
+        assert!(!window.take(0, Some("b"), 1, 1));
+        assert!(!window.take(0, Some("a"), 1, 1));
+        assert!(!window.take(0, None, 1, 1));
+        assert!(window.take(3, Some("b"), 1, 1));
+        assert!(window.take(3, None, 1, 1));
+        assert!(!window.take(3, Some("a"), 1, 1));
+    }
+
+    #[test]
+    fn full_cache_evicts_oldest_and_a_duplicate_fill_does_not_extend_ttl() {
+        let mut entries = Entries::new();
+        let start = Instant::now();
+        let tick = Duration::from_secs(1);
+        let ttl = Duration::from_secs(10);
+        let page = Response::text(200, "first");
+        entries.insert(start, ttl, 2, "/old", &page);
+        entries.insert(start + tick, ttl, 2, "/live", &page);
+        let next = start + Duration::from_secs(3);
+        entries.insert(next, ttl, 2, "/new", &page);
+        assert!(entries.get(next, ttl, "/old").is_none());
+        entries.insert(next, ttl, 2, "/live", &Response::text(200, "duplicate"));
+        assert_eq!(entries.get(start + ttl, ttl, "/live").unwrap().body(), "first");
+        let boundary = start + ttl + tick;
+        assert!(entries.get(boundary, ttl, "/live").is_none());
+        assert!(entries.get(boundary, ttl, "/new").is_some());
+        entries.insert(boundary, ttl, 2, "/live", &Response::text(200, "refreshed"));
+        assert_eq!(entries.get(boundary, ttl, "/live").unwrap().body(), "refreshed");
+    }
+}

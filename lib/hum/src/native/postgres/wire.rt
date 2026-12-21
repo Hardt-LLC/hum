@@ -1,5 +1,5 @@
-//! PostgreSQL 3.0, extended query protocol, text format. One unnamed portal
-//! per exchange. Reuse a socket only after the server reports ReadyForQuery.
+//! PostgreSQL 3.0. Extended queries bind application data in text format.
+//! Reuse a socket only after the server reports ReadyForQuery.
 use crate::Json;
 use std::io::{BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
@@ -153,7 +153,7 @@ fn string(out: &mut Vec<u8>, text: &str) {
 struct Plan { query: bool, source: String, types: Vec<u8>, name: String }
 // Retiring a plan must not recycle a name still reserved on the server.
 struct Plans { active: Vec<Plan>, next_name: usize }
-enum Preparation { Unnamed, New(Plan), Reuse }
+enum Preparation { Unnamed, New(Plan), Reuse, Control }
 
 fn signature<'a>(params: &[Json], buffer: &'a mut [u8; 64]) -> Option<&'a [u8]> {
     if params.len() > buffer.len() { return None; }
@@ -241,7 +241,7 @@ impl Connection {
         Some(head[0])
     }
 
-    pub(super) fn open(user: &str, database: &str) -> Option<Self> {
+    pub(super) fn open(user: &str, database: &str, application: &str) -> Option<Self> {
         for name in [user, database] {
             if name.is_empty() || name.len() > 63 || name.contains('\0') { return None; }
         }
@@ -253,7 +253,7 @@ impl Connection {
         let out = &mut conn.output;
         let start = begin(out, 0);
         out.extend_from_slice(&196608u32.to_be_bytes());
-        for s in ["user", user, "database", database, "client_encoding", "UTF8", "application_name", "hum-native", "options",
+        for s in ["user", user, "database", database, "client_encoding", "UTF8", "application_name", application, "options",
                   "-c search_path=public -c standard_conforming_strings=on -c statement_timeout=5000 -c lock_timeout=2000"] {
             string(out, s);
         }
@@ -290,19 +290,31 @@ impl Connection {
         self.send(false, Preparation::Unnamed)
     }
 
+    // Only fixed, standalone transaction commands use simple Query. It
+    // produces CommandComplete or ErrorResponse followed by ReadyForQuery,
+    // without parsing, binding and describing a new portal for every commit.
+    pub(super) fn control(&mut self, sql: &'static str, expected: &str, ready: u8) -> Option<()> {
+        self.output.clear();
+        let start = begin(&mut self.output, b'Q');
+        string(&mut self.output, sql);
+        end(&mut self.output, start);
+        let reply = self.send(false, Preparation::Control)?;
+        if reply.command == expected && self.state == ready { Some(()) } else { None }
+    }
+
     // Never Sync between BEGIN and its dependent statement. On error the
     // server skips the remaining messages instead of autocommitting a write.
     fn send(&mut self, mut opening: bool, prepared: Preparation) -> Option<ResultSet> {
-        self.output.extend_from_slice(b"S\0\0\0\x04");
+        if !matches!(prepared, Preparation::Control) { self.output.extend_from_slice(b"S\0\0\0\x04"); }
         self.state = 0;
         self.socket.get_mut().write_all(&self.output).ok()?;
         let mut fields = None;
         let mut result = ResultSet { command: String::new(), rows: Vec::new(), columns: false };
         let mut rejected = false;
         let mut size = 2;
-        // Each statement produces ParseComplete, BindComplete, a description,
-        // rows and a tag. Only the final Sync produces ReadyForQuery.
-        let first = if matches!(prepared, Preparation::Reuse) { 1 } else { 0 };
+        // Extended statements start at ParseComplete (or BindComplete for a
+        // saved plan). A simple transaction command starts at its tag.
+        let first = match prepared { Preparation::Control => 3, Preparation::Reuse => 1, _ => 0 };
         let mut pending = match prepared { Preparation::New(plan) => Some(plan), _ => None };
         let mut step = if opening { 0 } else { first };
         for _ in 0..384 {

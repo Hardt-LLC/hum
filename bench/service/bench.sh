@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-image=hum-service-bench:alpha12
+image=hum-service-bench:alpha14
 postgres=postgres:17.12-alpine@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325
 usage() { echo 'Usage: bench/service/bench.sh {build|run|smoke|clean}' >&2; exit 2; }
 [[ $# == 1 ]] || usage
@@ -57,6 +57,7 @@ console.log(JSON.stringify({type:'environment', utc:new Date().toISOString(), im
   rounds:+rounds, clients:+clients, warmup_units:+warm, measured_units:+units, server_cpu:0, database_cpu:1, client_cpu:1,
   server_memory_mib:1024, database_memory_mib:1024, client_memory_mib:1024, writer_connections:1, reader_connections:2,
   hum_pool_writers:[1,4], hum_native_connections:1, hum_native_transport:'unix',
+  hum_native_split:{workers:8, writer_connections:1, reader_connections:2, database_transport:'unix'},
   sha256:Object.fromEntries(['app','gin','axum'].map(f => [f,execFileSync('sha256sum',[f],{encoding:'utf8'}).split(' ')[0]])),
   client_sha256:createHash('sha256').update(readFileSync('client.mjs')).digest('hex')}));
 NODE
@@ -94,11 +95,12 @@ for ((r=0; r<rounds; r++)); do
       local url=$1 writers=$2 position=$3 revision=${4:-} pair=${5:-} worker=$app
       local shared=("${common[@]}" --network "container:$pg")
       local runtime=(-e HUM_DATABASE="$url" -e HUM_READERS=2 -e HUM_WRITERS="${writers:-1}") label=$name
-      if [[ $position == native ]]; then
+      if [[ $position == native || $position == native-split ]]; then
         local socket
         socket=$(docker inspect --format '{{range .Mounts}}{{if eq .Destination "/var/run/postgresql"}}{{.Name}}{{end}}{{end}}' "$pg")
         runtime=(--mount "type=volume,src=$socket,dst=/pg,readonly,volume-nocopy")
         label=hum-native
+        if [[ $position == native-split ]]; then label=hum-split; fi
       fi
       if [[ $revision = baseline ]]; then
         worker=$prior
@@ -129,6 +131,11 @@ for ((r=0; r<rounds; r++)); do
       "${sql[@]}" -c 'CREATE DATABASE native OWNER bench' >&2
       args=(/bench/app --hum-native 1 --postgres)
       measure "${dsn/service/native}" '' native
+      # Same CPU and one-writer/two-reader budget as the hosted, Gin and Axum
+      # trials, but over the Unix socket and outside their rotated order.
+      "${sql[@]}" -c 'ALTER DATABASE native RENAME TO single_native' -c 'CREATE DATABASE native OWNER bench' >&2
+      args=(/bench/app --hum-native 8 --postgres 3 --readers 2)
+      measure "${dsn/service/native}" '' native-split
       if [[ -n $baseline ]]; then
         # Matched service pairs on the same runner. The native app has a fixed
         # database name, so rename each finished database out of the way.

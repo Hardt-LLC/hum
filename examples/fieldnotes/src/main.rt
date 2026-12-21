@@ -2,6 +2,7 @@
 #![dialect(Rust)]
 
 use hum::{Attr, Bind, Database, Fields, Invalid, Json, Layout, Page, Request, Response, Router, Tag::*};
+use hum::verified::Revision;
 
 const MAX_REV: u32 = 2147483647;
 const PAGE_SIZE: usize = 12;
@@ -198,19 +199,20 @@ fn transition(db: &mut Database, req: &Request, print: bool) -> Result<Response,
         let change = input::<Edit>(req).map_err(|error| form_error(req, error, Some(&row)))?;
         (change.revision, Some(change.draft))
     };
+    let step = Revision::advance(revision, expected).map_err(|_| conflict(req))?;
     if print {
         if !req.can_publish(author, "moderator", is_published(&row), revision, expected) { return Err(conflict(req)); }
-    } else if is_published(&row) || revision != expected || revision >= MAX_REV - 1 {
+    } else if is_published(&row) || step.next() == MAX_REV {
         // Leave one revision available for publication; a final edit must not strand a draft.
         return Err(conflict(req));
     }
     // Another writer may commit between the read and update. Check the same state in SQL;
     // neither a stale editor nor a duplicate publication can change a newer revision.
     let changed = match draft {
-        Some(draft) => db.execute("UPDATE fieldnotes_posts SET title = ?, body = ?, revision = revision + 1 WHERE id = ? AND author = ? AND status = 'draft' AND revision = ? AND revision < 2147483646",
-            vec![Json::string(draft.title), Json::string(draft.body), Json::u32(id), Json::string(author), Json::u32(expected)])?,
-        None => db.execute("UPDATE fieldnotes_posts SET status = 'published', revision = revision + 1 WHERE id = ? AND author = ? AND status = 'draft' AND revision = ? AND revision < 2147483647",
-            vec![Json::u32(id), Json::string(author), Json::u32(expected)])?,
+        Some(draft) => db.execute("UPDATE fieldnotes_posts SET title = ?, body = ?, revision = ? WHERE id = ? AND author = ? AND status = 'draft' AND revision = ?",
+            vec![Json::string(draft.title), Json::string(draft.body), Json::u32(step.next()), Json::u32(id), Json::string(author), Json::u32(step.observed())])?,
+        None => db.execute("UPDATE fieldnotes_posts SET status = 'published', revision = ? WHERE id = ? AND author = ? AND status = 'draft' AND revision = ?",
+            vec![Json::u32(step.next()), Json::u32(id), Json::string(author), Json::u32(step.observed())])?,
     };
     if changed != 1 { return Err(conflict(req)); }
     saved(db, req, id, 200)
@@ -236,15 +238,15 @@ fn attach(db: &mut Database, req: &Request) -> Response {
             return Err(problem(req, 400, "An illustration needs the saved draft’s revision in the query."));
         };
         if req.query().fields().len() != 1 { return Err(problem(req, 400, "Use only revision in the upload URL.")); }
-        if is_published(&row) || image_id(&row).is_some() || number(&row, "revision") != expected || expected >= MAX_REV - 1 {
-            return Err(problem(req, 409, "Reopen the draft. Only an unillustrated, editable revision can accept an image."));
-        }
+        let stale = || problem(req, 409, "Reopen the draft. Only an unillustrated, editable revision can accept an image.");
+        let step = Revision::advance(number(&row, "revision"), expected).map_err(|_| stale())?;
+        if is_published(&row) || image_id(&row).is_some() || step.next() == MAX_REV { return Err(stale()); }
         let Some(file) = req.upload() else { return Err(problem(req, 415, "Send one PNG in a multipart file field named file.")); };
         if file.name().is_empty() || file.content_type() != "image/png" || file.size() == 0 {
             return Err(problem(req, 422, "Choose a nonempty PNG and send it as image/png."));
         }
-        let changed = db.execute("UPDATE fieldnotes_posts SET image_id = ?, revision = revision + 1 WHERE id = ? AND author = ? AND status = 'draft' AND image_id IS NULL AND revision = ? AND revision < 2147483646",
-            vec![Json::string(file.id()), Json::u32(id), Json::string(text(&row, "author")), Json::u32(expected)])?;
+        let changed = db.execute("UPDATE fieldnotes_posts SET image_id = ?, revision = ? WHERE id = ? AND author = ? AND status = 'draft' AND image_id IS NULL AND revision = ?",
+            vec![Json::string(file.id()), Json::u32(step.next()), Json::u32(id), Json::string(text(&row, "author")), Json::u32(step.observed())])?;
         if changed != 1 { return Err(conflict(req)); }
         // The host checks the file bytes and saves them before this write can commit.
         if api(req) { Ok(Response::save_png()) } else { Ok(Response::save_png_redirect(&post_path(id))) }

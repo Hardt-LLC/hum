@@ -84,3 +84,44 @@ curl -i -X DELETE -H 'Content-Type: application/json' -d '{"revision":2}' "$base
 Use the `id` and `revision` returned by the service, not the sample numbers, when your database already has rows. `GET /tickets/:id` reads one item. A page contains `items` and `next_after`; pass a non-null cursor as `?after=<next_after>&size=1` to continue. An outdated revision returns `409` instead of overwriting a newer edit. Deleted IDs are not reused.
 
 Edit `app/src/main.rt` for the model, validation and routes. The first table migration is `app/src/schema.sql`; after it has been applied, append a new step to `MIGRATIONS` rather than editing history. `tests/resource.test.mjs` exercises the API through the real HTTP host with a fresh in-memory database. `--ci` adds the same `./hum test` command to a GitHub Actions workflow. The generated routes have no application-specific access policy; [configure access](security.html) before publishing a writeable service.
+
+## Generate related models {#generate-models}
+
+Suppose each task belongs to one project. Save this declaration as `schema.json` in the directory where you want to create the service:
+
+```json
+{
+  "models": [
+    {"name": "projects", "fields": ["title:text"]},
+    {"name": "tasks", "fields": ["title:text", "done:bool", "project_id:ref:projects"]}
+  ]
+}
+```
+
+```
+hum generate models tracker schema.json --ci --dry-run
+hum generate models tracker schema.json --ci
+cd tracker
+./hum test
+./hum watch
+```
+
+`tracker` is the new project directory, not a route prefix. Each model name is its collection URL: `/projects` and `/tasks`. The generator reads a local UTF-8 JSON file (up to 32 KiB), requires no database connection, and refuses an existing destination. `--ci` and `--dry-run` are optional.
+
+Declare 1–8 models with 1–12 required fields each. Use the same lowercase identifiers and scalar types as the [single-resource generator](#generate-resource). `field:ref:model` adds a required positive integer foreign key to an **earlier** model's `id`; self-references, cycles and forward references are not accepted. A model can reference several parents. Reference field names cannot be `size` or `after`, which control pagination. Unknown declaration properties and duplicate names are errors.
+
+In a fresh database, create a project first, then use the `id` from its response to create and list its tasks. These commands assume the project and task each received ID `1`:
+
+```
+base=http://127.0.0.1:4317
+curl -i -H 'Content-Type: application/json' -d '{"title":"Warehouse"}' "$base/projects"
+curl -i -H 'Content-Type: application/json' -d '{"title":"Count stock","done":false,"project_id":1}' "$base/tasks"
+curl -s "$base/tasks?project_id=1&size=10"
+curl -i -X DELETE -H 'Content-Type: application/json' -d '{"revision":1}' "$base/projects/1"
+```
+
+The delete returns `409` because the task still refers to the project. Delete the task first, or use `PUT /tasks/:id` to send **all** its fields, its current `revision`, and the ID of a different existing project. Creating or replacing a child with a missing parent returns `409` without changing the database. A stale revision also returns `409`. List filters on different reference fields can be combined; keep those filters when following `next_after`.
+
+Open `/docs` to inspect both models' API contracts, or export them with `./hum openapi`. `app/src/main.rt` wires the service; `app/src/model_projects.rt` and `app/src/model_tasks.rt` contain the typed records, routes and validation. `app/src/migrations/` holds the ordered SQL, including a foreign key and a `(parent field, id)` index for each reference. After deployment, append migrations to the history in `main.rt` instead of editing applied steps. `tests/models.test.mjs` exercises the generated service over HTTP, including conflict handling, reparenting and filtered pagination. As with the single resource, add your [access policy](security.html) before exposing writes.
+
+`./hum test` uses in-memory SQLite. To run the same HTTP scenarios on PostgreSQL too, run `./hum add postgres`, then `HUM_TEST_MODELS="$TEST_DATABASE_URL" ./hum test`. Use a **new, empty disposable database** for each run. The test applies the migrations and leaves the tables in place. Do not use an application database.

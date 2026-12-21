@@ -8,9 +8,9 @@ For a website or API, follow [Websites and APIs](http.html). The [server starter
 
 [Try Dispatch](https://hardt-llc.github.io/hum/try/dispatch/) in this tab or [run it as a service](dispatch-app.html#start) on SQLite or PostgreSQL. The [catalog](sql.html#relations) joins tables and pages through tied results, the [SQL ledger](sql.html#ledger) demonstrates rollback, and the [reports example](jobs.html) runs background jobs. The [gateway](files.html#send) shows how to upload files, [send live updates](streams.html) and [trace a request](operations.html).
 
-Build a [versioned records API](sql.html#records) from a reusable Rattle package. Run it with SQLite or [connect directly to local PostgreSQL](native.html#postgres) without the Node host.
+[Generate a projects and tasks API](first-app.html#generate-models) from two model declarations, or build a [versioned records API](sql.html#records) from a reusable Rattle package. Run it with SQLite or [connect directly to local PostgreSQL](native.html#postgres) without the Node host. Add [access rules, rate limits and audit events](http.html#service-layers) to a group of routes.
 
-[Run Triage](triage.html) to build a team issue inbox. Invite a member, assign work, then try to save two edits to the same revision. The example serves both HTML and JSON with per-workspace permissions and an activity log.
+[Run Triage](triage.html) to build a team issue inbox. Sign up, invite a member and [delegate workspace administration](triage.html#admin). Review who changed access and how many seats remain. HTML and JSON use the same permission checks and [checked quota arithmetic](dispatch.html#verified).
 
 For private drafts, illustrations, publishing, comments and moderation, [start a Fieldnotes journal](fieldnotes.html#start). Enable [email recovery](identity.html#local-mail) for local accounts or map roles from [multiple sign-in providers](identity.html#providers).
 

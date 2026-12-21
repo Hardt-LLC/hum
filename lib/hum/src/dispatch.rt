@@ -137,6 +137,18 @@ pub fn next_revision(current: u32, expected: u32) -> Option<u32>
     Some(current + 1)
 }
 
+/// Split an inclusive capacity into spent and available units without wrapping.
+#[total]
+pub(crate) fn quota_remaining(used: u32, limit: u32) -> Option<u32>
+    ensures accepted {
+        (room : ℕ) → result ≡ Some room → (used ≤ limit) × specs.QuotaSize used room limit
+    }
+    ensures complete { used ≤ limit → result ≡ Some (limit - used) }
+{
+    if used > limit { return None; }
+    Some(limit - used)
+}
+
 /// Move a positive amount between two accounts with the same inclusive ceiling.
 /// Returns the replacement source and destination; it does not mutate either.
 #[total]
@@ -148,6 +160,10 @@ pub fn bounded_transfer(source: u32, destination: u32, amount: u32, ceiling: u32
     }
     ensures complete {
         specs.CanTransfer source destination amount ceiling →
+        result ≡ Some (source - amount, destination + amount)
+    }
+    ensures quota {
+        source + destination ≤ ceiling → 0 < amount → amount ≤ source →
         result ≡ Some (source - amount, destination + amount)
     }
 {

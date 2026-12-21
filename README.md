@@ -91,6 +91,25 @@ cd tickets
 
 [Create and edit tickets](https://hardt-llc.github.io/hum/docs/first-app.html#generate-resource) over HTTP. The generated code includes a SQL migration, typed validation, cursor pagination and revision checks. Concurrent edits to the same revision cannot both succeed. The generated app has no sign-in policy by default. Before sharing it, [protect routes](https://hardt-llc.github.io/hum/docs/identity.html) with `Router::require` and check provider settings offline with `./hum identity check /private/identity.json --origin https://app.example`.
 
+### Generate related models
+
+Start with two collections in a new project. Declare `projects` first so `tasks` can reference it:
+
+```sh
+cat > models.json <<'JSON'
+{"models":[
+  {"name":"projects","fields":["title:text"]},
+  {"name":"tasks","fields":["title:text","done:bool","project_id:ref:projects"]}
+]}
+JSON
+hum generate models tracker models.json --ci
+cd tracker
+./hum test
+./hum watch
+```
+
+Create a project, add a task, then request `GET /tasks?project_id=1`. A missing parent or an attempt to delete a project with tasks returns `409`. The [generated service](https://hardt-llc.github.io/hum/docs/first-app.html#generate-models) includes typed models, migrations, foreign keys, indexes, OpenAPI and HTTP tests. This is a starting point for a new database, not a migration diff against a running service.
+
 ### Build a versioned JSON API
 
 ```sh
@@ -115,7 +134,9 @@ The records API registers `app.put("/:key", typed!(replace; path, json))`. The h
 
 Run `./hum package search` in any starter to find the bundled records, CSV and pagination libraries. [Install an exact version](https://hardt-llc.github.io/hum/docs/packages.html) with `./hum package install hum_csv 0.1.0` or pin a GitHub commit or local snapshot. Builds check the installed sources against `hum-packages.lock` offline.
 
-Records and Dispatch can [serve PostgreSQL directly from Rattle](https://hardt-llc.github.io/hum/docs/native.html#postgres). Each worker has a private Unix-socket session by default. Set `HUM_NATIVE_PG_POOL=2` with four workers to [share two sessions](https://hardt-llc.github.io/hum/docs/native.html#pool). For remote databases, the optional [TLS connector](https://hardt-llc.github.io/hum/docs/postgres.html#native-tls) uses verified TLS and channel-bound SCRAM outside the Rattle process. This does not add HTTP authentication. Choose the Node host for sign-in, uploads and jobs.
+Records, Dispatch and generated APIs can [serve PostgreSQL directly from Rattle](https://hardt-llc.github.io/hum/docs/native.html#postgres). Each worker has a private Unix-socket session by default. Set `HUM_NATIVE_WORKERS=8 HUM_NATIVE_PG_POOL=3 HUM_NATIVE_PG_READERS=2` to [reserve two sessions for reads and one for writes](https://hardt-llc.github.io/hum/docs/native.html#readers). Compare [throughput and latency](https://hardt-llc.github.io/hum/docs/benchmark.html#native-sql) with the same database connection budget as Gin and Axum. For remote databases, the optional [TLS connector](https://hardt-llc.github.io/hum/docs/postgres.html#native-tls) uses verified TLS and channel-bound SCRAM outside the Rattle process. This does not add HTTP authentication. Choose the Node host for sign-in, uploads and jobs.
+
+[Route middleware](https://hardt-llc.github.io/hum/docs/http.html#service-layers) can combine a role policy, per-user limits and a redacted audit callback. Only opt public, path-only representations into `cached_read`. Authorization and quotas still run on hits. Native threads share a limiter; separate hosted workers and replicas do not.
 
 ### Build a SQL app
 
@@ -149,7 +170,7 @@ cd ../inbox
 HUM_ACCOUNTS=.hum/data/accounts.sqlite ./hum dev
 ```
 
-Open [the session host](http://hum-4317.localhost:4317/), create a workspace and invite a second account. Sign in separately to accept the invitation. [Triage](https://hardt-llc.github.io/hum/docs/triage.html) uses the same membership and revision checks for HTML forms and JSON requests. Each issue change and its history entry commit together. [Download the starter](https://hardt-llc.github.io/hum/hum-triage.tar.gz) or [read the source](examples/triage/src/main.rt).
+Open [the session host](http://hum-4317.localhost:4317/), create a workspace and invite a second account. Sign in separately to accept the invitation. On the [workspace admin page](https://hardt-llc.github.io/hum/docs/triage.html#admin), grant or revoke admin access, check reserved seats and see who changed a role. Only the owner can delegate. [Triage](https://hardt-llc.github.io/hum/docs/triage.html) uses the same membership and revision checks for HTML forms and JSON requests. Changes and their history entries commit together. [Download the starter](https://hardt-llc.github.io/hum/hum-triage.tar.gz) or [read the source](examples/triage/src/main.rt).
 
 ### Publish a journal
 
@@ -368,6 +389,8 @@ For HTTP routes, `extend` checks each bit appended to a path rank without overfl
 The [access and transaction contracts](https://hardt-llc.github.io/hum/docs/dispatch.html#access) reject session or role metadata without a principal, require an exact role match in a bounded slot, and prevent a failed SQL transaction from returning a commit-eligible status. `manage` requires an authenticated owner or an elevated grant. `publish` requires authorization, a draft and a matching positive revision with space to advance. `statement` limits SQL work and denies writes during reads. `commit_sql` gates native commits, and `next_revision` rejects stale or overflowing increments. These predicates do not verify the credential source, the application's choice of permissions or the database engine.
 
 `bounded_transfer` checks that a positive amount can move between two bounded balances and that their sum is unchanged, even when the sum would overflow a `u32`. The [ledger](examples/ledger/src/main.rt) uses the checked arithmetic for purchases and refunds. Conditional SQL updates and rollback, not the arithmetic proof, protect against replay of an accepted refund.
+
+Use [`hum::verified`](https://hardt-llc.github.io/hum/docs/dispatch.html#verified) in ordinary handlers without writing a proof. Triage uses `Quota::reserve` and `release` to keep invitations and members within a workspace’s seat limit. Fieldnotes uses `Revision::advance` to bind the observed and next revisions in one conditional update. Rattle checks the underlying arithmetic. The application must still check permissions and the number of rows changed.
 
 The `hum` script pins an [unofficial toolchain image](https://github.com/martinshane/rattle-toolchain) by digest, based on [upstream revision 3237c1496](https://github.com/anthropics/rattle/tree/3237c1496bb7566637d2bacf51c67d8c984d4e56). The default `checked=take` trusts prechecked upstream logic and standard library results. The build checks this project's contracts and proofs locally.
 

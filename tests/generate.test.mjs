@@ -11,6 +11,10 @@ import { cliFiles } from '../host/new.mjs';
 
 const generator = fileURLToPath(new URL('../host/generate.mjs', import.meta.url));
 const tickets = ['resource', 'tickets', 'title:text', 'priority:integer', 'active:bool'];
+const models = {models:[
+  {name:'projects', fields:['title:text']},
+  {name:'tasks', fields:['title:text', 'done:bool', 'project_id:ref:projects']},
+]};
 function workspace(t) {
   const cwd = mkdtempSync(join(tmpdir(), 'hum-resource-'));
   t.after(() => rmSync(cwd, {recursive:true, force:true}));
@@ -54,6 +58,43 @@ test('invalid names, ambiguous fields and bad flags cannot create a partial appl
   assert.deepEqual(readdirSync(cwd), []);
 });
 
+test('model preview validates the entire declaration before creating the destination', t => {
+  const cwd = workspace(t), file = join(cwd, 'schema.json');
+  writeFileSync(file, JSON.stringify(models));
+  const preview = cli(cwd, 'models', 'tracker', file, '--ci', '--dry-run');
+  assert.equal(preview.status, 0, preview.stderr);
+  assert.match(preview.stdout, /POST \/projects/);
+  assert.match(preview.stdout, /project_id:ref:projects/);
+  assert.match(preview.stdout, /tests\/models\.test\.mjs/);
+  assert.match(preview.stdout, /\.github\/workflows\/hum\.yml/);
+  assert.deepEqual(readdirSync(cwd), ['schema.json']);
+  for (const declaration of [
+    '{}', '{', '{"models":[],"models":[{"name":"ok","fields":["x:text"]}]}',
+    JSON.stringify({...models, extra:true}), JSON.stringify({models:[]}),
+    ...[
+      [models.models[0], models.models[0]], [models.models[1], models.models[0]],
+      [{name:'projects', fields:['project_id:ref:projects']}],
+      [{name:'../projects', fields:['x:text']}], [{name:'docs', fields:['x:text']}],
+      [{name:'a', fields:['x:text'], table:'other'}], [{name:'a', fields:['x:text', 'x:bool']}],
+      [{name:'a', fields:['name:text;DROP TABLE data']}], [models.models[0], {name:'tasks', fields:['size:ref:projects']}],
+      [models.models[0], {name:'tasks', fields:['x:ref:bad/table']}],
+      [{name:'a', fields:Array.from({length:13}, (_, i) => `f${i}:integer`)}],
+    ].map(list => JSON.stringify({models:list})),
+    ' '.repeat(32769) + JSON.stringify(models),
+  ]) {
+    writeFileSync(file, declaration);
+    const result = cli(cwd, 'models', 'tracker', file);
+    assert.notEqual(result.status, 0, declaration.slice(0,200));
+    assert.equal(existsSync(join(cwd, 'tracker')), false);
+  }
+  writeFileSync(file, JSON.stringify(models));
+  for (const args of [['../elsewhere', file], ['tracker', file, file], ['tracker', file, '--ci', '--ci'], ['tracker', cwd]]) {
+    assert.notEqual(cli(cwd, 'models', ...args).status, 0);
+  }
+  symlinkSync('absent', join(cwd, 'tracker'));
+  assert.notEqual(cli(cwd, 'models', 'tracker', file).status, 0);
+  assert.equal(readlinkSync(join(cwd, 'tracker')), 'absent');
+});
 test('generation refuses occupied destinations including dangling links, even in preview', t => {
   const cwd = workspace(t);
   mkdirSync(join(cwd, 'directory'));
@@ -86,6 +127,8 @@ test('the installed CLI creates an independent service with HTTP tests and a con
   execFileSync('python3', [join(root, 'install-hum.py'), '--prefix', prefix, '--archive', archive, '--sha256', digest],
     {cwd, env:{...process.env, HOME:cwd}});
   execFileSync(join(prefix, 'bin/hum'), ['generate', ...tickets, '--ci'], {cwd});
+  writeFileSync(join(cwd, 'schema.json'), JSON.stringify(models));
+  execFileSync(join(prefix, 'bin/hum'), ['generate', 'models', 'tracker', 'schema.json'], {cwd});
   rmSync(prefix, {recursive:true});
   const dir = join(cwd, 'tickets');
   accessSync(join(dir, 'hum'), constants.X_OK);
@@ -103,10 +146,23 @@ test('the installed CLI creates an independent service with HTTP tests and a con
     {field_title:"Editor's copy", field_priority:-3, field_active:0});
   for (const args of [[1, 1, 'duplicate', 0, 0], [2, 0, 'no revision', 1, 1], [2, 1.5, 'fractional revision', 1, 1],
     [2, 1, 'not boolean', 1, 2], [2, 1, 'fractional priority', 0.5, 1],
-    [2, 1, '', 1, 1], [2, 1, null, 1, 1], [2, 1, 'out of range', 2147483648, 1]]) {
+    [2, 1, '', 1, 1], [2, 1, null, 1, 1], [2, 1, Buffer.from('a'), 1, 1], [2, 1, 'out of range', 2147483648, 1]]) {
     assert.throws(() => insert.run(...args), /constraint/i);
   }
   assert.equal(db.prepare('SELECT count(*) AS rows FROM resource_tickets').get().rows, 1);
+  const related = join(cwd, 'tracker');
+  assert.deepEqual(readdirSync(join(related, 'tests')), ['models.test.mjs']);
+  const migrations = join(related, 'app/src/migrations');
+  db.exec('PRAGMA foreign_keys = ON');
+  for (const file of readdirSync(migrations).sort()) db.exec(readFileSync(join(migrations, file), 'utf8'));
+  assert.throws(() => db.exec("INSERT INTO resource_projects VALUES (1,1,X'61')"), /constraint/i);
+  db.exec("INSERT INTO resource_projects VALUES (1,1,'Operations')");
+  const task = db.prepare('INSERT INTO resource_tasks VALUES (?,1,?,0,?)');
+  assert.throws(() => task.run(1, 'Orphan', 2), /foreign key/i);
+  task.run(1, 'Triage', 1);
+  assert.throws(() => db.exec('DELETE FROM resource_projects WHERE id=1'), /foreign key/i);
+  const plan = db.prepare('EXPLAIN QUERY PLAN SELECT id FROM resource_tasks WHERE field_project_id=1 AND id>1 ORDER BY id LIMIT 20').all();
+  assert.ok(plan.some(row => /SEARCH .*INDEX/i.test(row.detail)), JSON.stringify(plan));
   const withoutCI = cli(cwd, 'resource', 'flags', 'enabled:bool');
   assert.equal(withoutCI.status, 0, withoutCI.stderr);
   assert.equal(existsSync(join(cwd, 'flags/.github')), false);

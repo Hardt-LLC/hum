@@ -19,6 +19,8 @@ Choose **Writing desk**, then **Write a new post**. Save a title and a passage. 
 
 In the second profile, open the published post, enter a note under **Leave a comment** and choose **Post comment**. The form returns you to the comments, with your byline on the new note. Comments are plain text, 1–500 characters after trimming, ordered newest first. **Older comments** opens the next page. There are no comments on private drafts, even for their authors.
 
+Fieldnotes uses [checked revisions](dispatch.html#verified) for edits, illustrations and publication. It binds the next value in `SET` and the observed one in `WHERE`. An edit cannot consume the last available revision: it is reserved for publishing the draft.
+
 ## Keep accounts and posts together {#accounts}
 
 The host keeps credentials in a private, exclusively opened SQLite file. Posts, comments and image references live in the application database, `.hum/data/app.sqlite` by default. Use `HUM_DATABASE` to put those records in [PostgreSQL](postgres.html) instead. Set `HUM_ACCOUNTS` on every start. Stop the host before backing up the account store, the application database and the separate upload directory. Registering the same name in a new account store does not restore access to old drafts.

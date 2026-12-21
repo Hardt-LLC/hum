@@ -78,17 +78,22 @@ test('native SQL over verified TLS and SCRAM', {skip: process.env.HUM_TEST_NATIV
   await once(reserve, 'listening');
   const port = reserve.address().port;
   await new Promise(resolve => reserve.close(resolve));
-  app = spawn('./hum', ['native', 'examples/api', String(port)], {env:{...env, HUM_NATIVE_PG_SOCKET:socket}, stdio:['ignore', 'ignore', 'pipe']});
-  let log = '';
-  app.stderr.on('data', data => { log = (log + data).slice(-4096); });
-  exited = once(app, 'close');
   const url = `http://127.0.0.1:${port}`;
-  const deadline = Date.now() + 15000;
-  for (;;) {
-    if (app.exitCode !== null || Date.now() > deadline) assert.fail(`Native API did not start: ${log}`);
-    try { if ((await fetch(url, {signal:AbortSignal.timeout(1000)})).ok) break; } catch {}
-    await delay(50);
-  }
+  const start = async options => {
+    app = spawn('./hum', ['native', 'examples/api', String(port)], {
+      env:{...env, HUM_NATIVE_PG_SOCKET:socket, ...options}, stdio:['ignore', 'ignore', 'pipe'],
+    });
+    let log = '';
+    app.stderr.on('data', data => { log = (log + data).slice(-4096); });
+    exited = once(app, 'close');
+    const deadline = Date.now() + 15000;
+    for (;;) {
+      if (app.exitCode !== null || Date.now() > deadline) assert.fail(`Native API did not start: ${log}`);
+      try { if ((await fetch(url, {signal:AbortSignal.timeout(1000)})).ok) return; } catch {}
+      await delay(50);
+    }
+  };
+  await start();
   await assert.rejects(tunnel('down'), /Remove application containers/);
   const bridge = `hum-pg-${name}`;
   const containers = JSON.parse(await docker('inspect', ...(await docker('ps', '-q', '--filter', `volume=${socket}`)).split('\n')));
@@ -116,6 +121,21 @@ test('native SQL over verified TLS and SCRAM', {skip: process.env.HUM_TEST_NATIV
   await docker('exec', `hum-pg-${name}`, '/pg-tunnel', 'wait');
   assert.equal((await fetch(route)).status, 503);
   assert.deepEqual(await (await fetch(route)).json(), {key:'tls', revision:1, body});
+  app.kill('SIGTERM');
+  await exited;
+  await start({HUM_NATIVE_WORKERS:'4', HUM_NATIVE_PG_POOL:'3', HUM_NATIVE_PG_READERS:'2'});
+  const split = `${url}/records/split`;
+  assert.equal((await fetch(split, {method:'POST', headers:{'content-type':'application/json'}, body:JSON.stringify({body})})).status, 201);
+  assert.deepEqual(await (await fetch(split)).json(), {key:'split', revision:1, body});
+  assert.equal(await db(`SELECT application_name, ssl, count(*) FROM pg_stat_ssl JOIN pg_stat_activity USING(pid)
+    WHERE usename='hum' AND datname='hum' GROUP BY 1,2 ORDER BY 1`), 'hum-native-reader|t|2\nhum-native-writer|t|1');
+  // The per-session label must not change the connector's default configuration.
+  app.kill('SIGTERM');
+  await exited;
+  await start();
+  assert.deepEqual(await (await fetch(split)).json(), {key:'split', revision:1, body});
+  assert.equal(await db(`SELECT application_name, ssl FROM pg_stat_ssl JOIN pg_stat_activity USING(pid)
+    WHERE usename='hum' AND datname='hum'`), 'hum-native|t');
   const {stdout, stderr} = await exec('docker', ['logs', bridge]);
   assert.equal((stdout + stderr).includes(password), false);
   app.kill('SIGTERM');

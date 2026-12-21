@@ -70,7 +70,7 @@ async function exchange(port, method, fields = '', payload = '', path = '/api/co
   } finally { client.socket.destroy(); }
 }
 
-async function startNative(t, workers, example = 'native', store, postgres, pool, keys) {
+async function startNative(t, workers, example = 'native', store, postgres, pool, keys, readers) {
   const reservation = createServer();
   reservation.listen(0, host);
   await once(reservation, 'listening');
@@ -82,6 +82,7 @@ async function startNative(t, workers, example = 'native', store, postgres, pool
   if (store !== undefined) env.HUM_NATIVE_STORE = store;
   if (postgres !== undefined) env.HUM_NATIVE_PG_SOCKET = postgres;
   if (pool !== undefined) env.HUM_NATIVE_PG_POOL = String(pool);
+  if (readers !== undefined) env.HUM_NATIVE_PG_READERS = String(readers);
   if (keys !== undefined) env.HUM_NATIVE_KEYS = keys;
   const child = spawn('./hum', ['native', `examples/${example}`, String(port)], {env, stdio: ['ignore', 'ignore', 'pipe']});
   let log = '';
@@ -329,6 +330,14 @@ for (const workers of [1, 4]) test(`native bearer keys bind each request to its 
   assert.equal((await exchange(port, 'POST', 'Content-Type: text/plain\r\nContent-Length: 40\r\n')).status, 401,
     'an unauthenticated request need not finish sending its body');
   assert.equal((await exchange(port, 'GET', bearer(bot) + 'Origin: http://other.test\r\n')).status, 403);
+  const limits = key => exchange(port, 'GET', bearer(key), '', '/api/limits');
+  const admitted = await limits(bot);
+  assert.deepEqual(JSON.parse(admitted.body), {min:0, max:4294967295});
+  // A cached response must not confer the operator role on another key for the same user.
+  assert.equal((await limits(limitedBot)).status, 403);
+  const burst = await Promise.all(Array.from({length: 6}, () => limits(bot)));
+  assert.deepEqual(burst.map(r => r.status).sort(), [200, 429, 429, 429, 429, 429]);
+  assert.equal(burst.find(r => r.status === 200).body, admitted.body);
   const client = await connect(port);
   try {
     client.socket.write(request('GET', bearer(alice) + spoof, '/api/access/alice') +
@@ -427,6 +436,9 @@ test('native PostgreSQL binds text, rolls back refused moves and checks history 
   await t.test('pool sizes are bounded by the HTTP worker count and require PostgreSQL', async t => {
     await assert.rejects(startNative(t, 2, 'api', undefined, socket, 3), /pool/i);
     await assert.rejects(startNative(t, 2, 'native', undefined, undefined, 1), /pool/i);
+    for (const [pool, readers] of [[undefined, 1], [2, 0], [2, 2], [2, 3], [2, '01']]) {
+      await assert.rejects(startNative(t, 4, 'api', undefined, socket, pool, undefined, readers), /PG_READERS/);
+    }
   });
   await t.test('concurrent updates, rollback and immutable history', async t => {
     const start = pool => startNative(t, 4, 'api', undefined, socket, pool);
@@ -517,6 +529,41 @@ test('native PostgreSQL binds text, rolls back refused moves and checks history 
     assert.ok(reads.every(reply => reply.status === 200 && JSON.parse(reply.body).length === 4));
     assert.match(await db(session), /^\d+$/);
     assert.equal(await db('SELECT count(*) FROM notes'), '4');
+  });
+  // Leave the deliberately failing deferred foreign key in the previous fixture.
+  await sql('-c', 'ALTER DATABASE hum RENAME TO deferred_checks', '-c', 'CREATE DATABASE hum OWNER hum');
+  await t.test('reserved readers never lend a session to a blocked writer', async t => {
+    const port = await startNative(t, 8, 'dispatch', undefined, socket, 3, undefined, 2);
+    const activity = "FROM pg_stat_activity WHERE datname='hum' AND application_name LIKE 'hum-native-%'";
+    assert.equal(await db(`SELECT application_name, count(*) ${activity} GROUP BY 1 ORDER BY 1`),
+      'hum-native-reader|2\nhum-native-writer|1');
+    const note = 'body=Uncommitted';
+    const fields = `Content-Type: application/x-www-form-urlencoded\r\nContent-Length: ${note.length}\r\n`;
+    await db(`CREATE FUNCTION pause_commit() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN PERFORM pg_sleep(30); RETURN NEW; END; $$;
+      CREATE CONSTRAINT TRIGGER pause_commit AFTER INSERT ON notes DEFERRABLE INITIALLY DEFERRED
+      FOR EACH ROW EXECUTE FUNCTION pause_commit()`);
+    const held = await connect(port, 10000);
+    try {
+      held.socket.write(request('POST', fields + close, '/notes') + note);
+      const until = Date.now() + 3000;
+      let pid;
+      while (!(pid = await db(`SELECT pid ${activity} AND application_name='hum-native-writer' AND wait_event='PgSleep'`)) && Date.now() < until) await delay(25);
+      assert.match(pid, /^\d+$/);
+      const read = await exchange(port, 'GET', '', '', '/api/notes');
+      assert.equal(read.status, 200);
+      assert.equal(JSON.parse(read.body).some(n => n.body === 'Uncommitted'), false);
+      assert.equal((await exchange(port, 'HEAD', '', '', '/api/notes')).status, 200);
+      assert.equal((await exchange(port, 'POST', fields, note, '/notes')).status, 503);
+      assert.equal(await db(`SELECT count(*) ${activity}`), '3');
+      await db(`SELECT pg_cancel_backend(${pid})`);
+      assert.equal((await held.response('POST')).status, 500);
+    } finally {
+      held.socket.destroy();
+      await db('DROP TRIGGER pause_commit ON notes; DROP FUNCTION pause_commit()');
+    }
+    assert.equal((await exchange(port, 'POST', fields, note, '/notes')).status, 303);
+    assert.equal(await db("SELECT count(*) FROM notes WHERE body='Uncommitted'"), '1');
   });
   await t.test('native SQL handlers receive only the mapped key user and roles', async t => {
     const keys = await nativeKeys(t);

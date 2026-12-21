@@ -4,7 +4,7 @@ import {mkdirSync, readFileSync, writeFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {createHash} from 'node:crypto';
 
-const BASELINE = '9f2994eb5501d2cdd3130180899be1142ef72e28';
+const BASELINE = '0127d68b5ceabf4d93c6afc9d2f68a97e540cc6d';
 const THRESHOLD = 10; // percent in the worse direction, inclusive
 const [profile, directory, ...flags] = process.argv.slice(2);
 if (!['measure','smoke'].includes(profile) || !directory || flags.some(f => f !== '--enforce')) {
@@ -38,7 +38,7 @@ function indexRows(text) {
   for (const [i,line] of text.trimEnd().split('\n').entries()) {
     let r;
     try { r = JSON.parse(line); } catch { throw new Error(`Invalid JSON on service-bench.jsonl line ${i+1}.`); }
-    check(r && ['environment','baseline','adapter','trial','pool','native-sql','paired'].includes(r.type), `Unexpected record on line ${i+1}.`);
+    check(r && ['environment','baseline','adapter','trial','pool','native-sql','native-split','paired'].includes(r.type), `Unexpected record on line ${i+1}.`);
     const key = JSON.stringify([r.type, r.framework, r.scenario, r.round,
       r.type === 'baseline' ? null : r.revision, r.type === 'pool' ? r.writer_connections : null]);
     check(!rows.has(key), `Duplicate service-bench.jsonl record on line ${i+1}.`);
@@ -63,11 +63,19 @@ const positionOf = (index, round) => (index + 3 - (round - 1)) % 3 + 1;
 function service(text) {
   const data = indexRows(text);
   const base = data.take('baseline'), env = data.take('environment'), smoke = profile === 'smoke';
-  check(base.revision === BASELINE && digest(base.app_sha256), 'Missing or incorrect alpha.12 baseline identity.');
+  check(base.revision === BASELINE && digest(base.app_sha256), 'Missing or incorrect alpha.13 baseline identity.');
   const [rounds,clients,warm,units] = smoke ? [1,2,2,4] : [3,8,256,2048];
   check(env.profile === (smoke ? 'smoke' : 'run') && env.platform === 'linux/x64' && env.rounds === rounds &&
     env.clients === clients && env.warmup_units === warm && env.measured_units === units, `Incorrect environment or workload for ${profile}.`);
   check(['app','gin','axum'].every(k => digest(env.sha256?.[k])) && digest(env.client_sha256), 'Missing executable or client identity.');
+  check(env.server_cpu === 0 && env.database_cpu === 1 && env.client_cpu === 1 &&
+    [env.server_memory_mib,env.database_memory_mib,env.client_memory_mib].every(n => n === 1024), 'Incorrect CPU or memory budget.');
+  check(env.writer_connections === 1 && env.reader_connections === 2 && env.hum_native_connections === 1 &&
+    env.hum_native_transport === 'unix' && Array.isArray(env.hum_pool_writers) && env.hum_pool_writers.length === 2 &&
+    env.hum_pool_writers[0] === 1 && env.hum_pool_writers[1] === 4, 'Incorrect comparison connection budgets.');
+  const split = env.hum_native_split;
+  check(split?.workers === 8 && split.writer_connections === env.writer_connections && split.reader_connections === env.reader_connections &&
+    split.database_transport === 'unix', 'Incorrect native split budget.');
   let databaseVersion;
   function trial(type, framework, scenario, round, position, revision, writers) {
     const r = data.take(type, framework, scenario, round, revision, writers);
@@ -101,7 +109,14 @@ function service(text) {
     }
     for (let r = 1; r <= rounds; r++) {
       trial('native-sql', 'hum-native', scenario, r, 'after-pool');
-      for (const [i,framework] of ['hum','gin','axum'].entries()) trial('trial', framework, scenario, r, positionOf(i, r));
+      const row = trial('native-split', 'hum-split', scenario, r, 'after-native');
+      check(row.writer_connections === split.writer_connections && row.reader_connections === split.reader_connections &&
+        row.database_transport === split.database_transport, `Unmatched native split budget for ${scenario} round ${r}.`);
+      for (const [i,framework] of ['hum','gin','axum'].entries()) {
+        const server = trial('trial', framework, scenario, r, positionOf(i, r));
+        check(server.writer_connections === env.writer_connections && server.reader_connections === env.reader_connections &&
+          server.database_transport === 'tcp', `Unmatched ${framework} database budget for ${scenario} round ${r}.`);
+      }
     }
   }
   for (let r = 1; r <= rounds; r++) {
@@ -131,7 +146,7 @@ function codec(text) {
 const pct = n => `${n > 0 ? '+' : ''}${n.toFixed(2)}%`;
 function markdown() {
   const out = ['## Hum paired service benchmark', '', `Profile: **${profile}** · Result: **${report.status}** · Policy: ${report.enforce ? 'enforce' : 'warn'}`,
-    '', `Baseline: \`${BASELINE}\` (alpha.12) · Candidate: \`${report.candidate ?? 'unavailable'}\``, ''];
+    '', `Baseline: \`${BASELINE}\` (alpha.13) · Candidate: \`${report.candidate ?? 'unavailable'}\``, ''];
   if (report.errors.length) out.push(...report.errors.map(e => `- ${e}`), '', 'Do not use timings from this run.');
   else if (profile === 'smoke') out.push('Correctness only. No performance verdict or publishable timings.');
   else {

@@ -7,6 +7,7 @@ mod files;
 mod http;
 mod jobs;
 mod json;
+pub mod middleware;
 mod native;
 mod openapi;
 pub mod query;
@@ -14,6 +15,7 @@ mod route;
 mod sql;
 mod store;
 mod streams;
+pub mod verified;
 mod view;
 mod wire;
 #[cfg(test)]

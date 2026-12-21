@@ -1,6 +1,6 @@
 # Triage
 
-Triage is a shared issue inbox for a small team. Report a problem, assign it to a teammate and record its resolution. The HTML and JSON routes run the same Rattle application against the same database. All browser workflows use links and native forms, including signup, invitations and conflict recovery.
+Triage is a team SaaS starter with password signup, private workspaces and a shared issue inbox. Each workspace is a separate team: it has one owner, its own seat budget, delegated admins and an access log. The HTML and JSON routes use the same permissions and database. Signup, administration and issue handoff all work with JavaScript disabled.
 
 ## Open your first workspace {#start}
 
@@ -19,10 +19,27 @@ With accounts enabled the host signs visitors in before they reach the applicati
 ## Invite a teammate {#team}
 
 1. Open the site in a **separate browser profile** and register a second account. Its **Your workspaces** page starts empty. Copy **Your account ID** and give it to the workspace owner. This ID identifies the account; it is not a secret or a sign-in credential.
-2. In the owner’s profile open **Team directory**. Paste the ID under **Invite a teammate** and choose **Send invitation**. This creates a pending invitation inside Triage; it does not send email. The ID must match the intended account exactly. For local accounts it includes an immutable identifier as well as the username.
+2. In the owner’s profile open the workspace, then **Workspace admin**. Paste the ID under **Invite a teammate** and choose **Send invitation**. This creates a pending invitation inside Triage; it does not send email. The ID must match the intended account exactly. For local accounts it includes an immutable identifier as well as the username.
 3. Back in the second profile reload **Workspaces** and choose **Accept invitation**. Until acceptance this person sees the invitation but cannot open the inbox, roster or issues. An invitation URL alone grants no access.
 
-Each workspace has one **owner** and up to 23 other seats. An invitation reserves one seat. Owners can cancel pending invitations and remove members; members can create, assign and edit issues but cannot invite or remove anyone. Before removing a member, clear or reassign all issues assigned to them, including resolved ones. Removal does not erase their reports or activity. Workspace roles are independent: owning a second workspace gives no extra rights in this one.
+**Team directory** lists accepted teammates. A pending invitation already uses one of the 24 seats, including the owner's seat. Accepting does not consume a second seat. Canceling an invitation or removing a member frees one seat. At capacity, cancel an unused invitation or clear a seat before inviting anyone else.
+
+## Delegate workspace administration {#admin}
+
+Open **Workspace admin** from the inbox. The overview separates accepted members from pending invitations and shows how many seats are reserved. Use **People**, **Invitations** and **Activity** to jump between sections on a small screen.
+
+| Who | What they can do in this workspace |
+| --- | --- |
+| Owner | Work issues, manage invitations and ordinary members, review administrative activity, and grant or revoke admin access. The owner cannot be demoted or removed. |
+| Admin | Work issues, invite people, cancel invitations, remove unassigned ordinary members and review administrative activity. An admin cannot grant roles, revoke roles or remove another admin. |
+| Member | Read the accepted team directory and work issues. No dashboard, pending roster or administrative activity. |
+| Invitee | See and accept their own invitation on **Your workspaces**. No inbox or team directory yet. |
+
+To delegate, find an accepted member under **People and permissions** and choose **Grant admin access**. Have the teammate reload the inbox and open **Workspace admin**. They can now send an invitation themselves. The owner's **Revoke admin access** button returns them to ordinary membership without changing seat use. Their next administrative request is denied, even from an already-open form; they can still work issues. Neither ownership nor delegation in one workspace grants access in another.
+
+Before removing a member, clear or reassign all their issues, including resolved ones. If they are an admin, the owner must revoke admin access first. Choose **Remove member**, then **Confirm removal**. Removal ends workspace access without erasing reports, revisions or activity.
+
+**Administrative activity** records workspace creation, invitations, acceptances, cancellations, removals and role changes, newest first. Entries retain the acting account, affected account and time after a teammate leaves. Older entries are available through **Earlier activity**. Changes to seats, membership and their log entry commit together: a rejected write does not use a seat or record a successful action. Upgrading an existing inbox keeps its records; the administrative log starts with the first new change and does not invent past events.
 
 ## Work the inbox {#workflow}
 
@@ -54,10 +71,12 @@ api "$team/issues/1"
 | --- | --- |
 | `GET /api/workspaces` | Your account ID, your workspace and invitation rows, and `next_before`. |
 | `POST /api/workspaces` | `name` (1–64 characters). Returns the workspace with the caller as owner. |
-| `GET /api/workspaces/:team/members` | Members; only the owner also sees pending invitations. |
-| `POST /api/workspaces/:team/invites` | Owner only: `account` is the intended recipient’s complete ID. |
+| `GET /api/workspaces/:team/members` | Accepted people and effective roles. Owners and admins also see pending invitations. |
+| `GET /api/workspaces/:team/admin` | Owner or admin: workspace `id`, `name`, your `role`, `seats_used`, `seat_limit`, `members`, recent `activity` and `next_before`. Each activity entry has `revision`, `actor`, `event`, `subject` and `recorded`. |
+| `POST /api/workspaces/:team/grant` or `…/revoke` | Owner only: `account` identifies an accepted member to promote or a delegated admin to demote. Success returns `204`. |
+| `POST /api/workspaces/:team/invites` | Owner or admin: `account` is the intended recipient’s complete ID. |
 | `POST /api/workspaces/:team/accept` | Submit `{}` as the invited account. |
-| `POST /api/workspaces/:team/cancel` or `…/remove` | Owner only: `account` identifies a pending invite to cancel or an unassigned member to remove. |
+| `POST /api/workspaces/:team/cancel` or `…/remove` | Owner or admin: `account` identifies a pending invitation to cancel or an unassigned ordinary member to remove. |
 | `GET /api/workspaces/:team/issues` | `issues` and `next_before`. Optional `status=all\|open\|active\|closed` and `scope=all\|mine\|unassigned`. |
 | `POST /api/workspaces/:team/issues` | `title` (one line, 1–100 characters) and `details` (1–1,600). Returns the new issue. |
 | `GET /api/workspaces/:team/issues/:issue` | `issue`, the latest page of `activity`, and `next_before`. |
@@ -67,10 +86,10 @@ For workspace, issue and activity lists, pass `before` equal to the previous res
 
 Text limits count Unicode scalar values after trimming surrounding whitespace. Issue details store each line break as LF, whether sent as LF, CRLF or CR. Tabs are allowed in details; other control characters are not. Use the full account ID in the directory to distinguish teammates who have the same username.
 
-The client cannot choose a reporter, audit actor or workspace role. Unknown write fields fail validation; stale revisions return `409`. Nonmembers receive `404` on workspace data routes even if they know a valid URL. A signed-in member who attempts an owner action receives `403`.
+The client cannot choose a reporter or audit actor, or submit a role when accepting an invitation. Unknown write fields fail validation. Stale revisions, a full workspace or an ineligible role change return `409`. Nonmembers receive `404` on workspace data routes even if they know a valid URL. A signed-in member who attempts an administrative action receives `403`; so does a delegated admin who attempts an owner-only action.
 
 ## Persistence and tests {#persistence}
 
 The starter uses `.hum/data/app.sqlite` by default. To run the example directly from the checkout, use `HUM_DATABASE=.hum/data/triage.sqlite HUM_ACCOUNTS=.hum/data/triage-accounts.sqlite ./hum dev examples/triage`. Use an empty application database, not a database from another example. For [PostgreSQL](postgres.html), set `HUM_DATABASE` to the application database URL. Accounts still use their own SQLite file. Keep both stores when backing up or restoring. Re-registering the same username in a new account store does not recover membership. Restarting requires signing in again, but does not clear invitations, issues or history.
 
-The Rattle package comprises `src/main.rt` (routes, authorization, schema and transactions), `src/pages.rt` (HTML) and `app.css`. The generated `tests/triage.test.mjs` exercises tenant isolation, roles, conflicting edits, rollback and restart. After building, run `node --test tests/triage.test.mjs`. Set `HUM_TEST_TRIAGE` only to a **separate empty disposable PostgreSQL database** for the optional concurrent-writer test. The checkout also includes `tests/triage-browser.test.mjs`, which runs the two-account handoff in Chromium with JavaScript disabled.
+The Rattle package comprises `src/main.rt` (routes, authorization, schema and transactions), `src/pages.rt` (HTML) and `app.css`. From a generated project, run `./hum build` followed by `node --test tests/triage.test.mjs` for isolation, delegation, seats, rollback and restart coverage. Set `HUM_TEST_TRIAGE` only to a **separate empty disposable PostgreSQL database** for the optional concurrent-writer test. From the framework checkout, build with `./hum build examples/triage`. With Chromium installed for Playwright, run `node --test tests/triage-browser.test.mjs` for the real two-account signup, admin handoff, revocation and issue workflow with JavaScript disabled.

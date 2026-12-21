@@ -28,6 +28,7 @@ usage() {
     if [[ -f host/new.mjs ]]; then
         echo 'Create a standalone app: ./hum new [--server|--api|--sql|--jobs|--fieldnotes|--relay|--triage] [--ci] <destination>' >&2
         echo 'Generate a resource API: ./hum generate resource <name> <field>:<text|integer|bool>... [--ci] [--dry-run]' >&2
+        echo 'Generate related APIs: ./hum generate models <name> <schema.json> [--ci] [--dry-run]' >&2
     fi
     echo 'Check an app: ./hum fmt [package] [--check] | ./hum check [package] | ./hum openapi [package]' >&2
     echo 'Manage an app: ./hum doctor | ./hum add {postgres|identity|websocket|redis|s3} ... | ./hum migrate [package] [--status|--check]' >&2
@@ -210,6 +211,10 @@ if [[ $command = native ]]; then
         echo 'HUM_NATIVE_PG_POOL requires a PostgreSQL socket and a size from 1 to HUM_NATIVE_WORKERS.' >&2
         exit 2
     fi
+    if [[ -n ${HUM_NATIVE_PG_READERS+x} ]] && [[ ! $HUM_NATIVE_PG_READERS =~ ^[1-7]$ || $HUM_NATIVE_PG_READERS -ge ${HUM_NATIVE_PG_POOL:-0} ]]; then
+        echo 'HUM_NATIVE_PG_READERS requires HUM_NATIVE_PG_POOL and must reserve at least one session for writes.' >&2
+        exit 2
+    fi
     user=65534:65534
     access='anonymous'
     listen=4317
@@ -250,6 +255,7 @@ if [[ $command = native ]]; then
         runtime+=(--mount "type=volume,src=$HUM_NATIVE_PG_SOCKET,dst=/pg,readonly,volume-nocopy")
         native+=(--postgres)
         if [[ -n ${HUM_NATIVE_PG_POOL+x} ]]; then native+=("$HUM_NATIVE_PG_POOL"); fi
+        if [[ -n ${HUM_NATIVE_PG_READERS+x} ]]; then native+=(--readers "$HUM_NATIVE_PG_READERS"); fi
     elif [[ -n ${HUM_NATIVE_STORE+x} ]]; then
         # Docker normalizes '..' lexically. Resolve it against the physical
         # parent first; never validate one directory and mount a different one.

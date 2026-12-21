@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import {once} from 'node:events';
-import {exchange, expectRows, expectPage, fixture, summary} from './client.mjs';
+import {exchange, expectRows, expectPage, fixture, splitBudget, summary} from './client.mjs';
 
 // Exercise the real HTTP reader, not just assertions on decoded values.
 // A partial successful reply or redirect must never become a latency sample.
@@ -38,6 +38,17 @@ test('an unescaped title in an otherwise correct page fails validation', () => {
   const check = expectPage([row]);
   check(`${head}<li>9: &lt;mark&gt; &amp; &quot;&#39;</li>${tail}`);
   assert.throws(() => check(`${head}<li>9: ${row.body}</li>${tail}`));
+});
+
+test('split evidence requires exactly two local readers and one local writer, irrespective of session order', () => {
+  const reader = {application_name: 'hum-native-reader', local: true};
+  const writer = {application_name: 'hum-native-writer', local: true};
+  assert.deepEqual(splitBudget([reader, writer, reader]), {writer_connections: 1, reader_connections: 2, database_transport: 'unix'});
+  for (const sessions of [[reader, writer], [reader, reader, writer, writer], [reader, writer, writer],
+    [reader, reader, {...writer, local: false}], [reader, reader, {application_name: 'hum-native', local: true}],
+    [reader, reader, writer, {application_name: '', local: true}]]) {
+    assert.throws(() => splitBudget(sessions));
+  }
 });
 
 test('throughput counts HTTP requests; percentiles use nearest rank', () => {
