@@ -100,17 +100,21 @@ A smoke run checks evidence completeness but never gives a performance verdict, 
 
 ## Read service evidence {#service-results}
 
-The [alpha.16 release](https://github.com/Hardt-LLC/hum/releases/tag/v0.1.0-alpha.16) includes raw results, checksums and per-round ranges. In the [Linux run](https://github.com/Hardt-LLC/hum/actions/runs/50775862409), each TCP server had one CPU, one writer and two readers. Only native Hum used passwordless [isolated loopback](native.html#postgres-tcp). This run did not measure the TLS connector. These are medians across four rounds on one machine.
+The [alpha.17 release](https://github.com/Hardt-LLC/hum/releases/tag/v0.1.0-alpha.17) includes raw measurements, round ranges and checksums from the [Linux run](https://github.com/Hardt-LLC/hum/actions/runs/50816388965). All four servers used the [same TLS 1.3 and SCRAM connector](#authenticated) for the results below. Each had one CPU, one writer and two readers. Rates and client p95 latencies are medians across four rounds, not pooled results.
 
-- **CRUD:** Native Hum served 2,617 HTTP requests per second at 5.62 ms p95, Axum 2,574 at 6.07 ms, Gin 2,437 at 6.35 ms and hosted Hum 1,852 at 7.98 ms. The gap to Axum was 1.7% in median throughput. Each led in two rounds. A CRUD cycle took six requests.
-- **JSON list:** Axum served 3,157 requests per second at 4.08 ms p95 and native Hum served 3,117 at 4.37 ms. Native Hum ranged from 2,384 to 3,201 requests per second across rounds, much wider than the gap between medians.
-- **HTML board:** Native Hum served 3,243 requests per second and Axum served 3,106. Axum had lower p95 (4.13 vs. 4.26 ms). Hosted Hum trailed Gin and Axum in throughput on all three workloads.
+- **CRUD:** Native Hum served 1,996 HTTP requests per second at 7.37 ms p95, Axum 1,848 at 7.87 ms, Gin 1,595 at 9.40 ms and hosted Hum 1,389 at 11.61 ms. Native Hum and Axum each led in two rounds. One CRUD cycle took six requests.
+- **JSON list:** Native Hum served 2,588 requests per second at 4.71 ms p95, Axum 2,238 at 5.16 ms, Gin 2,226 at 4.85 ms and hosted Hum 1,656 at 7.09 ms. Native Hum ranged from 2,026 to 3,043 requests per second. Gin led in two rounds.
+- **HTML board:** Native Hum served 2,666 requests per second at 4.62 ms p95, Axum 2,360 at 4.58 ms, Gin 2,304 at 4.65 ms and hosted Hum 1,812 at 6.17 ms. Native Hum led in throughput in all four rounds. Axum had the lowest median p95.
 
-The [paired comparison](#paired) asks a different question: did the same deployment improve since alpha.15? Over native TCP, median paired HTML p95 fell 3.65%, JSON list p95 rose 0.41% and CRUD throughput fell 9.42%. These are separate trials, not a comparison against the previous release's VM.
+**Direct TCP control.** Without the connector, native Hum served 2,378 CRUD requests per second, Gin 2,220, Axum 2,138 and hosted Hum 1,591. Only native Hum used passwordless [isolated loopback](native.html#postgres-tcp). The difference between rotations does not isolate the cost of encryption.
 
-**Two of 27 metrics** triggered a [regression warning](#regression). Hosted CRUD throughput fell 13.80% and isolated Rattle JSON decode time rose 10.96%. In the third hosted pair, create p99 rose from 22.04 to 172.19 ms while the following read p99 fell from 6.58 to 5.86 ms. The operation timings show where the long waits occurred, not what caused them. The codec probe runs without HTTP or PostgreSQL.
+**Changes since alpha.16.** The [matched trials](#paired) ran both releases on the same VM. Hosted CRUD throughput rose 11.82% and p95 fell 9.45%. For updates, median queue p95 fell from 12.10 to 9.24 ms, but client p99 rose from 71.66 to 74.45 ms. The isolated JSON decoder took 13.18% less time per operation. That probe excludes HTTP and PostgreSQL.
 
-Filter the current output by `type`: `trial` for hosted Hum, Gin, Axum and `hum-tcp` (48 rows in measure, 12 in smoke); `pool` for writer scaling; `native-sql` for single-connection native; `native-split` for the native one-writer/two-reader Unix deployment; and `paired` for the two matched Hum revisions across four deployments (72 rows in measure, 24 in smoke). The counter baseline is a different workload. Different runner hardware can change the numbers even when the code is unchanged.
+**Four of 27 metrics** triggered a [regression warning](#regression). Native direct TCP CRUD throughput fell 11.81% and p95 rose 14.68%. For JSON lists on the native split Unix socket pool, throughput fell 15.64% and p95 rose 21.07%. Each metric crossed its limit in two of three pairs. Native TCP CRUD throughput changes ranged from a 20.64% drop to a 14.49% gain. These measurements do not establish a cause.
+
+**Recovery after load.** The separate [SQLite drill](operations.html#drill) completed 1,724,448 requests in 900 seconds with eight clients. The host and workers peaked at 147.4 MiB combined sampled RSS and 63 open descriptors. After load, recovery checks including a fresh write took 300 ms after worker loss and 1,798 ms after storage interruption. SQLite's nine counters matched all 862,227 acknowledged writes, including setup and recovery probes. Neither interrupted write was replayed. See `recovery.jsonl` for samples and fault events.
+
+Filter `service-bench.jsonl` by `type`. The four-server rotations use `authenticated` for the shared connector and `trial` for direct TCP (48 rows each in measure, 12 each in smoke). Use `pool` for writer scaling, `native-sql` for single-connection native, `native-split` for the split Unix pool and `paired` for the two revisions across four deployments (72 rows in measure, 24 in smoke).
 
 With a baseline, the `adapter` rows isolate the SQLite query and JSON result path. Both versions read the same 16 rows from an in-memory database in one Node process. The harness alternates the order of execution, discards four warm-up batches and reports nanoseconds per query for ten batches of 100. It checks the exact JSON result outside each timed batch. These times exclude HTTP, process communication, disk and transaction setup.
 
@@ -129,9 +133,10 @@ gh workflow run benchmark.yml --ref BRANCH -f profile=measure
 gh run list --workflow benchmark.yml --branch BRANCH
 gh run download RUN_ID -n service-benchmark -D results/service
 gh run download RUN_ID -n http-benchmark -D results/native
+gh run download RUN_ID -n recovery-drill -D results/recovery
 ```
 
-`results/service/` contains `service-bench.jsonl`, `codec.txt`, `runner.txt` (revision, run URL, kernel, CPU, memory and storage), `regression.md` (the job summary) and `regression.json` (verdict, revisions, policy, per-pair values and deltas, warnings or evidence errors). Only a successful measurement produces `completed.sha256`, the checksums of the three raw files. Attach the reports, checksums and raw evidence to a release. `results/native/` contains `http-bench.jsonl` and its own `runner.txt`. The jobs may use different VMs.
+`results/service/` contains `service-bench.jsonl`, `codec.txt`, `runner.txt` (revision, run URL, kernel, CPU, memory and storage), `regression.md` (the job summary) and `regression.json` (verdict, revisions, policy, per-pair values and deltas, warnings or evidence errors). Only a successful measurement produces `completed.sha256`, the checksums of the three raw files. Attach the reports, checksums and raw evidence to a release. `results/native/` contains `http-bench.jsonl` and its own `runner.txt`. Check that `results/recovery/recovery.jsonl` ends with a `pass` record. The jobs may use different VMs.
 
 To re-evaluate a **completed** service artifact locally, run `node bench/service/regression.mjs measure results/service --enforce` (substitute `smoke` for a smoke artifact). This rewrites the two reports, not the raw evidence. Exit status is `0` for valid evidence with no enforced regression, `1` for an enforced regression and `2` for invalid evidence. When using release assets, copy `service-runner.txt` to `runner.txt` in the service directory first. A missing completion file or mismatched checksum invalidates the evidence even when every row parses. No service timings are claimed without a completed measurement and its raw artifact.
 
@@ -177,7 +182,7 @@ Compare medians across rounds for the same framework and workload, keeping the i
 
 The [GitHub Actions benchmark](https://github.com/Hardt-LLC/hum/actions/workflows/benchmark.yml) runs on an x86-64 Ubuntu VM. It uses `bench/http/bench.sh run -warmup 4096 -requests 32768` for three rotating rounds. Download the `http-benchmark` artifact for the trial data and runner details.
 
-In the [alpha.16 release](https://github.com/Hardt-LLC/hum/releases/tag/v0.1.0-alpha.16), Axum served 80,672 requests per second, native Hum 70,617 and Gin 40,072 on this route. The counter ran on a different VM from the [PostgreSQL comparison](#service-results). Compare servers within this run, not absolute rates across releases or workloads.
+In the [alpha.17 release](https://github.com/Hardt-LLC/hum/releases/tag/v0.1.0-alpha.17), median throughput on this route was 168,508 requests per second for Axum, 151,339 for native Hum and 106,997 for Gin. The counter ran on a different VM from the [PostgreSQL comparison](#service-results). Compare servers within this run, not absolute rates across releases or workloads.
 
 ## Limits of the native baseline {#limits}
 
