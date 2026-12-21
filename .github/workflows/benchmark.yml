@@ -81,7 +81,7 @@ jobs:
 
   service:
     runs-on: ubuntu-24.04
-    timeout-minutes: 50
+    timeout-minutes: 80
     env:
       PROFILE: ${{ inputs.profile || 'measure' }}
     steps:
@@ -90,11 +90,11 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: 0127d68b5ceabf4d93c6afc9d2f68a97e540cc6d # v0.1.0-alpha.13
+          ref: a09dd2888121eb104b2a57f1f65df46e2d642ed5 # v0.1.0-alpha.14
           path: prior
           persist-credentials: false
-      - name: Test the paired regression detector
-        run: node --test bench/service/regression.test.mjs
+      - name: Test service evidence checks and the paired regression detector
+        run: node --test bench/service/client.test.mjs bench/service/regression.test.mjs
       - name: Build the checked SQL application and comparators
         run: |
           test "$(uname -m)" = x86_64

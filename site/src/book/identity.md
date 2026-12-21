@@ -1,6 +1,6 @@
 # Identity and roles
 
-A Hum HTTP app can use local password accounts, administrator-issued access keys, or OpenID Connect and signed JWTs. Pick **one** credential source: `HUM_ACCOUNTS`, `HUM_KEYS` or `HUM_IDENTITY`. With a provider, you decide which subjects may enter and which local roles they receive. With local accounts, you can enable mailbox verification and password recovery without giving the app SMTP credentials.
+A Hum HTTP app can use local password accounts, administrator-issued access keys, or OpenID Connect and signed JWTs. By default, configure **one** source: `HUM_ACCOUNTS`, `HUM_KEYS` or `HUM_IDENTITY`. To offer a password and an identity provider on the same sign-in page, explicitly enable [local and provider sign-in](#combined). Provider subjects receive only the roles you map. Local accounts can use mailbox verification and password recovery without giving the app SMTP credentials.
 
 ## Local accounts with mail {#local-mail}
 
@@ -38,6 +38,30 @@ Schedule the relay frequently. Remove a message only after the MTA accepts it; a
 The code is for one purpose and account, valid for **15 minutes** and usable **once**. Only its hash is kept in the account database. No sensitive value goes in a URL: open the site yourself and paste the code; use **I already have a code** if you closed the original tab. Ignore messages you did not request. Wait at least a minute before requesting another code for the same purpose, username and address. A newly issued code replaces the previous one. Mail requests are capped at four per username and four per recipient per minute, with a host-wide cap of 60 per minute. When throttled or when the spool is full (1,024 entries), the acknowledgement still does not disclose account status. Check the relay and host diagnostics, wait, then request a fresh code. Use `HUM_REQUESTS_PER_MINUTE` for an additional HTTP quota. `HUM_SESSION_SECONDS` bounds the cookie lifetime (default one hour).
 
 Set the same `HUM_ACCOUNTS` and `HUM_MAIL_DIR` on each start to keep these flows enabled. Omitting `HUM_MAIL_DIR` disables mail and restores password-only signup; existing users can still sign in with their passwords. Do not enable public registration merely to test delivery.
+
+## Offer local and provider sign-in {#combined}
+
+Use this mode when people can create an account on your site and other people sign in through an organization. Both enter at `/_hum/session`, but they do not share an account. Signing in with the same name or verified email by a different method never transfers drafts, roles or a recovery mailbox.
+
+1. Set up a [local account store and private outgoing mail directory](#local-mail). Set up [one browser provider](#configure) or [named providers](#providers), register the callback, and run the [offline provider check](#check). A standalone starter needs `./hum add identity`. Use the Node HTTP host with a SQLite-capable Node version (24.16+ LTS or 26.1+).
+2. Stop the host, back up your databases, then start it with `HUM_AUTH_MODE=local-oidc`, **both** source paths and your existing mail settings. For example, from the Hum repository:
+
+```sh
+HUM_AUTH_MODE=local-oidc \
+  HUM_ACCOUNTS=.hum/data/accounts.sqlite \
+  HUM_MAIL_DIR="$HOME/.local/state/hum/outgoing" \
+  HUM_IDENTITY="$HOME/.config/hum/identity.json" ./hum dev examples/fieldnotes
+```
+
+3. Open the dedicated session hostname. **Local account** offers username and password, **Create an account** and (with mail) **Forgot password**. **Identity provider** offers a separate sign-in button. After sign-in the account page identifies the method. Choose **Sign out** before switching methods. Use the provider’s own recovery service for a provider account, not the local **Forgot password** form.
+
+The mode requires at least one provider with `oauth`. You may omit `HUM_MAIL_DIR` for password-only signup, but then new local accounts do **not** prove mailbox ownership and cannot recover a forgotten password by mail. Do not set `HUM_KEYS`, `HUM_REDIS` or `HUM_REDIS_NAMESPACE`. Removing the mode without removing one source is an error, not a fallback. The mode is for one HTTP host, not a static export, live document or native server. Keep credential files, the SQLite database and all sidecars and backups outside published assets and uploads.
+
+Tabs in the same browser share a sign-in attempt. If you start both methods, only the first successful sign-in opens a session. A taken local username does not cancel a pending provider login. If the provider declines the request, return to the sign-in page to try either method again.
+
+**Ownership and roles.** A local password still opens the same immutable `local.` principal it used before. In combined mode a provider gets an `oidc.` principal derived from its exact issuer and stable subject. Renaming the button, changing the mapped username or changing a role does not change that principal. Changing the issuer or subject means a different account. Browser and API credentials for the same provider subject resolve to the same principal. Only the provider account receives the operator-mapped roles; a local account has none. A local password reset revokes local sessions only, not sessions for the matching provider name. Behind a release proxy, use the local username or mapped provider `user` as the proxy login, **not** the generated principal. The proxy name alone does not sign anyone in.
+
+Use `req.user()` for ownership checks. In combined mode the JSON response from `GET /_hum/session` contains `user` (the same immutable principal), `username` (the display/proxy name), `method` (`local` or `oidc`) and `roles`. Never authorize on `username` or join accounts by email. A prior **provider-only** deployment used the mapped username as `req.user()`. Combined mode does not claim records created under that old ID. Before switching an existing application, audit stored ownership and plan a backed-up, explicit migration for each verified subject. Do not mass-link records by matching names or email addresses.
 
 ## Connect one issuer {#configure}
 

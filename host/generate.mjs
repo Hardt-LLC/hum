@@ -1,16 +1,21 @@
-import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, constants, fstatSync, linkSync, lstatSync, mkdirSync, opendirSync, openSync, readSync, renameSync, rmdirSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
+import { migrationsValid, staticStatement } from './database.mjs';
 import { createProject } from './new.mjs';
 
 const usage = `Usage: hum generate resource <name> <field>:<type>... [--ci] [--dry-run]
        hum generate models <name> <schema.json> [--ci] [--dry-run]
+       hum generate models <name> <schema.json> --update [--apply] [--previous old.json]
 Example: hum generate resource tickets title:text priority:integer active:bool --ci
 Example schema: {"models":[{"name":"projects","fields":["title:text"]},{"name":"tasks","fields":["project_id:ref:projects","done:bool"]}]}
 
 Create a new directory named <name> under the current directory. Supply 1–12
 required fields: text (1–200 trimmed characters), integer (signed 32-bit), or
 bool (true/false). Use lowercase ASCII identifiers, at most 40 characters.
-Hum supplies id and revision. --ci adds a test workflow; --dry-run writes nothing.`;
+Hum supplies id and revision. --ci adds a test workflow; --dry-run writes nothing.
+--update previews additive model changes. --apply edits generated files, never the database.
+New scalar fields on existing models need typed backfills, e.g. "defaults":{"priority":0}.
+--previous identifies an unmodified alpha.14 project without a model manifest.`;
 
 // Table and column names are additionally namespaced in SQL. Input cannot become
 // raw SQL, a path component other than the destination, or an unquoted literal.
@@ -29,9 +34,18 @@ function identifier(value, resource) {
   return value;
 }
 
-function model(name, declarations, previous) {
+function safeDefault(model, {name, type}, value) {
+  const valid = type === 'bool' ? typeof value === 'boolean' : type === 'integer' ?
+    Number.isInteger(value) && value >= -2147483648 && value <= 2147483647 : type === 'text' &&
+    typeof value === 'string' && value.length > 0 && value.length <= 400 && value.isWellFormed() &&
+    !value.includes('\0') && !/^\p{White_Space}|\p{White_Space}$/u.test(value) && [...value].length <= 200;
+  if (!valid) throw new Error(`Invalid ${type} default for ${model}.${name}; supply a valid typed scalar literal.`);
+}
+
+function model(name, declarations, previous, defaults = {}) {
   identifier(name, true);
   if (!Array.isArray(declarations) || declarations.length < 1 || declarations.length > 12) throw new Error('Supply between 1 and 12 field definitions per model.');
+  if (defaults === null || typeof defaults !== 'object' || Array.isArray(defaults)) throw new Error(`Expected a defaults object for ${name}.`);
   const names = new Set();
   const fields = declarations.map(declaration => {
     if (typeof declaration !== 'string') throw new Error('Expected field:type.');
@@ -48,8 +62,14 @@ function model(name, declarations, previous) {
       if (!type || target !== undefined) throw new Error(`Expected field:type, got '${declaration}'.`);
       if (!['text', 'integer', 'bool'].includes(type)) throw new Error(`Unknown field type '${type}'. Use text, integer or bool${previous ? ', or ref:parent' : ''}.`);
     }
-    return {name:field, type, parent, sql:`field_${field}`, col:`COL_${field.toUpperCase()}`};
+    const f = {name:field, type, parent, sql:`field_${field}`, col:`COL_${field.toUpperCase()}`};
+    if (Object.hasOwn(defaults, field)) {
+      safeDefault(name, f, defaults[field]);
+      f.default = defaults[field];
+    }
+    return f;
   });
+  for (const key of Object.keys(defaults)) if (!names.has(key)) throw new Error(`No declared field for default ${name}.${key}.`);
   // A page fetches one lookahead row. Bound the worst encoded row (including
   // a six-byte JSON escape per text character) below the 64 KiB SQL reply.
   const bytes = fields.reduce((n, f) => n + Math.max(3, f.name.length) + 6 + (f.type === 'text' ? 1200 : 16), 64);
@@ -57,11 +77,11 @@ function model(name, declarations, previous) {
     pageSize:Math.min(64, Math.floor(60000 / bytes) - 1), refs:fields.filter(f => f.parent)};
 }
 
-function declarationText(path) {
-  const fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK);
+function boundedRead(path, limit, description) {
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
   try {
     const stat = fstatSync(fd);
-    if (!stat.isFile() || stat.size > 32768) throw new Error('Expected a regular JSON schema file of at most 32 KiB.');
+    if (!stat.isFile() || stat.size > limit) throw new Error(`Expected a regular ${description} file of at most ${limit} bytes: ${path}`);
     const buf = Buffer.allocUnsafe(stat.size + 1);
     let used = 0;
     while (used < buf.length) {
@@ -69,8 +89,8 @@ function declarationText(path) {
       if (!n) break;
       used += n;
     }
-    if (used !== stat.size) throw new Error('Schema file changed while reading it.');
-    return new TextDecoder('utf-8', {fatal:true}).decode(buf.subarray(0, used));
+    if (used !== stat.size) throw new Error(`File changed while reading: ${path}`);
+    return buf.subarray(0, used);
   } finally { closeSync(fd); }
 }
 
@@ -79,8 +99,11 @@ function exactKeys(value, keys) {
     Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
 }
 
-function readModels(path) {
-  const text = declarationText(path), doc = JSON.parse(text);
+function parseJson(bytes) {
+  const text = new TextDecoder('utf-8', {fatal:true}).decode(bytes);
+  // Preserve the typed boundary: a fractional JSON token can round to an integer
+  // in JS. Leave it invalid instead of silently baking that rounded value into SQL.
+  const doc = JSON.parse(text, (_, value, context) => typeof value === 'number' && !/^-?\d+$/.test(context.source) ? NaN : value);
   // JSON.parse accepts duplicate keys, hiding the first declaration. Scan the
   // already validated tokens so an escaped spelling cannot shadow another key.
   const objects = [];
@@ -93,14 +116,19 @@ function readModels(path) {
       keys.add(key);
     }
   }
+  return doc;
+}
+
+function readModels(path) {
+  const doc = parseJson(boundedRead(path, 32768, 'JSON schema'));
   if (!exactKeys(doc, ['models']) || !Array.isArray(doc.models) || doc.models.length < 1 || doc.models.length > 8) {
     throw new Error('Expected an object containing only models, an array of 1 to 8 model declarations.');
   }
   const previous = new Map();
   return doc.models.map(entry => {
-    if (!exactKeys(entry, ['name','fields'])) throw new Error('Every model must have only name and fields.');
+    if (!exactKeys(entry, ['name','fields']) && !exactKeys(entry, ['name','fields','defaults'])) throw new Error('Every model needs name, fields and optionally defaults.');
     if (previous.has(entry.name)) throw new Error(`Duplicate model '${entry.name}'.`);
-    const spec = model(entry.name, entry.fields, previous);
+    const spec = model(entry.name, entry.fields, previous, entry.defaults);
     previous.set(spec.name, spec);
     return spec;
   });
@@ -110,32 +138,45 @@ function parse([command, name, ...args]) {
   if (!['resource','models'].includes(command)) throw new Error('Expected the resource or models generator.');
   identifier(name, true);
   const values = [], flags = new Set();
-  for (const arg of args) {
+  let previous;
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
     if (!arg.startsWith('-')) { values.push(arg); continue; }
-    if (arg !== '--ci' && arg !== '--dry-run') throw new Error(`Unknown option '${arg}'.`);
+    if (!['--ci','--dry-run'].includes(arg) && !(command === 'models' && ['--update','--apply','--previous'].includes(arg))) throw new Error(`Unknown option '${arg}'.`);
     if (flags.has(arg)) throw new Error(`Duplicate option '${arg}'.`);
     flags.add(arg);
+    if (arg === '--previous') {
+      previous = args[++i];
+      if (!previous || previous.startsWith('-')) throw new Error('Supply an old schema path after --previous.');
+    }
   }
+  const update = flags.has('--update'), apply = flags.has('--apply');
+  if ((apply || previous) && !update) throw new Error('--apply and --previous require --update.');
+  if (update && (flags.has('--ci') || flags.has('--dry-run'))) throw new Error('--update is already a preview; use --apply to edit files, without --ci or --dry-run.');
   if (command === 'models' && values.length !== 1) throw new Error('Supply exactly one schema.json path.');
   return {name, command, models:command === 'models' ? readModels(values[0]) : [model(name, values)],
-    ci:flags.has('--ci'), dryRun:flags.has('--dry-run')};
+    ci:flags.has('--ci'), dryRun:flags.has('--dry-run'), update, apply, previous};
+}
+
+function column(f) {
+  const {sql, type, parent} = f;
+  // SQLite TEXT affinity leaves BLOBs untouched. A length check alone would
+  // admit a value the typed JSON row reader cannot represent.
+  const check = type === 'text' ? `length(${sql}) BETWEEN 1 AND 200 AND ${sql} = CAST(${sql} AS TEXT)` : type === 'bool' ? `${sql} IN (0,1)` :
+    `${sql} BETWEEN ${parent ? 1 : -2147483648} AND 2147483647 AND ${sql} = CAST(${sql} AS INTEGER)`;
+  const literal = !Object.hasOwn(f, 'default') ? '' : ' DEFAULT ' + (type === 'text' ? `'${f.default.replaceAll("'", "''")}'` : Number(f.default));
+  return `${sql} ${type === 'text' ? 'TEXT' : 'INTEGER'} NOT NULL${literal} CHECK (${check})${parent ? ` REFERENCES ${parent.table}(id) ON DELETE RESTRICT` : ''}`;
 }
 
 function schema({name, table, fields}, multi) {
-  const columns = fields.map(({sql, type, parent}) => {
-    // SQLite TEXT affinity leaves BLOBs untouched. A length check alone would
-    // admit a value the typed JSON row reader cannot represent.
-    const check = type === 'text' ? `length(${sql}) BETWEEN 1 AND 200 AND ${sql} = CAST(${sql} AS TEXT)` : type === 'bool' ? `${sql} IN (0,1)` :
-      `${sql} BETWEEN ${parent ? 1 : -2147483648} AND 2147483647 AND ${sql} = CAST(${sql} AS INTEGER)`;
-    return `    ${sql} ${type === 'text' ? 'TEXT' : 'INTEGER'} NOT NULL CHECK (${check})${parent ? ` REFERENCES ${parent.table}(id) ON DELETE RESTRICT` : ''}`;
-  });
+  const columns = fields.map(f => '    ' + column(f));
   // PostgreSQL also creates a relation for each primary key. Keep its name
   // outside the table namespace, including when a model is named foo_pkey.
   return `CREATE TABLE ${table} (\n    id INTEGER ${multi ? `CONSTRAINT pk_row_${name} ` : ''}PRIMARY KEY NOT NULL CHECK (id BETWEEN 1 AND 2147483647),\n    revision INTEGER NOT NULL CHECK (revision BETWEEN 1 AND 2147483647 AND revision = CAST(revision AS INTEGER)),\n${columns.join(',\n')}\n)\n`;
 }
 
-function migrations({command, models}) {
-  const steps = [], multi = command === 'models';
+function migrations({command, models}, steps = []) {
+  const multi = command === 'models';
   for (const model of models) {
     const {name, table, sequence, refs} = model;
     function add(label, sql) {
@@ -499,7 +540,16 @@ async function exercise(t, options) {
     const {get, post} = spec.paths[collection];
     const schema = post.requestBody.content['application/json'].schema;
     assert.deepEqual(schema.required.toSorted(), Object.keys(bodies[0]).sort());
-    for (const [field] of links) {
+${models.some(m => m.fields.some(f => Object.hasOwn(f,'default'))) ? `    // A database backfill must not silently make a required HTTP input optional.
+    for (const [field, value] of Object.entries(drafts[0])) {
+      const type = typeof value === 'number' ? 'integer' : typeof value;
+      assert.equal(schema.properties[field].type, type, collection + '.' + field);
+      const incomplete = {...bodies[0]}; delete incomplete[field];
+      const omitted = await json('POST', collection, incomplete);
+      assert.equal(omitted.status, 422);
+      assert.equal((await omitted.json()).field, field);
+    }
+` : ''}    for (const [field] of links) {
       assert.equal(get.parameters.find(p => p.in === 'query' && p.name === field)?.schema.minimum, 1);
       assert.equal(schema.properties[field].minimum, 1);
       assert.equal((await json('POST', collection, {...bodies[0], [field]:2147483647})).status, 409);
@@ -579,32 +629,270 @@ rattle_binary(
 )
 `;
 
+const manifestPath = '.hum-models.json', transactionPath = '.hum-models-update';
+const manifestLimit = 128 * 1024;
+const declaration = f => `${f.name}:${f.type}${f.parent ? ':' + f.parent.name : ''}`;
+const describeField = f => declaration(f) + (Object.hasOwn(f, 'default') ? ` (default ${JSON.stringify(f.default)})` : '');
+
+function createEvent(m) {
+  const defaults = m.fields.filter(f => Object.hasOwn(f, 'default'));
+  return {name:m.name, fields:m.fields.map(declaration), ...(defaults.length ?
+    {defaults:Object.fromEntries(defaults.map(f => [f.name, f.default]))} : {})};
+}
+
+// This is an instruction history, not a list of writable paths or executable SQL.
+// Replay derives all owned paths and every byte of the prior output independently.
+function replay(name, events) {
+  if (!Array.isArray(events) || !events.length || events.length > 96) throw new Error('Invalid model manifest history.');
+  const byName = new Map(), steps = [];
+  for (const event of events) {
+    if (exactKeys(event, ['name','fields']) || exactKeys(event, ['name','fields','defaults'])) {
+      if (byName.size >= 8 || byName.has(event.name)) throw new Error('Invalid model creation in manifest.');
+      const m = model(event.name, event.fields, byName, event.defaults);
+      byName.set(m.name, m);
+      migrations({command:'models', models:[m]}, steps);
+    } else if (exactKeys(event, ['name','add','default'])) {
+      const prior = byName.get(event.name);
+      if (!prior || typeof event.add !== 'string') throw new Error('Invalid field addition in manifest.');
+      const key = event.add.split(':')[0], shape = createEvent(prior);
+      const m = model(prior.name, [...shape.fields,event.add], byName, {...shape.defaults, [key]:event.default});
+      const f = m.fields.at(-1), number = steps.length + 1, id = `add-${number}-${f.name}`;
+      byName.set(m.name, m);
+      steps.push({id, file:`migrations/${String(number).padStart(3,'0')}-${id}.sql`, sql:`ALTER TABLE ${m.table} ADD COLUMN ${column(f)}`});
+    } else throw new Error('Invalid entry in model manifest.');
+  }
+  validateSteps(steps);
+  return {name, command:'models', models:[...byName.values()], steps};
+}
+
+function validateSteps(steps) {
+  try {
+    migrationsValid(steps.map(({id, sql}) => ({id,sql})));
+    for (const {sql} of steps) staticStatement('migrate', sql, 0);
+  } catch { throw new Error('Generated migrations exceed the portable SQL limits (128 steps, 8 KiB each, 64 KiB in total).'); }
+}
+
+function manifest(name, events) {
+  const text = JSON.stringify({version:1, name, events}, null, 2) + '\n';
+  if (Buffer.byteLength(text) > manifestLimit) throw new Error('Model history exceeds the 128 KiB manifest limit.');
+  return text;
+}
+
+function modelFiles(spec) {
+  const {models, steps} = spec;
+  return new Map([
+    ['app/BUILD.bazel', build], ...steps.map(s => ['app/src/' + s.file, s.sql]),
+    ...models.map(m => [`app/src/${m.module}.rt`, modelSource(m, models, true)]),
+    ['app/src/main.rt', application(spec, steps)], ['tests/models.test.mjs', modelTests(models)],
+  ]);
+}
+
+function additions(oldModels, newModels) {
+  const changes = [], diff = [], errors = [];
+  for (const old of oldModels) {
+    const next = newModels.find(m => m.name === old.name);
+    if (!next) { errors.push(`- model ${old.name} (removal or rename)`); continue; }
+    for (const f of old.fields) {
+      const replacement = next.fields.find(r => r.name === f.name), label = `${old.name}.${f.name}`;
+      if (!replacement) errors.push(`- ${label} (removal or rename)`);
+      else if (declaration(f) !== declaration(replacement)) errors.push(`~ ${label}: ${declaration(f)} -> ${declaration(replacement)}`);
+      else if (Object.hasOwn(replacement, 'default') && replacement.default !== f.default) errors.push(`~ ${label}: cannot change an existing column default`);
+    }
+    for (const f of next.fields.filter(f => !old.fields.some(r => r.name === f.name))) {
+      const label = `${old.name}.${declaration(f)}`;
+      if (f.parent) errors.push(`+ ${label}: cannot backfill a new required relationship on an existing model`);
+      else if (!Object.hasOwn(f,'default')) errors.push(`+ ${label}: missing typed default for existing rows`);
+      else {
+        diff.push(`+ ${old.name}.${describeField(f)}`);
+        changes.push({name:old.name, add:declaration(f), default:f.default});
+      }
+    }
+    if (next.pageSize < old.pageSize) diff.push(`~ GET /${old.name}: maximum page size ${old.pageSize} -> ${next.pageSize}`);
+  }
+  for (const m of newModels.filter(m => !oldModels.some(old => old.name === m.name))) {
+    diff.push(`+ model ${m.name} (${m.fields.map(describeField).join(', ')})`);
+    changes.push(createEvent(m));
+  }
+  if (errors.length) throw new Error(['Incompatible model update; no files changed:', ...errors, ...diff].join('\n'));
+  return {changes, diff};
+}
+
+const stat = path => lstatSync(path, {throwIfNoEntry:false});
+
+// All relative names below are generator-owned constants or validated identifiers.
+// Check every containing directory (not realpath: a symlink inside the project is not ownership).
+function checkedPath(root, relative) {
+  let dir = root;
+  for (const part of ['', ...relative.split('/').slice(0,-1)]) {
+    if (part) dir = join(dir, part);
+    if (!stat(dir)?.isDirectory()) throw new Error(`Expected a project directory, not a missing path or symlink: ${dir}`);
+  }
+  return join(root, relative);
+}
+
+function matches(path, expected) {
+  const info = stat(path);
+  if (expected === undefined) {
+    if (info) throw new Error(`Refusing to overwrite existing file: ${path}`);
+  } else {
+    const bytes = Buffer.from(expected);
+    if (!info?.isFile() || info.nlink !== 1 || info.size !== bytes.length || !boundedRead(path, bytes.length, 'generated').equals(bytes)) {
+      throw new Error(`Missing, linked or modified generated file: ${path}. No automatic merge is safe.`);
+    }
+  }
+  return info;
+}
+
+function updateProject(spec, root) {
+  const lock = checkedPath(root, transactionPath), file = join(root, manifestPath);
+  if (stat(lock)) throw new Error(`An update is running or was interrupted. Inspect ${lock} and restore the last consistent project before retrying.`);
+  let events, priorManifest;
+  const state = stat(file);
+  if (state) {
+    if (spec.previous) throw new Error('--previous is only for projects without a model manifest.');
+    if (!state.isFile() || state.nlink !== 1) throw new Error(`Expected a regular model manifest, not a link: ${file}`);
+    const bytes = boundedRead(file, manifestLimit, 'model manifest'), doc = parseJson(bytes);
+    if (!exactKeys(doc, ['version','name','events']) || doc.version !== 1 || doc.name !== spec.name) throw new Error('Model manifest version or project name does not match.');
+    events = doc.events;
+    // Structural validation precedes serialization of untrusted input.
+    priorManifest = bytes.toString('utf8');
+  } else {
+    if (!spec.previous) throw new Error('No model manifest. For an unmodified alpha.14 models project, supply --previous old.json.');
+    events = readModels(spec.previous).map(createEvent);
+    if (events.some(e => e.defaults)) throw new Error('An alpha.14 declaration cannot contain defaults.');
+  }
+  const old = replay(spec.name, events), before = modelFiles(old);
+  if (priorManifest !== undefined) {
+    if (manifest(spec.name, events) !== priorManifest) throw new Error('Model manifest was modified; restore the generated version.');
+    before.set(manifestPath, priorManifest);
+  }
+  const {changes, diff} = additions(old.models, spec.models);
+  const history = events.concat(changes);
+  const after = changes.length ? modelFiles(replay(spec.name, history)) : new Map(before);
+  after.set(manifestPath, manifest(spec.name, history));
+  const check = () => {
+    for (const [rel] of after) matches(checkedPath(root, rel), before.get(rel));
+    // A leftover numbered SQL step may belong to an interrupted or hand-edited
+    // history. Do not silently generate a second history beside it.
+    const dir = opendirSync(join(root, 'app/src/migrations'));
+    try {
+      for (let entry; (entry = dir.readSync());) {
+        if (/^\d+-.*\.sql$/i.test(entry.name) && !before.has('app/src/migrations/' + entry.name)) throw new Error(`Untracked migration ${entry.name}; reconcile the existing history first.`);
+      }
+    } finally { dir.closeSync(); }
+  };
+  check();
+  const modifications = [...after.keys()].filter(rel => after.get(rel) !== before.get(rel));
+  if (!modifications.length) { console.log('No model changes. No files or database changed.'); return; }
+  if (!priorManifest) diff.unshift('+ adopt matching alpha.14 generated files');
+  console.log([`Model update for ${spec.name}:`, ...diff, 'Files:', ...modifications.map(rel => `  ${before.has(rel) ? 'edit' : 'create'} ${rel}`)].join('\n'));
+  if (!spec.apply) { console.log('Plan only. Add --apply to write these files; no database connection is made.'); return; }
+  publish(root, lock, modifications, before, after, check);
+  console.log(`Updated files only. Review the changes, then run cd ${spec.name} && ./hum build && ./hum migrate separately.`);
+}
+
+// A private transaction directory is also the inter-process lock. Stage everything
+// before publication, keep originals until commit, publish the manifest last, and
+// never replace an unexpected destination. A killed process leaves a recovery map.
+function publish(root, lock, modifications, before, after, check) {
+  try { mkdirSync(lock, {mode:0o700}); }
+  catch (err) {
+    if (err.code === 'EEXIST') throw new Error(`Update already running or interrupted: ${lock}`);
+    throw err;
+  }
+  const owned = stat(lock);
+  function checkLock() {
+    const current = stat(checkedPath(root, transactionPath));
+    if (!current?.isDirectory() || current.dev !== owned.dev || current.ino !== owned.ino) throw new Error(`Transaction directory moved or replaced: ${lock}`);
+  }
+  const records = modifications.map((rel, i) => ({rel, old:join(lock, `${i}.old`), staged:join(lock, `${i}.new`)}));
+  const index = join(lock, 'paths.json');
+  let cleanup = true;
+  try {
+    check();
+    writeFileSync(index, JSON.stringify(modifications, null, 2) + '\n', {flag:'wx'});
+    for (const r of records) {
+      checkLock();
+      const info = stat(checkedPath(root, r.rel));
+      writeFileSync(r.staged, after.get(r.rel), {flag:'wx', mode:info ? info.mode & 0o777 : 0o666});
+      if (info) chmodSync(r.staged, info.mode & 0o777);
+    }
+    for (const r of records) {
+      checkLock();
+      const target = checkedPath(root, r.rel), expected = before.get(r.rel);
+      matches(target, expected);
+      if (expected !== undefined) {
+        renameSync(target, r.old);
+        r.moved = true;
+        matches(r.old, expected);
+      }
+      linkSync(r.staged, checkedPath(root, r.rel));
+      r.published = true;
+    }
+    // A writer may still hold the original inode open after rename. If it
+    // saved during publication, roll back to that inode, including the edit.
+    checkLock();
+    for (const r of records) if (r.moved) matches(r.old, before.get(r.rel));
+  } catch (failure) {
+    try {
+      for (const r of records.toReversed()) {
+        if (!r.moved && !r.published) continue;
+        checkLock();
+        const target = checkedPath(root, r.rel);
+        if (r.published) {
+          const source = stat(r.staged), current = stat(target);
+          if (source?.ino !== current?.ino || source?.dev !== current?.dev || !boundedRead(target, Buffer.byteLength(after.get(r.rel)), 'generated').equals(Buffer.from(after.get(r.rel)))) throw new Error(`Changed during rollback: ${target}`);
+          unlinkSync(target);
+        }
+        if (r.moved) linkSync(r.old, target);
+      }
+    } catch (recovery) {
+      cleanup = false;
+      throw new Error(`Update stopped: ${failure.message}. Rollback stopped: ${recovery.message}. Inspect backups and paths.json in ${lock}.`);
+    }
+    throw failure;
+  } finally {
+    if (cleanup) {
+      checkLock();
+      for (const r of records) for (const path of [r.staged,r.old]) if (stat(path)) unlinkSync(path);
+      if (stat(index)) unlinkSync(index);
+      rmdirSync(lock);
+    }
+  }
+}
+
 function run(args) {
   if ((args.length === 1 && ['-h','--help'].includes(args[0])) || (args.length === 2 && ['resource','models'].includes(args[0]) && args[1] === '--help')) {
     console.log(usage);
     return;
   }
   const spec = parse(args), dest = resolve(spec.name);
+  if (spec.update) return updateProject(spec, dest);
   if (lstatSync(dest, {throwIfNoEntry:false})) throw new Error(`Destination already exists: ${dest}`);
   const multi = spec.command === 'models', steps = migrations(spec), testFile = `tests/${spec.command}.test.mjs`;
+  if (multi) validateSteps(steps);
+  const state = multi ? manifest(spec.name, spec.models.map(createEvent)) : undefined;
   if (spec.dryRun) {
-    const summary = spec.models.map(({name, fields, pageSize}) => `GET, POST /${name}; GET, PUT, DELETE /${name}/:id\nFields: ${fields.map(f => f.name + ':' + f.type + (f.parent ? ':' + f.parent.name : '')).join(', ')}\nPage size: 1–${pageSize}`);
+    const summary = spec.models.map(({name, fields, pageSize}) => `GET, POST /${name}; GET, PUT, DELETE /${name}/:id\nFields: ${fields.map(describeField).join(', ')}\nPage size: 1–${pageSize}`);
     console.log([`Would create ${dest}.`, ...summary, 'app/BUILD.bazel', 'app/app.css', 'app/src/main.rt',
       ...(multi ? spec.models.map(m => `app/src/${m.module}.rt`) : []), ...steps.filter(s => s.file).map(s => 'app/src/' + s.file),
-      testFile, ...(spec.ci ? ['.github/workflows/hum.yml'] : [])].join('\n'));
+      testFile, ...(multi ? [manifestPath] : []), ...(spec.ci ? ['.github/workflows/hum.yml'] : [])].join('\n'));
     return;
   }
   // The server starter supplies the reference stylesheet and its native include link.
   createProject(dest, 'server', spec.ci, project => {
-    writeFileSync(join(project, 'app/BUILD.bazel'), build);
-    const src = join(project, 'app/src');
-    writeFileSync(join(src, 'main.rt'), application(spec, steps));
     if (multi) {
-      mkdirSync(join(src, 'migrations'));
-      for (const m of spec.models) writeFileSync(join(src, m.module + '.rt'), modelSource(m, spec.models, true), {flag:'wx'});
+      mkdirSync(join(project, 'app/src/migrations'));
+      for (const [path, text] of modelFiles({...spec, steps})) {
+        writeFileSync(join(project, path), text, {flag:['app/src/main.rt','app/BUILD.bazel'].includes(path) ? 'w' : 'wx'});
+      }
+      writeFileSync(join(project, manifestPath), state, {flag:'wx'});
+    } else {
+      writeFileSync(join(project, 'app/BUILD.bazel'), build);
+      writeFileSync(join(project, 'app/src/main.rt'), application(spec, steps));
+      for (const s of steps) if (s.file) writeFileSync(join(project, 'app/src', s.file), s.sql, {flag:'wx'});
+      writeFileSync(join(project, testFile), httpTests(spec.models[0]), {flag:'wx'});
     }
-    for (const s of steps) if (s.file) writeFileSync(join(src, s.file), s.sql, {flag:'wx'});
-    writeFileSync(join(project, testFile), multi ? modelTests(spec.models) : httpTests(spec.models[0]), {flag:'wx'});
     unlinkSync(join(project, 'tests/board.test.mjs'));
   });
   console.log(`Created ${dest}\nRun: cd ${spec.name} && ./hum doctor && ./hum test\nStart with ./hum watch, then GET http://127.0.0.1:4317/${spec.models[0].name}. SQLite needs Node 24.16+ LTS or 26.1+.`);

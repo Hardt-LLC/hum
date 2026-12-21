@@ -29,7 +29,7 @@ pub fn view(ui: &mut Ui, site: &Site<'_>) {
                 ui.el(P).text("Add a task in the browser. Mark it complete with curl. Restart the server and the change is still there. The form works without JavaScript.");
                 ui.el(A).class("forward").href("./docs/http.html#start").text("Run the example");
                 ui.el(A).class("forward").href("./docs/openapi.html").text("Publish the API reference");
-                ui.el(A).class("forward").href("./docs/dispatch-app.html").text("Build a SQL app");
+                ui.el(A).class("forward").href("./docs/first-app.html#generate-models").text("Generate a relational API");
                 ui.el(A).class("forward").href("./hum-server.tar.gz").attr(Attr::Download, "").text("Download the server starter");
             });
             let source = include_str!("server.txt");
@@ -55,8 +55,9 @@ pub fn view(ui: &mut Ui, site: &Site<'_>) {
                     });
                 });
                 ui.el(Div).with(|ui| {
-                    ui.el(H3).text("A snapshot must fit with its reply.");
-                    ui.el(P).text("Before proposing a state change, Hum checks the response status, snapshot size and combined frame size. An error response cannot pass this check.");
+                    ui.el(H3).text("A refund cannot exceed the charge.");
+                    ui.el(P).text("The ledger keeps a running total of captures and refunds. Rattle checks the arithmetic. A conditional database update stops two requests from spending the same balance.");
+                    ui.el(A).href("./docs/state.html#payments").text("Try a partial refund");
                 });
             });
             ui.el(A).class("forward").href("./docs/dispatch.html").text("Read the dispatch contract");
@@ -107,7 +108,7 @@ const EXAMPLES: &[Example] = &[
         task: "Import a shipment, look up products with their brands and page through products with the same rank.",
         guide: "sql.html#relations", command: "./hum dev examples/catalog", archive: None, demo: false },
     Example { app: "ledger", name: "Purchase ledger", topic: "SQL · Transactions",
-        task: "Record a purchase against a balance, then try to spend too much. Check that the rejected purchase leaves no entry.",
+        task: "Reserve the last item, capture a payment and issue a partial refund. Try the same quote twice and inspect the conflict.",
         guide: "sql.html#ledger", command: "./hum dev examples/ledger", archive: None, demo: false },
     Example { app: "gateway", name: "File gateway", topic: "HTTP · Uploads",
         task: "Upload an attachment with a form and retrieve it by ID. Keep uploaded files separate from public assets.",

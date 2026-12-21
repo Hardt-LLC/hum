@@ -17,16 +17,26 @@ header nav { display: flex; gap: 1.2rem; flex-wrap: wrap; }
 header a { display: inline-flex; align-items: center; min-height: 2.75rem; }
 .api-docs { padding-bottom: 4rem; overflow-wrap: anywhere; }
 .api-docs h1 { width: 100%; margin-top: 1.5rem; }
-.api-path { margin-top: 3rem; }
-.api-path h2 { font: 550 1.3rem/1.4 Menlo, Consolas, monospace; letter-spacing: -.04em; }
-.api-operation { border-top: 1px solid var(--line); padding: 1.25rem 0 1rem; }
-.api-operation h3 { font-weight: 550; margin: 0; }
-.api-operation h3 code, .api-operation dt { color: var(--copper); }
-.api-operation h4 { margin: 1.25rem 0 .4rem; }
+.api-docs h2 { margin: 2rem 0 .4rem; }
+.api-filter { display: grid; grid-template-columns: minmax(0, 1fr); align-items: end; gap: .8rem; margin: 1.25rem 0; }
+.api-filter label { display: block; font-weight: 550; }
+.api-filter select { width: 100%; min-width: 0; margin-top: .3rem; min-height: 2.875rem; padding: 0 .55rem; border: 1px solid #acab9d; border-radius: 5px; color: inherit; background: #fff; font: inherit; }
+.api-filter button { padding-inline: 1.15rem; background: #22231d; color: #fff; }
+.api-filter button:hover { background: #3a3b34; }
+.api-index { margin: 1.5rem 0; border-bottom: 1px solid var(--line); }
+.api-row { padding: .6rem 0 .9rem; border-top: 1px solid var(--line); }
+.api-row a, .api-back { display: inline-block; padding: .55rem 0; }
+.api-row a, .api-operation h2 { font: 550 1rem/1.5 Menlo, Consolas, monospace; }
+.api-row code, .api-operation h2 code { font-weight: 700; }
+.api-back { margin-top: 1rem; }
+.api-operation { border-top: 1px solid var(--line); padding-bottom: 1rem; }
+.api-operation h2 { font-size: 1.3rem; margin-top: 1rem; }
+.api-operation h2 code, .api-operation dt { color: var(--copper); }
+.api-operation h3 { margin: 1.25rem 0 .4rem; }
 .api-operation dl { margin: 0; }
 .api-operation dt { font: .95rem/1.6 Menlo, Consolas, monospace; }
 .api-operation dd { margin: .15rem 0 1rem; }
-.api-operation code { font: .9rem/1.65 Menlo, Consolas, monospace; }
+.api-operation dt code { font: .9rem/1.65 Menlo, Consolas, monospace; }
 .api-operation summary { cursor: pointer; color: var(--copper); font-weight: 550; padding: .65rem 0; }
 .api-operation summary:hover { color: #68250d; }
 .api-operation details[open] { margin-bottom: .75rem; }
@@ -37,11 +47,22 @@ header a { display: inline-flex; align-items: center; min-height: 2.75rem; }
 .api-fields dd { color: var(--muted); margin-bottom: .65rem; }
 .api-fields .api-fields { padding: 0 0 0 .75rem; border-left: 2px solid var(--line); }
 @media (min-width: 38rem) {
-  .api-operation h4:last-of-type + dl { display: grid; grid-template-columns: 4rem minmax(0, 1fr); }
-  .api-operation h4:last-of-type + dl dd { margin-top: 0; }
+  .api-filter { grid-template-columns: minmax(7rem, 1fr) minmax(0, 2fr) auto; }
+  .api-operation h3:last-of-type + dl { display: grid; grid-template-columns: 4rem minmax(0, 1fr); }
+  .api-operation h3:last-of-type + dl > dd { margin-top: 0; }
 }
-.access { max-width: 32rem; margin: 0 auto; }
-.access label { display: block; margin-top: 2rem; font-weight: 550; }
+.access { max-width: 32rem; margin: 0 auto 3rem; overflow-wrap: anywhere; }
+.access label { display: block; margin: 1.2rem 0 .35rem; font-weight: 550; }
+.access h2 { margin: 1.45rem 0 .45rem; font-size: 1.12rem; }
+.access section { margin-top: 1.5rem; border-top: 1px solid var(--line); }
+.access form:not(.add) { display: grid; grid-template-columns: minmax(0, 1fr); margin-bottom: 1rem; }
+.access input + small { margin-top: .3rem; font: .88rem/1.45 system-ui, sans-serif; }
+.access button { overflow-wrap: anywhere; }
+.access form > button { margin-top: 1rem; padding: .55rem .85rem; background: #22231d; color: white; }
+.access form > button:hover { background: #3a3b34; }
+.access section button { background: transparent; color: inherit; border: 1px solid var(--line); }
+.access section button:hover { color: white; }
+.access p a { display: inline-block; line-height: 2.75rem; }
 .access label + .add { margin-top: .5rem; }
 small, li a { font: .875rem/1.4 Menlo, Consolas, monospace; }
 h1 { font: 400 clamp(2.7rem, 9vw, 4.25rem)/1.1 Georgia, serif; letter-spacing: -.05em; margin: clamp(2.5rem, 7vw, 4rem) 0 .5rem; }

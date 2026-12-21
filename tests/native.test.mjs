@@ -70,17 +70,23 @@ async function exchange(port, method, fields = '', payload = '', path = '/api/co
   } finally { client.socket.destroy(); }
 }
 
-async function startNative(t, workers, example = 'native', store, postgres, pool, keys, readers) {
+async function availablePort() {
   const reservation = createServer();
   reservation.listen(0, host);
   await once(reservation, 'listening');
   const {port} = reservation.address();
   await new Promise((resolve, reject) => reservation.close(e => e ? reject(e) : resolve()));
+  return port;
+}
+
+async function startNative(t, workers, example = 'native', store, postgres, pool, keys, readers) {
+  const port = postgres?.port ?? await availablePort();
   // Host service settings must not change this native-only fixture. Preserve Docker's environment.
   const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith('HUM_')));
   if (workers !== undefined) env.HUM_NATIVE_WORKERS = String(workers);
   if (store !== undefined) env.HUM_NATIVE_STORE = store;
-  if (postgres !== undefined) env.HUM_NATIVE_PG_SOCKET = postgres;
+  if (postgres?.container) env.HUM_NATIVE_PG_TCP_CONTAINER = postgres.container;
+  else if (postgres !== undefined) env.HUM_NATIVE_PG_SOCKET = postgres;
   if (pool !== undefined) env.HUM_NATIVE_PG_POOL = String(pool);
   if (readers !== undefined) env.HUM_NATIVE_PG_READERS = String(readers);
   if (keys !== undefined) env.HUM_NATIVE_KEYS = keys;
@@ -414,6 +420,57 @@ test('invalid or exposed native key files never start a fresh snapshot', {timeou
 });
 
 const docker = promisify(execFile);
+
+test('native PostgreSQL requires an explicit loopback binding and reconnects over the same TCP transport', {
+  skip: !process.env.HUM_TEST_NATIVE_PG, timeout: 50000,
+}, async t => {
+  const run = async (...args) => (await docker('docker', args)).stdout.trim();
+  const pg = await run('run', '-d', '-p', '127.0.0.1::4317', '-e', 'POSTGRES_PASSWORD=disposable',
+    '-e', 'POSTGRES_INITDB_ARGS=--auth-host=scram-sha-256', 'postgres:17-alpine', '-c', 'listen_addresses=127.0.0.1');
+  t.after(() => run('rm', '-fv', pg));
+  const port = Number((await run('port', pg, '4317/tcp')).split(':')[1]);
+  await run('exec', pg, 'timeout', '25', 'sh', '-c', 'until [ "$(cat /proc/1/comm)" = postgres ] && pg_isready -qh 127.0.0.1; do sleep .1; done');
+  const sql = (...args) => run('exec', pg, 'psql', '-XAt', '-v', 'ON_ERROR_STOP=1', '-U', 'postgres', ...args);
+  const db = command => sql('-d', 'hum', '-c', command);
+  await sql('-c', 'CREATE ROLE hum LOGIN', '-c', 'CREATE DATABASE hum OWNER hum');
+  // A mismatched host port can belong to another service. Check the launcher
+  // directly rather than sending readiness probes to a listener we don't own.
+  const clean = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('HUM_')));
+  const refused = requested => docker('./hum', ['native', 'examples/api', String(requested)], {
+    env: {...clean, HUM_NATIVE_PG_TCP_CONTAINER:pg}, timeout:10000,
+  });
+  await assert.rejects(refused(port === 4317 ? 4316 : 4317), e => e.code === 2 && /publish/i.test(e.stderr));
+  await assert.rejects(refused(port), e => /connection or migration failed/i.test(e.stderr));
+  assert.equal(await db("SELECT to_regclass('public.hum_migrations')"), '');
+  await run('exec', '-u', 'postgres', pg, 'sh', '-ec',
+    'sed -i "1i host hum hum 127.0.0.1/32 trust" "$PGDATA/pg_hba.conf"; pg_ctl reload -D "$PGDATA"');
+  await t.test('split readers and writers never use a Unix session', async t => {
+    assert.equal(await startNative(t, 8, 'api', undefined, {container:pg, port}, 3, undefined, 2), port);
+    const activity = "FROM pg_stat_activity WHERE datname='hum' AND usename='hum'";
+    const labels = `SELECT application_name,host(client_addr),count(*) ${activity} GROUP BY 1,2 ORDER BY 1`;
+    const expected = 'hum-native-reader|127.0.0.1|2\nhum-native-writer|127.0.0.1|1';
+    assert.equal(await db(labels), expected);
+    const body = JSON.stringify({body:'Saved over TCP'});
+    const write = key => exchange(port, 'POST', `Content-Type: application/json\r\nContent-Length: ${body.length}\r\n`, body, '/records/' + key);
+    const writes = await Promise.all(Array.from({length:16}, (_, i) => write('note' + i)));
+    assert.ok(writes.every(reply => reply.status === 201));
+    assert.equal(await db(`SELECT pg_terminate_backend(pid,2000) ${activity} AND application_name='hum-native-writer'`), 't');
+    assert.equal((await write('unknown')).status, 503);
+    assert.equal((await write('later')).status, 201);
+    assert.equal((await exchange(port, 'GET', '', '', '/records/unknown')).status, 404);
+    assert.equal(JSON.parse((await exchange(port, 'GET', '', '', '/records/later')).body).body, 'Saved over TCP');
+    assert.equal(await db(labels), expected);
+  });
+});
+
+test('the native launcher refuses ambiguous storage and hosted identity modes before publishing', async () => {
+  const clean = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('HUM_')));
+  for (const settings of [{HUM_AUTH_MODE:'local-oidc'}, {HUM_NATIVE_PG_TCP_CONTAINER:''},
+    {HUM_NATIVE_PG_TCP_CONTAINER:'pg', HUM_NATIVE_PG_SOCKET:'other'}, {HUM_NATIVE_PG_TCP_CONTAINER:'pg', HUM_NATIVE_STORE:'/data'}]) {
+    await assert.rejects(docker('./hum', ['native', 'examples/api'], {env:{...clean, ...settings}, timeout:5000}),
+      e => e.code === 2 && !e.stderr.includes('Experimental native HTTP'));
+  }
+});
 
 test('native PostgreSQL binds text, rolls back refused moves and checks history before listening', {
   skip: !process.env.HUM_TEST_NATIVE_PG, timeout: 60000,

@@ -122,6 +122,49 @@ curl -i -X DELETE -H 'Content-Type: application/json' -d '{"revision":1}' "$base
 
 The delete returns `409` because the task still refers to the project. Delete the task first, or use `PUT /tasks/:id` to send **all** its fields, its current `revision`, and the ID of a different existing project. Creating or replacing a child with a missing parent returns `409` without changing the database. A stale revision also returns `409`. List filters on different reference fields can be combined; keep those filters when following `next_after`.
 
-Open `/docs` to inspect both models' API contracts, or export them with `./hum openapi`. `app/src/main.rt` wires the service; `app/src/model_projects.rt` and `app/src/model_tasks.rt` contain the typed records, routes and validation. `app/src/migrations/` holds the ordered SQL, including a foreign key and a `(parent field, id)` index for each reference. After deployment, append migrations to the history in `main.rt` instead of editing applied steps. `tests/models.test.mjs` exercises the generated service over HTTP, including conflict handling, reparenting and filtered pagination. As with the single resource, add your [access policy](security.html) before exposing writes.
+Open `/docs` to inspect both models' API contracts, or export them with `./hum openapi`. `app/src/main.rt` wires the service; `app/src/model_projects.rt` and `app/src/model_tasks.rt` contain the typed records, routes and validation. `app/src/migrations/` holds the ordered SQL, including a foreign key and a `(parent field, id)` index for each reference. Keep applied steps unchanged. `tests/models.test.mjs` exercises the generated service over HTTP, including conflict handling, reparenting and filtered pagination. As with the single resource, add your [access policy](security.html) before exposing writes.
 
 `./hum test` uses in-memory SQLite. To run the same HTTP scenarios on PostgreSQL too, run `./hum add postgres`, then `HUM_TEST_MODELS="$TEST_DATABASE_URL" ./hum test`. Use a **new, empty disposable database** for each run. The test applies the migrations and leaves the tables in place. Do not use an application database.
+
+## Evolve a generated model {#update-models}
+
+Add a priority to each existing task and let tasks have notes. Save the **complete desired declaration** as `next.json` beside `schema.json`, in the parent of `tracker/`:
+
+```json
+{
+  "models": [
+    {"name": "projects", "fields": ["title:text"]},
+    {"name": "tasks", "fields": ["title:text", "done:bool", "project_id:ref:projects", "priority:integer"], "defaults": {"priority": 0}},
+    {"name": "notes", "fields": ["task_id:ref:tasks", "body:text"]}
+  ]
+}
+```
+
+Preview with the current installed `hum` (or invoke the current framework checkout's `hum` by path). The destination is still a direct child of the working directory:
+
+```
+hum generate models tracker next.json --update
+```
+
+The plan lists the schema differences, column defaults and files it would change. Adding fields can reduce the maximum `size` accepted by a collection’s `GET` route because each row is larger. Check the old and new limits in the plan: clients requesting a larger page will receive `400`. The preview writes nothing, does not connect to a database and cannot tell you which migrations your database has applied.
+
+Every added scalar on an **existing** model needs a `defaults` entry, even if the database happens to be empty. Use a JSON `true` or `false`, a signed 32-bit integer, or 1–200 Unicode characters of text without surrounding whitespace or NUL. The generator quotes text as a SQL literal; expressions and references are not backfills. Defaults on **new models** are optional. Future declarations may omit recorded defaults or repeat them unchanged.
+
+When the plan looks right, commit or back up the project. Stop the development watcher and pause editors, formatters and other writers until the update finishes:
+
+```
+hum generate models tracker next.json --update --apply
+cd tracker
+./hum test
+./hum build
+./hum migrate --status
+./hum migrate
+```
+
+**Applying the plan changes files, not rows.** Review the code and SQL before running them. Back up the intended database, stop its SQLite server if applicable, and make sure `HUM_DATABASE` selects the [right database](sql.html#migrations). `./hum migrate` uses the last built app. The new SQL leaves the old migration IDs, SQL and order intact, gives existing tasks priority `0`, and creates the notes table and relationship index. New `POST` and `PUT` requests still need every field, including `priority`; coordinate the change with clients before deploying the new binary. Repeating the same generator command makes no changes.
+
+Updates may add models (including references to earlier models) and scalar fields. Omitting or renaming a model or field, changing its type, default or reference target, and adding a required reference to an existing table are not supported. Use a manually reviewed migration for changes outside this contract. Reordering the declaration alone does not reorder migration history.
+
+Commit `.hum-models.json` with the generated sources. It records the declarations in migration order, not database contents. Hum compares the previous generated build file, main module, model modules, SQL and HTTP tests byte for byte; it refuses edits, missing files, symlinks, unexpected numbered SQL migrations and occupied new paths. Unrelated files, styles, workflows and installed adapters are left alone. If you customize generator-owned files, maintain those changes yourself rather than dropping the manifest to force an update.
+
+For an **unmodified alpha.14 models project** without a manifest, add `--previous schema.json` to both preview and apply. This must be the exact previous model declaration, not the desired one. Hum checks it against the existing generated files before adopting them. No previous schema is guessed. If a process was interrupted, do not run builds or migrations on a partial tree. Inspect `.hum-models-update/paths.json` (entry `N` names the target for `N.old` and `N.new`), restore the prior consistent files from backups or source control, then remove the transaction directory before retrying.

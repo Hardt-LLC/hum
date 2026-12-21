@@ -1,11 +1,12 @@
 import { randomBytes } from 'node:crypto';
-import { existsSync, lstatSync, readFileSync } from 'node:fs';
+import { constants, existsSync, lstatSync, readFileSync } from 'node:fs';
 import { isAbsolute } from 'node:path';
-import { readFile } from 'node:fs/promises';
+import { open as openFile, readFile } from 'node:fs/promises';
 import { createServer as httpServer } from 'node:http';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { createAccess } from './auth.mjs';
+import { assetGuard, readAssetSync } from './files.mjs';
 import { createRedis } from './redis.mjs';
 import { createOperations } from './operations.mjs';
 import { createSecurity } from './security.mjs';
@@ -44,7 +45,7 @@ export function renderDocument({title = 'Hum', lang = 'en', description, icon, s
 }
 
 export function createServer({ command, args = [], css, title = 'Hum', lang = 'en', proxy, log,
-  manifest, database, readers = 0, writers = 1, keys, identity, accounts, mailDir, sessionSeconds, redis, redisNamespace, jobRole,
+  manifest, database, readers = 0, writers = 1, keys, identity, accounts, authMode, mailDir, sessionSeconds, redis, redisNamespace, jobRole,
   corsOrigins, requestsPerMinute, metrics = false, trustTraceparent = false, staticDir, uploadDir, s3, pageScript,
   maxSessions = 32, maxPerUser = proxy ? 6 : maxSessions, idleTimeoutMs = 15 * 60_000,
   frameTimeoutMs = 30_000, shutdownTimeoutMs = 15_000, workerEnv = proxy ? {} : undefined }) {
@@ -56,10 +57,11 @@ export function createServer({ command, args = [], css, title = 'Hum', lang = 'e
   if (!Number.isInteger(writers) || writers < 1 || writers > 8) throw new RangeError('Expected 1 to 8 write workers.');
   // Read once at startup. The URL never selects a path; changed bytes take
   // effect only on a new server, including a successful watched rebuild.
+  const guardAsset = (css || pageScript) && assetGuard({keys, identity, accounts, s3});
   let moduleBytes;
   if (pageScript !== undefined) {
     if (!isAbsolute(pageScript) || !lstatSync(pageScript).isFile()) throw new TypeError('Expected an absolute, regular page module.');
-    moduleBytes = readFileSync(pageScript);
+    moduleBytes = readAssetSync(pageScript, guardAsset);
   }
   const policy = proxy === undefined ? null : createPolicy({requestsPerMinute, ...proxy});
   if (typeof trustTraceparent !== 'boolean' || (trustTraceparent && (!policy || typeof log !== 'function')))
@@ -68,8 +70,8 @@ export function createServer({ command, args = [], css, title = 'Hum', lang = 'e
   if (jobRole !== undefined && (!shared || !['producer', 'consumer', 'both'].includes(jobRole)))
     throw new TypeError('Expected a Redis job role: producer, consumer or both.');
   if (mailDir !== undefined && accounts === undefined) throw new TypeError('HUM_MAIL_DIR requires HUM_ACCOUNTS.');
-  const access = keys === undefined && identity === undefined && accounts === undefined ? null :
-    createAccess({keys, identity, accounts, mailDir, staticDir, uploadDir, origin: policy?.origin, secure: !!policy, sessionSeconds, maxSessions, maxPerUser, shared});
+  const access = keys === undefined && identity === undefined && accounts === undefined && authMode === undefined ? null :
+    createAccess({keys, identity, accounts, authMode, mailDir, staticDir, uploadDir, origin: policy?.origin, secure: !!policy, sessionSeconds, maxSessions, maxPerUser, shared});
   const streams = createStreams();
   // The build supplies exact routes and worker arguments. A request path is
   // only ever a lookup key, never a filename or a command-line argument.
@@ -82,7 +84,18 @@ export function createServer({ command, args = [], css, title = 'Hum', lang = 'e
   const workerOptions = {command, args, idleTimeoutMs, frameTimeoutMs, env: workerEnv, quiet: !!policy};
   // Release files are immutable. Local development picks up edits on reload.
   const jsBytes = policy && readFileSync(client);
-  const cssBytes = policy && css && readFileSync(css);
+  const cssBytes = policy && css && readAssetSync(css, guardAsset);
+  async function stylesheet() {
+    if (cssBytes) return cssBytes;
+    if (!guardAsset) return readFile(css);
+    const file = await openFile(css, constants.O_RDONLY | constants.O_NONBLOCK);
+    try {
+      const stat = await file.stat({bigint:true});
+      if (!stat.isFile()) throw error(503, 'Expected a regular stylesheet.');
+      guardAsset(stat, true);
+      return await file.readFile();
+    } finally { await file.close(); }
+  }
   const sessions = new Map();
   const operations = createOperations({metrics, log, sessions, saturation: () => app.saturation()});
   const security = createSecurity({policy, access, corsOrigins, requestsPerMinute, pageScript,
@@ -163,7 +176,7 @@ export function createServer({ command, args = [], css, title = 'Hum', lang = 'e
           throw error(405, 'Method not allowed.');
         }
         if (script) return send(res, 200, 'text/javascript', req.method === 'HEAD' ? undefined : moduleBytes);
-        return send(res, 200, 'text/css', req.method === 'HEAD' ? undefined : cssBytes ?? await readFile(css));
+        return send(res, 200, 'text/css', req.method === 'HEAD' ? undefined : await stylesheet());
       }
       return app.serve(req, res, user, type, path, trace);
     }
@@ -186,7 +199,7 @@ export function createServer({ command, args = [], css, title = 'Hum', lang = 'e
       return;
     }
     if (path === '/hum.js') return send(res, 200, 'text/javascript', jsBytes ?? await readFile(client));
-    if (path === '/app.css') return send(res, 200, 'text/css', cssBytes ?? await readFile(css));
+    if (path === '/app.css') return send(res, 200, 'text/css', await stylesheet());
     if (path !== '/_hum/close') admit(res, user);
     if (page) return open(user, res, page);
 
@@ -255,7 +268,6 @@ export function createServer({ command, args = [], css, title = 'Hum', lang = 'e
     try {
       const mode = await worker.probe();
       if (mode === 'http') {
-        if (access?.open) worker.closed.then(await access.open());
         if (shared) {
           if ((!access || jobRole) && !worker.jobs) throw error(503, 'Redis requires HTTP sessions or a job router.');
           if (worker.jobs === 'local') throw error(503, 'Rebuild the job application before enabling Redis dispatch.');
@@ -266,7 +278,7 @@ export function createServer({ command, args = [], css, title = 'Hum', lang = 'e
         }
         app = await httpApplication(worker, (reply, nonce) => renderDocument({title: reply.title || title, lang,
           stylesheet: css ? '/app.css' : undefined, script: nonce ? '/app.js' : undefined, nonce}, reply.body), pageCsp,
-          {database, readers, writers, startPeer: launch, startWorker, access, shared, jobRole, staticDir, uploadDir, s3, mailDir, streams, operations, admit, css, pageScript});
+          {database, readers, writers, startPeer: launch, startWorker, access, shared, jobRole, staticDir, uploadDir, s3, mailDir, keys, identity, accounts, streams, operations, admit, css, pageScript});
         worker.closed.then(() => streams.close());
         if (draining) app.stopScheduling();
       } else if (shared || access || readers || writers > 1 || staticDir || uploadDir || s3 !== undefined || metrics || corsOrigins?.length || pageScript) {
@@ -318,6 +330,7 @@ async function main(argv) {
   options.readers = Number(process.env.HUM_READERS ?? 0);
   options.writers = Number(process.env.HUM_WRITERS ?? 1);
   options.accounts = process.env.HUM_ACCOUNTS;
+  options.authMode = process.env.HUM_AUTH_MODE;
   options.mailDir = process.env.HUM_MAIL_DIR;
   options.redis = process.env.HUM_REDIS;
   options.redisNamespace = process.env.HUM_REDIS_NAMESPACE;

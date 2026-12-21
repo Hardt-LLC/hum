@@ -177,13 +177,17 @@ fn migrate(conn: &mut Connection, steps: &[(&str, &str)]) -> Option<()> {
 }
 
 #[derive(Clone, Copy)]
+pub(super) enum Endpoint { Unix, Loopback(u16) }
+
+#[derive(Clone, Copy)]
 pub(crate) struct Config {
+    endpoint: Endpoint,
     user: &'static str, database: &'static str, steps: &'static [(&'static str, &'static str)], application: &'static str,
 }
 
 impl Config {
     fn connect(&self) -> Option<Connection> {
-        let mut conn = Connection::open(self.user, self.database, self.application)?;
+        let mut conn = Connection::open(self.endpoint, self.user, self.database, self.application)?;
         migrate(&mut conn, self.steps)?;
         Some(conn)
     }
@@ -203,14 +207,17 @@ struct Available {
 pub(crate) struct Pool {
     config: Config,
     available: Mutex<Available>,
-    changed: Condvar,
+    // A worker can have at most one outstanding checkout. Wake only the
+    // FIFO head, rather than making every waiter contend on each return.
+    changed: Vec<Condvar>,
 }
 
 impl Pool {
     fn open(config: Config, size: usize, workers: usize) -> io::Result<Arc<Self>> {
         let mut slots = VecDeque::with_capacity(size);
         for _ in 0..size { slots.push_back(Some(config.startup()?)); }
-        Ok(Arc::new(Self { config, changed: Condvar::new(),
+        let changed = (0..workers).map(|_| Condvar::new()).collect();
+        Ok(Arc::new(Self { config, changed,
             available: Mutex::new(Available { slots, waiters: Vec::with_capacity(workers) }) }))
     }
 
@@ -218,7 +225,7 @@ impl Pool {
         let mut state = self.available.lock().unwrap();
         if state.waiters.is_empty() && !state.slots.is_empty() { return state.slots.pop_front(); }
         state.waiters.push(worker);
-        let (mut state, timeout) = self.changed.wait_timeout_while(state, wait, |s| {
+        let (mut state, timeout) = self.changed[worker].wait_timeout_while(state, wait, |s| {
             s.waiters[0] != worker || s.slots.is_empty()
         }).unwrap();
         let slot = if timeout.timed_out() {
@@ -229,14 +236,15 @@ impl Pool {
             state.waiters.remove(0);
             state.slots.pop_front()
         };
-        if !state.slots.is_empty() && !state.waiters.is_empty() { self.changed.notify_all(); }
+        // A second lease may have returned before the first waiter woke.
+        if !state.slots.is_empty() && !state.waiters.is_empty() { self.changed[state.waiters[0]].notify_one(); }
         slot
     }
 
     fn release(&self, idle: Option<Connection>) {
         let mut state = self.available.lock().unwrap();
         state.slots.push_back(idle);
-        if !state.waiters.is_empty() { self.changed.notify_all(); }
+        if state.slots.len() == 1 && !state.waiters.is_empty() { self.changed[state.waiters[0]].notify_one(); }
     }
 
     fn checkout(&self, worker: usize) -> Option<Connection> {
@@ -315,13 +323,15 @@ impl Handler for Lane<'_> {
 impl Native {
     /// Serve an existing SQL router over a private, local PostgreSQL socket.
     pub fn serve_postgres(self, mut app: Router<Database>, user: &'static str, database: &'static str, steps: &'static [(&'static str, &'static str)]) -> io::Result<()> {
-        if !self.postgres || !app.reads_only() {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "Native SQL requires HUM_NATIVE_PG_SOCKET and read-only GET handlers"));
+        let endpoint = self.postgres.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput,
+            "Native SQL requires HUM_NATIVE_PG_SOCKET or HUM_NATIVE_PG_TCP_CONTAINER"))?;
+        if !app.reads_only() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "Native SQL requires read-only GET handlers"));
         }
         crate::sql::migration_steps(&[Migration::History(steps)], false)?;
         self.mount(&mut app)?;
         let (_, routes) = app.into_parts();
-        let config = Config { user, database, steps, application: if self.pg_readers == 0 { "hum-native" } else { "hum-native-writer" } };
+        let config = Config { endpoint, user, database, steps, application: if self.pg_readers == 0 { "hum-native" } else { "hum-native-writer" } };
         let mut lanes = Vec::with_capacity(self.workers);
         if let Some(size) = self.pg_pool {
             let pool = Pool::open(config, size - self.pg_readers, self.workers)?;

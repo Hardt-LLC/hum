@@ -8,11 +8,13 @@ For a website or API, follow [Websites and APIs](http.html). The [server starter
 
 [Try Dispatch](https://hardt-llc.github.io/hum/try/dispatch/) in this tab or [run it as a service](dispatch-app.html#start) on SQLite or PostgreSQL. The [catalog](sql.html#relations) joins tables and pages through tied results, the [SQL ledger](sql.html#ledger) demonstrates rollback, and the [reports example](jobs.html) runs background jobs. The [gateway](files.html#send) shows how to upload files, [send live updates](streams.html) and [trace a request](operations.html).
 
-[Generate a projects and tasks API](first-app.html#generate-models) from two model declarations, or build a [versioned records API](sql.html#records) from a reusable Rattle package. Run it with SQLite or [connect directly to local PostgreSQL](native.html#postgres) without the Node host. Add [access rules, rate limits and audit events](http.html#service-layers) to a group of routes.
+[Generate a projects and tasks API](first-app.html#generate-models), then [add fields and related tables](first-app.html#update-models) without rewriting earlier migrations. Inspect the contract with `./hum routes` or browse `/docs`. Use SQLite or [connect directly to local PostgreSQL](native.html#postgres) without the Node host. Add [access rules, rate limits and audit events](http.html#service-layers) to a group of routes.
+
+Try [reserving stock](state.html#stock) or [capturing and refunding a payment](state.html#payments). Follow the handler to its [checked arithmetic](dispatch.html#reservations) and see where the database takes over.
 
 [Run Triage](triage.html) to build a team issue inbox. Sign up, invite a member and [delegate workspace administration](triage.html#admin). Review who changed access and how many seats remain. HTML and JSON use the same permission checks and [checked quota arithmetic](dispatch.html#verified).
 
-For private drafts, illustrations, publishing, comments and moderation, [start a Fieldnotes journal](fieldnotes.html#start). Enable [email recovery](identity.html#local-mail) for local accounts or map roles from [multiple sign-in providers](identity.html#providers).
+For private drafts, illustrations, publishing, comments and moderation, [start a Fieldnotes journal](fieldnotes.html#start). Enable [email recovery](identity.html#local-mail) and [offer local and provider sign-in](identity.html#combined) without linking accounts by name.
 
 [Run the counter](https://hardt-llc.github.io/hum/try/counter/) or [edit a checklist](https://hardt-llc.github.io/hum/try/desk/). Both examples run the Rattle executable in your tab. The [browser guide](browser.html) explains how it works and what the emulator can’t do.
 

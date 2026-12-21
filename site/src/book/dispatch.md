@@ -89,6 +89,38 @@ With `id` as the primary key, the update can affect at most one row. `Revision::
 
 **Proof boundary.** The total function `quota_remaining` accepts exactly `used ≤ limit` and proves that the two opening balances sum to the limit. Both changes use `bounded_transfer` in opposite directions. Its contract proves the exact debit and credit, conservation of their mathematical sum, and success for every positive, funded move within a quota. `next_revision` proves equality with the expectation and an exact, representable successor. The public types package these results; the proofs do not inspect the handler's SQL, authorize the team, control other writers, or establish that a transaction committed.
 
+## Settling a stock reservation {#reservations}
+
+Use `hum::verified::{Inventory, Reservation, ReservationStatus}` when a hold needs an identity and a terminal state. `Inventory::new(capacity, held, confirmed)` accepts exactly the openings where held plus confirmed does not exceed capacity. The rest is available. All quantities are `u32`; a stock of zero is valid. Read the partition with `capacity()`, `available()`, `held()` and `confirmed()`.
+
+`stock.hold(units)`
+: Moves a positive number of available units to held stock. Returns `Some((new_stock, reservation))` with status `Held`, or `None` if the request is zero or unfunded.
+`reservation.confirm(stock)`
+: Moves all its units from held to confirmed. Confirmed units remain unavailable. Returns replacements for **both** stock and reservation.
+`reservation.release(stock)`
+: Moves all its units from held to available. Both confirm and release reject a terminal reservation or insufficient held stock. There is no partial settlement or automatic expiry.
+
+Read the claim with `units()` and `status()`. `Reservation::restore(units, status)` accepts a positive amount and one of `ReservationStatus::Held`, `Confirmed` or `Released`. Restore the matching reservation and stock from your own storage. A positive amount and a status are not evidence that a client owns a hold.
+
+**Proof boundary.** Two checked quota splits establish the opening partition; every accepted transfer debits and credits exactly the same number, leaving the third bucket unchanged. `settle_hold` accepts exactly a live, funded transfer whose destination fits and explicitly rejects a terminal claim. A `Reservation` cannot be copied or cloned, and either settlement method takes ownership. But this does not establish that two inputs came from the same inventory or prevent two workers from restoring the same stored hold. The [Ledger handlers](state.html#stock) tie it to a unique, never-reused ID, compare the stored state and counts, and commit both replacements together. That is what prevents two requests from consuming the same claim.
+
+## Capturing and refunding a payment {#payments}
+
+`hum::verified::Payment::authorize(limit)` opens a fixed authorization with zero captured and refunded. `Payment::new(authorized, captured, refunded)` restores it only if `refunded ≤ captured ≤ authorized`. `captured()` and `refunded()` are **lifetime totals**; neither decreases. `outstanding()` is the net charge, not the amount still available to capture.
+
+```rt
+use hum::verified::Payment;
+
+let p = Payment::authorize(100).capture(70).unwrap().refund(20).unwrap();
+assert_eq!((p.uncaptured(), p.outstanding(), p.refunded()), (30, 50, 20));
+assert!(p.capture(31).is_none());
+assert!(p.refund(51).is_none());
+```
+
+Capture moves positive units from uncaptured to captured, capped by `authorized()`. Refund moves positive units from outstanding to refunded, capped by `captured()`. Both return `Option<Payment>` with a replacement value; a rejected operation changes nothing. A refund does not replenish capture room. A zero authorization is a valid empty library value. Exact moves work through `u32::MAX` without adding an unchecked amount to a balance.
+
+**Proof boundary.** The `payment_totals` contract and `payment_partition` lemma establish that uncaptured plus outstanding plus refunded equals authorized over mathematical naturals. Both changes use `bounded_transfer`. Its `cumulative` postcondition says that, for two balances partitioning a ceiling, the credited total strictly increases, does not exceed the ceiling, and still sums to that ceiling with its complement. The ceiling is the authorization for capture and the captured total for refund. These contracts cover the arithmetic kernels, not a particular currency, a processor authorization, or a database commit. A replayed call on an old value computes the same replacement. For an at-most-once database change per accepted quote, compare both cumulative totals at write time as in the [Ledger payment example](state.html#payments).
+
 ## What the proof covers {#scope}
 
 The event proof covers the lookup, not authorization, field validation, the HTML renderer, or the host and browser runtimes. A user can still send an action for any binding in their current view. Check access to the underlying resource in your application.

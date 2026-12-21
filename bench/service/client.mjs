@@ -136,22 +136,22 @@ async function batch(scenario, units, clients, measure, offset = 0) {
 }
 
 // The audit query excludes its own backend, not unexpected application names.
-export function splitBudget(sessions) {
+export function splitBudget(sessions, transport = 'unix') {
   let readers = 0, writers = 0;
   for (const {application_name, local} of sessions) {
-    assert.equal(local, true, 'Native split database connections must use a Unix socket');
+    assert.equal(local, transport === 'unix', `Expected native ${transport} connection`);
     if (application_name === 'hum-native-reader') readers++;
     else if (application_name === 'hum-native-writer') writers++;
     else assert.fail(`Unexpected native split session: ${application_name}`);
   }
   assert.equal(readers, 2, 'Expected two native reader connections');
   assert.equal(writers, 1, 'Expected one native writer connection');
-  return {writer_connections: writers, reader_connections: readers, database_transport: 'unix'};
+  return {writer_connections: writers, reader_connections: readers, database_transport: transport};
 }
 
 // Outside the clock, fill the lazy TCP pools and observe simultaneous work,
 // rather than inferring a read/write split from the number of idle connections.
-async function tcpBudget(db) {
+async function tcpBudget(db, nativeTcp) {
   const probes = Array.from({length: 5}, agent);
   await db.query('BEGIN');
   let pending;
@@ -162,12 +162,21 @@ async function tcpBudget(db) {
       : exchange(a, 'PATCH', `/notes/${900 + i}`, 404, {draft:{body:'missing'}, ...ignoreErrorBody})));
     const deadline = performance.now() + 1500;
     for (;;) {
-      const {rows: locks} = await db.query(`SELECT mode FROM pg_locks WHERE locktype='relation' AND NOT granted
+      // Lazy pools can open new sessions while this lock transaction is polling.
+      await db.query('SELECT pg_stat_clear_snapshot()');
+      const {rows: locks} = await db.query(`SELECT l.mode, a.application_name, a.client_addr IS NULL AS local FROM pg_locks l
+        JOIN pg_stat_activity a ON a.pid=l.pid WHERE locktype='relation' AND NOT granted
         AND database=(SELECT oid FROM pg_database WHERE datname=current_database()) AND relation='notes'::regclass`);
       if (locks.length >= 3) {
         const readers = locks.filter(l => l.mode === 'AccessShareLock').length;
         const writers = locks.filter(l => l.mode === 'RowExclusiveLock').length;
         assert.deepEqual([locks.length, readers, writers], [3, 2, 1], 'Expected two concurrent reads and one write');
+        assert.ok(locks.every(l => l.local === false), 'Waiting sessions must use TCP');
+        if (nativeTcp) {
+          const role = mode => locks.find(l => l.mode === mode).application_name;
+          for (const l of locks) assert.equal(l.application_name, l.mode === 'AccessShareLock' ? 'hum-native-reader' : 'hum-native-writer');
+          return {...splitBudget(locks, 'tcp'), locked_reader_role:role('AccessShareLock'), locked_writer_role:role('RowExclusiveLock')};
+        }
         return {reader_connections: readers, writer_connections: writers, database_transport: 'tcp'};
       }
       assert.ok(performance.now() < deadline, 'Database connection budget not reached');
@@ -228,7 +237,9 @@ async function trial() {
       FROM pg_stat_activity WHERE datname=current_database() AND backend_type='client backend' AND pid<>pg_backend_pid()`)).rows;
     if (native) assert.deepEqual(await sessions(), [{application_name: 'hum-native', local: true}]);
     if (split) splitBudget(await sessions());
-    const tcp = !revision && !native && !split ? await tcpBudget(db) : undefined;
+    const nativeTcp = framework === 'hum-tcp';
+    if (nativeTcp) splitBudget(await sessions(), 'tcp');
+    const tcp = !revision && !native && !split ? await tcpBudget(db, nativeTcp) : undefined;
     const scenarios = ['postgres-crud', 'postgres-list', 'postgres-ssr'];
     for (let i = 0; i < scenarios.length; i++) {
       const scenario = scenarios[(round - 1 + i) % scenarios.length];
@@ -237,6 +248,7 @@ async function trial() {
       const budget = split ? splitBudget(await sessions()) : tcp;
       if (tcp) {
         const open = await sessions();
+        if (nativeTcp) splitBudget(open, 'tcp');
         assert.ok(open.length > 0 && open.length <= tcp.reader_connections + tcp.writer_connections && open.every(s => !s.local),
           'Unexpected session count or transport in TCP comparison');
       }

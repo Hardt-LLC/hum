@@ -1,54 +1,74 @@
 import { basename } from 'node:path';
 import { createInterface } from 'node:readline';
+import { pathToFileURL } from 'node:url';
 import { stripVTControlCharacters } from 'node:util';
 
-// A stderr filter, not a second compiler. Forward bytes immediately (including
-// progress reports without newlines); append advice separately. ./hum retains
-// the actual build exit code, even for failures this filter does not recognize.
-const pkg = process.argv[2];
-const hints = new Set();
+// Match the Rattle compiler's own headers, not words in source excerpts. Never
+// open a reported path or copy source, error arguments or environment into a hint.
 const rules = [
+  [/this value may have been moved|can't move from behind a reference/, 'Borrow the value if the callee only reads it, or move the consuming call after the last use.'],
+  [/a value that can't be dropped/, 'Consume or return the linear value on every path, including early returns and reassignment.'],
+  [/this `match` (?:doesn't cover|has no arm)/, 'Add a match arm for each missing case, including the values outside any guarded arm.'],
+  [/this variable may not have been assigned/, 'Initialize the variable on every path that reaches the marked use.'],
   [/\bborrow(?:ed|ing)?\b|doesn't live long enough/, 'Follow the compiler’s borrow and use locations. End the borrow before reusing or mutating the value.'],
   [/nothing named .+ is in scope|unresolved import/, 'Check the spelling, the `use` declaration and the package’s BUILD.bazel deps.'],
   [/proofs\/ doesn't answer|its tactic doesn't prove|goal .+ is false|default_tactic|precondition|postcondition/, 'Check the named goal against the function contract and its callers. Supply the missing guard, invariant or proof rather than disabling the check.'],
-  [/expected `|brace is never closed|delimiter/, 'Inspect the marked token and its preceding declaration for a missing separator or unmatched delimiter.'],
+  [/^error: expected |brace is never closed|delimiter/, 'Inspect the marked token and its preceding declaration for a missing separator or unmatched delimiter.'],
 ];
-function add(message) {
-  if (hints.size < 5) hints.add(message);
+
+function location(value) {
+  const local = value.replace(/^\/workspace\/|^\/.*\/execroot\/(?:_main|hum)\/|^\.\//, '');
+  if (/^(?:[\w-][\w.-]*\/)*[\w-][\w.-]*\.(?:rt|rs|antt):[1-9]\d*:[1-9]\d*$/.test(local)) return local;
 }
 
-const lines = createInterface({input: process.stdin, crlfDelay: Infinity});
-process.stdin.pipe(process.stdout, {end: false});
-let pending;
-for await (const raw of lines) {
-  const line = stripVTControlCharacters(raw);
-  if (pending) {
-    const source = /^\s*--> (.+\.(?:rt|rs|antt)):(\d+):(\d+)$/.exec(line);
-    if (source) {
-      // Bazel runs in /workspace or a sandbox execroot; point back to the
-      // editable source, not a host path inferred from matching basenames.
-      const path = source[1].replace(/^\/workspace\/|^\/.*\/execroot\/(?:_main|hum)\//, '');
-      add(`${path}:${source[2]}:${source[3]}: ${pending}`);
-      pending = undefined;
-      continue;
+// Forward the unmodified compiler stream, including progress without newlines.
+// The launcher, not this filter, remains responsible for the build exit code.
+export async function diagnose(input, output, pkg) {
+  const hints = new Set();
+  const add = message => { if (hints.size < 5) hints.add(message); };
+  let pending;
+  function finish() {
+    if (pending?.message || pending?.at) {
+      const {at, message, note} = pending;
+      add((at ? `${at}: ` : '') + (message ?? 'Inspect the marked expression and the compiler notes above.') + (note ?? ''));
     }
-    add(pending);
     pending = undefined;
   }
-  if (line.startsWith('error: ')) {
-    pending = rules.find(([pattern]) => pattern.test(line))?.[1];
-  } else if (line.startsWith('ERROR: ')) {
-    const target = /no such target '([^']+)'/.exec(line)?.[1];
-    if (target === `//${pkg}:${basename(pkg)}`) {
-      add(`In ${pkg}/BUILD.bazel, declare a rattle_binary named "${basename(pkg)}" or select a different package.`);
-    } else if (target) {
-      add(`Check the BUILD.bazel deps using ${target}; the dependency label must name a declared target.`);
-    } else if (line.includes('no such package')) {
-      add('Check the package path in the failing label. A Bazel package is a directory containing BUILD or BUILD.bazel.');
+  const lines = createInterface({input, crlfDelay: Infinity});
+  input.pipe(output, {end: false});
+  for await (const raw of lines) {
+    const line = stripVTControlCharacters(raw);
+    if (pending) {
+      const primary = /^\s*--> (.+)$/.exec(line);
+      if (primary) { pending.at = location(primary[1]); continue; }
+      const note = /^note: (the (?:move|borrow|value) is|in the macro call) at (.+)$/.exec(line);
+      if (note) {
+        const at = location(note[2]);
+        if (at && !pending.note) pending.note = ` See ${at} (${note[1].replace(/^the | is$/g, '')}).`;
+        continue;
+      }
+      if (/^\s*(?:\d+\s*)?\||^note: /.test(line)) continue;
+      finish();
     }
-  } else if (/^Cannot connect to the Docker daemon|^docker: .*connect to the Docker daemon/i.test(line)) {
-    add('Start Docker or select a reachable Docker context, then run ./hum doctor.');
+    if (line.startsWith('error: ')) {
+      pending = {message: rules.find(([pattern]) => pattern.test(line))?.[1]};
+    } else if (line.startsWith('ERROR: ')) {
+      const target = /no such target '([^']+)'/.exec(line)?.[1];
+      if (target === `//${pkg}:${basename(pkg)}`) {
+        add(`In ${pkg}/BUILD.bazel, declare a rattle_binary named "${basename(pkg)}" or select a different package.`);
+      } else if (target) {
+        add('Check the BUILD.bazel deps in the failing label; the dependency must name a declared target.');
+      } else if (line.includes('no such package')) {
+        add('Check the package path in the failing label. A Bazel package is a directory containing BUILD or BUILD.bazel.');
+      }
+    } else if (/^Cannot connect to the Docker daemon|^docker: .*connect to the Docker daemon/i.test(line)) {
+      add('Start Docker or select a reachable Docker context, then run ./hum doctor.');
+    }
   }
+  finish();
+  for (const hint of hints) console.error(`Hum hint: ${hint}`);
 }
-if (pending) add(pending);
-for (const hint of hints) console.error(`Hum hint: ${hint}`);
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  await diagnose(process.stdin, process.stdout, process.argv[2]);
+}

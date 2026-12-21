@@ -32,7 +32,7 @@ const signupInputs = ['username','email'];
 const formFields = (page, mail) => page === 'signup' && mail ? signupInputs : inputs[page];
 const link = (page, title = titles[page]) => `<a href="/_hum/session${page === 'login' ? '' : '?' + page}">${title}</a>`;
 
-export function accountForm(page, message, mail) {
+export function accountForm(page, message, mail, providerForm = '') {
   const title = titles[page], newPassword = ['signup','verify','reset'].includes(page);
   const fields = formFields(page, mail).map(field => {
     switch (field) {
@@ -46,7 +46,8 @@ export function accountForm(page, message, mail) {
   if (mail && ['signup','recover','enroll'].includes(page)) links.push(link({signup:'verify', recover:'reset', enroll:'confirm'}[page], 'I already have a code'));
   if (['verify','reset','confirm'].includes(page)) links.push(link({verify:'signup', reset:'recover', confirm:'enroll'}[page], 'Request another code'));
   const button = mail && ['signup','enroll','recover'].includes(page) ? 'Send email code' : title;
-  return `<main class="access"><header><small>Hum / Account</small></header><h1>${title}</h1>${message ? `<p role="status">${message}</p>` : ''}<form method="post" action="/_hum/session"><input type="hidden" name="action" value="${page}">${fields.join('')}<button>${button}</button></form><p>${links.join(' · ')}</p></main>`;
+  const combined = page === 'login' && providerForm;
+  return `<main class="access"><header><small>Hum / Account</small></header><h1>${title}</h1>${message ? `<p role="status">${message}</p>` : ''}${combined ? '<h2 id="local-sign-in">Local account</h2>' : ''}<form method="post" action="/_hum/session"${combined ? ' aria-labelledby="local-sign-in"' : ''}><input type="hidden" name="action" value="${page}">${fields.join('')}<button>${button}</button></form><p>${links.join(' · ')}</p>${combined ? `<section aria-labelledby="provider-sign-in"><h2 id="provider-sign-in">Identity provider</h2><p>Use your provider account instead. It stays separate from your local account.</p>${providerForm}</section>` : ''}</main>`;
 }
 
 function credentials(body, mail) {
@@ -133,8 +134,13 @@ export async function openAccounts(path, {mailDir, staticDir, uploadDir} = {}) {
   if (typeof path !== 'string' || !path || path === ':memory:' || path.includes('://'))
     throw error(503, 'HUM_ACCOUNTS requires a separate persistent SQLite file.');
   const {openSql} = await import('./sql.mjs');
-  // An invalid outbox must not commit an irreversible schema upgrade.
-  const spool = mailDir === undefined ? undefined : openSpool(mailDir, path, [staticDir, uploadDir]);
+  // Validate private storage boundaries before committing an irreversible schema upgrade.
+  const directories = [staticDir, uploadDir];
+  const spool = mailDir === undefined ? undefined : openSpool(mailDir, path, directories);
+  for (const directory of directories) {
+    if (directory !== undefined && contains(lstatSync(realpathSync.native(directory), big), dirname(resolve(path))))
+      throw error(503, 'Keep the account database outside static and upload directories.');
+  }
   let db;
   try { db = openSql(path, schema); }
   catch { throw error(503, 'Cannot open the account store. Check its path, permissions and exclusive lock.'); }
@@ -177,13 +183,14 @@ export async function openAccounts(path, {mailDir, staticDir, uploadDir} = {}) {
   return {
     close: db.close,
     verified: username => !!transaction(true, () => address(username))?.email,
-    async authenticate(body, {proxyUser, current, active, revoke, site}) {
+    async authenticate(body, {proxyUser, current, active, revoke, site, manageOnly}) {
       const values = credentials(body, spool);
       if (!values) return rejected('login', 422, 'Check the form fields and try again.');
       const {action, password, code} = values, enrolling = action === 'enroll' || action === 'confirm';
       const username = enrolling ? current?.user : values.username;
       const reject = (status, message) => rejected(action, status, message);
       const denied = () => reject(401, 'Check your username and password.');
+      if (manageOnly && !enrolling) throw error(401, 'Sign out before signing in again.');
       if (enrolling && !current) return denied();
       if (!/^[a-z][a-z0-9_-]{2,31}$/.test(username)) return reject(422, invalid);
       if (proxyUser !== undefined && proxyUser !== username) return denied();

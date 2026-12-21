@@ -4,7 +4,9 @@ The task board describes its registered HTTP routes in two formats: an OpenAPI 3
 
 ## Read the task contract {#read}
 
-Run `./hum dev examples/server` in a Hum checkout. Open `http://127.0.0.1:4317/docs` and find `PATCH /api/tasks/{id}`. The braces stand for one path segment. Send a task ID in the URL and a JSON boolean in the body:
+Run `./hum dev examples/server` in a Hum checkout and open `http://127.0.0.1:4317/docs`. Choose **PATCH** under **Method**, then **Browse**. Follow **PATCH /api/tasks/{id}** to see the contract for that operation. Bookmark the page or copy its address to share it. Opening the reference for a write operation reads the documentation; it does not send a PATCH request.
+
+The braces stand for one path segment. To perform that update yourself, send a task ID in the URL and a JSON boolean in the body:
 
 ```
 curl -i -X PATCH --json '{"done":true}' http://127.0.0.1:4317/api/tasks/1
@@ -16,13 +18,17 @@ On a fresh board this returns the updated task. A well-formed ID that does not e
 curl -fsS http://127.0.0.1:4317/openapi.json -o tasks-api.json
 ```
 
-The reference lists each field, its type and whether it is required. Expand a response’s **application/json schema** to inspect nested objects, array items and integer bounds. Request schemas start open. A required field marked `nullable` must still be present; an optional field may be omitted. These controls work without scripts.
+The reference lists each field, its type and whether it is required. Expand a response’s **application/json schema** to inspect nested objects, array items and integer bounds. Request schemas start open. A required field marked `nullable` must still be present; an optional field may be omitted.
+
+Use **All operations** to return to the index. On a generated service with related collections, choose a collection under **Path** and browse its methods. Open its GET operation to inspect documented parent-ID query filters and the response's `items` and `next_after` fields. To see which fields an update requires, choose the item path with `{id}` and **PUT** together. The explorer shows only the selected operation's schemas. The form and disclosure controls work without JavaScript; you never enter a credential or a request body.
 
 ## Export without running a server {#export}
 
 From a checkout, build the task board and capture its document. In a server starter, omit `examples/server`.
 
 ```
+./hum routes examples/server
+./hum routes examples/server --json | jq '.[] | select(.method == "PATCH")'
 ./hum openapi examples/server > tasks-api.json
 jq -e '.paths["/api/tasks/{id}"].patch.responses["200"]' tasks-api.json
 ```

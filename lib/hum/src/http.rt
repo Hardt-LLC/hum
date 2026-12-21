@@ -274,6 +274,7 @@ enum ReadAction<S> {
     Plain(fn(&S, &Request) -> Response),
     Fallible(fn(&S, &Request) -> Result<Response, Response>),
     Document(Box<Response>),
+    Explorer(Box<Json>),
     Public(Box<ReadCache>),
 }
 
@@ -297,6 +298,7 @@ impl<S> Call<'_, S> {
             Self::Read(s, ReadAction::Plain(handler)) => (*handler)(*s, request),
             Self::Read(s, ReadAction::Fallible(handler)) => (*handler)(*s, request).unwrap_or_else(|error| error),
             Self::Read(_, ReadAction::Document(page)) => (**page).clone(),
+            Self::Read(_, ReadAction::Explorer(spec)) => crate::openapi::explore(spec, request.query()),
             Self::Read(_, ReadAction::Public(cache)) => cache.read(request.path()),
             Self::Write(s, WriteAction::Plain(handler)) => (*handler)(&mut **s, request),
             Self::Write(s, WriteAction::Fallible(handler)) => (*handler)(&mut **s, request).unwrap_or_else(|error| error),
@@ -531,6 +533,10 @@ impl<S> Router<S> {
     pub(crate) fn document(&mut self, path: &str, response: Response) {
         assert!(self.prefix.is_empty(), "register documents at the root");
         self.add(0, path, Action::Read(ReadAction::Document(Box::new(response))));
+    }
+
+    pub(crate) fn explorer(&mut self, spec: Json) {
+        self.add(0, "/docs", Action::Read(ReadAction::Explorer(Box::new(spec))));
     }
 
     pub(crate) fn reads_only(&self) -> bool {

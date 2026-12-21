@@ -44,6 +44,9 @@ test('split evidence requires exactly two local readers and one local writer, ir
   const reader = {application_name: 'hum-native-reader', local: true};
   const writer = {application_name: 'hum-native-writer', local: true};
   assert.deepEqual(splitBudget([reader, writer, reader]), {writer_connections: 1, reader_connections: 2, database_transport: 'unix'});
+  const tcp = [reader, writer, reader].map(s => ({...s, local:false}));
+  assert.equal(splitBudget(tcp, 'tcp').database_transport, 'tcp');
+  assert.throws(() => splitBudget([reader, ...tcp.slice(1)], 'tcp'));
   for (const sessions of [[reader, writer], [reader, reader, writer, writer], [reader, writer, writer],
     [reader, reader, {...writer, local: false}], [reader, reader, {application_name: 'hum-native', local: true}],
     [reader, reader, writer, {application_name: '', local: true}]]) {

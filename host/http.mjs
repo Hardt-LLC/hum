@@ -104,6 +104,8 @@ async function schedule(send, shared, role, frameTimeoutMs) {
 export async function httpApplication(worker, render, pageCsp, options) {
   const {access, streams, operations, admit} = options;
   const files = createFiles(options);
+  // Reject unsafe public assets before committing an account-store migration.
+  if (access?.open) worker.closed.then(await access.open());
   const engine = await startEngine(worker, decodeReply, options);
   // Only the primary writer schedules ticks, even with parallel HTTP writes.
   let clock, ticking = false;

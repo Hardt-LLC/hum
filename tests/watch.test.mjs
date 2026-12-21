@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -27,7 +27,7 @@ if (command === 'build') {
       writeFileSync(dir + '/app', version);
       writeFileSync(dir + '/rattle-licenses.tar.gz', 'notices: ' + version);
       writeFileSync(dir + '/mode', version.startsWith('http') ? 'http' : 'live');
-    } else console.error(pkg + '/src/main.rt:7:3: expected a verdict');
+    } else console.error('error: this value may have been moved\\n  --> /workspace/' + pkg + '/src/main.rt:7:3');
     process.exit(verdict.toString() === '+' ? 0 : 1);
   });
 } else if (command === 'serve') {
@@ -98,7 +98,7 @@ test('saves during a failed first build recover, and later failures preserve the
   source('intermediate');
   source('fixed');
   loop.verdict('-');
-  await loop.message(/app\/src\/main\.rt:7:3: expected a verdict/);
+  await loop.message(/Hum hint: app\/src\/main\.rt:7:3:.*borrow/i);
   await loop.message(/no app is serving/i);
   assert.equal((await loop.next('build')).version, 'fixed');
   loop.verdict('+');
@@ -123,6 +123,22 @@ test('saves during a failed first build recover, and later failures preserve the
   assert.deepEqual(await loop.closed, [130, null]);
   gone(server.pid);
   gone(build.pid);
+});
+
+test('a stylesheet cannot mask a failed build; explicitly resaving identical source retries it', {timeout: 8000}, async t => {
+  const {root, save, start} = project(t);
+  const loop = start();
+  await loop.next('build'); loop.verdict('-');
+  await loop.message(/no app is serving/i);
+  save('app/app.css', 'body {}');
+  await loop.message(/stylesheet.*not applied/i);
+  assert.equal(existsSync(join(root, '.hum/bin/app/app')), false);
+  save('replacement', 'first');
+  renameSync(join(root, 'replacement'), join(root, 'app/src/main.rt'));
+  assert.equal((await loop.next('build')).version, 'first');
+  loop.verdict('+');
+  assert.equal((await refresh(await loop.next('serve'))).css, 'body {}');
+  await loop.message(/recovered/i);
 });
 
 test('saving a local library rebuilds the app and a terminal hangup reaps both children', {timeout: 6000}, async t => {
@@ -152,6 +168,26 @@ test('removing an empty untracked package directory retries a failed build', {ti
   await loop.next('build');
   loop.verdict('+');
   assert.equal((await refresh(await loop.next('serve'))).version, 'first');
+});
+
+test('watch rejects credential aliases before staging a stylesheet or script and recovers on save', {timeout: 9000}, async t => {
+  const {root, save, source, start} = project(t);
+  const identity = join(root, 'identity.json'), css = join(root, 'app/app.css'), script = join(root, 'app/app.js');
+  source('http'); save('identity.json', 'private'); save('app/app.css', 'public'); save('app/app.js', 'original');
+  const loop = start({HUM_IDENTITY:identity, HUM_PAGE_SCRIPT:script});
+  await loop.next('build'); loop.verdict('+');
+  const server = await loop.next('serve');
+  rmSync(css); symlinkSync(identity, css);
+  await loop.message(/credential/i);
+  assert.equal((await refresh(server)).css, 'public');
+  rmSync(css); save('app/app.css', 'updated');
+  await loop.message(/Updated app.css/);
+  rmSync(script); linkSync(identity, script);
+  await loop.message(/credential/i);
+  assert.equal((await refresh(server)).script, 'original');
+  rmSync(script); save('app/app.js', 'corrected');
+  await loop.next('build'); loop.verdict('+');
+  assert.equal((await refresh(await loop.next('serve'))).script, 'corrected');
 });
 
 test('removing the page module leaves its last checked bytes live and restoring it recovers', {timeout: 8000}, async t => {

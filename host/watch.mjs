@@ -6,12 +6,16 @@ import { closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, rea
 import { constants } from 'node:os';
 import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import { diagnose } from './diagnostics.mjs';
+import { assetGuard, readAssetSync } from './files.mjs';
 
 // Poll paths, not inodes: editors replace files and Docker mounts may not emit
 // events. Cache fingerprints by stat identity; most polls need no file reads.
 function observe(pkg) {
   const stylesheet = join(pkg, 'app.css');
   const pageScript = process.env.HUM_PAGE_SCRIPT;
+  const guard = assetGuard({keys:process.env.HUM_KEYS, identity:process.env.HUM_IDENTITY,
+    accounts:process.env.HUM_ACCOUNTS, s3:process.env.HUM_S3});
   const modulePath = pageScript && isAbsolute(pageScript) ? relative('.', pageScript) : undefined;
   const workspace = realpathSync('.') + sep;
   const options = {bigint: true, throwIfNoEntry: false};
@@ -38,7 +42,7 @@ function observe(pkg) {
     const hash = createHash('sha256');
     let bytes, embeds = false;
     if (path === stylesheet || path === modulePath || path.endsWith('.rt')) {
-      const contents = readFileSync(resolved);
+      const contents = path === stylesheet || path === modulePath ? readAssetSync(resolved, guard) : readFileSync(resolved);
       hash.update(contents);
       if (path === stylesheet || path === modulePath) bytes = contents;
       if (path.endsWith('.rt')) embeds = contents.includes('include_str') || contents.includes('include_bytes');
@@ -61,6 +65,11 @@ function observe(pkg) {
       stamps.push(`${path}\0${item.stamp}`);
     }
     function inaccessible(err, path) {
+      if (err.status === 503) {
+        problem ??= err.message;
+        record(path, {id:'private', stamp:'private'});
+        return;
+      }
       if (!['EACCES', 'EPERM', 'ELOOP'].includes(err.code)) throw err;
       problem ??= `Cannot read watch input ${JSON.stringify(path)} (${err.code}).`;
       record(path, {id: 'unreadable', stamp: 'unreadable'});
@@ -115,7 +124,7 @@ function observe(pkg) {
     const cli = file('hum');
     if (modulePath && !seen.has(modulePath)) file(modulePath, true);
     const script = seen.get(modulePath);
-    if (pageScript !== undefined && !script?.bytes) problem = 'Expected an absolute, readable, regular page module.';
+    if (pageScript !== undefined && !script?.bytes) problem ??= 'Expected an absolute, readable, regular page module.';
     // An embedded stylesheet is compiler input, not just a host asset. Be
     // conservative rather than attempting to parse includes or expand macros.
     if (css && (site || embeds || script === css)) record(stylesheet, css);
@@ -125,14 +134,15 @@ function observe(pkg) {
   };
 }
 
-const sameInputs = (a, b) => a && b.build === a.build && b.css?.id === a.css?.id;
+const sameInputs = (a, b, retry) => a && b.build === a.build && b.css?.id === a.css?.id && b.problem === a.problem &&
+  (!retry || a.revision === b.revision);
 
-async function nextSave(snapshot, handled, signal) {
+async function nextSave(snapshot, handled, signal, retry) {
   let previous;
   for (;;) {
     await delay(250, undefined, {signal});
     const next = snapshot();
-    if (!sameInputs(handled, next) && sameInputs(previous, next)) return next;
+    if (!sameInputs(handled, next, retry) && sameInputs(previous, next, retry)) return next;
     previous = next;
   }
 }
@@ -142,7 +152,9 @@ async function nextSave(snapshot, handled, signal) {
 function launch(args, signal, dir) {
   const env = {...process.env, HUM_WATCH_DIR: dir};
   if (args[0] === 'serve' && env.HUM_PAGE_SCRIPT !== undefined) env.HUM_PAGE_SCRIPT = resolve(dir, 'app.js');
-  const child = spawn('./hum', args, {stdio: 'inherit', detached: true, env});
+  const build = args[0] === 'build';
+  const child = spawn('./hum', args, {stdio: build ? ['inherit', 'inherit', 'pipe'] : 'inherit', detached: true, env});
+  const diagnostics = build && diagnose(child.stderr, process.stderr, args[1]);
   let deadline, forced = false;
   function killGroup(name) {
     if (!child.pid) return false;
@@ -159,7 +171,7 @@ function launch(args, signal, dir) {
     armDeadline();
   }
   signal.addEventListener('abort', stop, {once: true});
-  const done = once(child, 'close').then(([code, name]) => code ?? 128 + constants.signals[name]).finally(async () => {
+  const done = Promise.all([once(child, 'close'), diagnostics]).then(([[code, name]]) => code ?? 128 + constants.signals[name]).finally(async () => {
     signal.removeEventListener('abort', stop);
     // A shell can exit before its Docker CLI forwards TERM to the container.
     if (!forced && killGroup('SIGTERM')) {
@@ -188,7 +200,7 @@ function launch(args, signal, dir) {
 async function watch(pkg, port) {
   const controller = new AbortController();
   const {signal} = controller;
-  let server, checked, failed = false, failedBuild, exitCode = 0;
+  let server, checked, failed = false, failedRevision, exitCode = 0;
   function quit(code, message) {
     if (signal.aborted) return;
     if (message) console.error(message);
@@ -221,20 +233,25 @@ async function watch(pkg, port) {
       return inputs;
     }
     const compile = checked?.build !== inputs.build;
-    if (compile && inputs.build === failedBuild) return inputs;
+    // A host-only style edit cannot fix a broken build. An explicit save of a
+    // build input can retry (even unchanged bytes after a toolchain failure).
+    if (compile && inputs.revision === failedRevision) {
+      failure('Stylesheet not applied: the current build has not passed its check.');
+      return inputs;
+    }
     const candidate = compile ? mkdtempSync(join(staging, 'candidate-')) : undefined;
     try {
       let mode = checked?.mode;
       if (compile) {
         console.error(`Checking ${pkg}…`);
-        // stderr stays attached to the terminal, including compiler file:line
-        // diagnostics. The launcher writes only into the private candidate.
+        // The launcher writes only into the private candidate. Its compiler
+        // stream and the same hints as ./hum check are visible before the verdict.
         const status = await launch(['build', pkg], signal, candidate).done;
         if (signal.aborted) return;
         if (status !== 0) {
           failure(`Check failed for ${pkg} (exit ${status}).`);
           if (snapshot().revision !== inputs.revision) return;
-          failedBuild = inputs.build;
+          failedRevision = inputs.revision;
           return inputs;
         }
       }
@@ -291,10 +308,10 @@ async function watch(pkg, port) {
       if (!server) serve(dir);
       if (checked && dir !== checked.dir) rmSync(checked.dir, {recursive: true, force: true});
       checked = {...current, dir, mode};
-      if (failed) console.error(`Recovered: ${pkg} is checked again.`);
+      if (failed) console.error(`Recovered: ${pkg} ${compile ? 'passed its check' : 'matches the last checked build'}.`);
       failed = false;
-      failedBuild = undefined;
-      if (compile) console.error(`Checked ${pkg}. ${mode === 'http' ? 'Starting a new HTTP application.' : 'Refresh to open a new session.'}`);
+      failedRevision = undefined;
+      if (compile) console.error(`Checked ${pkg}. ${mode === 'http' ? 'Starting a new HTTP application.' : mode === 'site' ? 'Refresh to see the rebuilt site.' : 'Refresh to open a new session.'}`);
       else if (styleChanged) console.error('Updated app.css. Refresh to see the stylesheet.');
       return current;
     } finally {
@@ -305,7 +322,7 @@ async function watch(pkg, port) {
     let inputs = snapshot();
     while (!signal.aborted) {
       const handled = await check(inputs);
-      if (!signal.aborted) inputs = await nextSave(snapshot, handled, signal);
+      if (!signal.aborted) inputs = await nextSave(snapshot, handled, signal, failedRevision !== undefined);
     }
   } catch (err) {
     if (!(signal.aborted && err.name === 'AbortError')) throw err;

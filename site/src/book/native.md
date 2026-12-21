@@ -93,7 +93,7 @@ Use a local filesystem with file locking, atomic rename and file and directory s
 
 ## Connect to local PostgreSQL {#postgres}
 
-Run the [records API](sql.html#records) or [Dispatch](dispatch-app.html) against a local database without a Node server, SQL helper process or npm driver. The Rattle binary speaks PostgreSQL’s extended query protocol over a Unix socket. For a remote database with password authentication and certificate verification, use the [native TLS connector](postgres.html#native-tls). Jobs, user accounts and uploads still require the [hosted server](http.html).
+Run the [records API](sql.html#records) or [Dispatch](dispatch-app.html) against a local database without a Node server, SQL helper process or npm driver. The Rattle binary speaks PostgreSQL’s extended query protocol over a Unix socket or [explicit loopback TCP](#postgres-tcp). For a remote database with password authentication and certificate verification, use the [native TLS connector](postgres.html#native-tls). Jobs, user accounts and uploads still require the [hosted server](http.html).
 
 This example creates a disposable PostgreSQL 17 cluster with **no network**. Only the server and Hum should mount its private socket volume. The image permits trusted local connections, so access to that volume can grant database administrator access, even from a read-only mount. Never use it for a shared or production cluster.
 
@@ -125,7 +125,7 @@ match Native::from_args()? {
 }
 ```
 
-The strings are the role and database, in that order. Use static strings and a static migration list: the listener retains them for reconnection. The launcher takes an existing Docker volume **name**, not a host path or SQL URL. It mounts only the socket directory at `/pg`, read-only. The driver expects `.s.PGSQL.5432`, never answers password challenges and never falls back to TCP. The launcher rejects `HUM_DATABASE` and `HUM_NATIVE_STORE` in this mode.
+The strings are the role and database, in that order. Use static strings and a static migration list: the listener retains them for reconnection. In socket mode the launcher takes an existing Docker volume **name**, not a host path or SQL URL. It mounts only the socket directory at `/pg`, read-only. The driver expects `.s.PGSQL.5432`, never answers password challenges and never falls back to TCP. The launcher rejects `HUM_DATABASE` and `HUM_NATIVE_STORE` in this mode.
 
 By default each worker owns one connection for both reads and writes. To use fewer connections than workers, configure a [session pool](#pool). Startup checks the same append-only migration ledger as the hosted driver before binding HTTP. The first statement starts a repeatable-read, read-only transaction for reads or a serializable transaction for writes. Use trusted static SQL with `?` bindings for text, safe integers and null. Select distinct column names and return text or integer columns. Floating point, arbitrary PostgreSQL types and the full hosted query dialect are not supported. A request has [statement and result limits](sql.html#transactions); each statement has a five-second timeout and a two-second lock timeout. A waiting database call blocks that worker, not just one client.
 
@@ -134,6 +134,29 @@ A checked response below `400` can commit only if the transaction is active and 
 Hum sends `BEGIN` and the first bound statement together, followed by one `Sync`. A failed `BEGIN` skips that statement. Only fixed, standalone transaction commands such as `COMMIT` use PostgreSQL’s simple query protocol. Hum still waits for the command result and `ReadyForQuery` before releasing a session.
 
 Each PostgreSQL session keeps up to 64 named application statements. A plan belongs to one operation, SQL text and parameter type sequence: a 32-bit integer, a larger integer and inferred text do not share a slot. Every execution validates and binds fresh values. Extra shapes and SQL with quoted literals use unnamed statements, so a timestamp literal such as `'now'` is parsed afresh. If PostgreSQL rejects a cached result type after a schema change, that request fails without replay. A later request can prepare the statement again. Reconnecting starts with an empty cache. The cache never stores rows or changes transaction boundaries.
+
+## Use loopback TCP instead {#postgres-tcp}
+
+To compare services over TCP or run without a socket volume, give Hum and a **disposable** PostgreSQL container the same network namespace. Only HTTP is published, on the host’s loopback interface. PostgreSQL listens on `127.0.0.1` inside that namespace. The following example permits passwordless access to **one database and role** there. Use only a trusted machine and do not attach other workloads to this namespace or network.
+
+```sh
+./hum build examples/api
+pg=$(docker run -d -p 127.0.0.1:4317:4317 \
+  -e POSTGRES_PASSWORD="$(openssl rand -hex 32)" \
+  -e POSTGRES_INITDB_ARGS=--auth-host=scram-sha-256 \
+  postgres:17-alpine -c listen_addresses=127.0.0.1)
+docker exec "$pg" timeout 30 sh -c 'until [ "$(cat /proc/1/comm)" = postgres ] && pg_isready -qh 127.0.0.1; do sleep 1; done'
+docker exec "$pg" psql -v ON_ERROR_STOP=1 -U postgres \
+  -c 'CREATE ROLE hum LOGIN' -c 'CREATE DATABASE hum OWNER hum'
+docker exec -u postgres "$pg" sh -ec \
+  'sed -i "1i host hum hum 127.0.0.1/32 trust" "$PGDATA/pg_hba.conf"; pg_ctl reload -D "$PGDATA"'
+HUM_NATIVE_PG_TCP_CONTAINER="$pg" HUM_NATIVE_WORKERS=8 \
+  HUM_NATIVE_PG_POOL=3 HUM_NATIVE_PG_READERS=2 ./hum native examples/api 4317
+```
+
+Try [creating a record](sql.html#records). Stop Hum first, then run `docker rm -fv "$pg"` to discard this example’s data. The database container owns the HTTP port mapping. If you use [machine keys](#keys), publish `127.0.0.1:4317:4318` instead. The CLI checks the selected HTTP binding before it starts the app. Do not publish port `5432`.
+
+`HUM_NATIVE_PG_TCP_CONTAINER` takes a running container’s name or ID, not a hostname, password or URL. It selects `--postgres-tcp 127.0.0.1:5432`, never a socket fallback. The binary accepts only IPv4 loopback and a nonzero port. Failed sessions reconnect over the selected transport on a later request, not by replaying a write. Direct TCP has **no TLS or password authentication**. For another machine or an authenticated PostgreSQL deployment, use [the TLS connector](postgres.html#native-tls) or the hosted driver instead.
 
 ## Share PostgreSQL sessions {#pool}
 
@@ -157,7 +180,7 @@ HUM_NATIVE_WORKERS=8 HUM_NATIVE_PG_SOCKET="$socket" HUM_NATIVE_PG_POOL=3 HUM_NAT
 
 `HUM_NATIVE_PG_READERS` must be a positive single digit smaller than `HUM_NATIVE_PG_POOL`. This runs `--hum-native 8 --postgres 3 --readers 2`. GET and HEAD use two repeatable-read, read-only connections; writes share one serializable connection. OPTIONS and static responses that never use SQL take no lease. Both queues keep the same timeout and reconnect rules. A writer cannot borrow a reader, even if a reader is idle. Leave the setting unset for a single shared queue.
 
-Check `pg_stat_activity.application_name` for `hum-native-reader` and `hum-native-writer` (unsplit sessions remain `hum-native`). Both use the same database, user and migration history. These are not replicas or separate privileges. A slow SQL call still occupies its HTTP worker. Reserving sessions does not reserve HTTP workers or guarantee a latency bound.
+Check `pg_stat_activity.application_name` for `hum-native-reader` and `hum-native-writer` (unsplit sessions remain `hum-native`). Both use the same database, user and migration history. These are not replicas or separate privileges. For a SQL router, idle workers get first choice of new HTTP connections. On return of a pooled session, Hum wakes the first waiting worker rather than every waiter. A slow SQL call still occupies its HTTP worker. Reserving sessions does not reserve HTTP workers or guarantee a latency bound.
 
 ## Use an existing router {#router}
 
@@ -170,7 +193,7 @@ match Native::from_args()? {
 }
 ```
 
-No arguments selects the hosted branch. For a router without `Snapshot`, use `native.serve(app)` and `app.run()` instead. `--hum-native` selects one native worker; `--hum-native N` accepts a single digit from 1 through 8. `HUM_NATIVE_KEYS` adds `--keys` immediately after the worker count, with no value. Storage flags follow: `HUM_NATIVE_STORE` adds `--store` for `serve_stored`; `HUM_NATIVE_PG_SOCKET` adds `--postgres` for `serve_postgres`. For example, a keyed four-worker listener sharing two PostgreSQL sessions receives `--hum-native 4 --keys --postgres 2`. Without a storage flag the task board stays in memory; the SQL examples require a socket. Hosted `HUM_KEYS`, account and identity settings are not native alternatives. Rebuild custom applications and use `Native::from_args()` to honor the launcher configuration.
+No arguments selects the hosted branch. For a router without `Snapshot`, use `native.serve(app)` and `app.run()` instead. `--hum-native` selects one native worker; `--hum-native N` accepts a single digit from 1 through 8. `HUM_NATIVE_KEYS` adds `--keys` immediately after the worker count, with no value. Storage flags follow: `HUM_NATIVE_STORE` adds `--store` for `serve_stored`; `HUM_NATIVE_PG_SOCKET` adds `--postgres` for `serve_postgres`. For example, a keyed four-worker listener sharing two PostgreSQL sessions receives `--hum-native 4 --keys --postgres 2`. Without a storage flag the task board stays in memory; the SQL examples require a socket or explicit [loopback TCP](#postgres-tcp). Hosted `HUM_KEYS`, account and identity settings are not native alternatives. Rebuild custom applications and use `Native::from_args()` to honor the launcher configuration.
 
 The stylesheet is optional: `native.serve(app)` serves HTML without a style link. Rattle resolves `include_str!` inside the crate root directory. The server starter links `src/app.css` to `../app.css` so both modes use one file. For an existing hosted app, run `ln -s ../app.css src/app.css` from its package directory, then rebuild. Edit the original `app.css` and rebuild to change the compiled style. `stylesheet` registers `GET /app.css`; leave that route free. It uses the router’s normal path validation, `HEAD`, `OPTIONS` and global middleware. The socket writer borrows the static bytes rather than cloning the file for each request. No request path is resolved against a directory. Pages may load a same-origin stylesheet, not inline styles or scripts.
 
