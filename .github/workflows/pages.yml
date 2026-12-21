@@ -19,7 +19,7 @@ jobs:
     # The experimental Rattle toolchain is for trusted sources only.
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 30
     services:
       redis:
         image: redis:7.4-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
@@ -166,21 +166,6 @@ jobs:
           ./hum add postgres
           HUM_TEST_MODELS=postgres://postgres:hum-ci-only@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/hum_models ./hum test
           ./hum openapi | jq -e '.paths["/projects"].post and .paths["/tasks/{id}"].put and any(.paths["/tasks"].get.parameters[]; .name == "project_id" and .in == "query")'
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: a09dd2888121eb104b2a57f1f65df46e2d642ed5 # v0.1.0-alpha.14
-          path: prior
-          persist-credentials: false
-      - name: Adopt an alpha.14 project and retain every historical migration
-        run: |
-          cd "$RUNNER_TEMP"
-          "$GITHUB_WORKSPACE/prior/hum" generate models legacy models.json
-          (cd legacy && sha256sum app/src/migrations/*.sql > ../original.sha256)
-          jq '.models[0] += {fields:["title:text","urgent:bool"],defaults:{urgent:false}}' models.json > legacy-next.json
-          "$RUNNER_TEMP/installer/.local/bin/hum" generate models legacy legacy-next.json --update --previous models.json --apply
-          cd legacy
-          sha256sum --check ../original.sha256
-          ./hum test
       - name: Evolve the generated API with existing SQLite and PostgreSQL data
         env:
           UPGRADE_DB: postgres://postgres:hum-ci-only@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/hum_upgrade
@@ -288,6 +273,23 @@ jobs:
           kill "$pid"; wait "$pid"; trap - EXIT
           start
           api "$base/api/tasks/3" | jq -e '.title == "Check restart"'
+      # The legacy app embeds the old framework. Build it last so it cannot
+      # invalidate the shared Bazel proof cache between current starter builds.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: a09dd2888121eb104b2a57f1f65df46e2d642ed5 # v0.1.0-alpha.14
+          path: prior
+          persist-credentials: false
+      - name: Adopt an alpha.14 project and retain every historical migration
+        run: |
+          cd "$RUNNER_TEMP"
+          "$GITHUB_WORKSPACE/prior/hum" generate models legacy models.json
+          (cd legacy && sha256sum app/src/migrations/*.sql > ../original.sha256)
+          jq '.models[0] += {fields:["title:text","urgent:bool"],defaults:{urgent:false}}' models.json > legacy-next.json
+          "$RUNNER_TEMP/installer/.local/bin/hum" generate models legacy legacy-next.json --update --previous models.json --apply
+          cd legacy
+          sha256sum --check ../original.sha256
+          ./hum test
       - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
         if: github.ref == 'refs/heads/main'
         with:
