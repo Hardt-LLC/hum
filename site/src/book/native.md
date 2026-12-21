@@ -233,6 +233,8 @@ HUM_NATIVE_WORKERS=4 HUM_NATIVE_PG_SOCKET="$socket" HUM_NATIVE_PG_POOL=2 ./hum n
 
 The first SQL call checks out a session. Every statement in that request, including the final `COMMIT` or `ROLLBACK`, uses the same session. Once PostgreSQL confirms it is idle, another worker can reuse it, even while the first client is still receiving its response. Requests that do not call SQL need no lease. When all sessions are leased, workers queue in arrival order for up to two seconds; a checkout timeout returns `503` without issuing SQL. A lost session leaves a vacant slot that a later SQL request can reconnect and validate against the migration history. A failed reconnect leaves that slot available for another request; no failed or uncertain write is replayed.
 
+To reduce round trips while holding a writer, use [`db.execute_batch`](sql.html#pipeline) for writes whose input values are already known. The native driver sends one extended-protocol group, checks each command tag in order and waits for `ReadyForQuery`. A failed statement or count guard still vetoes commit. The [Dispatch example](dispatch-app.html#batch) uses the same code on the native and hosted listeners.
+
 ## Reserve read capacity {#readers}
 
 To stop writes from using every database session, split the existing pool. This example budgets **three total sessions**, not five:

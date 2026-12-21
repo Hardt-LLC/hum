@@ -136,7 +136,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: 9ff22a8787ee5c11e50c1520f76353d58dcbe700 # v0.1.0-alpha.18
+          ref: 0b86b27fc4a410e867cba98caea1d4d329d1ddcf # v0.1.0-alpha.19
           path: prior
           persist-credentials: false
       - name: Test service evidence checks and the paired regression detector

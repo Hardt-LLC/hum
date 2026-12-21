@@ -82,6 +82,16 @@ Open an issue and choose a member under **Assigned to**. Set **Status** to **In 
 
 To see a conflict, open the same issue in both profiles. Save in the first, then submit a different edit from the second without reloading. The second submission receives `409`, not a silent overwrite. Copy the unsaved text shown on the conflict page, open the latest issue and reconcile the changes. A failed revision or audit write commits neither change.
 
+## Discuss an issue {#discussion}
+
+Open **Team discussion** on an issue. Under **Your comment**, enter a finding or handoff note and choose **Post comment**. Everyone who has accepted a seat in this workspace can read and post, including ordinary members. Pending invitees, removed members and accounts in another workspace cannot open the thread or submit its form. Removing an author does not remove their comments or change the recorded account ID.
+
+Comments are plain text, not markup. You can post up to 500 characters, including line breaks. A posted comment cannot be edited or deleted; post a correction if needed. Each entry shows its author and database timestamp. **Older comments** opens the next twelve or fewer entries; **Latest comments** returns to the newest page. **Back to issue** returns to the editor.
+
+Posting a comment does not use an issue unit, change the issue revision or create an issue edit. You can still discuss resolved issues and issues in a workspace with paused intake. A form opened before another teammate edited the issue can still append a comment without changing that edit. If you switch accounts in another tab, the old form is rejected even if both accounts belong to this workspace. Reopen the issue under the intended account before writing a new comment.
+
+If simultaneous posts conflict, choose **Review latest with draft**. This shows the newest comments and keeps your text in the editor on the same page without posting it. Edit it if necessary, then choose **Post comment**. The review button also works before your first submission. If a connection drops after posting, check the thread before retrying: a second successful submission creates a second entry.
+
 ## Call the protected JSON API {#api}
 
 Use a signed-in client, the [release proxy](deployment.html#release), or configure [bearer access keys](state.html#keys) **instead of** local accounts for a separate API installation. To try keys, stop the server first, run `./hum key operator .hum/data/triage.keys` and save the printed key privately. Start with `HUM_KEYS=.hum/data/triage.keys HUM_DATABASE=.hum/data/key-inbox.sqlite ./hum serve`. In Bash:
@@ -98,6 +108,8 @@ api --json '{"title":"Receipt missing","details":"Download returns a blank PDF."
 api -X PATCH --json '{"title":"Receipt missing","details":"Export now reproduces locally.","status":"active","assignee":"operator","revision":1}' "$team/issues/1"
 api "$team/issues?status=active&scope=mine"
 api "$team/issues/1"
+api --json '{"body":"The new receipt prints correctly."}' "$team/issues/1/comments"
+api "$team/issues/1/comments"
 ```
 
 Replace `:team` with the workspace ID and `:issue` with the issue number in that workspace.
@@ -138,12 +150,16 @@ Replace `:team` with the workspace ID and `:issue` with the issue number in that
 : Send `title` (one line, 1–100 characters) and `details` (1–1,600 characters). Returns the new issue. Canceled subscriptions and exhausted monthly allowances return `409`; the issue, its activity and one usage unit either all commit or none do.
 `GET /api/workspaces/:team/issues/:issue`
 : Returns `issue`, the latest page of `activity` and `next_before`.
+`GET /api/workspaces/:team/issues/:issue/comments`
+: Returns `comments` and `next_before`. Each comment contains its issue-local `id`, full `author` account ID, plain-text `body` and `recorded` timestamp. Results are newest first, at most twelve. Pass `?before=` with the returned cursor to read older comments on the same issue; `null` means there are no more.
+`POST /api/workspaces/:team/issues/:issue/comments`
+: Send only `body` (1–500 Unicode scalar values after trimming and normalizing line breaks). Returns the stored comment with `201`. The server supplies the author, ID and time. No issue revision is required. A missing issue or inaccessible workspace returns `404`; an append conflict returns `409`. Existing issue and activity responses are unchanged.
 `PATCH /api/workspaces/:team/issues/:issue`
 : Send `title`, `details`, `status`, `assignee` and the integer `revision` you read. Set `assignee` to an active member’s full ID or `""` to clear it. Returns the saved issue with `null` for an unassigned issue.
 
 For workspace, issue and activity lists, pass `before` equal to the previous response’s `next_before` to read the next page. A null cursor means there are no more results. For an issue detail request, `before` pages through activity revisions, not older copies of the issue body. The activity log is not a full text-version archive.
 
-Text limits count Unicode scalar values after trimming surrounding whitespace. Issue details store each line break as LF, whether sent as LF, CRLF or CR. Tabs are allowed in details; other control characters are not. Use the full account ID in the directory to distinguish teammates who have the same username.
+Text limits count Unicode scalar values after trimming surrounding whitespace. Issue details and comments store each line break as LF, whether sent as LF, CRLF or CR. Tabs are allowed; other control characters are not. Use the full account ID in the directory to distinguish teammates who have the same username.
 
 The client cannot choose a reporter or audit actor, or submit a role when accepting an invitation. Unknown write fields fail validation. Stale revisions, a full workspace or an ineligible role change return `409`. Nonmembers receive `404` on workspace data routes even if they know a valid URL. A signed-in member who attempts an administrative action receives `403`; so does a delegated admin who attempts an owner-only action.
 
@@ -151,4 +167,6 @@ The client cannot choose a reporter or audit actor, or submit a role when accept
 
 The starter uses `.hum/data/app.sqlite` by default. To run the example directly from the checkout, use `HUM_DATABASE=.hum/data/triage.sqlite HUM_ACCOUNTS=.hum/data/triage-accounts.sqlite ./hum dev examples/triage`. Use an empty application database, not a database from another example. For [PostgreSQL](postgres.html), set `HUM_DATABASE` to the application database URL. Accounts still use their own SQLite file. Keep both stores when backing up or restoring. Re-registering the same username in a new account store does not recover membership. Restarting requires signing in again, but does not clear invitations, issues or history.
 
-The Rattle package comprises `src/main.rt` (routes, authorization and schema), `src/billing.rt` (subscriptions, issue metering and payment transactions), `src/pages.rt` (HTML) and `app.css`. From a generated project, run `./hum build` followed by `node --test tests/triage.test.mjs` for isolation, delegation, subscription limits, replay protection, additive upgrades, rollback and restart coverage. Set `HUM_TEST_TRIAGE` only to a **separate empty disposable PostgreSQL database** for the optional concurrent-writer test. From the framework checkout, build with `./hum build examples/triage`. With Chromium installed for Playwright, run `node --test tests/triage-browser.test.mjs` for two-account signup, admin handoff, issue intake, cancellation, paid Team activation and payment reconciliation with JavaScript disabled.
+The `issue-comments` migration adds `triage_comments`, keyed by workspace, issue and comment number. Existing issues start with an empty discussion; no earlier issues, revisions, audit entries or billing data are rewritten.
+
+The Rattle package comprises `src/main.rt` (routes, authorization and schema), `src/billing.rt` (subscriptions, issue metering and payment transactions), `src/pages.rt` (HTML) and `app.css`. From a generated project, run `./hum build` followed by `node --test tests/triage.test.mjs` for isolation, discussion paging, delegation, subscription limits, replay protection, additive upgrades, rollback and restart coverage. Set `HUM_TEST_TRIAGE` only to a **separate empty disposable PostgreSQL database** for the optional concurrent-writer test. From the framework checkout, build with `./hum build examples/triage`. With Chromium installed for Playwright, run `node --test tests/triage-browser.test.mjs` for two-account signup, admin handoff, issue discussion, cancellation, paid Team activation and payment reconciliation with JavaScript disabled.

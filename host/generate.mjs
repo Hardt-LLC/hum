@@ -9,7 +9,8 @@ import { querySource, querySupport, queryTests, relatedExercise } from './genera
 
 const usage = `Usage: hum generate resource <name> <field>:<type>... [--ci] [--dry-run]
        hum generate models <name> <schema.json> [--admin] [--ci] [--dry-run]
-       hum generate models <name> <schema.json> --update [--apply] [--previous old.json]
+       hum generate models <name> <schema.json> --update [--check] [--plan-json] [--previous old.json]
+       hum generate models <name> <schema.json> --update --apply [--previous old.json]
 Example: hum generate resource tickets title:text priority:integer active:bool --ci
 Example schema: {"models":[{"name":"projects","fields":["title:text"]},{"name":"tasks","fields":["project_id:ref:projects","done:bool"]}]}
 
@@ -20,6 +21,8 @@ Hum supplies id and revision. --ci adds a test workflow; --dry-run writes nothin
 --admin creates a dashboard. Each model requires its configured admin.role (default: admin).
 Add model indexes as lists of 1–3 field names, e.g. "indexes":[["project_id","done"]].
 --update previews additive model changes. --apply edits generated files, never the database.
+--check exits 0 when current, 2 for valid pending file changes, or 1 on error or drift.
+--plan-json prints the validated plan as JSON. Neither preview flag can be used with --apply.
 New scalar fields on existing models need typed backfills, e.g. "defaults":{"priority":0}.
 To copy live values on alpha.18, add a literal default and "backfill":{"caption":"title"}.
 --previous identifies an unmodified alpha.14 project without a model manifest.`;
@@ -173,7 +176,7 @@ function parse([command, name, ...args]) {
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
     if (!arg.startsWith('-')) { values.push(arg); continue; }
-    if (!['--ci','--dry-run'].includes(arg) && !(command === 'models' && ['--admin','--update','--apply','--previous'].includes(arg))) throw new Error(`Unknown option '${arg}'.`);
+    if (!['--ci','--dry-run'].includes(arg) && !(command === 'models' && ['--admin','--update','--apply','--previous','--check','--plan-json'].includes(arg))) throw new Error(`Unknown option '${arg}'.`);
     if (flags.has(arg)) throw new Error(`Duplicate option '${arg}'.`);
     flags.add(arg);
     if (arg === '--previous') {
@@ -181,8 +184,9 @@ function parse([command, name, ...args]) {
       if (!previous || previous.startsWith('-')) throw new Error('Supply an old schema path after --previous.');
     }
   }
-  const update = flags.has('--update'), apply = flags.has('--apply');
-  if ((apply || previous) && !update) throw new Error('--apply and --previous require --update.');
+  const update = flags.has('--update'), apply = flags.has('--apply'), check = flags.has('--check'), planJson = flags.has('--plan-json');
+  if ((apply || previous || check || planJson) && !update) throw new Error('--apply, --previous, --check and --plan-json require --update.');
+  if (apply && (check || planJson)) throw new Error('--apply cannot be combined with --check or --plan-json; both are read-only.');
   if (update && flags.has('--admin')) throw new Error('--admin is a creation option. Updates keep the project’s original access policy.');
   if (update && (flags.has('--ci') || flags.has('--dry-run'))) throw new Error('--update is already a preview; use --apply to edit files, without --ci or --dry-run.');
   if (command === 'models' && values.length !== 1) throw new Error('Supply exactly one schema.json path.');
@@ -191,7 +195,7 @@ function parse([command, name, ...args]) {
   // undefined = alpha.14/15; false/true = alpha.16 APIs/admin; 2 = new dashboard.
   if (!update && models.some(m => m.fields.some(f => f.from))) throw new Error('A copy backfill is only for adding a scalar to an existing table.');
   return {name, command, models, version:4, ci:flags.has('--ci'), admin:flags.has('--admin') ? 2 : false,
-    dryRun:flags.has('--dry-run'), update, apply, previous};
+    dryRun:flags.has('--dry-run'), update, apply, previous, check, planJson};
 }
 
 function column(f) {
@@ -959,7 +963,10 @@ function matches(path, expected) {
 
 function updateProject(spec, root) {
   const lock = checkedPath(root, transactionPath), file = join(root, manifestPath);
-  if (stat(lock)) throw new Error(`An update is running or was interrupted. Inspect ${lock} and restore the last consistent project before retrying.`);
+  function requireUnlocked() {
+    if (stat(lock)) throw new Error(`An update is running or was interrupted. Inspect ${lock} and restore the last consistent project before retrying.`);
+  }
+  requireUnlocked();
   let events, priorManifest, admin, version = 1;
   const state = stat(file);
   if (state) {
@@ -990,7 +997,8 @@ function updateProject(spec, root) {
   }
   const {changes, diff} = additions(old.models, spec.models, version);
   const history = events.concat(changes);
-  const after = changes.length ? renderModelHistory(spec.name, history, admin, version) : new Map(before);
+  const next = changes.length ? replay(spec.name, history, admin, version) : old;
+  const after = changes.length ? modelFiles(next) : new Map(before);
   after.set(manifestPath, manifest(spec.name, history, admin, version));
   const check = () => {
     for (const [rel] of after) matches(checkedPath(root, rel), before.get(rel));
@@ -1004,8 +1012,26 @@ function updateProject(spec, root) {
     } finally { dir.closeSync(); }
   };
   check();
+  requireUnlocked();
   const modifications = [...after.keys()].filter(rel => after.get(rel) !== before.get(rel));
-  if (!modifications.length) { console.log('No model changes. No files or database changed.'); return; }
+  const pending = modifications.length !== 0;
+  if (spec.planJson) {
+    // Project only replay-derived identifiers and limits, never SQL, defaults, admin settings or source text.
+    const pageSizes = [];
+    for (const m of next.models) {
+      const before = old.models.find(prior => prior.name === m.name)?.pageSize ?? null;
+      if (before !== m.pageSize) pageSizes.push({model:m.name, before, after:m.pageSize});
+    }
+    console.log(JSON.stringify({version:1, project:spec.name, pending,
+      migrations:next.steps.slice(old.steps.length).map(({id,file}) => ({id, path:'app/src/' + file})),
+      files:modifications.map(path => ({action:before.has(path) ? 'edit' : 'create', path})), pageSizes}));
+    return spec.check && pending ? 2 : 0;
+  }
+  if (!pending) { console.log('No model changes. No files or database changed.'); return; }
+  if (spec.check) {
+    console.log(`Model update pending for ${spec.name}. Run --update without --check to review the files; no files or database changed.`);
+    return 2;
+  }
   if (!priorManifest) diff.unshift('+ adopt matching alpha.14 generated files');
   console.log([`Model update for ${spec.name}:`, ...diff, 'Files:', ...modifications.map(rel => `  ${before.has(rel) ? 'edit' : 'create'} ${rel}`)].join('\n'));
   if (!spec.apply) { console.log('Plan only. Add --apply to write these files; no database connection is made.'); return; }
@@ -1130,7 +1156,7 @@ function run(args) {
   console.log(`Created ${dest}\nRun: cd ${spec.name} && ./hum doctor && ./hum test\n${start} SQLite needs Node 24.16+ LTS or 26.1+.`);
 }
 
-if (process.argv[1] && import.meta.url === import.meta.resolve(pathToFileURL(process.argv[1]).href)) try { run(process.argv.slice(2)); }
+if (process.argv[1] && import.meta.url === import.meta.resolve(pathToFileURL(process.argv[1]).href)) try { process.exitCode = run(process.argv.slice(2)) ?? 0; }
 catch (error) {
   console.error(error.code === 'EEXIST' ? 'Destination already exists.' : error.message);
   if (!error.code) console.error(usage);

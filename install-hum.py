@@ -13,7 +13,7 @@ import tarfile
 import tempfile
 from urllib.request import build_opener, HTTPRedirectHandler
 
-VERSION = 'v0.1.0-alpha.19'
+VERSION = 'v0.1.0-alpha.20'
 URL = 'https://github.com/Hardt-LLC/hum/releases/download/' + VERSION + '/hum-cli.tar.gz'
 MIB = 1024 * 1024
 
@@ -109,7 +109,7 @@ def install(args):
 case "${{1:-}}" in
   new|generate|doctor) exec {shlex.quote(str(payload / 'hum'))} "$@" ;;
   --version) echo {VERSION} ;;
-  --help|-h|'') echo 'Usage: hum new --list | hum new [--server|--api|--sql|--jobs|--fieldnotes|--relay|--triage|--oncall|--native] [--postgres] [--ci] [--dry-run] <destination> | hum generate resource <name> <field>:<text|integer|bool>... [--ci] [--dry-run] | hum generate models <name> <schema.json> [--admin] [--ci] [--dry-run] | hum generate models <name> <schema.json> --update [--previous old.json] [--apply] | hum doctor | hum --version' ;;
+  --help|-h|'') echo 'Usage: hum new --list | hum new [--server|--api|--sql|--jobs|--fieldnotes|--relay|--triage|--oncall|--native] [--postgres] [--ci] [--dry-run] <destination> | hum generate resource <name> <field>:<text|integer|bool>... [--ci] [--dry-run] | hum generate models <name> <schema.json> [--admin] [--ci] [--dry-run] | hum generate models <name> <schema.json> --update [--previous old.json] [--check] [--plan-json] | hum generate models <name> <schema.json> --update [--previous old.json] --apply | hum doctor | hum --version' ;;
   *) echo 'Use hum new or hum generate to create a project, then run ./hum inside it.' >&2; exit 2 ;;
 esac
 ''')

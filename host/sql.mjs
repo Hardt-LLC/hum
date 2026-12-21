@@ -120,6 +120,12 @@ export function openSql(path, migrations, expectedFile) {
     if (prepared.size < 64) prepared.set(sql, plan);
     return plan;
   }
+  function run(mode, sql, params) {
+    const {stmt, fields} = prepare(mode, sql, params.length);
+    // Bind integers as SQLite INTEGER rather than REAL.
+    for (let i = 0; i < params.length; i++) if (typeof params[i] === 'number') params[i] = BigInt(params[i]);
+    return mode === 'query' ? query(stmt, fields, params) : changes(stmt.run(...params).changes);
+  }
   return {
     file,
     begin(read) {
@@ -133,11 +139,10 @@ export function openSql(path, migrations, expectedFile) {
       try {
         if (++calls > maxCalls) throw invalid();
         const [mode, sql, params] = parseCall(payload);
-        if (readOnly && mode === 'execute') throw invalid();
-        const {stmt, fields} = prepare(mode, sql, params.length);
-        // Bind integers as SQLite INTEGER rather than REAL.
-        for (let i = 0; i < params.length; i++) if (typeof params[i] === 'number') params[i] = BigInt(params[i]);
-        return mode === 'query' ? query(stmt, fields, params) : changes(stmt.run(...params).changes);
+        if (readOnly && mode !== 'query') throw invalid();
+        if (mode !== 'batch') return run(mode, sql, params);
+        if ((calls += sql.length - 1) > maxCalls) throw invalid();
+        return '[' + sql.map(([source, args]) => run('execute', source, args)).join(',') + ']';
       } catch {
         failed = true;
         return 'null';

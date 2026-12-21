@@ -19,6 +19,7 @@ fn main() -> std::io::Result<()> {
     app.group("/api/notes", |notes| {
         notes.read("/", list);
         notes.post("/", create);
+        notes.try_patch("/", update_many);
         notes.patch("/:id", update);
         notes.delete("/:id", remove);
     });
@@ -36,13 +37,16 @@ impl<'a> Bind<'a> for Draft<'a> {
     }
 }
 
+fn status<'a>(fields: &Fields<'a>) -> Result<&'a str, Invalid> {
+    let value = fields.text("status", 8)?;
+    if matches!(value, "open" | "resolved") { Ok(value) } else { Err(Invalid::new("status", "Use open or resolved")) }
+}
+
 struct Change<'a> { status: &'a str }
 impl<'a> Bind<'a> for Change<'a> {
     fn bind(fields: Fields<'a>) -> Result<Self, Invalid> {
         fields.only(&["status"])?;
-        let status = fields.text("status", 8)?;
-        if !matches!(status, "open" | "resolved") { return Err(Invalid::new("status", "Use open or resolved")); }
-        Ok(Self { status })
+        Ok(Self { status: status(&fields)? })
     }
 }
 
@@ -54,22 +58,28 @@ fn list(db: &Database, _: &Request) -> Response {
     match notes(db) { Ok(rows) => Response::json(200, Json::Array(rows)), Err(error) => error }
 }
 
-fn insert(db: &mut Database, req: &Request, draft: Draft<'_>) -> Result<Json, Response> {
-    // Allocate an ID in the same transaction as the insert. A removed ID must
-    // never point at somebody else's note when an old form is submitted.
-    let changed = db.execute("UPDATE note_sequence SET next_id = next_id + 1 WHERE next_id < 2147483647 AND (SELECT count(*) FROM notes) < 32", vec![])?;
-    if changed != 1 { return Err(Response::error(409, "Log full. Remove a resolved note first.")); }
+fn insert(db: &mut Database, req: &Request, draft: Draft<'_>) -> Result<(), Response> {
+    // Advance only past an inserted ID. A full board changes neither table;
+    // a failed insert aborts the transaction before the sequence can advance.
     let author = req.user().map(Json::string).unwrap_or(Json::Null);
-    db.execute("INSERT INTO notes(id,body,author,status) SELECT next_id - 1,?,?,'open' FROM note_sequence",
-        vec![Json::string(draft.body), author])?;
-    db.query("SELECT id,body,author,status FROM notes WHERE id = (SELECT next_id - 1 FROM note_sequence)", vec![])?
-        .pop().ok_or_else(|| Response::error(500, "Could not read the new note"))
+    let counts = db.execute_batch(&[
+        ("INSERT INTO notes(id,body,author,status) SELECT next_id,?,?,'open' FROM note_sequence WHERE next_id < 2147483647 AND (SELECT count(*) FROM notes) < 32 ON CONFLICT (id) DO NOTHING",
+            vec![Json::string(draft.body), author]),
+        ("UPDATE note_sequence SET next_id = next_id + 1 WHERE next_id < 2147483647 AND EXISTS (SELECT 1 FROM notes WHERE id = next_id)", vec![]),
+    ])?;
+    match counts.as_slice() {
+        [1, 1] => Ok(()),
+        [0, 0] => Err(Response::error(409, "Log full. Remove a resolved note first.")),
+        _ => Err(Response::error(500, "Could not reserve note ID")),
+    }
 }
 
 fn create(db: &mut Database, req: &Request) -> Response {
-    match req.bind_json::<Draft>().and_then(|draft| insert(db, req, draft)) {
-        Ok(note) => Response::json(201, note), Err(error) => error,
-    }
+    let saved = req.bind_json::<Draft>().and_then(|draft| insert(db, req, draft)).and_then(|_| {
+        db.query("SELECT id,body,author,status FROM notes WHERE id = (SELECT next_id - 1 FROM note_sequence)", vec![])?
+            .pop().ok_or_else(|| Response::error(500, "Could not read the new note"))
+    });
+    match saved { Ok(note) => Response::json(201, note), Err(error) => error }
 }
 
 fn submit(db: &mut Database, req: &Request) -> Response {
@@ -104,6 +114,34 @@ fn update(db: &mut Database, req: &Request) -> Response {
     changed(req, input.and_then(|change| {
         db.execute("UPDATE notes SET status = ? WHERE id = ?", vec![Json::string(change.status), note_id(req)?])
     }))
+}
+
+struct Edit<'a> { id: u32, status: &'a str }
+impl<'a> Bind<'a> for Edit<'a> {
+    fn bind(fields: Fields<'a>) -> Result<Self, Invalid> {
+        fields.only(&["id", "status"])?;
+        let id = fields.u32("id", 1, 2147483646)?;
+        Ok(Self { id, status: status(&fields)? })
+    }
+}
+
+fn update_many(db: &mut Database, req: &Request) -> Result<Response, Response> {
+    let items = match req.json() {
+        Some(Json::Array(items)) if !items.is_empty() && items.len() <= 16 => items,
+        Some(_) => return Err(Response::error(422, "Expected 1 to 16 note changes")),
+        None => return Err(Response::error(415, "Expected JSON")),
+    };
+    let mut edits = Vec::with_capacity(items.len());
+    for item in items {
+        let edit = item.bind::<Edit>()?;
+        if edits.iter().any(|e: &Edit| e.id == edit.id) { return Err(Response::error(422, "Duplicate note ID")); }
+        edits.push(edit);
+    }
+    // Acquire row locks in a stable order even for overlapping submissions.
+    edits.sort_by_key(|e| e.id);
+    let writes: Vec<_> = edits.iter().map(|e| ("UPDATE notes SET status = ? WHERE id = ?", vec![Json::string(e.status), Json::u32(e.id)])).collect();
+    for count in db.execute_batch(&writes)? { db.expect_one(count, "A note was missing. No changes saved.")?; }
+    Ok(Response::empty(204))
 }
 
 fn can_remove(req: &Request, row: &Json) -> bool {

@@ -80,6 +80,37 @@ fn visit_markers_leave_unsupported_controls_native() {
 }
 
 #[test]
+fn nested_layouts_share_the_title_and_consume_borrowed_and_owned_content() {
+    use crate::{Layout, Page, Response};
+    struct Frame<'a>(&'a str);
+    impl Layout for Frame<'_> {
+        fn render<C: FnOnce(&mut Page)>(&self, ui: &mut Page, title: &str, content: C) {
+            ui.el(Tag::Section).label(self.0).attr(Attr::Title, title).with(content);
+        }
+    }
+    let outer = "Outer & shell".to_string();
+    let inner = "Inner".to_string();
+    let body = "<body>".to_string();
+    let response = Response::page(422, "A&B", &Frame(&outer).nest(Frame(&inner)), move |ui| {
+        ui.text(&body);
+        drop(body);
+    });
+    assert_eq!(response.status(), 422);
+    assert_eq!(response.title(), "A&B");
+    assert_eq!(response.body(), concat!("<section aria-label=\"Outer &amp; shell\" title=\"A&amp;B\">",
+        "<section aria-label=\"Inner\" title=\"A&amp;B\">&lt;body&gt;</section></section>"));
+}
+
+#[test]
+fn unsafe_stream_and_write_targets_do_not_enable_enhancement() {
+    let mut ui = View::<u8>::new();
+    ui.el(Tag::Section).live_region("rows", "//outside.test").empty();
+    ui.el(Tag::Section).live_region("two names", "/events").empty();
+    ui.post("/save").publish_via("/broadcast", "//outside.test").empty();
+    assert_eq!(ui.html(), "<section data-hum-region=\"rows\"></section><section></section><form method=\"post\" action=\"/save\"></form>");
+}
+
+#[test]
 fn rejected_field_links_its_escaped_message_to_the_editable_value() {
     let mut ui = View::<u8>::new();
     ui.input_field("item", "Item & size", Some("Use <100 characters"), |input| {

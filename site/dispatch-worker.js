@@ -22,20 +22,26 @@ function statement(db, [operation, sql, params]) {
   } finally { stmt.free(); }
 }
 
-function request(db, path, form) {
-  const line = form === undefined ? `GET\t${escapeField(path)}\t\t\t\n` :
-    `POST\t${escapeField(path)}\t\tapplication/x-www-form-urlencoded\t${escapeField(form)}\n`;
-  db.run(form === undefined ? 'PRAGMA query_only=ON; BEGIN' : 'PRAGMA query_only=OFF; BEGIN IMMEDIATE');
+function request(db, path, form, api) {
+  const method = api ? api.method : form === undefined ? 'GET' : 'POST';
+  const type = api ? 'application/json' : form === undefined ? '' : 'application/x-www-form-urlencoded';
+  const body = api ? JSON.stringify(api.body) : form ?? '';
+  const line = `${method}\t${escapeField(path)}\t\t${type}\t${escapeField(body)}\n`;
+  db.run(method === 'GET' ? 'PRAGMA query_only=ON; BEGIN' : 'PRAGMA query_only=OFF; BEGIN IMMEDIATE');
   let reply;
   try {
     let output = read(line);
-    for (let calls = 0; output.startsWith('SQL\t'); calls++) {
-      if (calls === 128) throw new Error('Too many operations.');
-      const value = statement(db, JSON.parse(output.slice(4)));
+    let calls = 0;
+    while (output.startsWith('SQL\t')) {
+      const call = JSON.parse(output.slice(4));
+      const batch = call[0] === 'batch';
+      calls += batch ? call[1].length : 1;
+      if (calls > 128) throw new Error('Too many operations.');
+      const value = batch ? call[1].map(([sql, args]) => statement(db, ['execute', sql, args])) : statement(db, call);
       output = read(JSON.stringify(value) + '\n');
     }
     reply = JSON.parse(output);
-    if (!['html', 'redirect', 'json'].includes(reply.kind)) throw new Error('Unexpected response.');
+    if (!['html', 'redirect', 'json', 'empty'].includes(reply.kind)) throw new Error('Unexpected response.');
     db.run(reply.status < 400 ? 'COMMIT' : 'ROLLBACK');
   } catch (error) {
     db.run('ROLLBACK');
@@ -54,8 +60,15 @@ Promise.all([boot(), initSqlJs({locateFile: name => new URL(name, import.meta.ur
   db.run('BEGIN');
   for (const step of JSON.parse(greeting.slice(prefix.length))) db.run(step.sql);
   db.run('COMMIT');
-  self.onmessage = ({data: {path, form}}) => {
-    try { postMessage(request(db, path, form)); } catch { stop(); }
+  self.onmessage = ({data: {path, form, api}}) => {
+    try {
+      if (!api) return postMessage(request(db, path, form));
+      if (api.method !== 'POST' && api.method !== 'PATCH') throw new Error('Unexpected method.');
+      const result = request(db, '/api/notes', undefined, api);
+      // Read again in a separate transaction. Never infer rollback from a status.
+      const notes = JSON.parse(request(db, '/api/notes').body);
+      postMessage({...request(db, '/'), lesson:{result, notes}});
+    } catch { stop(); }
   };
   postMessage({ready: true});
 }).catch(stop);

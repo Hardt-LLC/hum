@@ -80,13 +80,27 @@ export function parseCall(payload) {
   // non-integer spelling into an integer. Avoid constructing reviver contexts
   // on the common path; a match inside a string just takes the exact path.
   const call = /\d[.eE]/.test(payload) ? JSON.parse(payload, exactNumber) : JSON.parse(payload);
-  if (!Array.isArray(call) || call.length !== 3 || !['query','execute'].includes(call[0]) ||
-      !Array.isArray(call[2]) || call[2].length > 64) throw invalid();
-  for (const value of call[2]) {
+  if (!Array.isArray(call)) throw invalid();
+  if (call[0] === 'batch') {
+    const writes = call[1];
+    if (call.length !== 2 || !Array.isArray(writes) || !writes.length || writes.length > 16) throw invalid();
+    for (const pair of writes) {
+      if (!Array.isArray(pair) || pair.length !== 2) throw invalid();
+      validateBindings(pair[1]);
+    }
+  } else {
+    if (call.length !== 3 || (call[0] !== 'query' && call[0] !== 'execute')) throw invalid();
+    validateBindings(call[2]);
+  }
+  return call;
+}
+
+function validateBindings(params) {
+  if (!Array.isArray(params) || params.length > 64) throw invalid();
+  for (const value of params) {
     if (value !== null && !Number.isSafeInteger(value) &&
         !(typeof value === 'string' && value.isWellFormed() && !value.includes('\0'))) throw invalid();
   }
-  return call;
 }
 
 // Both drivers stream positional rows. Define own properties (even __proto__)

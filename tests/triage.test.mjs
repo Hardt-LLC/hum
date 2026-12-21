@@ -28,6 +28,10 @@ test('an unconfigured inbox reveals no workspace and writes nothing for an anony
   assert.match(await (await app.request('/')).text(), /HUM_ACCOUNTS/);
   assert.equal((await app.request(spaces)).status, 401);
   assert.equal((await app.form('/workspaces', {name:'Ghost'}, {headers:{'X-Hum-User':'alice'}})).status, 401);
+  const thread = spaces + '/1/issues/1/comments';
+  assert.equal((await app.request(thread)).status, 401);
+  assert.equal((await app.json('POST', thread, {body:'Anonymous'})).status, 401);
+  assert.equal((await app.form(thread.replace('/api', ''), {body:'Anonymous'})).status, 401);
 });
 
 test('invitations, issue revisions and audit history survive restart without crossing workspace boundaries', async t => {
@@ -111,6 +115,83 @@ test('invitations, issue revisions and audit history survive restart without cro
     const {issue: current, activity} = await json(await app.request(path, alice));
     assert.equal(current.title, 'Fix receipt'); assert.equal(current.status, 'closed'); assert.equal(current.revision, 3);
     assert.deepEqual(activity.map(r => r.revision), [3,2,1]);
+  });
+});
+
+test('discussion is append-only, attributed to accepted members and paged within one issue', async t => {
+  const {alice, bob, kim, keys, database} = fixture(t);
+  const start = t => testClient(t, {pkg, keys, database});
+  let team, thread, after;
+  await t.test('membership gates both transports and each issue has a separate thread', async t => {
+    const app = await start(t);
+    const create = async (name, who) => `${spaces}/${(await json(await app.json('POST', spaces, {name}, who), 201)).id}`;
+    const report = async (workspace, who, title) => {
+      const row = await json(await app.json('POST', workspace + '/issues', {title, details:'Investigating.'}, who), 201);
+      return `${workspace}/issues/${row.id}/comments`;
+    };
+    team = await create('Receiving', alice);
+    thread = await report(team, alice, 'First shipment');
+    const sibling = await report(team, alice, 'Second shipment');
+    const foreign = await report(await create('Shipping', kim), kim, 'Private shipment');
+    assert.equal((await app.json('POST', foreign, {body:'Other workspace note'}, kim)).status, 201);
+    assert.equal((await app.json('POST', sibling, {body:'Other issue note'}, alice)).status, 201);
+    assert.equal((await app.json('POST', team + '/invites', {account:'bob'}, alice)).status, 201);
+    const forged = {headers:{...kim.headers, 'X-Hum-User':'alice', 'X-Hum-Roles':'owner'}};
+    for (const visitor of [bob, forged]) {
+      assert.equal((await app.request(thread, visitor)).status, 404);
+      assert.equal((await app.json('POST', thread, {body:'Not a member'}, visitor)).status, 404);
+      assert.equal((await app.form(thread.replace('/api', ''), {body:'Not a member'}, visitor)).status, 404);
+    }
+    assert.equal((await app.json('POST', team + '/accept', {}, bob)).status, 204);
+    assert.deepEqual(await json(await app.request(thread, bob)), {comments:[], next_before:null});
+    assert.equal((await app.json('POST', foreign, {body:'Wrong tenant'}, bob)).status, 404);
+    const missing = team + '/issues/99/comments';
+    assert.equal((await app.request(missing, bob)).status, 404);
+    assert.equal((await app.json('POST', missing, {body:'No issue'}, bob)).status, 404);
+    const htmlThread = thread.replace('/api','');
+    for (const fields of [{form_account:'alice', body:'Alice draft'}, {body:'Unbound draft'}, {form_account:'alice', body:'Alice draft', review:'1'}]) {
+      const stale = await app.form(htmlThread, fields, bob);
+      assert.equal(stale.status, 409);
+      assert.doesNotMatch(await stale.text(), /Alice draft|Unbound draft|Post comment/);
+    }
+    for (const input of [{body:'  '}, {body:'x'.repeat(501)}, {body:'x\u0001y'}, {body:'note', author:'alice'}, {body:'note', team_id:2}, {body:'note', form_account:'bob'}, {body:'note', review:'1'}]) {
+      assert.equal((await app.json('POST', thread, input, bob)).status, 422);
+    }
+    const first = await json(await app.json('POST', thread, {body:' <em>Label</em> & seal\r\nNext line. '}, bob), 201);
+    assert.deepEqual([first.id, first.author, first.body], [1, 'bob', '<em>Label</em> & seal\nNext line.']);
+    assert.ok(first.recorded);
+    const limit = '\u{10400}'.repeat(498) + '\nA';
+    const boundary = await json(await app.json('POST', thread, {body:limit.replace('\n','\r\n')}, bob), 201);
+    assert.equal(boundary.body, limit);
+    for (let n = 3; n <= 13; n++) assert.equal((await app.json('POST', thread, {body:'Note ' + n}, alice)).status, 201);
+    const latest = await json(await app.request(thread, bob));
+    assert.deepEqual(latest.comments.map(c => c.id), [13,12,11,10,9,8,7,6,5,4,3,2]);
+    after = latest.next_before;
+    const htmlPath = thread.replace('/api','');
+    const page = await (await app.request(htmlPath, bob)).text();
+    assert.ok(page.includes(`href="${htmlPath}?before=${after}#comments"`));
+    assert.equal((await app.json('POST', team + '/billing/subscription', {revision:1, plan:'starter', status:'canceled'}, alice)).status, 204);
+    // Pausing intake doesn't close discussions. A later append must not move
+    // the older page or invalidate the issue editor.
+    assert.equal((await app.json('POST', thread, {body:'Just in'}, bob)).status, 201);
+    const detail = await json(await app.request(thread.slice(0, -'/comments'.length), alice));
+    assert.deepEqual([detail.issue.revision, detail.activity.length], [1,1]);
+    for (const suffix of ['?before=0','?before=2&before=3','?issue=2']) assert.equal((await app.request(thread + suffix, bob)).status, 400);
+    assert.deepEqual((await json(await app.request(foreign, kim))).comments.map(c => c.body), ['Other workspace note']);
+    assert.equal((await app.json('POST', team + '/remove', {account:'bob'}, alice)).status, 204);
+  });
+  await t.test('a removed member loses access without erasing earlier comments', async t => {
+    const app = await start(t);
+    assert.equal((await app.request(thread, bob)).status, 404);
+    assert.equal((await app.form(thread.replace('/api', ''), {body:'Stale form'}, bob)).status, 404);
+    const older = await json(await app.request(thread + '?before=' + after, alice));
+    assert.equal(older.next_before, null);
+    assert.deepEqual(older.comments.map(c => [c.id, c.author, c.body]), [[1, 'bob', '<em>Label</em> & seal\nNext line.']]);
+    const html = await (await app.request(thread.replace('/api', '') + '?before=' + after, alice)).text();
+    assert.match(html, /&lt;em&gt;Label&lt;\/em&gt; &amp; seal/);
+    assert.doesNotMatch(html, /<em>Label<\/em>/);
+    assert.ok(html.includes(`href="${thread.replace('/api','')}#comments"`));
+    assert.equal((await json(await app.request(thread, alice))).comments[0].body, 'Just in');
   });
 });
 
@@ -402,6 +483,10 @@ test('an older workspace retains its issue numbers, local access and historical 
     assert.equal((await app.request(team+'/billing',kim)).status,404);
     const previous = await json(await app.request(team+'/issues/1',alice));
     assert.equal(previous.issue.details,'Retain me.'); assert.equal(previous.issue.revision,2);
+    const thread = team + '/issues/1/comments';
+    assert.deepEqual(await json(await app.request(thread, alice)), {comments:[], next_before:null});
+    assert.equal((await app.json('POST', thread, {body:'Reviewed after upgrade'}, alice)).status,201);
+    assert.deepEqual(await json(await app.request(team+'/issues/1',alice)), previous);
     const next = await json(await app.json('POST',team+'/issues',{title:'Third',details:'Still accepting reports.'},alice),201);
     assert.equal(next.id,3);
     assert.equal((await app.json('POST',team+'/billing/subscription',{plan:'starter',status:'active',revision:1},alice)).status,204);
@@ -434,7 +519,7 @@ test('a PostgreSQL revision race commits only the winner and a removed member lo
   await admin.connect();
   let disposable = false;
   t.after(async () => {
-    try { if (disposable) await admin.query('DROP TABLE IF EXISTS public.triage_billing_activity, public.triage_usage, public.triage_subscriptions, public.triage_admin_activity, public.triage_activity, public.triage_issues, public.triage_members, public.triage_workspaces, public.triage_sequence, public.hum_migrations'); }
+    try { if (disposable) await admin.query('DROP TABLE IF EXISTS public.triage_comments, public.triage_billing_activity, public.triage_usage, public.triage_subscriptions, public.triage_admin_activity, public.triage_activity, public.triage_issues, public.triage_members, public.triage_workspaces, public.triage_sequence, public.hum_migrations'); }
     finally { await admin.end(); }
   });
   assert.equal((await admin.query("SELECT 1 FROM pg_class WHERE relnamespace='public'::regnamespace LIMIT 1")).rowCount, 0,
@@ -477,6 +562,23 @@ test('a PostgreSQL revision race commits only the winner and a removed member lo
     const snapshot = await json(await app.request('/api' + path, alice));
     assert.equal(snapshot.issue.title, lost ? 'First <copy>' : 'Second <copy>');
     assert.deepEqual(snapshot.activity.map(e => e.revision), [2,1]);
+    const thread = path + '/comments', notes = ['Checked <paper>', 'Checked <ink>'];
+    const posts = await overlap('LOCK TABLE triage_comments IN SHARE MODE', [], 'INSERT INTO triage_comments%',
+      () => notes.map(body => app.form(thread, {form_account:'bob', body}, bob)));
+    assert.deepEqual(posts.map(r => r.status).sort(), [303,409]);
+    const missed = posts.findIndex(r => r.status === 409);
+    const retry = await posts[missed].text();
+    assert.match(retry, /Comment not posted/);
+    assert.ok(retry.includes(notes[missed].replace('<','&lt;').replace('>','&gt;')));
+    const retained = {form_account:'bob', body:notes[missed]};
+    const review = await app.form(thread, {...retained, review:'1'}, bob);
+    assert.equal(review.status, 200);
+    const reviewPage = await review.text();
+    assert.ok(reviewPage.includes(notes[1-missed].replace('<','&lt;').replace('>','&gt;')));
+    assert.ok(reviewPage.includes(notes[missed].replace('<','&lt;').replace('>','&gt;') + '</textarea>'));
+    assert.deepEqual((await json(await app.request('/api' + thread, alice))).comments.map(c => c.body), [notes[1-missed]]);
+    assert.equal((await app.form(thread, retained, bob)).status, 303);
+    assert.deepEqual((await json(await app.request('/api' + thread, alice))).comments.map(c => c.body), [notes[missed], notes[1-missed]]);
     assert.equal((await app.json('POST', team + '/remove', {account:'bob'}, alice)).status, 204);
     assert.equal((await app.request('/api' + path, bob)).status, 404);
     assert.equal((await app.request(path, bob)).status, 404);

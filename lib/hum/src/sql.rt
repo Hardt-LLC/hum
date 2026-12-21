@@ -29,7 +29,7 @@ impl Database {
         // reply, unsupported binding, I/O failure, or unexpected result type.
         self.blocked.set(true);
         self.calls.set(crate::dispatch::statement(self.calls.get(), self.read_only, op == "execute", sql.len(), params.len())?);
-        if let Some(lease) = &self.postgres { return lease.request(self.read_only, op, sql, &params); }
+        if let Some(lease) = &self.postgres { return lease.with(|conn| conn.request(self.read_only, op, sql, &params)); }
         let mut payload = String::with_capacity(sql.len() + 24);
         payload.push_str("SQL\t[");
         crate::json::write_string(&mut payload, op);
@@ -38,6 +38,10 @@ impl Database {
         payload.push(',');
         Json::Array(params).write_to(&mut payload);
         payload.push_str("]\n");
+        Self::exchange(payload)
+    }
+
+    fn exchange(mut payload: String) -> Option<Json> {
         if payload.len() > MAX_BYTES + 5 { return None; } // Prefix and newline are not JSON.
         {
             let mut out = io::stdout().lock();
@@ -71,6 +75,37 @@ impl Database {
     /// Run one static INSERT, UPDATE or DELETE, returning directly changed rows.
     pub fn execute(&mut self, sql: &'static str, params: Vec<Json>) -> Result<u32, Response> {
         self.write_rows(sql, params)
+    }
+
+    /// Pipeline 1–16 static mutations. Each counts toward the request limit.
+    /// Counts are in input order; a zero is not an error. No independent commit.
+    pub fn execute_batch(&mut self, writes: &[(&'static str, Vec<Json>)]) -> Result<Vec<u32>, Response> {
+        if self.blocked.replace(true) { return Err(sql_error()); }
+        let counts = self.batch(writes).ok_or_else(sql_error)?;
+        self.blocked.set(false);
+        Ok(counts)
+    }
+
+    fn batch(&self, writes: &[(&'static str, Vec<Json>)]) -> Option<Vec<u32>> {
+        if writes.is_empty() || writes.len() > 16 { return None; }
+        for (sql, params) in writes {
+            self.calls.set(crate::dispatch::statement(self.calls.get(), self.read_only, true, sql.len(), params.len())?);
+        }
+        if let Some(lease) = &self.postgres { return lease.with(|conn| conn.batch(writes)); }
+        let mut payload = String::from("SQL\t[\"batch\",[");
+        for (i, (sql, params)) in writes.iter().enumerate() {
+            if i != 0 { payload.push(','); }
+            payload.push('[');
+            crate::json::write_string(&mut payload, sql);
+            payload.push(',');
+            crate::json::write_array(&mut payload, params);
+            payload.push(']');
+            if payload.len() > MAX_BYTES + 2 { return None; }
+        }
+        payload.push_str("]]\n");
+        let Json::Array(counts) = Self::exchange(payload)? else { return None; };
+        if counts.len() != writes.len() { return None; }
+        counts.iter().map(Json::as_u32).collect()
     }
 
     /// Require exactly one affected row. A mismatch vetoes commit even if the caller ignores the conflict.

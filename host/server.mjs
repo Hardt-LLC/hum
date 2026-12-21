@@ -50,11 +50,13 @@ export function createServer({ command, args = [], css, title = 'Hum', lang = 'e
   manifest, database, readers = 0, writers = 1, keys, identity, accounts, authMode, mailDir, sessionSeconds, redis, redisNamespace, jobRole,
   corsOrigins, requestsPerMinute, metrics = false, trustTraceparent = false, otlpTracesUrl, staticDir, uploadDir, s3, pageScript,
   maxSessions = 32, maxPerUser = proxy ? 6 : maxSessions, idleTimeoutMs = 15 * 60_000,
-  frameTimeoutMs = 30_000, shutdownTimeoutMs = 15_000, workerEnv = proxy ? {} : undefined }) {
+  frameTimeoutMs = 30_000, shutdownTimeoutMs = 15_000, preDrainMs = 0, workerEnv = proxy ? {} : undefined }) {
   if (typeof command !== 'string' || !command || command.includes('\0') || !Array.isArray(args) ||
       !args.every(arg => typeof arg === 'string' && !arg.includes('\0'))) throw new TypeError('Expected executable and argv.');
   for (const n of [maxSessions, maxPerUser, idleTimeoutMs, frameTimeoutMs, shutdownTimeoutMs])
     if (!Number.isInteger(n) || n < 1 || n > 0x7fffffff) throw new RangeError('Invalid session limit or timeout.');
+  if (!Number.isInteger(preDrainMs) || preDrainMs < 0 || preDrainMs > 60_000)
+    throw error(400, 'Expected a pre-drain grace period of 0 to 60000 milliseconds (HUM_PRE_DRAIN_MS).');
   if (!Number.isInteger(readers) || readers < 0 || readers > 8) throw new RangeError('Expected 0 to 8 read workers.');
   if (!Number.isInteger(writers) || writers < 1 || writers > 8) throw new RangeError('Expected 1 to 8 write workers.');
   if (accounts !== undefined) accounts = accountFile(accounts);
@@ -105,15 +107,18 @@ export function createServer({ command, args = [], css, title = 'Hum', lang = 'e
     } finally { await file.close(); }
   }
   const sessions = new Map();
-  let health, storage, attempts = 0, failures = 0, recoveries = 0, lastHealthy = 0;
+  const counters = () => ({attempts:0, failures:0, recoveries:0});
+  const recoveryCounts = {pool:counters()};
+  if (initial.shared) recoveryCounts.redis = counters();
+  let health, storage, lastHealthy = 0;
   const operations = createOperations({metrics, log, sessions, otlpTracesUrl, saturation: () => app.saturation(),
-    dependencies: () => ({...health.snapshot(), attempts, failures, recoveries, lastHealthy})});
+    dependencies: () => ({...health.snapshot(), recoveryCounts, lastHealthy})});
   const security = createSecurity({policy, access:initial.access, corsOrigins, requestsPerMinute, pageScript,
     onAuthenticated: trustTraceparent ? operations.continueTrace : undefined});
   const counts = new Map();
   const workers = new Set();
   const requiresHttp = initial.shared || initial.access || readers || writers > 1 || staticDir || uploadDir || s3 !== undefined || metrics || corsOrigins?.length || pageScript;
-  let draining, closed = false, probe, app, retry, recovery, ready = !requiresHttp;
+  let draining, closing = false, closed = false, probe, app, retry, recovery, ready = !requiresHttp;
 
   function stopAll() {
     for (const worker of workers) worker.stop();
@@ -164,14 +169,24 @@ export function createServer({ command, args = [], css, title = 'Hum', lang = 'e
     }
   }
 
+  // Withdraw pending probe responses without interrupting a SQL lane or Redis PING.
+  // Retain waiters only while the underlying check is active, not for the host lifetime.
+  const readinessWaiters = new Set();
+  function checkHealth() {
+    return new Promise((resolve, reject) => {
+      readinessWaiters.add(resolve);
+      health.ready().then(resolve, reject).finally(() => readinessWaiters.delete(resolve));
+    });
+  }
+
   async function route(req, res, path, check, trace) {
     if (check) {
       if (app) requestType(req);
-      const ok = path === '/healthz' || (ready && (!app || !draining && await health.ready()) && !draining);
+      const ok = path === '/healthz' || (ready && !draining && (!app || await checkHealth()) && !draining);
       if (ok && path === '/readyz') lastHealthy = Date.now() / 1000;
       return send(res, ok ? 200 : 503, 'text/plain', ok ? 'ok' : 'unavailable');
     }
-    if (draining) throw error(503, 'Service is shutting down.');
+    if (closing) throw error(503, 'Service is shutting down.');
     const user = security.authorize(req, res, path, !!app, trace);
     if (user === null) return; // The CORS preflight has already been answered.
     const script = moduleBytes && path === '/app.js';
@@ -274,25 +289,25 @@ export function createServer({ command, args = [], css, title = 'Hum', lang = 'e
 
   // Only preflight dependencies, never application exchanges. A dead pool's
   // replacement takes precedence over reconnecting its Redis socket.
-  function recover(restore, current, delay = 250) {
+  function recover(dependency, restore, current, ceiling = 500) {
     if (draining || closed || !current()) return;
     clearTimeout(retry);
     retry = setTimeout(() => {
       if (draining || closed || !current()) return;
-      attempts++;
+      const counts = recoveryCounts[dependency];
+      counts.attempts++;
       recovery = restore().then(() => {
-        if (draining || closed || !app.available) return;
-        recoveries++;
-        lastHealthy = Date.now() / 1000;
+        counts.recoveries++;
+        if (!draining && !closed && app.available) lastHealthy = Date.now() / 1000;
       }, () => {
-        if (draining || closed || !current()) return;
-        failures++;
-        recover(restore, current, Math.min(10_000, delay * 2));
+        counts.failures++;
+        recover(dependency, restore, current, Math.min(10_000, ceiling * 2));
       });
-    }, delay).unref();
+    }, ceiling * (1 + Math.random()) / 2).unref(); // Jitter even the first and capped retries across replicas.
   }
 
   async function detect(previous) {
+    if (draining || closed) throw error(503, 'Service is shutting down.');
     if (!previous) ready = false;
     const streamSet = previous ? createStreams() : streams;
     const group = [];
@@ -309,6 +324,7 @@ export function createServer({ command, args = [], css, title = 'Hum', lang = 'e
     let installed = false;
     try {
       const mode = await worker.probe();
+      if (draining || closed) throw error(503, 'Service is shutting down.');
       if (previous && (mode !== 'http' || !worker.sameProtocol(previous))) throw error(503, 'HTTP worker protocol changed.');
       const {shared, access} = previous && (initial.shared || initial.access?.open) ? services() : initial;
       if (mode === 'http') {
@@ -320,7 +336,7 @@ export function createServer({ command, args = [], css, title = 'Hum', lang = 'e
           // Redis holds no worker or SQL state. Replace just its connection,
           // including for volatile applications whose worker must not restart.
           const reconnect = () => shared.connect(() => {
-            if (installed) recover(reconnect, () => !worker.stopped);
+            if (installed) recover('redis', reconnect, () => !worker.stopped);
           });
           await reconnect();
           if (worker.stopped) { shared.close(); throw error(503, 'Application unavailable.'); }
@@ -343,7 +359,7 @@ export function createServer({ command, args = [], css, title = 'Hum', lang = 'e
           // A disconnect can precede the end of sibling workers or SQL sessions.
           // An unsuccessful finalization is not a commit receipt or a retry signal.
           await Promise.allSettled([candidate.settled(), ...group.map(w => w.closed)]);
-          recover(() => detect(worker), () => app === candidate);
+          recover('pool', () => detect(worker), () => app === candidate);
         });
         app = candidate; health = dependencies; streams = streamSet; installed = true;
       } else if (requiresHttp) {
@@ -361,26 +377,36 @@ export function createServer({ command, args = [], css, title = 'Hum', lang = 'e
   }
   // Initial probe calls share the original startup outcome, including failure.
   server.probe = () => probe ??= detect();
-  server.drain = () => {
-    if (draining) return draining;
+  async function shutdown() {
+    for (const withdraw of readinessWaiters) withdraw(false);
+    readinessWaiters.clear();
     log?.({event: 'draining', sessions: sessions.size});
     clearTimeout(retry);
     app?.stopScheduling();
+    // Only a serving listener needs time for routing changes to propagate.
+    if (preDrainMs && server.listening && ready) await new Promise(resolve => setTimeout(resolve, preDrainMs));
+    closing = true;
     streams.close();
-    draining = new Promise(resolve => {
-      const deadline = setTimeout(() => {
-        server.closeAllConnections();
-        stopAll();
-      }, shutdownTimeoutMs).unref();
-      server.close(async () => {
-        const flushed = operations.flush(shutdownTimeoutMs);
-        await app?.settled();
-        clearTimeout(deadline);
-        stopAll(); // Also closes a preflight worker that never acquired a listener.
-        await Promise.all([recovery, flushed, ...Array.from(workers, worker => worker.closed)]);
-        resolve();
-      });
-    });
+    const deadline = setTimeout(() => {
+      server.closeAllConnections();
+      stopAll();
+    }, shutdownTimeoutMs).unref();
+    try {
+      await new Promise(resolve => server.close(resolve));
+      const flushed = operations.flush(shutdownTimeoutMs);
+      try { await app?.settled(); }
+      finally {
+        stopAll(); // Also cancels an initial probe that never acquired a listener.
+        await Promise.all([probe?.catch(() => {}), recovery, flushed, ...Array.from(workers, worker => worker.closed)]);
+      }
+    } finally { clearTimeout(deadline); }
+  }
+  server.drain = () => {
+    if (!draining) {
+      const {promise, resolve} = Promise.withResolvers();
+      draining = promise; // Withdraw readiness before any callback; repeated stops share one deadline.
+      resolve(shutdown());
+    }
     return draining;
   };
   return server;
@@ -402,6 +428,8 @@ async function main(argv) {
   options.database = process.env.HUM_DATABASE ?? options.database ?? (production ? '/var/lib/hum/app.sqlite' : undefined);
   options.readers = Number(process.env.HUM_READERS ?? 0);
   options.writers = Number(process.env.HUM_WRITERS ?? 1);
+  const grace = process.env.HUM_PRE_DRAIN_MS;
+  if (grace !== undefined) options.preDrainMs = /^\d+$/.test(grace) ? Number(grace) : NaN;
   options.accounts = process.env.HUM_ACCOUNTS;
   options.authMode = process.env.HUM_AUTH_MODE;
   options.mailDir = process.env.HUM_MAIL_DIR;

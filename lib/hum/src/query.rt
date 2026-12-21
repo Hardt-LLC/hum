@@ -313,11 +313,14 @@ pub(crate) struct Statement { pub(crate) sql: String, pub(crate) params: Vec<Jso
 impl Statement {
     fn new(prefix: &str) -> Self { Self { sql: prefix.to_string(), params: Vec::new() } }
     fn filters(&mut self, filters: Vec<Predicate<'_>>, owns: impl Fn(Column) -> bool) -> Option<()> {
-        if filters.len() > 64 { return None; }
         let mut leaves = 0;
+        self.predicates(&filters, " WHERE ", owns, &mut leaves)
+    }
+    fn predicates(&mut self, filters: &[Predicate<'_>], first: &str, owns: impl Fn(Column) -> bool, leaves: &mut usize) -> Option<()> {
+        if filters.len() > 64 { return None; }
         for (i, p) in filters.iter().enumerate() {
-            self.sql.push_str(if i == 0 { " WHERE " } else { " AND " });
-            p.write(self, &owns, &mut leaves, 0)?;
+            self.sql.push_str(if i == 0 { first } else { " AND " });
+            p.write(self, &owns, leaves, 0)?;
         }
         (self.sql.len() <= 8192).then_some(())
     }
@@ -359,7 +362,7 @@ impl Relation {
 enum Source<'a> {
     Single(Table, &'a [Column]), Joined(Relation, &'a [(Column, &'static str)]),
     Model(Table, &'static [Column]), Related(Relation, &'static [Column], &'static [Column]),
-    Grouped(Column, Grouping), Collection(model::CollectionPage),
+    Grouped(Column, Grouping), Collection(model::CollectionPage, &'a [Predicate<'a>]),
     Invalid,
 }
 
@@ -425,7 +428,7 @@ impl Source<'_> {
                 grouping.project(sql, key);
                 sql.push_str(" FROM "); sql.push_str(key.table.name);
             }
-            Self::Collection(_) | Self::Invalid => return None,
+            Self::Collection(..) | Self::Invalid => return None,
         }
         for join in joins { join.write_join(sql); }
         Some(())
@@ -490,10 +493,10 @@ impl<'a, T> Select<'a, T> {
     }
 
     pub(crate) fn build(self) -> Option<Statement> {
-        if let Source::Collection(page) = self.source {
-            // An outer limit or predicate could silently cut off a collection.
-            if !self.filters.is_empty() || self.order.is_some() || self.limit.is_some() || self.page.is_some() { return None; }
-            return page.build();
+        if let Source::Collection(page, children) = self.source {
+            // The page owns its order and limit; filters on parents run before that limit.
+            if self.order.is_some() || self.limit.is_some() || self.page.is_some() { return None; }
+            return page.build(&self.filters, children);
         }
         let mut stmt = Statement::new("SELECT ");
         let source = self.source;

@@ -64,6 +64,27 @@ fn home() -> Response {
 
 Import `Component`, `Layout`, `Page`, `Response`, `Tag` and `View` from `hum`. Text is escaped at the point of rendering. For one-off markup, `Response::html` still accepts a closure directly. See [Dispatch](dispatch-app.html#layout) for a layout that changes navigation when a session is present.
 
+Use `outer.nest(inner)` when a section needs its own heading, navigation or form around the page content. Both layouts receive the document title and render into the same page. Render order is outer → inner → content; each layout decides where to call its `FnOnce`. No intermediate HTML strings, escaping exceptions or `'static` bounds are needed. For example, use the `Site` and `Label` above with a section that borrows its heading:
+
+```rt A shell around a borrowed section
+struct Panel<'a>(&'a str);
+
+impl Layout for Panel<'_> {
+    fn render<C: FnOnce(&mut Page)>(&self, ui: &mut Page, _: &str, content: C) {
+        ui.el(Tag::Section).with(|ui| {
+            ui.el(Tag::H2).text(self.0);
+            content(ui);
+        });
+    }
+}
+
+fn section(heading: &str, message: &str) -> Response {
+    Response::page(200, "Dispatch", &Site.nest(Panel(heading)), |ui| {
+        ui.component(&Label(message));
+    })
+}
+```
+
 ## Finish each element {#linear}
 
 `ui.el(tag)` lends the view to an `Element`. The element is a linear Rattle value with no `Drop` implementation. You must consume it before you can use the original view again.
@@ -128,3 +149,29 @@ Keep unsaved controls **outside** regions updated by unrelated actions. The task
 While a submission is pending, marked POST buttons are disabled. The last requested filter runs after a successful update. A validation error or an uncertain outcome stays visible instead. Pages loaded directly through POST keep native navigation until the next GET. If another tab switches accounts, the next visit reloads the complete page. The host rejects an enhanced submission from the old identity before running the handler. This check does not replace authentication or route permissions.
 
 Only mark same-origin links and URL-encoded GET/POST forms intended for partial visits. Downloads, fragments, modified link clicks, other windows, multipart forms, account routes and credential fields stay native. Don’t mark sign-in, sign-out, payment, secret-bearing or file operations. A GET that cannot supply the region falls back to ordinary navigation. If a POST result cannot be confirmed, the module offers a GET to check the current page; it does not automatically send the form again. Scripts in fetched regions do not run.
+
+## Refresh a region from a server event {#live-regions}
+
+In a Hum checkout, start a private task board with the visits module enabled:
+
+```
+keys=$(mktemp -d)/accounts
+./hum key reviewer "$keys"
+HUM_KEYS="$keys" HUM_VISITS=1 ./hum dev examples/server
+```
+
+Open the board, sign in with the printed key, then open the **signed-in address** in a second tab. Select **Open** there and type a draft without submitting it. Add a task in the first tab, then mark it complete. The second tab shows the new row and then removes it; its draft, focus and filter do not change. The task board shares one list among all admitted users. This example's notification channel is reserved for signed-in sessions; its messages contain only `changed`, never task titles, identities or HTML.
+
+Use `.live_region("tasks", "/board/events")` **instead of** `.region("tasks")` on the list container. The stream is a same-origin, root-relative GET handled by `Response::events` on a server-selected channel. Each connection (including a reconnect) and each message invalidate the region. Hum reads the **current** bookmark, checks its identity and replaces only the matching region with the server’s HTML. It never executes or renders event data. Connections to the same endpoint are shared; leaving the page closes them. There is no replay log, polling loop or claim that every write was delivered. A disconnected reader can always navigate normally.
+
+Keep drafts outside the live region. Focus inside a control or an edited field in the region defers its automatic replacement; a user-requested visit can still replace it. Background reads don't push history, change the title, steal focus, or navigate on failure. An explicit visit wins a race with a pending refresh, and a failed submission stays visible.
+
+To publish without changing a native form’s redirect, give a visited POST form a **separate** checked write endpoint and a bookmark to read after success:
+
+```rt A form with a publishing counterpart
+ui.post("/tasks/1").visit("tasks").publish_via("/board/tasks/1", "/").with(|ui| {
+    ui.el(Tag::Button).attr(Attr::Name, "done").attr(Attr::Value, "true").text("Complete");
+});
+```
+
+The enhanced form submits **once**, to `/board/tasks/1`. That handler enforces the session policy, validates the task ID and fields, updates the board and returns `Response::publish` on the **same channel** as the authorized reader. On `204` the module fetches `/` as a GET; validation HTML can instead render the rejected values. If confirmation is lost it never retries either write route. Without the module the form posts to `/tasks/1` and follows its normal redirect. Guests, native listeners and the existing `/api/tasks` JSON endpoints keep their original behavior; those writes do **not** broadcast. The hosted `/board/tasks` and `/board/tasks/:id` routes also accept checked JSON from a signed-in session. See [streams and authorization](streams.html#routes) before choosing a channel for private data.

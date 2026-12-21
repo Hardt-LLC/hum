@@ -1,5 +1,5 @@
 //! Typed projections over the same bound statement and transaction as raw rows.
-use super::{Assignment, Column, Integer, Json, Order, Relation, Select, Source, Statement, Table, Text, safe_integer};
+use super::{Assignment, Column, Integer, Json, Order, Predicate, Relation, Select, Source, Statement, Table, Text, safe_integer};
 use std::fmt::Write;
 
 pub(super) fn same_column(a: Column, b: Column) -> bool {
@@ -166,7 +166,7 @@ pub(super) struct CollectionPage {
 }
 
 impl CollectionPage {
-    pub(super) fn build(self) -> Option<Statement> {
+    pub(super) fn build(self, parent_filters: &[Predicate<'_>], child_filters: &[Predicate<'_>]) -> Option<Statement> {
         let r = self.relation;
         let (pk, fk) = (r.keys.0, r.keys.1);
         let child = self.child_id.0.table;
@@ -191,14 +191,18 @@ impl CollectionPage {
             stmt.sql.push_str(c.name);
         }
         write!(stmt.sql, " FROM {}", r.left.name).unwrap();
+        let mut leaves = 0;
+        stmt.predicates(parent_filters, " WHERE ", |c| declared(self.parents, c), &mut leaves)?;
         if let Some(after) = self.after {
-            write!(stmt.sql, " WHERE {} > ?", pk.name).unwrap();
+            stmt.sql.push_str(if parent_filters.is_empty() { " WHERE " } else { " AND " });
+            write!(stmt.sql, "{} > ?", pk.name).unwrap();
             super::Value::Integer(after).bind(&mut stmt.params)?;
         }
         write!(stmt.sql, " ORDER BY {} ASC LIMIT ?) AS {}", pk.name, r.left.name).unwrap();
         super::Value::Integer(i64::from(self.size)).bind(&mut stmt.params)?;
         r.write_join(&mut stmt.sql);
         if let Some(target) = self.link_child { r.right.left_join(child, target.matches(self.child_id)).write_join(&mut stmt.sql); }
+        stmt.predicates(child_filters, " AND ", |c| declared(self.children, c), &mut leaves)?;
         stmt.sql.push_str(" ORDER BY "); pk.qualified(&mut stmt.sql);
         stmt.sql.push_str(" ASC,"); self.child_id.0.qualified(&mut stmt.sql); stmt.sql.push_str(self.child_order.sql());
         if stmt.sql.len() > 8192 { None } else { Some(stmt) }
@@ -254,21 +258,27 @@ impl Relation {
     /// Page by a unique non-null integer parent key; order children by their unique integer ID.
     /// Requires a left join from parent to child. An oversized result fails, never truncates.
     pub fn collection<'a, P: Model, C: Model>(self, child_id: Integer, after: Option<i64>, size: u32) -> Select<'a, (P, Vec<C>)> {
-        self.collection_page::<P, C>(None, child_id, Order::Asc, after, size)
+        self.collection_where::<P, C>(child_id, &[], after, size)
+    }
+
+    /// Limit the members of a direct child collection, not the parents in the page.
+    /// All child predicates belong to the left join's ON clause. A parent with no match stays.
+    pub fn collection_where<'a, P: Model, C: Model>(self, child_id: Integer, filters: &'a [Predicate<'a>], after: Option<i64>, size: u32) -> Select<'a, (P, Vec<C>)> {
+        self.collection_page::<P, C>(None, child_id, Order::Asc, filters, after, size)
     }
 
     /// Page whole parents through a link table in one query. Start with a parent-to-link
     /// left join; supply the link's other integer key, the child primary key and its order.
     pub fn through<'a, P: Model, C: Model>(self, link_child: Integer, child_id: Integer, order: Order, after: Option<i64>, size: u32) -> Select<'a, (P, Vec<C>)> {
-        self.collection_page::<P, C>(Some(link_child), child_id, order, after, size)
+        self.collection_page::<P, C>(Some(link_child), child_id, order, &[], after, size)
     }
 
-    fn collection_page<'a, P: Model, C: Model>(self, link_child: Option<Integer>, child_id: Integer, child_order: Order, after: Option<i64>, size: u32) -> Select<'a, (P, Vec<C>)> {
+    fn collection_page<'a, P: Model, C: Model>(self, link_child: Option<Integer>, child_id: Integer, child_order: Order, filters: &'a [Predicate<'a>], after: Option<i64>, size: u32) -> Select<'a, (P, Vec<C>)> {
         let source = if self.left.name == P::TABLE.name && child_id.0.table.name == C::TABLE.name {
-            Source::Collection(CollectionPage { relation: self, parents: P::COLUMNS, children: C::COLUMNS, child_id, link_child, child_order, after, size })
+            Source::Collection(CollectionPage { relation: self, parents: P::COLUMNS, children: C::COLUMNS, child_id, link_child, child_order, after, size }, filters)
         } else { Source::Invalid };
         Select::typed(source, |source, rows| match source {
-            Source::Collection(page) => page.groups::<P, C>(rows), _ => None,
+            Source::Collection(page, _) => page.groups::<P, C>(rows), _ => None,
         })
     }
 }
@@ -480,6 +490,38 @@ mod tests {
         assert!(query().filter(FK.eq(2)).build().is_none());
         assert!(rel.collection::<Brand, Entry>(ID, None, 1).build().is_none());
         assert!(rel.collection::<Brand, Entry>(ARTICLE_ID, None, 257).build().is_none());
+    }
+
+    #[test]
+    fn collection_predicates_scope_parent_selection_separately_from_child_membership() {
+        use crate::query::Predicate;
+        const ARTICLE_ID: Integer = A.integer("id");
+        const TITLE: Text = A.text("title");
+        crate::model! { struct Entry(A) { id: i64 => ARTICLE_ID, brand: Option<i64> => FK, title: String => TITLE } }
+        let key = ID.matches(FK);
+        let rel = B.left_join(A, key);
+        let alternatives = [TITLE.eq("a'b?"), ARTICLE_ID.eq(12)];
+        let stmt = rel.collection_where::<Brand, Entry>(ARTICLE_ID, &[Predicate::any(&alternatives)], Some(5), 1)
+            .filter(Predicate::exists::<Entry>(key, &[TITLE.eq("other")])).build().unwrap();
+        assert_eq!(stmt.params, vec![Json::string("other"), Json::i64(5), Json::i64(1), Json::string("a'b?"), Json::i64(12)]);
+        assert!(stmt.sql.contains("WHERE EXISTS (SELECT 1 FROM articles WHERE brands.id = articles.brand_id AND articles.title = ?) AND id > ? ORDER BY id ASC LIMIT ?) AS brands LEFT JOIN articles ON brands.id = articles.brand_id AND (articles.title = ? OR articles.id = ?) ORDER BY brands.id ASC,articles.id ASC"));
+        for invalid in [NAME.eq("parent"), A.integer("title").eq(1), A.integer("other").ge(0), Predicate::all(&[])] {
+            assert!(rel.collection_where::<Brand, Entry>(ARTICLE_ID, &[invalid], None, 1).build().is_none());
+        }
+        assert!(rel.collection_where::<Entry, Brand>(ARTICLE_ID, &[], None, 1).build().is_none());
+        assert!(rel.collection_where::<Brand, Entry>(ARTICLE_ID, &[TITLE.eq("a")], None, 1).limit(1).build().is_none());
+        let leaves: Vec<_> = (0..64).map(|_| FK.ge(0)).collect();
+        assert!(rel.collection_where::<Brand, Entry>(ARTICLE_ID, &leaves[..62], Some(3), 2).build().is_some());
+        assert!(rel.collection_where::<Brand, Entry>(ARTICLE_ID, &leaves[..63], Some(3), 2).build().is_none());
+        let leaves: Vec<_> = (0..64).map(|_| FK.column().is_not_null()).collect();
+        assert!(rel.collection_where::<Brand, Entry>(ARTICLE_ID, &leaves, None, 1).build().is_some());
+        assert!(rel.collection_where::<Brand, Entry>(ARTICLE_ID, &leaves, None, 1).filter(ID.ge(0)).build().is_none());
+        fn nested(filters: &[Predicate<'_>], n: u32) -> bool {
+            if n == 0 { return B.left_join(A, ID.matches(FK)).collection_where::<Brand, Entry>(ARTICLE_ID, filters, None, 1).build().is_some(); }
+            nested(&[Predicate::any(filters)], n - 1)
+        }
+        assert!(nested(&[TITLE.eq("a")], 16));
+        assert!(!nested(&[TITLE.eq("a")], 17));
     }
 
     #[test]

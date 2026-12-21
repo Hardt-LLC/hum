@@ -235,7 +235,7 @@ test('a GET form includes repeated fields and the chosen button in its bookmark'
   assert.equal(await field.inputValue(), 'Keep me');
 });
 
-async function holdOpenFilter(page, link) {
+async function pauseOpenBody(page) {
   await page.evaluate(() => {
     const fetchPage = window.fetch;
     window.fetch = async (...args) => {
@@ -251,9 +251,17 @@ async function holdOpenFilter(page, link) {
       return result;
     };
   });
-  await link('Open').click();
+}
+
+async function heldBody(page) {
   await page.waitForFunction(() => typeof window.releaseFirstBody === 'function');
   return () => page.evaluate(async () => { window.releaseFirstBody(); await new Promise(requestAnimationFrame); });
+}
+
+async function holdOpenFilter(page, link) {
+  await pauseOpenBody(page);
+  await link('Open').click();
+  return heldBody(page);
 }
 
 test('a fragment visit supersedes a slow filter even before the first region update', async t => {
@@ -342,6 +350,127 @@ test('changing accounts in another tab refreshes the whole shell and cannot subm
   const tasks = await (await page.request.get(new URL('/api/tasks', page.url()).href)).json();
   assert.equal(new URL(page.url()).hash, '#new-task');
   assert.ok(!tasks.some(task => task.title === 'Logout'));
+});
+
+async function signedBoard(t) {
+  const dir = mkdtempSync(join(tmpdir(), 'hum-board-updates-'));
+  t.after(() => rmSync(dir, {recursive:true, force:true}));
+  const keys = join(dir, 'keys');
+  const key = execFileSync('./hum', ['key', 'reviewer', keys], {encoding:'utf8'}).trim();
+  const {page: writer, field} = await board(t, true, {keys});
+  await writer.getByLabel('Access key').fill(key);
+  await writer.getByRole('button', {name:'Sign in'}).click();
+  await writer.getByText('Signed in as reviewer').waitFor();
+  return {writer, field, origin:new URL(writer.url()).origin}; // Login uses a dedicated origin.
+}
+
+test('two signed-in boards refresh filtered rows without losing a draft, focus or history', async t => {
+  const {writer, field, origin} = await signedBoard(t);
+  const reader = await writer.context().newPage();
+  const bookmark = `${origin}/?state=open`;
+  const connected = reader.waitForResponse(r => r.url() === `${origin}/board/events` && r.status() === 200);
+  await reader.goto(bookmark);
+  await connected;
+  const draft = reader.getByLabel('New task');
+  await draft.fill('My unsent draft');
+  const before = await reader.evaluate(() => history.length);
+  const requests = [];
+  reader.on('request', req => { if (req.method() !== 'GET' || req.isNavigationRequest()) requests.push(req.url()); });
+  await field.fill('Confirm <release>');
+  await field.press('Enter');
+  await reader.getByText('Confirm <release>', {exact:true}).waitFor();
+  await writer.getByRole('button', {name:'Complete Confirm <release>'}).click();
+  await reader.getByText('Confirm <release>', {exact:true}).waitFor({state:'detached'});
+  assert.equal(await draft.inputValue(), 'My unsent draft');
+  assert.ok(await draft.evaluate(el => document.activeElement === el));
+  assert.equal(reader.url(), bookmark);
+  assert.equal(await reader.evaluate(() => history.length), before);
+  assert.deepEqual(requests, []);
+  const tasks = await (await reader.request.get(`${origin}/api/tasks`)).json();
+  assert.deepEqual(tasks.filter(task => task.title === 'Confirm <release>'), [{id:3, title:'Confirm <release>', done:true}]);
+});
+
+test('a notification about a lost publishing POST never replays the write or erases its warning', async t => {
+  const {writer, origin, field} = await signedBoard(t);
+  const writes = [];
+  writer.on('request', req => { if (req.method() === 'POST') writes.push(req.url()); });
+  await writer.route(`${origin}/board/tasks`, async route => {
+    const committed = await route.fetch({maxRedirects:0});
+    assert.equal(committed.status(), 204);
+    await route.abort();
+  });
+  await field.fill('Published once');
+  await writer.getByRole('button', {name:'Add task'}).evaluate(button => {
+    button.form.requestSubmit(button); button.form.requestSubmit(button);
+  });
+  const check = writer.getByRole('link', {name:'Check current page'});
+  await check.waitFor();
+  assert.equal(await field.inputValue(), 'Published once');
+  await check.click();
+  await writer.getByText('Published once', {exact:true}).waitFor();
+  assert.deepEqual(writes, [`${origin}/board/tasks`]);
+  const tasks = await (await writer.request.get(`${origin}/api/tasks`)).json();
+  assert.equal(tasks.filter(t => t.title === 'Published once').length, 1);
+});
+
+test('reconnecting to the stream reads changes missed while disconnected', async t => {
+  const {writer, origin} = await signedBoard(t);
+  const reader = await writer.context().newPage();
+  const events = `${origin}/board/events`, bookmark = `${origin}/?state=open`;
+  let attempts = 0;
+  const resume = Promise.withResolvers();
+  await reader.route(events, async route => {
+    if (!attempts++) {
+      // End a real EventSource response cleanly; the browser reconnects. Event
+      // data must never become a request target or inserted markup.
+      return route.fulfill({contentType:'text/event-stream', body:'retry: 100\ndata: <b>not a board row</b>\n\n'});
+    }
+    await resume.promise;
+    return route.continue();
+  });
+  let connections = 0;
+  const reconnect = reader.waitForRequest(req => req.url() === events && ++connections === 2);
+  await reader.goto(bookmark);
+  try {
+    await reconnect;
+    const changed = await writer.request.patch(`${origin}/api/tasks/2`, {headers:{Origin:origin}, data:{done:false}});
+    assert.equal(changed.status(), 200); // The ordinary JSON endpoint does not announce.
+    const fresh = reader.waitForResponse(r => r.url() === bookmark && r.request().resourceType() === 'fetch');
+    resume.resolve();
+    await fresh;
+    await reader.getByRole('button', {name:'Complete Run the library tests'}).waitFor();
+    assert.equal(await reader.getByText('not a board row').count(), 0);
+    assert.equal(reader.url(), bookmark);
+  } finally { resume.resolve(); }
+});
+
+test('a draft edited during a live GET survives its late body and the next visit uses the chosen filter', async t => {
+  const {writer, origin} = await signedBoard(t);
+  const reader = await writer.context().newPage();
+  const bookmark = `${origin}/?state=open`;
+  const connected = reader.waitForResponse(r => r.url() === bookmark && r.request().resourceType() === 'fetch');
+  await reader.goto(bookmark);
+  await (await connected).finished();
+  await pauseOpenBody(reader);
+  const rejected = await writer.request.post(`${origin}/board/tasks/2`, {headers:{Origin:origin}, data:{done:'false'}});
+  assert.equal(rejected.status(), 422);
+  const changed = await writer.request.post(`${origin}/board/tasks/2`, {headers:{Origin:origin}, data:{done:false}});
+  assert.equal(changed.status(), 204);
+  const release = await heldBody(reader);
+  // This board normally keeps the draft outside the list. Exercise a different
+  // consumer that has an editable field *inside* its subscribed region.
+  await reader.locator('[data-hum-region="tasks"]').evaluate(region => {
+    const input = document.createElement('input'); input.setAttribute('aria-label', 'Row note'); region.append(input);
+  });
+  const draft = reader.getByLabel('Row note');
+  await draft.fill('Keep this local edit');
+  await reader.getByLabel('New task').focus();
+  await release();
+  assert.equal(await draft.inputValue(), 'Keep this local edit');
+  assert.equal(await reader.getByRole('button', {name:'Complete Run the library tests'}).count(), 0);
+  await reader.getByRole('link', {name:'Done', exact:true}).click();
+  await reader.getByText('No completed tasks.', {exact:true}).waitFor();
+  assert.equal(reader.url(), `${origin}/?state=done`);
 });
 
 test('multipart, credentials outside the form and sign-out actions remain native', async t => {

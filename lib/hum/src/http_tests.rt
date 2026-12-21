@@ -237,7 +237,7 @@ struct TeamTicket<'a> { team: &'a str, ticket: Ticket<'a> }
 
 #[test]
 fn declared_api_routes_bind_then_encode_the_same_contract_they_publish() {
-    use crate::{Json, api_route};
+    use crate::{Json, api_route, api_routes};
     fn patch<'a>(calls: &mut u32, req: &Request, key: TicketKey<'a>, edit: TicketEdit<'a>) -> Result<TeamTicket<'a>, Response> {
         assert_eq!(req.method(), "PATCH");
         if key.id == 0 { return Err(Response::text(409, "reserved")); }
@@ -245,15 +245,27 @@ fn declared_api_routes_bind_then_encode_the_same_contract_they_publish() {
         *calls += 1;
         Ok(TeamTicket { team: key.team, ticket: Ticket { id: key.id, title: edit.title, done: edit.done } })
     }
+    struct Reserved;
+    impl From<Reserved> for Response {
+        fn from(_: Reserved) -> Response { Response::error(409, "Reserved ticket") }
+    }
+    fn remove(calls: &mut u32, key: TicketKey<'_>) -> Result<(), Reserved> {
+        if key.id == 0 { return Err(Reserved); }
+        *calls += 1;
+        Ok(())
+    }
     fn lookup<'a>(_: &u32, key: TicketKey<'a>) -> Result<&'a str, Response> { Ok(key.team) }
-    fn search<'a>(_: &u32, edit: TicketEdit<'a>) -> Result<&'a str, Response> { Ok(edit.title) }
+    fn search<'a, E: From<Response>>(_: &u32, edit: TicketEdit<'a>) -> Result<&'a str, E> { Ok(edit.title) }
     fn submit(_: &mut u32, edit: TicketEdit<'_>) -> Result<bool, Response> { Ok(edit.done.unwrap_or(false)) }
     let mut app = Router::new(0u32);
-    let mut ops = vec![api_route!(app, read, "/search", "Search", query: TicketEdit<'_> => 200, &str, search),
+    let mut ops = vec![api_route!(app, read, "/search", "Search", query: TicketEdit<'_> => 200, &str, search::<Response>),
                        api_route!(app, post, "/submit", "Submit", json: TicketEdit<'_> => 201, bool, submit),
                        api_route!(app, put, "/submit", "Replace", form: TicketEdit<'_> => 200, bool, submit)];
     app.group("/teams/:team", |teams| teams.group("/tickets/:id", |tickets| {
-        ops.push(api_route!(tickets, read, "/", "Look up", path: TicketKey<'_> => 200, &str, lookup));
+        ops.extend(api_routes!(tickets;
+            (read, "/", "Look up", path: TicketKey<'_> => 200, &str, lookup),
+            (delete, "/", "Remove", path: TicketKey<'_> => no_content, remove) errors [409 => "Reserved ticket"],
+        ));
         ops.push(api_route!(tickets, patch, "/", "Edit", request, path: TicketKey<'_>, body: TicketEdit<'_> => 200, TeamTicket<'_>, patch)
             .response(409, "Reserved ticket")
             .also_response(422, "text/plain", crate::ApiSchema::String, "Invalid fields or archived ticket"));
@@ -281,7 +293,14 @@ fn declared_api_routes_bind_then_encode_the_same_contract_they_publish() {
         assert_eq!(reply.status(), 200);
         assert_eq!(Json::parse(reply.body()), Json::parse(expected));
     }
+    assert_eq!(app.handle("DELETE", "/teams/a/tickets/no", "", "").status(), 400);
+    let reserved = app.handle("DELETE", "/teams/a/tickets/0", "", "");
+    assert_eq!((reserved.status(), reserved.kind(), reserved.body()), (409, "json", r#"{"error":"Reserved ticket"}"#));
     assert_eq!(app.state, 2);
+    assert_eq!(app.handle("DELETE", path, json, "{").status(), 400);
+    let deleted = app.handle("DELETE", path, json, "");
+    assert_eq!((deleted.status(), deleted.kind(), deleted.body()), (204, "empty", ""));
+    assert_eq!(app.state, 3);
     assert!(app.reads_only());
     assert_eq!(app.handle("GET", path, "", "").body(), "\"é\"");
     assert_eq!(app.handle("GET", "/search?title=a&title=b", "", "").status(), 400);
@@ -297,6 +316,11 @@ fn declared_api_routes_bind_then_encode_the_same_contract_they_publish() {
     }
     let spec = Json::parse(app.handle("GET", "/openapi.json", "", "").body()).unwrap();
     assert_eq!(spec.get("openapi").unwrap().as_str(), Some("3.1.0"));
+    let delete = at(&spec, &["paths", "/teams/{team}/tickets/{id}", "delete"]);
+    assert!(delete.get("requestBody").is_none());
+    assert!(at(delete, &["responses", "204"]).get("content").is_none());
+    assert_eq!(at(delete, &["responses", "409", "content", json, "schema", "required"]), &Json::parse(r#"["error"]"#).unwrap());
+    assert!(at(&spec, &["paths", "/teams/{team}/tickets/{id}", "get", "responses"]).get("409").is_none());
     let op = at(&spec, &["paths", "/teams/{team}/tickets/{id}", "patch"]);
     let Json::Array(params) = at(op, &["parameters"]) else { panic!("missing path parameters") };
     assert_eq!(params.len(), 2);

@@ -54,6 +54,9 @@ test('HTML, forms and JSON use one shared application, not document sessions', a
   assert.equal(removed.status, 204);
   assert.equal(await removed.text(), '');
   assert.equal((await request(one)).status, 404);
+  const defaults = {method: 'DELETE', headers: {'Content-Type': 'application/json'}};
+  assert.equal((await request(one, {...defaults, body: '{'})).status, 400);
+  assert.equal((await request(one, defaults)).status, 404);
   const form = await request('/tasks', {method: 'POST', body: new URLSearchParams({title: 'Read A+B & C'})});
   assert.equal(form.status, 303);
   assert.equal(form.headers.get('location'), '/');

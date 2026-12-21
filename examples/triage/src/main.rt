@@ -28,6 +28,7 @@ const MIGRATIONS: &[(&str, &str)] = &[
     ("existing-usage", "INSERT INTO triage_usage(team_id,period,issues_used) SELECT team_id,SUBSTRING(recorded,1,7),COUNT(*) FROM triage_activity WHERE revision = 1 GROUP BY team_id,SUBSTRING(recorded,1,7)"),
     ("billing-activity", "CREATE TABLE triage_billing_activity(team_id INTEGER NOT NULL REFERENCES triage_workspaces(id), revision INTEGER NOT NULL, actor TEXT NOT NULL, event TEXT NOT NULL, plan TEXT NOT NULL, status TEXT NOT NULL, payment TEXT, reference TEXT, cents INTEGER, authorized INTEGER, captured INTEGER, refunded INTEGER, recorded TEXT NOT NULL, PRIMARY KEY(team_id,revision), UNIQUE(team_id,reference), CHECK(refunded >= 0 AND refunded <= captured AND captured <= authorized))"),
     ("payment-history", "CREATE INDEX triage_payment_history ON triage_billing_activity(team_id,payment,revision)"),
+    ("issue-comments", "CREATE TABLE triage_comments(team_id INTEGER NOT NULL, issue_id INTEGER NOT NULL, id INTEGER NOT NULL CHECK(id BETWEEN 1 AND 2147483646), author TEXT NOT NULL, body TEXT NOT NULL, recorded TEXT NOT NULL, PRIMARY KEY(team_id,issue_id,id), FOREIGN KEY(team_id,issue_id) REFERENCES triage_issues(team_id,id))"),
 ];
 
 fn main() -> std::io::Result<()> {
@@ -52,6 +53,8 @@ fn main() -> std::io::Result<()> {
             r.post("/:team/revoke", |db, req| submitted(req, delegate(db, req, false)));
             r.post("/:team/issues", |db, req| submitted(req, new_issue(db, req)));
             r.try_read("/:team/issues/:issue", detail);
+            r.try_read("/:team/issues/:issue/comments", discussion);
+            r.post("/:team/issues/:issue/comments", |db, req| submitted(req, append_comment(db, req)));
         });
     }
     app.try_read("/workspaces/:team", queue);
@@ -142,17 +145,37 @@ fn normalized(value: &str) -> impl Iterator<Item = char> + '_ {
         if skip { None } else if cr { Some('\n') } else { Some(ch) }
     })
 }
-fn draft<'a>(f: &Fields<'a>) -> Result<Draft<'a>, Invalid> {
-    let title = line(f, "title", 100)?;
-    let raw = f.text("details", 3200)?;
-    let mut details = String::with_capacity(raw.len());
+fn multiline(f: &Fields<'_>, key: &'static str, max: usize, message: &'static str) -> Result<String, Invalid> {
+    let raw = f.text(key, max * 2)?;
+    let mut text = String::with_capacity(raw.len());
     for (i, ch) in normalized(raw).enumerate() {
-        if i >= 1600 || (ch.is_control() && !matches!(ch, '\n' | '\t')) {
-            return Err(Invalid::new("details", "Use up to 1,600 characters of plain text"));
-        }
-        details.push(ch);
+        if i >= max || (ch.is_control() && !matches!(ch, '\n' | '\t')) { return Err(Invalid::new(key, message)); }
+        text.push(ch);
     }
-    Ok(Draft { title, details })
+    Ok(text)
+}
+fn draft<'a>(f: &Fields<'a>) -> Result<Draft<'a>, Invalid> {
+    Ok(Draft { title: line(f, "title", 100)?, details: multiline(f, "details", 1600, "Use up to 1,600 characters of plain text")? })
+}
+const COMMENT_HINT: &str = "Use 1 to 500 characters of plain text. Line breaks and tabs are welcome.";
+struct Comment { body: String }
+fn comment(f: &Fields<'_>) -> Result<Comment, Invalid> { Ok(Comment { body: multiline(f, "body", 500, COMMENT_HINT)? }) }
+impl<'a> Bind<'a> for Comment {
+    fn bind(f: Fields<'a>) -> Result<Self, Invalid> { f.only(&["body"])?; comment(&f) }
+}
+enum CommentForm<'a> { Post(Comment), Review(&'a str) }
+impl<'a> Bind<'a> for CommentForm<'a> {
+    fn bind(f: Fields<'a>) -> Result<Self, Invalid> {
+        f.only(&["form_account", "body", "review"])?;
+        if f.has("review") {
+            if f.string("review")? != "1" { return Err(Invalid::new("review", "Unknown discussion action")); }
+            let draft = f.string("body")?;
+            // A native textarea accepts at most 1,000 UTF-16 units (up to
+            // 3,000 UTF-8 bytes, including form line-ending expansion).
+            if draft.len() > 3000 { return Err(Invalid::new("body", COMMENT_HINT)); }
+            Ok(Self::Review(draft))
+        } else { Ok(Self::Post(comment(&f)?)) }
+    }
 }
 impl<'a> Bind<'a> for Draft<'a> {
     fn bind(f: Fields<'a>) -> Result<Self, Invalid> { f.only(&["title", "details"])?; draft(&f) }
@@ -344,6 +367,49 @@ fn detail(db: &Database, req: &Request) -> Reply {
     let next = next_page(&mut log, "revision");
     if api(req) { Ok(Response::json(200, Json::object(vec![("issue", row), ("activity", Json::Array(log)), ("next_before", next_json(next))]))) }
     else { Ok(pages::detail(req, &space, &row, &roster(db, team, false)?, &log, next)) }
+}
+fn discussion(db: &Database, req: &Request) -> Reply {
+    let space = workspace(db, req)?;
+    let team = num(&space, "id"); let issue = id(req, "issue")?;
+    let row = db.query("SELECT id,title FROM triage_issues WHERE team_id = ? AND id = ?", vec![Json::u32(team), Json::u32(issue)])?.pop().ok_or_else(|| err(req, 404, "Issue not found."))?;
+    show_discussion(db, req, &space, &row, before(req, &["before"])?, None)
+}
+fn show_discussion(db: &Database, req: &Request, space: &Json, row: &Json, cursor: u32, draft: Option<&str>) -> Reply {
+    let mut rows = db.query("SELECT id,author,body,recorded FROM triage_comments WHERE team_id = ? AND issue_id = ? AND id < ? ORDER BY id DESC LIMIT 13", vec![Json::u32(num(space, "id")), Json::u32(num(row, "id")), Json::u32(cursor)])?;
+    let next = next_page(&mut rows, "id");
+    if api(req) { Ok(Response::json(200, Json::object(vec![("comments", Json::Array(rows)), ("next_before", next_json(next))]))) }
+    else { Ok(pages::discussion(req, space, row, &rows, next, draft)) }
+}
+fn comment_error(req: &Request, code: u16, message: &str) -> Response {
+    if api(req) { Response::error(code, message) } else { pages::comment_problem(req, code, message) }
+}
+fn append_comment(db: &mut Database, req: &Request) -> Reply {
+    let space = workspace(db, req)?;
+    let team = num(&space, "id"); let issue = id(req, "issue")?;
+    // A missing issue is not an empty thread. Its composite key also scopes
+    // number allocation, so another workspace's traffic cannot affect this one.
+    let row = db.query("SELECT i.id,i.title,COALESCE((SELECT MAX(c.id) FROM triage_comments c WHERE c.team_id = i.team_id AND c.issue_id = i.id),0) AS last_id FROM triage_issues i WHERE i.team_id = ? AND i.id = ?", vec![Json::u32(team), Json::u32(issue)])?.pop().ok_or_else(|| err(req, 404, "Issue not found."))?;
+    let author = account(req)?;
+    let note = if api(req) { req.bind_json::<Comment>()? } else {
+        let form = req.form().ok_or_else(|| err(req, 415, "Submit the comment as a form."))?;
+        // Check the form's principal before even redisplaying a validation error.
+        // It is a precondition, never the source of authority or attribution.
+        if form.single("form_account") != Some(author) { return Err(err(req, 409, pages::ACCOUNT_CHANGED)); }
+        match req.bind_form::<CommentForm>().map_err(|e| pages::comment_problem(req, e.status(), COMMENT_HINT))? {
+            CommentForm::Review(draft) => return show_discussion(db, req, &space, &row, MAX, Some(draft)),
+            CommentForm::Post(note) => note,
+        }
+    };
+    let last = num(&row, "last_id");
+    if last >= MAX - 1 { return Err(comment_error(req, 409, "No comment numbers remain on this issue.")); }
+    let n = last + 1;
+    if db.execute("INSERT INTO triage_comments(team_id,issue_id,id,author,body,recorded) VALUES (?,?,?,?,?,CAST(CURRENT_TIMESTAMP AS TEXT)) ON CONFLICT(team_id,issue_id,id) DO NOTHING", vec![Json::u32(team), Json::u32(issue), Json::u32(n), Json::string(author), Json::String(note.body)])? != 1 {
+        return Err(comment_error(req, 409, pages::COMMENT_CONFLICT));
+    }
+    if api(req) {
+        let row = db.query("SELECT id,author,body,recorded FROM triage_comments WHERE team_id = ? AND issue_id = ? AND id = ?", vec![Json::u32(team), Json::u32(issue), Json::u32(n)])?.pop().ok_or_else(|| err(req, 500, "Could not read the saved comment."))?;
+        Ok(Response::json(201, row))
+    } else { Ok(Response::redirect(&format!("{}/comments#comments", issue_path(team, issue)))) }
 }
 fn record(db: &mut Database, team: u32, issue: u32, who: &str, event: &str, opened: Json) -> Result<(), Response> {
     // Openings use the meter's timestamp even if the month changed during the write.

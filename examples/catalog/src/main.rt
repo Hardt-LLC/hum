@@ -139,26 +139,40 @@ impl BrandPage {
     }
 }
 
-struct MatchingItems<'a> { without: bool, name: Option<&'a str>, min: Option<i64>, page: BrandPage }
+struct ItemPage<'a> { filters: Vec<Predicate<'a>>, page: BrandPage }
+
+impl<'a> ItemPage<'a> {
+    fn parse(f: &Fields<'a>) -> Result<Self, Invalid> {
+        let mut filters = Vec::new();
+        if f.has("name") { filters.push(NAME.eq(f.text("name", 120)?)); }
+        if f.has("min_rank") { filters.push(RANK.ge(cursor(f, "min_rank")?)); }
+        Ok(Self { filters, page: BrandPage::parse(f)? })
+    }
+}
+
+impl<'a> Bind<'a> for ItemPage<'a> {
+    fn bind(f: Fields<'a>) -> Result<Self, Invalid> {
+        f.only(&["name", "min_rank", "after_id", "size"])?;
+        Self::parse(&f)
+    }
+}
+
+struct MatchingItems<'a> { without: bool, items: ItemPage<'a> }
 impl<'a> Bind<'a> for MatchingItems<'a> {
     fn bind(f: Fields<'a>) -> Result<Self, Invalid> {
         f.only(&["mode", "name", "min_rank", "after_id", "size"])?;
         let without = if f.has("mode") { match f.text("mode", 7)? {
             "with" => false, "without" => true, _ => return Err(Invalid::new("mode", "Use with or without")),
         } } else { false };
-        Ok(Self { without, name: if f.has("name") { Some(f.text("name", 120)?) } else { None },
-            min: if f.has("min_rank") { Some(cursor(&f, "min_rank")?) } else { None }, page: BrandPage::parse(&f)? })
+        Ok(Self { without, items: ItemPage::parse(&f)? })
     }
 }
 
 fn matching_items(db: &Database, req: &Request) -> Response {
     let args = match req.bind_query::<MatchingItems>() { Ok(v) => v, Err(e) => return e };
     let key = BRAND_ID.matches(ITEM_BRAND);
-    let mut filters = Vec::new();
-    if let Some(name) = args.name { filters.push(NAME.eq(name)); }
-    if let Some(min) = args.min { filters.push(RANK.ge(min)); }
-    let predicate = if args.without { Predicate::not_exists::<Item>(key, &filters) } else { Predicate::exists::<Item>(key, &filters) };
-    brand_page(db, Brand::select().filter(predicate), args.page)
+    let predicate = if args.without { Predicate::not_exists::<Item>(key, &args.items.filters) } else { Predicate::exists::<Item>(key, &args.items.filters) };
+    brand_page(db, Brand::select().filter(predicate), args.items.page)
 }
 
 fn brands(db: &Database, req: &Request) -> Response {
@@ -172,14 +186,19 @@ fn brand_page(db: &Database, select: Select<'_, Brand>, args: BrandPage) -> Resp
     }
 }
 
-fn brand_items(db: &Database, req: &Request) -> Response {
+fn featured_items(db: &Database, req: &Request) -> Response {
     let args = match req.bind_query::<BrandPage>() { Ok(v) => v, Err(e) => return e };
-    let page = if req.path() == "/brands/featured" {
-        BRANDS.left_join(FEATURES, BRAND_ID.matches(FEATURE_BRAND))
-            .through::<Brand, Item>(FEATURE_ITEM, ID, Order::Desc, args.after, args.size)
-    } else {
-        BRANDS.left_join(ITEMS, BRAND_ID.matches(ITEM_BRAND)).collection::<Brand, Item>(ID, args.after, args.size)
-    };
+    brand_groups(db, BRANDS.left_join(FEATURES, BRAND_ID.matches(FEATURE_BRAND))
+        .through::<Brand, Item>(FEATURE_ITEM, ID, Order::Desc, args.after, args.size))
+}
+
+fn brand_items(db: &Database, req: &Request) -> Response {
+    let args = match req.bind_query::<ItemPage>() { Ok(v) => v, Err(e) => return e };
+    brand_groups(db, BRANDS.left_join(ITEMS, BRAND_ID.matches(ITEM_BRAND))
+        .collection_where::<Brand, Item>(ID, &args.filters, args.page.after, args.page.size))
+}
+
+fn brand_groups(db: &Database, page: Select<'_, (Brand, Vec<Item>)>) -> Response {
     match db.select(page) {
         Ok(groups) => Response::json(200, Json::Array(groups.into_iter().map(|(brand, items)| {
             let items = items.into_iter().map(|item| Json::object(vec![("id", Json::i64(item.id)),
@@ -300,7 +319,7 @@ fn main() -> std::io::Result<()> {
     app.read("/brands", brands);
     app.read("/brands/items", brand_items);
     app.read("/brands/matching-items", matching_items);
-    app.read("/brands/featured", brand_items);
+    app.read("/brands/featured", featured_items);
     app.read("/brands/feature-board", feature_board);
     app.read("/brands/feature-stats", stats);
     app.post("/brands", add_brand);

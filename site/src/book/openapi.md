@@ -47,16 +47,21 @@ The title and version describe your API. Hum puts each registered method under i
 
 ## Register a route and its contract together {#api-route}
 
-For JSON endpoints, use the [runnable `api_route!` example](http.html#api-route) instead of registering a route and describing it separately. For example, given an `Open<'a>` input and an `Incident` output:
+For JSON endpoints, use [typed route declarations](http.html#api-route) instead of registering a route and describing it separately. With On-call's `Open<'a>` input, `Incident` output and `create` handler, you can publish just the opening endpoint like this:
 
 ```rt Register a JSON-only endpoint
-let open = api_route!(app, post, "/api/incidents", "Open an incident", json: Open<'_> => 201, Incident, create);
+let open = hum::api_route!(app, post, "/api/incidents", "Open an incident", request, json: Open<'_> => 201, Incident, create)
+    .error_response(409, "Conflicting opening or exhausted incident numbers");
 app.openapi("On-call", "1", vec![open]);
 ```
 
-This calls `create(&mut state, input)` after validation and serializes `Ok(incident)` at `201`. The same types supply the closed request and response schemas. `query:` produces one parameter per field; `Option<T>` is optional, not nullable. `body:` advertises JSON **and** URL-encoded forms; `json:` and `form:` advertise only their own media type. A `path:` type must have one required scalar field per capture **including group prefixes**, with the exact capture names. Use local patterns inside groups: `"/"` documents the group root. Collect the returned operations and publish them once on the root router.
+This calls `create(&mut state, req, input)` after validation and serializes `Ok(incident)` at `201`. The same types supply the closed request and response schemas. `query:` produces one parameter per field; `Option<T>` is optional, not nullable. `body:` advertises JSON **and** URL-encoded forms; `json:` and `form:` advertise only their own media type. A `path:` type must have one required scalar field per capture **including group prefixes**, with the exact capture names. Use local patterns inside groups: `"/"` documents the group root. Collect the returned operations and publish them once on the root router.
 
-The operation includes `400` for malformed input and invalid path or query fields. A body adds `413` for size, `415` for media type, and `422` for field validation. These responses use the `ApiError` schema. A JSON success needs a `2xx` status that permits a body (not `204` or `205`). Document additional domain outcomes on the returned value: `let open = open.response(409, "An incident with that key is already open");`. Error responses returned by your handler are not converted to the success type.
+For a collection, use `api_routes!(router; (declaration), (declaration), ...)`. Its result can go straight to `app.openapi` or be combined with operations from other groups. Each entry accepts the same sources and handlers as `api_route!`. On-call uses this for its queue, detail, opening and transition operations; see [the registration](gin.html#binding).
+
+The operation includes `400` for malformed input and invalid path or query fields. A body adds `413` for size, `415` for media type, and `422` for field validation. These responses use the `ApiError` schema. Add a route-specific JSON error with `errors [404 => "Incident not found", 409 => "Stale revision"]` after the entry's closing parenthesis, or call `op.error_response(404, "Incident not found")` on a single operation. List only new statuses. The declaration describes the payload; the handler still has to produce it, directly or via `From<MyError> for Response`.
+
+A JSON success needs a `2xx` status that permits a body (not `204` or `205`). For a mutation with no representation, use `=> no_content, handler`. `Ok(())` produces an empty `204` and its OpenAPI response has no `content` member. This is distinct from a JSON response containing `null`.
 
 If a handler also returns plain text for a status already documented as JSON, use `open.also_response(422, "text/plain", ApiSchema::String, "Invalid fields or unavailable service")`. This sets the shared description and adds the text schema without dropping the JSON binding error. The other supported additional types are `text/html` and `application/octet-stream`. Register each status and each representation only once.
 
@@ -98,7 +103,7 @@ The handler reads `req.bind_json::<Status>()` and returns `Response::json(200, t
 `Vec<T>`
 : A JSON array with the item schema for `T`. A form or query repeats the name for each scalar item. Use JSON to send an explicitly empty list.
 `Option<T>`
-: An optional object property, not a nullable value. Omit it for `None`. A present input must validate as `T`.
+: By default, omit the property for `None`. A present input must validate as `T`; explicit `null` is not valid. For an **output** property that must always be present, annotate it with `#[api(nullable)]`, e.g. `#[api(nullable)] next_before: Option<u32>`. Hum writes `null` for `None`, and the schema marks the field required and allows either the inner type or null.
 
 Both derives support named structs with no type parameters and at most one borrow lifetime. Object schemas reject extra properties. An `ApiObject` can contain another `ApiObject`; `Vec::<Task>::api_schema()` describes a list of tasks. Schemas expand inline. Recursive types and more than 32 levels of arrays and objects are rejected at schema construction. Represent links to other nodes with IDs instead.
 

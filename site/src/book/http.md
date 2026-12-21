@@ -223,12 +223,12 @@ An `ApiInput` rejects unknown fields. All fields are required except `Option<T>`
 
 ## Declare a JSON endpoint once {#api-route}
 
-For a typed JSON API, `api_route!` registers a handler **and** returns its `ApiOperation`. The input type controls binding and the request schema; the output type controls encoding and the response schema. Here is a complete `app/src/main.rt` for a server starter:
+For a typed API, `api_route!` registers a handler **and** returns its `ApiOperation`. `api_routes!` collects several such declarations in a `Vec<ApiOperation>`. The input type controls binding and the request schema; the output type controls JSON encoding and the response schema. Here is a complete `app/src/main.rt` for a server starter:
 
 ```rt app/src/main.rt
 #![dialect(Rust)]
 
-use hum::{ApiInput, ApiObject, Response, Router, api_route};
+use hum::{ApiInput, ApiObject, Response, Router, api_routes};
 
 #[derive(ApiInput)]
 struct Draft<'a> { #[max_chars(40)] name: &'a str, urgent: Option<bool> }
@@ -236,19 +236,41 @@ struct Draft<'a> { #[max_chars(40)] name: &'a str, urgent: Option<bool> }
 #[derive(ApiObject)]
 struct Label<'a> { name: &'a str, urgent: bool }
 
-fn label<'a>(_: &mut (), input: Draft<'a>) -> Result<Label<'a>, Response> {
+#[derive(ApiInput)]
+struct Key<'a> { name: &'a str }
+
+struct Missing;
+impl From<Missing> for Response {
+    fn from(_: Missing) -> Response { Response::error(404, "Label not found") }
+}
+
+fn label<'a>(names: &mut Vec<String>, input: Draft<'a>) -> Result<Label<'a>, Response> {
+    if !input.name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+        return Err(Response::error(422, "Use letters, digits or hyphens for a label name"));
+    }
+    if names.iter().any(|name| name.as_str() == input.name) { return Err(Response::error(409, "Label exists")); }
+    names.push(input.name.to_string());
     Ok(Label { name: input.name, urgent: input.urgent.unwrap_or(false) })
 }
 
+fn remove(names: &mut Vec<String>, key: Key<'_>) -> Result<(), Missing> {
+    let index = names.iter().position(|name| name.as_str() == key.name).ok_or(Missing)?;
+    names.swap_remove(index);
+    Ok(())
+}
+
 fn main() -> std::io::Result<()> {
-    let mut app = Router::new(());
-    let op = api_route!(app, post, "/labels", "Make a label", body: Draft<'_> => 201, Label<'_>, label);
-    app.openapi("Labels", "1", vec![op]);
+    let mut app = Router::new(Vec::<String>::new());
+    let ops = api_routes!(app;
+        (post, "/labels", "Make a label", body: Draft<'_> => 201, Label<'_>, label) errors [409 => "Label exists"],
+        (delete, "/labels/:name", "Remove a label", path: Key<'_> => no_content, remove) errors [404 => "Label not found"],
+    );
+    app.openapi("Labels", "1", ops);
     app.run()
 }
 ```
 
-Run `./hum dev`, then `curl -i --data-urlencode 'name= Review ' http://127.0.0.1:4317/labels`. The result is `201` with `{"name":"Review","urgent":false}`. `--json '{"name":"Review","urgent":true}'` works at the same URL. Repeating the form field `name` gives `422`; the handler never runs. Visit `/docs` to see both media types, the optional `urgent` field and the success and error schemas.
+Run `./hum dev`, then `curl -i --data-urlencode 'name= Review ' http://127.0.0.1:4317/labels`. The result is `201` with `{"name":"Review","urgent":false}`. Repeating the form field `name` in that request gives `422`; the handler never runs. Now run `curl -i -X DELETE http://127.0.0.1:4317/labels/Review` twice. The first response is `204` with no body; the second is `404` with `{"error":"Label not found"}`. Visit `/docs` to inspect both operations.
 
 The general call is `api_route!(app, method, pattern, summary, sources => status, Output, handler)`. Choose one of these source lists:
 
@@ -256,8 +278,12 @@ The general call is `api_route!(app, method, pattern, summary, sources => status
 : `query: Search<'_>`, `path: Key`, or `path: Key, query: Search<'_>`.
 `post`, `put`, `patch`
 : `json: Edit<'_>`, `form: Edit<'_>`, or `body: Edit<'_>`. Optionally precede any one with `path: Key,`.
+`delete`
+: `path: Key`. For a mutation returning `Result<(), E>`, write `=> no_content, handler` instead of a JSON status and type. Hum sends an empty `204`, not the JSON value `null`.
 
-The first handler argument is `&State` for `read`, `&mut State` for writes. To inspect identity or middleware context, put `request,` before the sources: `api_route!(app, patch, "/items/:id", "Edit", request, path: Key, json: Edit<'_> => 200, Item, edit)` calls `edit(state, req, key, input)`. Without `request,` it calls `edit(state, key, input)`. Every handler returns `Result<Output, Response>`; `Err(response)` keeps its status, body and kind. Use `typed!` instead if you need other source combinations or a non-JSON success.
+The first handler argument is `&State` for `read`, `&mut State` for writes. To inspect identity or middleware context, put `request,` before the sources: `api_route!(app, patch, "/items/:id", "Edit", request, path: Key, json: Edit<'_> => 200, Item, edit)` calls `edit(state, req, key, input)`. Without `request,` it calls `edit(state, key, input)`. Handlers return `Result<Output, E>`. Use `Response` directly or implement `From<E> for Response` to choose the error status, body and kind. The optional `errors` list documents additional JSON `ApiError` responses; it does not change dispatch. Use `typed!` for other source combinations, HTML or redirects.
+
+When upgrading from alpha.19, check handlers generic over the error type. The macros no longer assume that every error is a `Response`. If inference cannot pick `E` for a `Result<Item, E>` handler, pass `lookup::<Response>` instead of `lookup`. Functions with a concrete error type need no annotation.
 
 ## Return a page or data {#responses}
 

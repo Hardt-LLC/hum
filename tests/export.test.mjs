@@ -196,6 +196,36 @@ test('real Hum exports under a deployment prefix', async t => {
     assert.equal(await other.getByText(body, {exact: true}).count(), 0);
   });
 
+  await t.test('the offline API lesson shows a real rollback and a committed retry without replacing a draft', async t => {
+    const page = await open(t, 'try/dispatch');
+    const draft = page.getByLabel('Handoff note');
+    await draft.fill('Keep editing');
+    await page.context().setOffline(true);
+    await page.getByText('Try the JSON API', {exact:true}).click();
+    const lesson = page.locator('#lesson');
+    const body = 'Check <locks> 100% · 雪';
+    const input = lesson.getByLabel('Example note');
+    await input.fill('  ');
+    await lesson.getByRole('button', {name:'Create a note'}).click();
+    await lesson.getByText(/422 .*body/).waitFor();
+    await input.fill(body);
+    await lesson.getByRole('button', {name:'Create a note'}).click();
+    await lesson.getByText(/201 .*#4.*open/).waitFor();
+    const row = page.getByRole('listitem').filter({hasText:body});
+    await row.getByRole('button', {name:'Resolve', exact:true}).waitFor();
+    await lesson.getByRole('button', {name:'Try both changes'}).click();
+    await lesson.getByText(/409 .*#4.*open/).waitFor();
+    await row.getByRole('button', {name:'Resolve', exact:true}).waitFor();
+    await lesson.getByRole('button', {name:'Resolve this note'}).click();
+    await lesson.getByText(/204 .*#4.*resolved/).waitFor();
+    await row.getByRole('button', {name:'Reopen'}).waitFor();
+    assert.equal(await draft.inputValue(), 'Keep editing');
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    await page.getByRole('link', {name:'View JSON'}).click();
+    const notes = JSON.parse(await page.locator('pre').innerText());
+    assert.deepEqual(notes.filter(n => n.body === body), [{id:4, body, author:null, status:'resolved'}]);
+  });
+
   await t.test('a rejected form can be corrected without losing the model', async t => {
     const page = await open(t, 'try/desk');
     const field = page.getByRole('textbox', { name: 'New task' });

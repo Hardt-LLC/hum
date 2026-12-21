@@ -107,6 +107,17 @@ for (const driver of ['SQLite', 'PostgreSQL']) {
       assert.equal(collectionCall?.statements, 1, 'loading three parent collections does not query each brand');
       assert.deepEqual(await list('/brands/items?size=1&after_id=1'), [{brand:archive, items:[]}]);
       assert.deepEqual(await list('/brands/items?after_id=8'), []);
+      const filtered = await fetch(base + '/brands/items?name=' + encodeURIComponent(b.name) + '&min_rank=1&size=2');
+      assert.equal(filtered.status, 200);
+      assert.deepEqual(await filtered.json(), [{brand:first, items:[b]}, {brand:archive, items:[]}]);
+      assert.equal(events.find(e => e.event === 'request' && e.requestId === filtered.headers.get('x-request-id'))?.statements, 1);
+      assert.deepEqual(await list('/brands/items?min_rank=1&size=1'), [{brand:first, items:[c, b]}]);
+      assert.deepEqual(await list('/brands/items?name=' + encodeURIComponent(b.name) + '&min_rank=2&size=1'), [{brand:first, items:[]}]);
+      assert.deepEqual(await list('/brands/items?min_rank=2&after_id=1&size=2'), [{brand:archive, items:[]}, {brand, items:[]}]);
+      assert.deepEqual(await list('/brands/items?min_rank=2&after_id=8'), []);
+      for (const args of ['mode=with', 'name=', 'min_rank=1.1', 'min_rank=9007199254740992', 'name=a&name=b']) {
+        assert.equal((await fetch(`${base}/brands/items?${args}`)).status, 400, args);
+      }
 
       const feature = (brand_id, item_id, replaces) => fetch(base + '/brands/featured', {method:'POST',
         headers:{'Content-Type':'application/json'}, body:JSON.stringify({brand_id, item_id, replaces})});
@@ -206,6 +217,9 @@ for (const driver of ['SQLite', 'PostgreSQL']) {
       assert.deepEqual(await list('/items?size=256&after_rank=4&after_id=65'), expected);
       assert.deepEqual(await list('/items/branded?size=96&order=desc'), expected.reverse());
       assert.equal((await fetch(base + '/brands/items?size=1')).status, 500, 'oversized collections are not partial successes');
+      assert.equal((await fetch(base + '/brands/items?min_rank=5&size=1')).status, 500);
+      assert.deepEqual(await list('/brands/items?name=Almanac&size=1'), [{brand:first, items:[c]}],
+        'unmatched rows must not consume the SQL reply budget');
       assert.deepEqual(await list('/brands/items?after_id=7'), [{brand, items:[]}]);
     });
     await t.test('the upgrade indexes named items with a publisher, not unbranded inventory', async () => {
@@ -253,6 +267,12 @@ for (const driver of ['SQLite', 'PostgreSQL']) {
       assert.equal((await page.json())[0].id, 301);
       assert.equal((await (await fetch(base + '/items?size=1&after_rank=-9007199254740991&after_id=-9007199254740991')).json())[0].id, 3);
       assert.deepEqual(await (await fetch(base + '/brands?after_id=9007199254740991')).json(), []);
+      // A later matching parent must not displace an earlier parent with no match on the current page.
+      const empty = await fetch(base + '/brands/items?after_id=-9007199254740991&size=1&min_rank=9007199254740991');
+      assert.deepEqual(await empty.json(), [{brand:{id:1, name:'Field Press', imprint:'Independent'}, items:[]}]);
+      const continuation = await fetch(base + '/brands/items?after_id=1&size=1&min_rank=9007199254740991');
+      assert.deepEqual(await continuation.json(), [{brand:{id:7, name:'Archive', imprint:'Independent'},
+        items:[{id:300, name:'Exact', rank:9007199254740991, brand_id:7}]}]);
       assert.equal((await (await fetch(base + '/brands?after_id=-9007199254740991&size=1')).json())[0].id, 1);
       for (const key of ['9007199254740992', '-9007199254740992', '01', '-0', '%2B1', '1.0', '1e2', '1&after_id=2']) {
         assert.equal((await fetch(`${base}/brands?after_id=${key}`)).status, 400, key);

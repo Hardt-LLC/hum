@@ -146,7 +146,7 @@ impl Json {
     }
 }
 
-fn write_array(out: &mut String, values: &[Json]) {
+pub(crate) fn write_array(out: &mut String, values: &[Json]) {
     out.push('[');
     for (i, value) in values.iter().enumerate() {
         if i != 0 { out.push(','); }

@@ -1,7 +1,7 @@
 //! HTML forms and a JSON API sharing one release list, hosted or native.
 #![dialect(Rust)]
 
-use hum::{Attr, Json, Native, Request, Response, Router, Snapshot, Tag::*};
+use hum::{Attr, Component, Json, Layout, Native, Page, Policy, Request, Response, Router, Snapshot, Tag::*, View};
 use hum::{ApiError, ApiInput, ApiMethod, ApiObject, ApiOperation, ApiValue};
 
 fn main() -> std::io::Result<()> {
@@ -11,6 +11,14 @@ fn main() -> std::io::Result<()> {
     app.read("/", home);
     app.post("/tasks", submit);
     app.post("/tasks/:id", set_status);
+    if native.is_none() {
+        app.group("/board", |live| {
+            live.require(Policy::Session);
+            live.read("/events", |_, _| Response::events(BOARD_CHANNEL));
+            live.post("/tasks", |board, req| add_task(board, req, true));
+            live.post("/tasks/:id", |board, req| change_status(board, req, true));
+        });
+    }
     app.group("/api/tasks", |tasks| {
         tasks.read("/", list);
         tasks.post("/", create);
@@ -18,20 +26,20 @@ fn main() -> std::io::Result<()> {
         tasks.patch("/:id", update);
         tasks.delete("/:id", remove);
     });
-    app.openapi("Release tasks", "1.0", operations());
+    app.openapi("Release tasks", "1.0", operations(native.is_none()));
     match native {
         Some(native) => native.stylesheet(include_str!("app.css")).serve_stored(app),
         None => app.run_stored(),
     }
 }
 
-fn operations() -> Vec<ApiOperation> {
+fn operations(hosted: bool) -> Vec<ApiOperation> {
     use ApiMethod::*;
     let error = ApiError::api_schema();
     let title = "A nonempty title of up to 100 characters after trimming.";
     let done = "Set done to true to complete the task, or false to reopen it.";
     let id = "Unsigned decimal task ID, without leading zeros.";
-    vec![
+    let mut operations = vec![
         ApiOperation::new(Get, "/", "Open the task board")
             .query("state", String::api_schema(), false, "Use open or done. Omit to show all tasks.")
             .response(200, "HTML board and submission form"),
@@ -61,8 +69,23 @@ fn operations() -> Vec<ApiOperation> {
             .json_response(422, error.clone(), "Invalid task status"),
         ApiOperation::new(Delete, "/api/tasks/:id", "Delete a task").path("id", u32::api_schema(), id)
             .response(204, "Task deleted").json_response(400, error.clone(), "Invalid task ID")
-            .json_response(404, error, "Task not found"),
-    ]
+            .json_response(404, error.clone(), "Task not found"),
+    ];
+    if hosted {
+        operations.push(ApiOperation::new(Get, "/board/events", "Subscribe to board changes with a session")
+            .response(200, "Server-sent events: each message requests a fresh board read")
+            .json_response(401, error.clone(), "Sign in first").json_response(403, error.clone(), "Session required"));
+        operations.push(ApiOperation::new(Post, "/board/tasks", "Create a task and notify signed-in boards")
+            .json_or_form_body(NewTask::api_schema(), title).response(204, "Task created; fetch the board")
+            .json_response(401, error.clone(), "Sign in first").json_response(403, error.clone(), "Session required")
+            .response(422, "Invalid title or full board; HTML for a form, JSON for an API client"));
+        operations.push(ApiOperation::new(Post, "/board/tasks/:id", "Change status and notify signed-in boards")
+            .path("id", u32::api_schema(), id).json_or_form_body(Status::api_schema(), done)
+            .response(204, "Status changed; fetch the board").json_response(401, error.clone(), "Sign in first")
+            .json_response(403, error.clone(), "Session required").json_response(404, error.clone(), "Task not found")
+            .json_response(422, error, "Invalid task status"));
+    }
+    operations
 }
 
 #[derive(ApiInput)]
@@ -197,11 +220,17 @@ fn home(board: &Board, req: &Request) -> Response {
     match task_filter(req) { Ok(filter) => page(board, req, filter, "", None), Err(error) => error }
 }
 
-fn submit(board: &mut Board, req: &Request) -> Response {
+// All signed-in board members see the same list. Never publish task or identity data.
+const BOARD_CHANNEL: &str = "release-board";
+
+fn submit(board: &mut Board, req: &Request) -> Response { add_task(board, req, false) }
+
+fn add_task(board: &mut Board, req: &Request, announce: bool) -> Response {
     let filter = match task_filter(req) { Ok(filter) => filter, Err(error) => return error };
-    let input = match req.bind_form::<NewTask>() {
+    let input = if announce { req.bind_body::<NewTask>() } else { req.bind_form::<NewTask>() };
+    let input = match input {
         Ok(value) => value,
-        Err(error) if error.status() == 422 => {
+        Err(error) if error.status() == 422 && req.form().is_some() => {
             let draft = req.form().and_then(|form| form.single("title")).unwrap_or("");
             return page(board, req, filter, draft, Some("Enter one title of 1 to 100 characters."));
         },
@@ -209,27 +238,33 @@ fn submit(board: &mut Board, req: &Request) -> Response {
     };
     let draft = input.title;
     match board.add(input) {
+        Ok(_) if announce => Response::publish(BOARD_CHANNEL, "changed"),
         Ok(_) => Response::redirect("/"),
+        Err(message) if req.json().is_some() => Response::error(422, message),
         Err(message) => page(board, req, filter, draft, Some(message)),
     }
 }
 
-fn set_status(board: &mut Board, req: &Request) -> Response {
+fn set_status(board: &mut Board, req: &Request) -> Response { change_status(board, req, false) }
+
+fn change_status(board: &mut Board, req: &Request, announce: bool) -> Response {
     let filter = match task_filter(req) { Ok(filter) => filter, Err(error) => return error };
     let index = match board.find(req) { Ok(i) => i, Err(response) => return response };
-    let input = match req.bind_form::<Status>() { Ok(value) => value, Err(error) => return error };
+    let input = if announce { req.bind_body::<Status>() } else { req.bind_form::<Status>() };
+    let input = match input { Ok(value) => value, Err(error) => return error };
     board.tasks[index].done = input.done;
-    Response::redirect(&format!("/{}", suffix(filter)))
+    if announce { Response::publish(BOARD_CHANNEL, "changed") } else { Response::redirect(&format!("/{}", suffix(filter))) }
 }
 
-fn page(board: &Board, req: &Request, filter: Option<bool>, draft: &str, error: Option<&str>) -> Response {
-    let title = match filter { None => "Release tasks · Hum", Some(false) => "Open tasks · Hum", Some(true) => "Done tasks · Hum" };
-    Response::html(if error.is_some() { 422 } else { 200 }, title, |ui| {
+struct Shell<'a> { req: &'a Request, memory: bool }
+
+impl Layout for Shell<'_> {
+    fn render<C: FnOnce(&mut Page)>(&self, ui: &mut Page, _: &str, content: C) {
         ui.el(Main).with(|ui| {
             ui.el(Header).with(|ui| {
-                if let Some(user) = req.user() {
+                if let Some(user) = self.req.user() {
                     ui.el(Small).text(&format!("Signed in as {}", user));
-                    if req.has_browser_session() {
+                    if self.req.has_browser_session() {
                         ui.post("/_hum/session").with(|ui| {
                             ui.el(Button).attr(Attr::Name, "logout").attr(Attr::Value, "1").text("Sign out");
                         });
@@ -242,54 +277,88 @@ fn page(board: &Board, req: &Request, filter: Option<bool>, draft: &str, error: 
                     ui.el(A).href("/api/tasks").text("View JSON");
                 });
             });
-            ui.el(H1).text("Release tasks");
-            ui.el(Section).region("board").label("Release board").with(|ui| {
-                ui.el(Div).class("task-entry").with(|ui| {
-                    ui.input_field("new-task", "New task", error, |input| {
-                        input.attr(Attr::Form, "add-task").attr(Attr::Name, "title")
-                            .attr(Attr::Value, draft).attr(Attr::Required, "").empty();
-                    });
-                    ui.el(Button).attr(Attr::Form, "add-task").text("Add task");
-                });
-                ui.el(Section).region("tasks").label("Task list").with(|ui| {
-                    // The form follows the current filter; its associated controls keep their draft outside this region.
-                    ui.post(&format!("/tasks{}", suffix(filter))).visit("board").attr(Attr::Id, "add-task").empty();
-                    let open = board.tasks.iter().filter(|task| !task.done).count();
-                    ui.el(P).text(&format!("{} open · {} complete", open, board.tasks.len() - open));
-                    ui.el(Nav).class("filters").label("Filter tasks").with(|ui| {
-                        for (state, label) in [(None, "All"), (Some(false), "Open"), (Some(true), "Done")] {
-                            let link = ui.el(A).href(&format!("/{}", suffix(state))).visit("tasks");
-                            if filter == state { link.attr(Attr::AriaCurrent, "page").text(label); }
-                            else { link.text(label); }
-                        }
-                    });
-                    let mut tasks = board.tasks.iter().filter(|task| filter.is_none() || filter == Some(task.done)).peekable();
-                    if tasks.peek().is_none() {
-                        ui.el(P).class("empty-list").text(match filter {
-                            None => "No tasks yet.", Some(false) => "No open tasks.", Some(true) => "No completed tasks.",
-                        });
-                    } else {
-                        ui.el(Ul).with(|ui| {
-                            for task in tasks {
-                                ui.el(Li).class(if task.done { "done" } else { "open" }).with(|ui| {
-                                    ui.el(A).href(&format!("/api/tasks/{}", task.id)).text(&format!("#{}", task.id));
-                                    ui.el(Span).text(&task.title);
-                                    ui.post(&format!("/tasks/{}{}", task.id, suffix(filter))).visit("tasks").with(|ui| {
-                                        let label = if task.done { "Reopen" } else { "Complete" };
-                                        ui.el(Button).attr(Attr::Name, "done").attr(Attr::Value, if task.done { "false" } else { "true" })
-                                            .label(&format!("{} {}", label, task.title)).text(label);
-                                    });
-                                });
-                            }
-                        });
-                    }
-                });
-            });
+            content(ui);
             ui.el(Footer).with(|ui| {
-                ui.text(if board.memory { "This list is shared in memory. Changes reset when the native server restarts." }
+                ui.text(if self.memory { "This list is shared in memory. Changes reset when the native server restarts." }
                         else { "Everyone on this server shares the same list. Changes are saved between restarts." });
                 ui.el(A).href("https://hardt-llc.github.io/hum/docs/http.html").text("Read the HTTP guide");
             });
         });
+    }
+}
+
+struct Composer<'a> { draft: &'a str, error: Option<&'a str> }
+
+impl Layout for Composer<'_> {
+    fn render<C: FnOnce(&mut Page)>(&self, ui: &mut Page, _: &str, content: C) {
+        ui.el(H1).text("Release tasks");
+        ui.el(Section).region("board").label("Release board").with(|ui| {
+            ui.el(Div).class("task-entry").with(|ui| {
+                ui.input_field("new-task", "New task", self.error, |input| {
+                    input.attr(Attr::Form, "add-task").attr(Attr::Name, "title")
+                        .attr(Attr::Value, self.draft).attr(Attr::Required, "").empty();
+                });
+                ui.el(Button).attr(Attr::Form, "add-task").text("Add task");
+            });
+            content(ui);
+        });
+    }
+}
+
+struct TaskList<'a> { board: &'a Board, filter: Option<bool>, live: bool }
+
+impl<M: Copy> Component<M> for TaskList<'_> {
+    fn render(&self, ui: &mut View<M>) {
+        let filter = self.filter;
+        let query = suffix(filter);
+        let section = ui.el(Section);
+        let section = if self.live { section.live_region("tasks", "/board/events") } else { section.region("tasks") };
+        section.label("Task list").with(|ui| {
+            // External controls keep their draft; the form follows the active filter.
+            let add = ui.post(&format!("/tasks{}", query)).visit("board").attr(Attr::Id, "add-task");
+            if self.live { add.publish_via(&format!("/board/tasks{}", query), "/").empty(); } else { add.empty(); }
+            let open = self.board.tasks.iter().filter(|task| !task.done).count();
+            ui.el(P).text(&format!("{} open · {} complete", open, self.board.tasks.len() - open));
+            if self.live {
+                ui.el(Small).class("board-live-note").text("With live visits enabled, this list follows changes from other signed-in tabs.");
+            }
+            ui.el(Nav).class("filters").label("Filter tasks").with(|ui| {
+                for (state, label) in [(None, "All"), (Some(false), "Open"), (Some(true), "Done")] {
+                    let link = ui.el(A).href(&format!("/{}", suffix(state))).visit("tasks");
+                    if filter == state { link.attr(Attr::AriaCurrent, "page").text(label); } else { link.text(label); }
+                }
+            });
+            let mut tasks = self.board.tasks.iter().filter(|task| filter.is_none() || filter == Some(task.done)).peekable();
+            if tasks.peek().is_none() {
+                ui.el(P).class("empty-list").text(match filter {
+                    None => "No tasks yet.", Some(false) => "No open tasks.", Some(true) => "No completed tasks.",
+                });
+            } else {
+                ui.el(Ul).with(|ui| {
+                    for task in tasks {
+                        ui.el(Li).class(if task.done { "done" } else { "open" }).with(|ui| {
+                            ui.el(A).href(&format!("/api/tasks/{}", task.id)).text(&format!("#{}", task.id));
+                            ui.el(Span).text(&task.title);
+                            let path = format!("/tasks/{}{}", task.id, query);
+                            let form = ui.post(&path).visit("tasks");
+                            let form = if self.live { form.publish_via(&format!("/board{}", path), &format!("/{}", query)) } else { form };
+                            form.with(|ui| {
+                                let label = if task.done { "Reopen" } else { "Complete" };
+                                ui.el(Button).attr(Attr::Name, "done").attr(Attr::Value, if task.done { "false" } else { "true" })
+                                    .label(&format!("{} {}", label, task.title)).text(label);
+                            });
+                        });
+                    }
+                });
+            }
+        });
+    }
+}
+
+fn page(board: &Board, req: &Request, filter: Option<bool>, draft: &str, error: Option<&str>) -> Response {
+    let title = match filter { None => "Release tasks · Hum", Some(false) => "Open tasks · Hum", Some(true) => "Done tasks · Hum" };
+    let layout = Shell { req, memory: board.memory }.nest(Composer { draft, error });
+    Response::page(if error.is_some() { 422 } else { 200 }, title, &layout, |ui| {
+        ui.component(&TaskList { board, filter, live: req.has_browser_session() });
     })
 }

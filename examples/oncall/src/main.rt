@@ -1,7 +1,7 @@
 //! A shared incident queue. Each request uses one SQL transaction, including its audit event.
 #![dialect(Rust)]
 
-use hum::{api_route, ApiError, ApiInput, ApiMethod, ApiObject, ApiOperation, ApiSchema, ApiValue};
+use hum::{api_routes, ApiError, ApiInput, ApiObject, ApiSchema, ApiValue, Bind, Fields, Invalid};
 use hum::{Attr, Component, Database, Json, Layout, Page, Request, Response, Router, Tag::*, View};
 
 const MAX: u32 = 2147483647;
@@ -25,59 +25,90 @@ struct Filter<'a> { #[max_chars(12)] status: Option<&'a str>, before: Option<u32
 #[derive(ApiObject)]
 struct Incident { id: u32, title: String, service: String, status: String, revision: u32 }
 
+// Validate the ID before binding a transition body, including its application-specific range.
+struct Key { id: u32 }
+impl Key {
+    fn api_schema() -> ApiSchema { ApiSchema::object(vec![("id", ApiSchema::Integer(1, i64::from(MAX - 1)), true)]) }
+}
+impl<'a> Bind<'a> for Key {
+    fn bind(fields: Fields<'a>) -> Result<Self, Invalid> {
+        fields.only(&["id"])?;
+        Ok(Self { id: fields.u32("id", 1, MAX - 1)? })
+    }
+}
+
+#[derive(ApiObject)]
+struct Counts { open: u32, acknowledged: u32, resolved: u32 }
+#[derive(ApiObject)]
+struct Queue { incidents: Vec<Incident>, summary: Counts, #[api(nullable)] next_before: Option<u32> }
+#[derive(ApiObject)]
+struct Event { revision: u32, status: String, #[api(nullable)] actor: Option<String>, recorded: String }
+#[derive(ApiObject)]
+struct Detail { incident: Incident, timeline: Vec<Event> }
+
 type Reply = Result<Response, Response>;
 fn main() -> std::io::Result<()> {
     let mut app = Router::new(Database::new());
-    app.try_read("/", queue);
-    app.try_read("/incidents/:id", detail);
+    app.try_read("/", queue_page);
+    app.try_read("/incidents/:id", show_incident);
     app.post("/incidents", |db, req| form_receipt(req, open_form(db, req)));
-    app.post("/incidents/:id/transition", |db, req| form_receipt(req, transition(db, req)));
-    app.try_read("/api/incidents", queue);
-    app.try_read("/api/incidents/:id", detail);
-    app.try_post("/api/incidents/:id/transition", transition);
-    let open = api_route!(app, post, "/api/incidents", "Open an incident", request, json: Open<'_> => 201, Incident, create);
-    app.openapi("On-call", "1.0", operations(open));
+    app.post("/incidents/:id/transition", |db, req| form_receipt(req, transition_form(db, req)));
+    let mut operations = Vec::new();
+    app.group("/api/incidents", |api| {
+        operations = api_routes!(api;
+            (read, "/", "Read the incident queue", query: Filter<'_> => 200, Queue, queue),
+            (post, "/", "Open an incident", request, json: Open<'_> => 201, Incident, create)
+                errors [409 => "Conflicting opening or exhausted incident numbers"],
+            (read, "/:id", "Read an incident and its timeline", path: Key => 200, Detail, detail)
+                errors [404 => "Incident not found"],
+            (post, "/:id/transition", "Advance the incident", request, path: Key, json: Change<'_> => 200, Incident, transition)
+                errors [404 => "Incident not found", 409 => "Stale revision or unavailable action"],
+        );
+    });
+    app.openapi("On-call", "1.0", operations);
     app.run_sql(MIGRATIONS)
 }
 
-fn operations(open: ApiOperation) -> Vec<ApiOperation> {
-    use ApiSchema::{String as Text, U32};
-    let required = true;
-    let summary = ApiSchema::object(vec![("open", U32, required), ("acknowledged", U32, required), ("resolved", U32, required)]);
-    let list = ApiSchema::object(vec![("incidents", Vec::<Incident>::api_schema(), required), ("summary", summary, required),
-        ("next_before", ApiSchema::nullable(U32), required)]);
-    let event = ApiSchema::object(vec![("revision", U32, required), ("status", Text, required), ("recorded", Text, required),
-        ("actor", ApiSchema::nullable(Text), required)]);
-    let detail = ApiSchema::object(vec![("incident", Incident::api_schema(), required), ("timeline", ApiSchema::array(event), required)]);
-    let id = "Positive incident number.";
-    let error = ApiError::api_schema();
-    vec![open.json_response(409, error.clone(), "Conflicting opening or exhausted incident numbers"),
-        ApiOperation::new(ApiMethod::Get, "/api/incidents", "Read the incident queue")
-            .query("status", Text, false, "all, open, acknowledged or resolved. Defaults to all.")
-            .query("before", U32, false, "Exclusive incident number from next_before.")
-            .json_response(200, list, "Newest first, up to 12 incidents. Counts cover all statuses and pages.")
-            .json_response(400, error.clone(), "Invalid filter or page cursor"),
-        ApiOperation::new(ApiMethod::Get, "/api/incidents/:id", "Read an incident and its timeline")
-            .path("id", U32, id).json_response(200, detail, "Current incident and most recent events first")
-            .json_response(400, error.clone(), "Invalid incident number").json_response(404, error.clone(), "Incident not found"),
-        ApiOperation::new(ApiMethod::Post, "/api/incidents/:id/transition", "Advance the incident")
-            .path("id", U32, id).json_body(Change::api_schema(), "acknowledge an open incident or resolve an acknowledged one; send the revision you saw.")
-            .json_response(200, Incident::api_schema(), "Updated incident").json_response(400, error.clone(), "Invalid number or malformed JSON")
-            .json_response(404, error.clone(), "Incident not found").json_response(409, error.clone(), "Stale revision or unavailable action")
-            .json_response(415, error.clone(), "Expected JSON").json_response(422, error, "Invalid transition input"),
-    ]
-}
-
-fn api(req: &Request) -> bool { req.path().starts_with("/api/") }
 fn path(id: u32) -> String { format!("/incidents/{}", id) }
 fn number(row: &Json, key: &str) -> u32 { row.get(key).unwrap().as_u32().unwrap() }
-fn text<'a>(row: &'a Json, key: &str) -> &'a str { row.get(key).unwrap().as_str().unwrap() }
-fn id(req: &Request) -> Result<u32, Response> {
-    req.params().u32("id").filter(|n| *n > 0 && *n < MAX).ok_or_else(|| problem(req, 400, "Use a positive incident number."))
+// Move text out of the selected SQL row; both the page and JSON render the same typed data.
+fn take_text(row: &mut Json, key: &str) -> Option<String> {
+    let Json::Object(fields) = row else { panic!("expected SQL row") };
+    let (_, value) = fields.iter_mut().find(|(name, _)| name.as_str() == key).unwrap();
+    match std::mem::replace(value, Json::Null) {
+        Json::String(s) => Some(s), Json::Null => None, _ => panic!("expected text column"),
+    }
 }
-fn incident(db: &Database, req: &Request, id: u32) -> Result<Json, Response> {
-    db.query("SELECT id,title,service,status,revision FROM oncall_incidents WHERE id = ?", vec![Json::u32(id)])?.pop()
-        .ok_or_else(|| problem(req, 404, "Incident not found."))
+impl Incident {
+    fn from_row(mut row: Json) -> Self {
+        Self { id: number(&row, "id"), revision: number(&row, "revision"), title: take_text(&mut row, "title").unwrap(),
+            service: take_text(&mut row, "service").unwrap(), status: take_text(&mut row, "status").unwrap() }
+    }
+}
+
+enum DeskError { Database(Response), Notice(u16, &'static str) }
+impl From<Response> for DeskError {
+    fn from(fault: Response) -> Self { Self::Database(fault) }
+}
+impl From<DeskError> for Response {
+    fn from(fault: DeskError) -> Self {
+        match fault { DeskError::Database(response) => response, DeskError::Notice(code, message) => Response::error(code, message) }
+    }
+}
+impl DeskError {
+    fn page(self, req: &Request) -> Response {
+        match self { Self::Database(response) => response, Self::Notice(code, message) => problem(req, code, message) }
+    }
+}
+fn page_key(req: &Request) -> Result<Key, Response> {
+    req.bind_params().map_err(|_| problem(req, 400, "Use a positive incident number."))
+}
+fn found(mut rows: Vec<Json>) -> Result<Json, DeskError> {
+    rows.pop().ok_or(DeskError::Notice(404, "Incident not found."))
+}
+fn incident(db: &Database, id: u32) -> Result<Incident, DeskError> {
+    found(db.query("SELECT id,title,service,status,revision FROM oncall_incidents WHERE id = ?", vec![Json::u32(id)])?)
+        .map(Incident::from_row)
 }
 fn record(db: &mut Database, req: &Request, id: u32) -> Result<(), Response> {
     // Copy the new state inside the same transaction; never trust a client-supplied actor.
@@ -122,29 +153,36 @@ fn open_form(db: &mut Database, req: &Request) -> Reply {
         Err(err) => Err(err),
     }
 }
-fn transition(db: &mut Database, req: &Request) -> Reply {
-    let id = id(req)?;
-    let input = if api(req) { req.bind_json::<Change>()? } else { req.bind_form::<Change>().map_err(|e| problem(req, e.status(), "Review the latest incident before submitting an action."))? };
+fn advance(db: &mut Database, req: &Request, id: u32, input: Change<'_>) -> Result<(), DeskError> {
     let (from, to) = match input.action {
         "acknowledge" => ("open", "acknowledged"), "resolve" => ("acknowledged", "resolved"),
-        _ => return Err(problem(req, 422, "Use acknowledge or resolve.")),
+        _ => return Err(DeskError::Notice(422, "Use acknowledge or resolve.")),
     };
-    if !(1..=3).contains(&input.revision) { return Err(problem(req, 422, "Use an incident revision between 1 and 3.")); }
+    if !(1..=3).contains(&input.revision) { return Err(DeskError::Notice(422, "Use an incident revision between 1 and 3.")); }
     let changed = db.execute("UPDATE oncall_incidents SET status = ?, revision = revision + 1 WHERE id = ? AND status = ? AND revision = ?",
         vec![Json::string(to), Json::u32(id), Json::string(from), Json::u32(input.revision)])?;
     if changed == 0 {
-        incident(db, req, id)?;
-        return Err(problem(req, 409, "This action no longer matches the incident. Review its latest status before trying again."));
+        found(db.query("SELECT id FROM oncall_incidents WHERE id = ?", vec![Json::u32(id)])?)?;
+        return Err(DeskError::Notice(409, "This action no longer matches the incident. Review its latest status before trying again."));
     }
     record(db, req, id)?;
-    if api(req) { Ok(Response::json(200, incident(db, req, id)?)) } else { Ok(Response::redirect(&path(id))) }
+    Ok(())
 }
-fn queue(db: &Database, req: &Request) -> Reply {
-    let input = req.bind_query::<Filter>().map_err(|_| problem(req, 400, "Use one status and one positive page cursor."))?;
+fn transition(db: &mut Database, req: &Request, key: Key, input: Change<'_>) -> Result<Incident, DeskError> {
+    advance(db, req, key.id, input)?;
+    incident(db, key.id)
+}
+fn transition_form(db: &mut Database, req: &Request) -> Reply {
+    let key = page_key(req)?;
+    let input = req.bind_form().map_err(|e| problem(req, e.status(), "Review the latest incident before submitting an action."))?;
+    advance(db, req, key.id, input).map_err(|e| e.page(req))?;
+    Ok(Response::redirect(&path(key.id)))
+}
+fn queue(db: &Database, input: Filter<'_>) -> Result<Queue, DeskError> {
     let status = input.status.unwrap_or("all");
     let before = input.before.unwrap_or(MAX);
     if !matches!(status, "all" | "open" | "acknowledged" | "resolved") || before == 0 || before > MAX {
-        return Err(problem(req, 400, "Unknown status or page cursor."));
+        return Err(DeskError::Notice(400, "Unknown status or page cursor."));
     }
     let mut rows = if status == "all" {
         db.query("SELECT id,title,service,status,revision FROM oncall_incidents WHERE id < ? ORDER BY id DESC LIMIT 13", vec![Json::u32(before)])?
@@ -153,15 +191,25 @@ fn queue(db: &Database, req: &Request) -> Reply {
     };
     let next = if rows.len() > 12 { rows.pop(); Some(number(rows.last().unwrap(), "id")) } else { None };
     let summary = db.query("SELECT COUNT(CASE WHEN status = 'open' THEN 1 END) AS open, COUNT(CASE WHEN status = 'acknowledged' THEN 1 END) AS acknowledged, COUNT(CASE WHEN status = 'resolved' THEN 1 END) AS resolved FROM oncall_incidents", vec![])?.pop().unwrap();
-    if api(req) { Ok(Response::json(200, Json::object(vec![("incidents", Json::Array(rows)), ("summary", summary), ("next_before", next.map(Json::u32).unwrap_or(Json::Null))]))) }
-    else { Ok(page(200, "Incident queue", |ui| board(ui, req, &rows, &summary, status, next))) }
+    Ok(Queue { incidents: rows.into_iter().map(Incident::from_row).collect(), next_before: next,
+        summary: Counts { open: number(&summary, "open"), acknowledged: number(&summary, "acknowledged"), resolved: number(&summary, "resolved") } })
 }
-fn detail(db: &Database, req: &Request) -> Reply {
-    let id = id(req)?;
-    let row = incident(db, req, id)?;
-    let events = db.query("SELECT revision,status,actor,recorded FROM oncall_events WHERE incident_id = ? ORDER BY revision DESC", vec![Json::u32(id)])?;
-    if api(req) { Ok(Response::json(200, Json::object(vec![("incident", row), ("timeline", Json::Array(events))]))) }
-    else { Ok(page(200, text(&row, "title"), |ui| detail_page(ui, req, &row, &events))) }
+fn queue_page(db: &Database, req: &Request) -> Reply {
+    let input = req.bind_query::<Filter>().map_err(|_| problem(req, 400, "Use one status and one positive page cursor."))?;
+    let status = input.status.unwrap_or("all");
+    let data = queue(db, input).map_err(|e| e.page(req))?;
+    Ok(page(200, "Incident queue", |ui| board(ui, req, &data.incidents, &data.summary, status, data.next_before)))
+}
+fn detail(db: &Database, key: Key) -> Result<Detail, DeskError> {
+    let row = incident(db, key.id)?;
+    let events = db.query("SELECT revision,status,actor,recorded FROM oncall_events WHERE incident_id = ? ORDER BY revision DESC", vec![Json::u32(key.id)])?;
+    let timeline = events.into_iter().map(|mut row| Event { revision: number(&row, "revision"),
+        status: take_text(&mut row, "status").unwrap(), actor: take_text(&mut row, "actor"), recorded: take_text(&mut row, "recorded").unwrap() }).collect();
+    Ok(Detail { incident: row, timeline })
+}
+fn show_incident(db: &Database, req: &Request) -> Reply {
+    let data = detail(db, page_key(req)?).map_err(|e| e.page(req))?;
+    Ok(page(200, &data.incident.title, |ui| detail_page(ui, req, &data.incident, &data.timeline)))
 }
 
 struct Shell;
@@ -194,7 +242,6 @@ fn notice(ui: &mut Page, latest: Option<u32>, message: &str) {
     back(ui);
 }
 fn problem(req: &Request, status: u16, message: &str) -> Response {
-    if api(req) { return Response::error(status, message); }
     let latest = if status == 409 { req.params().u32("id") } else { None };
     page(status, "Desk notice", |ui| notice(ui, latest, message))
 }
@@ -238,16 +285,16 @@ fn draft_page(ui: &mut Page, req: &Request, field: &str, message: &str) {
     let value = |key| req.form().and_then(|f| f.single(key)).unwrap_or("");
     intake(ui, value("title"), value("service"), field, message);
 }
-fn totals(ui: &mut Page, summary: &Json, status: &str) {
+fn totals(ui: &mut Page, summary: &Counts, status: &str) {
     ui.el(Nav).class("counts").label("Incident totals by status").with(|ui| {
-        for key in ["open", "acknowledged", "resolved"] {
+        for (key, count) in [("open", summary.open), ("acknowledged", summary.acknowledged), ("resolved", summary.resolved)] {
             let link = ui.el(A).class(key).href(&format!("/?status={}", key)).visit("register");
             let link = if status == key { link.attr(Attr::AriaCurrent, "page") } else { link };
-            link.with(|ui| { ui.el(Span).text(label(key)); ui.el(Strong).text(&number(summary, key).to_string()); });
+            link.with(|ui| { ui.el(Span).text(label(key)); ui.el(Strong).text(&count.to_string()); });
         }
     });
 }
-fn board(ui: &mut Page, req: &Request, rows: &[Json], summary: &Json, status: &str, next: Option<u32>) {
+fn board(ui: &mut Page, req: &Request, rows: &[Incident], summary: &Counts, status: &str, next: Option<u32>) {
     ui.el(Header).class("hero").with(|ui| {
         ui.el(P).class("eyebrow").text("Operations / Overview"); ui.el(H1).text("Incident queue");
         ui.el(P).class("lede").text("Track incoming reports from first signal to resolution.");
@@ -277,13 +324,13 @@ fn board(ui: &mut Page, req: &Request, rows: &[Json], summary: &Json, status: &s
             } else {
                 ui.el(Ol).class("register").with(|ui| {
                     for row in rows {
-                        let id = number(row, "id");
+                        let id = row.id;
                         ui.el(Li).with(|ui| {
                             ui.el(Div).with(|ui| {
-                                ui.el(Small).class("meta").text(&format!("INC-{:04} / {}", id, text(row, "service")));
-                                ui.el(A).class("subject").href(&path(id)).visit("feed").text(text(row, "title"));
+                                ui.el(Small).class("meta").text(&format!("INC-{:04} / {}", id, row.service));
+                                ui.el(A).class("subject").href(&path(id)).visit("feed").text(&row.title);
                             });
-                            ui.component(&Badge(text(row, "status")));
+                            ui.component(&Badge(&row.status));
                         });
                     }
                 });
@@ -294,12 +341,12 @@ fn board(ui: &mut Page, req: &Request, rows: &[Json], summary: &Json, status: &s
         intake(ui, "", "", "", "");
     });
 }
-fn detail_page(ui: &mut Page, req: &Request, row: &Json, events: &[Json]) {
-    let id = number(row, "id"); let revision = number(row, "revision"); let status = text(row, "status");
+fn detail_page(ui: &mut Page, req: &Request, row: &Incident, events: &[Event]) {
+    let id = row.id; let revision = row.revision; let status = row.status.as_str();
     back(ui);
     ui.el(Header).class("hero detail").with(|ui| {
-        ui.el(P).class("eyebrow").text(&format!("Incident / INC-{:04}", id)); ui.el(H1).text(text(row, "title"));
-        ui.el(Div).class("context").with(|ui| { ui.component(&Badge(status)); ui.el(Span).text(text(row, "service")); });
+        ui.el(P).class("eyebrow").text(&format!("Incident / INC-{:04}", id)); ui.el(H1).text(&row.title);
+        ui.el(Div).class("context").with(|ui| { ui.component(&Badge(status)); ui.el(Span).text(&row.service); });
     });
     ui.el(Div).class("split").with(|ui| {
         ui.el(Section).class("queue").with(|ui| {
@@ -307,12 +354,12 @@ fn detail_page(ui: &mut Page, req: &Request, row: &Json, events: &[Json]) {
             ui.el(Ol).class("timeline").label("Incident timeline").with(|ui| {
                 for event in events {
                     ui.el(Li).with(|ui| {
-                        ui.el(Span).class("rev").text(&format!("R{:02}", number(event,"revision")));
+                        ui.el(Span).class("rev").text(&format!("R{:02}", event.revision));
                         ui.el(Div).with(|ui| {
-                            let status = text(event, "status");
+                            let status = event.status.as_str();
                             ui.el(H3).text(if status == "open" { "Opened" } else { label(status) });
-                            ui.el(P).text(event.get("actor").and_then(Json::as_str).unwrap_or("Local operator"));
-                            ui.el(Time).text(text(event, "recorded"));
+                            ui.el(P).text(event.actor.as_deref().unwrap_or("Local operator"));
+                            ui.el(Time).text(&event.recorded);
                         });
                     });
                 }

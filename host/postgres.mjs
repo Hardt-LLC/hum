@@ -195,18 +195,62 @@ class Statement extends Query {
       connection.bind({statement:this.opening});
       connection.execute({});
     }
-    super.prepare(connection);
+    this.send(connection);
   }
+  send(connection) { super.prepare(connection); }
   run(client) {
     return new Promise((resolve, reject) => {
       this.once('error', reject);
       this.once('end', result => {
-        if (client.getTransactionStatus() !== 'T' || (this.opening && (result.length !== 2 || result[0].command !== 'BEGIN')))
-          return reject(invalid());
-        resolve(this.opening ? result[1] : result);
+        if (client.getTransactionStatus() !== 'T') return reject(invalid());
+        if (this.opening && (!Array.isArray(result) || result[0].command !== 'BEGIN')) return reject(invalid());
+        if (this.batch) {
+          const commands = Array.isArray(result) ? result : [result];
+          const offset = this.opening ? 1 : 0;
+          if (commands.length !== this.batch.length + offset) return reject(invalid());
+          resolve(commands);
+        } else if (this.opening && result.length !== 2) reject(invalid());
+        else resolve(this.opening ? result[1] : result);
       });
       client.query(this);
     });
+  }
+}
+
+// Static mutations cannot return rows. Omit Describe and its NoData reply.
+// Only simple scalar bindings survive parseCall; pg's wire writer needs text.
+const textValue = value => typeof value === 'number' ? String(value) : value;
+class Mutation extends Statement {
+  send(connection) {
+    if (this.batch) {
+      // A later Parse may be skipped on error. Never install speculative names.
+      for (const [text, values] of this.batch) {
+        connection.parse({text});
+        connection.bind({values, valueMapper:textValue});
+        connection.execute({});
+      }
+    } else {
+      if (!this.hasBeenParsed(connection)) connection.parse({name:this.name, text:this.text});
+      connection.bind({statement:this.name, values:this.values, valueMapper:textValue});
+      connection.execute({});
+    }
+    connection.sync();
+  }
+  handleRowDescription() { this.failed = true; }
+  handleDataRow() { this.failed = true; }
+  count(result) {
+    if (this.failed || !['INSERT','UPDATE','DELETE'].includes(result.command)) throw invalid();
+    return changes(result.rowCount);
+  }
+  async run(client) {
+    const result = await super.run(client);
+    if (!this.batch) return this.count(result);
+    let counts = '[';
+    for (let i = this.opening ? 1 : 0; i < result.length; i++) {
+      if (counts.length > 1) counts += ',';
+      counts += this.count(result[i]);
+    }
+    return counts + ']';
   }
 }
 
@@ -315,17 +359,24 @@ export async function openPostgres(database, migrations, disconnect, registerClo
         if (cached !== undefined) return cached;
         const [mode, sql, values] = parseCall(payload);
         if (readOnly && mode !== 'query') throw invalid();
-        const {source, name} = plan(mode, sql, values);
         const opening = started ? undefined : readOnly ? 'hum_read' : 'hum_write';
+        if (mode === 'batch') {
+          if ((calls += sql.length - 1) > maxCalls) throw invalid();
+          // Validate and translate the whole group before writing to the socket.
+          for (const pair of sql) pair[0] = statement('execute', pair[0], pair[1]);
+          const query = new Mutation({text:'', queryMode:'extended'}, opening);
+          query.batch = sql;
+          started = true;
+          return await query.run(client);
+        }
+        const {source, name} = plan(mode, sql, values);
         started = true;
         if (mode === 'query') {
           const rows = await new Select({name, text:source, values, queryMode:'extended'}, opening).run(client);
           if (readOnly && results.size < 8) results.set(payload, rows);
           return rows;
         }
-        const result = await new Statement({name, text:source, values, queryMode:'extended'}, opening).run(client);
-        if (result.fields.length || !['INSERT','UPDATE','DELETE'].includes(result.command)) throw invalid();
-        return changes(result.rowCount);
+        return await new Mutation({name, text:source, values, queryMode:'extended'}, opening).run(client);
       } catch (cause) {
         // A schema change can invalidate several projections together. Retire
         // them all without recycling names that still exist on the server.
