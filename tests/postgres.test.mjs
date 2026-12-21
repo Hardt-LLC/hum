@@ -96,6 +96,28 @@ test('PostgreSQL router on a dedicated disposable database', {skip:!target && 's
         assert.equal(await list(db), null);
         assert.equal(await db.finish(true), false);
       }
+      const batch = statements => db.request(JSON.stringify(['batch', statements])).then(JSON.parse);
+      const add = ['INSERT INTO notes VALUES (?,?)', [3, 'third']];
+      const remove = ['DELETE FROM notes WHERE id = ?', [3]];
+      await db.begin(false);
+      assert.deepEqual(await batch([remove, add, ['UPDATE notes SET body = ? WHERE id = ?', [memo + '3', 3]]]), [0,1,1]);
+      assert.equal((await list(db))[2].body, memo + '3');
+      assert.deepEqual(await batch([remove, remove]), [1,0]);
+      assert.equal(await db.finish(true), true);
+      for (const group of [[add, add, remove], [add, ['UPDATE missing SET n = 1', []]], [add, ['COMMIT', []]],
+        [add, ['DELETE FROM notes RETURNING id', []]], [add, ['UPDATE notes SET id = ?', [true]]]]) {
+        await db.begin(false);
+        assert.equal(await batch(group), null);
+        assert.equal(await db.finish(true), false);
+        await db.begin(true);
+        assert.deepEqual(await list(db), [{id:1,body:'first'}, {id:2,body:memo}]);
+        assert.equal(await batch([add]), null);
+        assert.equal(await db.finish(true), false);
+      }
+      await db.begin(false);
+      for (let n = 0; n < 127; n++) assert.equal(await call(db, 'execute', ...remove), 0);
+      assert.equal(await batch([add, remove]), null);
+      assert.equal(await db.finish(true), false);
       // A rejected first statement must leave neither an aborted transaction
       // nor a phantom prepared plan on the session used by the next request.
       for (let i = 0; i < 2; i++) {

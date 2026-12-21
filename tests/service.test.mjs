@@ -286,6 +286,27 @@ test('a refused channel action rolls back SQL before the next request', async t 
   assert.deepEqual(JSON.parse((await send('/items', 'lee')).text), [{n: 0}]);
 });
 
+test('an invalid batch rolls back only its request and a spaced batch logs every statement', async t => {
+  const {server, send, logs} = await service(t, {database: ':memory:', command: process.execPath, args: ['-e', `
+    console.log('http\\t3\\t' + JSON.stringify([{id:'items', sql:'CREATE TABLE items(n INTEGER)'}]));
+    const add = ['INSERT INTO items VALUES (1)', []];
+    require('node:readline').createInterface({input: process.stdin}).on('line', line => {
+      if (line.startsWith('POST\\t/bad')) console.log('SQL\\t' + JSON.stringify(['execute', ...add]));
+      else if (line === '1') console.log('SQL\\t["batch",null]');
+      else if (line.startsWith('POST')) console.log('SQL\\t[ "batch", ' + JSON.stringify([add, add]) + ']');
+      else if (line.startsWith('GET')) console.log('SQL\\t["query","SELECT count(*) AS n FROM items",[]]');
+      else console.log(JSON.stringify({status:200,kind:'json',title:'',body:line,allow:'',location:''}));
+    });
+  `]});
+  await server.probe();
+  assert.equal((await send('/bad', 'lee', 'write', {}, '{}')).status, 500);
+  const saved = await send('/save', 'lee', 'write', {}, '{}');
+  assert.equal(saved.status, 200);
+  assert.deepEqual(JSON.parse(saved.text), [1,1]);
+  assert.equal(logs.find(event => event.method === 'POST' && event.status === 200).statements, 2);
+  assert.deepEqual(JSON.parse((await send('/items', 'lee')).text), [{n:2}]);
+});
+
 test('a long SQL statement cannot block the worker deadline or commit earlier writes', {timeout: 6000}, async t => {
   const dir = mkdtempSync(join(tmpdir(), 'hum-deadline-'));
   t.after(() => rmSync(dir, {recursive: true, force: true}));

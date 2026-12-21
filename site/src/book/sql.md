@@ -372,7 +372,26 @@ let groups = db.select(relation.collection::<Brand, Item>(ID, after_id, size))?;
 
 The single SQL statement first selects the next `size` parents in ascending ID order, then left-joins their children. The parent join key must be a unique non-null integer; the child foreign key may be nullable. Give each child a non-null integer ID unique within its parent, and index `(foreign_key, child_id)`. Include these columns in the corresponding models. The cursor is exclusive and starts at `None`.
 
-`size` counts parents, not joined rows (1–256 in the builder, 1–64 on this endpoint). Do not add `filter`, `order_by`, `page` or `limit` to a collection. If the join exceeds 256 rows or the 65,536-byte SQL reply limit, the request fails rather than returning partial children. Use a smaller parent page; if one parent alone is too large, page the children separately.
+To load only matching items **without removing any brands**, use `collection_where`. Pass predicates on columns declared by the child model. They apply to the join, after the parent page is chosen; an empty slice loads every item. Try both requests after importing the shipment:
+
+```sh
+base=http://127.0.0.1:4317
+curl "$base/brands/items?name=Almanac&min_rank=1&size=1"  # Field Press with Almanac
+curl "$base/brands/items?name=Almanac&min_rank=2&size=1"  # Field Press with []
+```
+
+`name` is an exact match; `min_rank` is inclusive. Both must match the **same item**. Keep the filters when following `after_id`, even when the last brand has no matching items.
+
+```rt Inside a catalog handler returning Result<_, Response>
+let key = BRAND_ID.matches(ITEM_BRAND);
+let relation = BRANDS.left_join(ITEMS, key);
+let members = [NAME.eq("Almanac"), RANK.ge(1)];
+let groups = db.select(relation.collection_where::<Brand, Item>(ID, &members, None, 16))?;
+```
+
+To restrict the **parents** as well, add `.filter(...)` to the collection query. This applies to the parent model **before** the cursor and limit. For instance, `.filter(Predicate::exists::<Item>(key, &[RANK.ge(10)]))` includes only brands with a high-ranked item, independently of which items `members` puts in their lists. Parent and child predicates share the 64-leaf budget; values, cursor and page size share the 64-binding limit. Groups and nested existence checks use the usual 16-level nesting limit.
+
+`size` counts parents, not joined rows (1–256 in the builder, 1–64 on this endpoint). Do not add `order_by`, `page` or `limit` to a collection. If the filtered join exceeds 256 rows or the 65,536-byte SQL reply limit, the request fails rather than returning partial children. Use a smaller parent page; if one parent alone is too large, narrow the child filters or page the children separately.
 
 ## Page a many-to-many relation {#through}
 
@@ -385,7 +404,7 @@ let groups = db.select(links.through::<Brand, Item>(FEATURE_ITEM, ID, Order::Des
 
 Start with a left join from the parent ID to the link's parent key. Pass the link's **other** column and the child ID to `through`. Declare all three distinct tables and all four integer keys in application code, never from request strings. The parent and child models must include their respective IDs; both must be unique and non-null in their tables. A link table needs no model. A second left join allows Hum to distinguish an empty group from a link pointing at a missing child: the latter fails the request. Duplicate members of a group also fail rather than being silently dropped.
 
-One SQL call selects the parent page, then loads **all** its members. Parents always sort by ascending ID; `Order::Asc` or `Order::Desc` controls only the child IDs within each group. `after_id` is the exclusive **parent** cursor. The same parent-page, row and byte limits as [direct collections](#collections) apply. Two of the 64 projection slots are used to check the link keys, leaving at most 62 fields across both models. Do not add a row filter, limit, page or order to this query.
+One SQL call selects the parent page, then loads **all** its members. Parents always sort by ascending ID; `Order::Asc` or `Order::Desc` controls only the child IDs within each group. `after_id` is the exclusive **parent** cursor. The same parent-page, row and byte limits as [direct collections](#collections) apply. Two of the 64 projection slots are used to check the link keys, leaving at most 62 fields across both models. A `.filter(...)` can qualify parents before paging; `through` does not filter individual members. Do not add another limit, page or order.
 
 After the sample [shipment](#batches), try featuring Loose leaf, then replacing it with Almanac:
 
@@ -413,6 +432,23 @@ Pass one value per anonymous `?` in SQL order. Values can be JSON null, text wit
 
 Keep SQL in the application source. Do not format request data into statements. Placeholders represent values, not column names, sort directions or table names. Choose between fixed statements for those. Use plain identifier names: double quotes, brackets and backticks are not accepted. The dialect excludes scripts, comments, temporary schemas, named or numbered parameters, `WITH`, `RETURNING` on writes and transaction control. Single-quoted SQL string literals and one optional trailing semicolon are allowed.
 
+## Send several writes together {#pipeline}
+
+Use `execute_batch` when all the inputs are known before the first write. Unlike `insert_many`, it accepts different operations and returns **one affected-row count per statement**, in order. For example, inside the [Dispatch](dispatch-app.html#batch) router:
+
+```rt Inside a write handler returning Result<Response, Response>
+let counts = db.execute_batch(&[
+    ("UPDATE notes SET status = ? WHERE id = ?", vec![Json::string("resolved"), Json::u32(2)]),
+    ("UPDATE notes SET status = ? WHERE id = ?", vec![Json::string("open"), Json::u32(3)]),
+])?;
+for count in counts { db.expect_one(count, "A note was missing")?; }
+Ok(Response::empty(204))
+```
+
+PostgreSQL receives one group of bound statements, not a concatenated SQL script. SQLite executes the same group in one worker exchange. A statement error invalidates the entire request, including any earlier writes. A zero count does **not** stop later statements: use `expect_one` to veto the transaction, or ordinary `execute` calls if the next operation depends on the count. Success is not a commit receipt.
+
+A group holds 1–16 static `INSERT`, `UPDATE` or `DELETE` statements. Each consumes one of the 128 statements per request and has its own 8,192-byte SQL and 64-binding limits. The entire encoded group must fit in 65,536 bytes. Reads, `RETURNING`, transaction commands and nested batches are not allowed.
+
 ## Know the transaction boundary {#transactions}
 
 Register GET handlers with `read`, not `get`. With SQLite, one Rattle worker handles requests in order and the host sets the database to query-only for reads. A separate process owns the SQLite connection so that a slow statement cannot block the HTTP event loop. With PostgreSQL, you can add [parallel readers and writers](postgres.html#pool). A confirmed transaction conflict returns `409` without replaying the request. A worker timeout retires the pool. A durable router can [recover automatically](operations.html#recovery); check for a possible commit before retrying.
@@ -434,4 +470,4 @@ db.transaction(|tx| {
 
 For other domain checks, return `Err` **from** the transaction closure. The framework cannot see ordinary application errors handled inside the closure and converted to `Ok`. An ignored `Err` from the scope still vetoes commit. Success returns the closure’s value, not a commit receipt. The scope sends no `BEGIN` or `COMMIT`; nested scopes share the same request and cannot recover from an inner failure. There are no savepoints or automatic retries.
 
-Each request may make 128 SQL calls. A statement fits in 8,192 UTF-8 bytes with at most 64 bindings. Each encoded call and reply fits in 65,536 bytes, and a query returns at most 256 rows; exceeding a bound fails the operation instead of truncating a result. Page large lists with an indexed key and `LIMIT`. These are protocol bounds, not a CPU or memory sandbox for SQL: review expensive joins and expressions before using them. Only SQL on this connection participates in rollback, not files or network calls. In-process `Router::handle()` and other router modes do not provide a live database connection.
+Each request may run 128 SQL statements, counting each member of a batch separately. A statement fits in 8,192 UTF-8 bytes with at most 64 bindings. Each encoded call and reply fits in 65,536 bytes, and a query returns at most 256 rows; exceeding a bound fails the operation instead of truncating a result. Page large lists with an indexed key and `LIMIT`. These are protocol bounds, not a CPU or memory sandbox for SQL: review expensive joins and expressions before using them. Only SQL on this connection participates in rollback, not files or network calls. In-process `Router::handle()` and other router modes do not provide a live database connection.

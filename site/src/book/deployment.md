@@ -160,4 +160,4 @@ A live app allows 32 documents, 6 per user by default. The per-user limits retur
 
 Idle document workers expire after 15 minutes. A subsequent event returns `410`. A router has no idle timeout. In either mode a frame taking longer than 30 seconds returns `504`. Do not automatically retry actions with unknown outcomes.
 
-On shutdown the host allows 15 seconds for in-flight requests. Replacing the instance ends local sessions and discards in-memory models. [Redis sessions](redis.html#sessions) can outlive the host. Stored models reopen from the last committed snapshot. Notify users before deploying.
+On shutdown the host withdraws readiness, closes admission and allows 15 seconds for in-flight requests. On overlapping replicas, set [`HUM_PRE_DRAIN_MS`](operations.html#rolling-drain) to keep serving for up to 60 seconds **between** readiness withdrawal and closing admission. Compose allows 85 seconds before force-killing the container. Replacing a single instance still interrupts service and discards in-memory models. [Redis sessions](redis.html#sessions) can outlive the host. Stored models reopen from the last committed snapshot. Notify users before deploying.

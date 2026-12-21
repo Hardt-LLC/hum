@@ -226,6 +226,21 @@ impl<'a, M: Copy> Element<'a, M> {
         if region_name(name) { self.attribute("data-hum-region", name) } else { self }
     }
 
+    /// Refresh this named server region on a local event stream's open or message.
+    pub fn live_region(self, name: &str, events: &str) -> Self {
+        if !region_name(name) { return self; }
+        let region = self.attribute("data-hum-region", name);
+        if local(events) && !events.contains('#') { region.attribute("data-hum-events", events) } else { region }
+    }
+
+    /// Optional publishing counterpart for a visited POST form. On 204, GET the
+    /// complete page at `after`. Without enhancement the original form is unchanged.
+    pub fn publish_via(self, action: &str, after: &str) -> Self {
+        if matches!(self.tag, Tag::Form) && local(action) && local(after) && !action.contains('#') && !after.contains('#') {
+            self.attribute("data-hum-publish", action).attribute("data-hum-after", after)
+        } else { self }
+    }
+
     /// Enhance only this link or native form, and only when the visits module is enabled.
     pub fn visit(self, name: &str) -> Self {
         if matches!(self.tag, Tag::A | Tag::Form) && region_name(name) {

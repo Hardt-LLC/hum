@@ -598,7 +598,7 @@ test('native PostgreSQL requires an explicit loopback binding and reconnects ove
 
 test('the native launcher refuses ambiguous storage and hosted identity modes before publishing', async () => {
   const clean = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('HUM_')));
-  for (const settings of [{HUM_AUTH_MODE:'local-oidc'}, {HUM_NATIVE_PG_TCP_CONTAINER:''}, {HUM_VISITS:'1'},
+  for (const settings of [{HUM_AUTH_MODE:'local-oidc'}, {HUM_NATIVE_PG_TCP_CONTAINER:''}, {HUM_VISITS:'1'}, {HUM_PRE_DRAIN_MS:'5000'},
     {HUM_NATIVE_SESSION_TTL:'30'}, {HUM_NATIVE_RATE_LIMIT:'4'}, {HUM_NATIVE_TIMING:'1'},
     {HUM_NATIVE_TIMING:'yes', HUM_NATIVE_PG_TCP_CONTAINER:'pg'},
     {HUM_NATIVE_PG_TCP_CONTAINER:'pg', HUM_NATIVE_PG_SOCKET:'other'}, {HUM_NATIVE_PG_TCP_CONTAINER:'pg', HUM_NATIVE_STORE:'/data'},
@@ -686,6 +686,25 @@ test('native PostgreSQL binds text, rolls back refused moves and checks history 
     assert.match((await exchange(port, 'GET', '', '', '/')).body, /Check &lt;gate&gt;/);
     const baseline = JSON.parse((await exchange(port, 'GET', '', '', '/api/notes')).body);
     assert.ok(baseline.some(n => n.body === 'Check <gate>'));
+    const batch = async ids => {
+      const body = JSON.stringify(ids.map(id => ({id, status:'resolved'})));
+      return exchange(port, 'PATCH', `Content-Type: application/json\r\nContent-Length: ${body.length}\r\n`, body, '/api/notes');
+    };
+    const missed = await batch([2, 3, 99]);
+    assert.equal(missed.status, 409);
+    metric(missed, 'rollback');
+    assert.deepEqual(JSON.parse((await exchange(port, 'GET', '', '', '/api/notes')).body), baseline);
+    await db("ALTER TABLE notes ADD CONSTRAINT keep_3 CHECK(id <> 3 OR status = 'open')");
+    const rejectedBatch = await batch([2, 3, 4]);
+    assert.equal(rejectedBatch.status, 500);
+    metric(rejectedBatch, 'rollback');
+    await db('ALTER TABLE notes DROP CONSTRAINT keep_3');
+    assert.deepEqual(JSON.parse((await exchange(port, 'GET', '', '', '/api/notes')).body), baseline);
+    const changedBatch = await batch([3, 2]);
+    assert.equal(changedBatch.status, 204);
+    metric(changedBatch, 'commit');
+    assert.equal(await db("SELECT count(*) FROM notes WHERE status = 'resolved'"), '3');
+    await db("UPDATE notes SET status='open' WHERE id IN (2,3)");
     // Exercise short, coalesced rows on both sides of a row larger than a socket read buffer.
     await db(`INSERT INTO notes(id,body,author,status) SELECT i, repeat('雪' || chr(9), CASE WHEN i=105 THEN 3300 ELSE i-99 END),
       NULL, 'open' FROM generate_series(100,111) AS i`);

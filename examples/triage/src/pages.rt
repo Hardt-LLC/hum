@@ -137,7 +137,8 @@ pub(super) fn stale(req: &Request) -> Response {
 }
 pub(super) fn with_conflict(req: &Request, response: Response) -> Response {
     response.on_conflict(|ui| Shell { req }.render(ui, "Write conflict", |ui| {
-        if req.params().get("issue").is_some() { conflict(ui, req); }
+        if req.path().ends_with("/comments") { failed_comment(ui, req, COMMENT_CONFLICT, false); }
+        else if req.params().get("issue").is_some() { conflict(ui, req); }
         else {
             kicker(ui, "Workspace / Write conflict"); ui.el(H1).text("Another change took priority.");
             ui.el(P).class("lede").attr(Attr::Role, "alert").text("This submission was not saved. Review the workspace before submitting again.");
@@ -453,6 +454,74 @@ pub(super) fn billing_page(req: &Request, space: &Json, meter: &Json, log: &[Jso
         });
     })
 }
+pub(super) const ACCOUNT_CHANGED: &str = "This form does not match your signed-in account. Nothing was posted. Reopen the issue using the account you intend to post as.";
+pub(super) const COMMENT_CONFLICT: &str = "Another write took priority. Your comment was not posted. Choose Review latest with draft to see the newest comments without losing your text.";
+fn comment_form(ui: &mut Page, path: &str, who: &str, body: &str, invalid: bool) {
+    ui.post(path).class("fields").with(|ui| {
+        hidden(ui, "form_account", who);
+        ui.el(Label).attr(Attr::For, "comment-body").text("Your comment");
+        ui.el(Small).attr(Attr::Id, "comment-help").text(COMMENT_HINT);
+        let field = ui.el(Textarea).attr(Attr::Id, "comment-body").attr(Attr::Name, "body").attr(Attr::Rows, "4")
+            .attr(Attr::MaxLength, "1000").attr(Attr::Required, "");
+        let field = if invalid { field.attr(Attr::AriaInvalid, "true").attr(Attr::AriaDescribedBy, "comment-error") }
+            else { field.attr(Attr::AriaDescribedBy, "comment-help") };
+        // HTML discards the initial LF in a textarea, even an escaped LF.
+        field.with(|ui| { ui.text("\n"); ui.text(body); });
+        ui.el(Div).class("comment-actions").with(|ui| {
+            ui.el(Button).text("Post comment");
+            ui.el(Button).class("secondary").attr(Attr::Name, "review").attr(Attr::Value, "1").text("Review latest with draft");
+        });
+    });
+}
+fn failed_comment(ui: &mut Page, req: &Request, message: &str, invalid: bool) {
+    ui.el(H1).text("Comment not posted");
+    let who = match req.user() {
+        Some(who) if req.form().and_then(|f| f.single("form_account")) == Some(who) => who,
+        _ => { ui.el(P).class("lede").attr(Attr::Role, "alert").text(ACCOUNT_CHANGED); back(ui, req); return; }
+    };
+    ui.el(P).class("lede").attr(Attr::Id, "comment-error").attr(Attr::Role, "alert").text(message);
+    // Preserve a browser-sized draft without echoing an unbounded invalid body.
+    let draft = req.form().and_then(|f| f.single("body")).unwrap_or("");
+    ui.el(Section).class("station comment-retry").with(|ui| {
+        ui.el(H2).text("Review your comment");
+        comment_form(ui, req.path(), who, &normalized(draft).take(1000).collect::<String>(), invalid);
+    });
+}
+pub(super) fn comment_problem(req: &Request, code: u16, message: &str) -> Response {
+    page(req, code, "Comment not posted", |ui| failed_comment(ui, req, message, code == 422))
+}
+pub(super) fn discussion(req: &Request, space: &Json, issue: &Json, rows: &[Json], next: Option<u32>, draft: Option<&str>) -> Response {
+    let n = num(issue, "id"); let path = issue_path(num(space, "id"), n);
+    let thread = format!("{}/comments", path);
+    page(req, 200, "Team discussion", |ui| {
+        trail(ui, space, "Team discussion");
+        hero(ui, &format!("Issue #{} / Team discussion", n), txt(issue, "title"), "Share findings and handoff notes with your workspace. Comments stay with this issue.");
+        if draft.is_some() { ui.el(P).class("section-note").attr(Attr::Role, "status").text("Your draft has not been posted. Review the latest comments below, then return to your comment to finish."); }
+        ui.el(Nav).class("section-links").label("Discussion navigation").with(|ui| {
+            ui.el(A).href(&path).text("Back to issue"); ui.el(A).href("#new-comment").text("Write a comment");
+        });
+        ui.el(Div).class("split").with(|ui| {
+            ui.el(Section).class("panel").attr(Attr::Id, "comments").with(|ui| {
+                kicker(ui, "Thread / Newest first"); ui.el(H2).class("panel-title").text("Team discussion");
+                if rows.is_empty() { ui.el(P).class("section-note").text("No comments on this page."); }
+                else { ui.el(Ol).class("comments").with(|ui| { for row in rows { ui.el(Li).with(|ui| {
+                    let who = txt(row, "author");
+                    ui.el(H3).text(display(who));
+                    if display(who) != who { ui.el(Code).class("meta").text(who); }
+                    ui.el(P).class("prose").text(txt(row, "body"));
+                    ui.el(Small).class("meta").text(txt(row, "recorded"));
+                }); } }); }
+                if let Some(c) = next { pager(ui, &format!("{}?before={}#comments", thread, c), "Older comments"); }
+                if req.query().get("before").is_some() { pager(ui, &format!("{}#comments", thread), "Latest comments"); }
+            });
+            ui.el(Section).class("station").attr(Attr::Id, "new-comment").with(|ui| {
+                kicker(ui, "Workspace only"); ui.el(H2).text("Add a comment");
+                ui.el(P).text("Comments cannot be edited or removed. Posting does not change the issue status or revision.");
+                comment_form(ui, &thread, req.user().unwrap(), draft.unwrap_or(""), false);
+            });
+        });
+    })
+}
 pub(super) fn detail(req: &Request, space: &Json, row: &Json, people: &[Json], log: &[Json], next: Option<u32>) -> Response {
     let issue = num(row, "id"); let path = issue_path(num(space, "id"), issue); let rev = num(row, "revision");
     page(req, 200, txt(row, "title"), |ui| {
@@ -460,6 +529,9 @@ pub(super) fn detail(req: &Request, space: &Json, row: &Json, people: &[Json], l
         ui.el(Header).class("hero issue-head").with(|ui| {
             kicker(ui, &format!("Issue #{:03} / Revision {}", issue, rev)); ui.el(H1).text(txt(row, "title"));
             ui.el(Div).class("byline").with(|ui| { status_chip(ui, txt(row, "status")); ui.el(Span).text(&format!("Reported by {}", display(txt(row, "reporter")))); });
+        });
+        ui.el(Nav).class("section-links").label("Issue navigation").with(|ui| {
+            ui.el(A).href(&format!("{}/comments", path)).text("Team discussion"); ui.el(A).href("#activity").text("Activity history");
         });
         ui.el(Div).class("split detail").with(|ui| {
             ui.el(Section).class("editor").with(|ui| {

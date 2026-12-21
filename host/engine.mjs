@@ -1,9 +1,20 @@
 import { fileURLToPath } from 'node:url';
 import { error } from './worker.mjs';
+import { parseCall } from './database.mjs';
 
 const utf8 = new TextDecoder('utf-8', {fatal: true, ignoreBOM: true});
 const unavailable = () => error(503, 'HTTP application unavailable.');
 const decodeText = bytes => utf8.decode(bytes);
+
+// The driver owns rejection and rollback. A malformed frame must not turn
+// optional statement accounting into a fatal worker protocol error.
+function statementCount(payload) {
+  if (payload.startsWith('["query",') || payload.startsWith('["execute",')) return 1;
+  try {
+    const [mode, sql] = parseCall(payload);
+    return mode === 'batch' ? sql.length : 1;
+  } catch { return 0; }
+}
 
 function load(worker, snapshot) {
   return worker.exchange(`LOAD\t${snapshot ?? ''}\n`, bytes => {
@@ -15,12 +26,14 @@ function load(worker, snapshot) {
 
 // One outstanding exchange per pipe. Readers keep a copy of a committed
 // snapshot, never a speculative copy of the writer's mutable state.
-function lane(worker) {
-  return {worker, tail: Promise.resolve(), pending: 0, snapshot: undefined};
+function lane(worker, waiting) {
+  return {worker, waiting, tail: Promise.resolve(), pending: 0, snapshot: undefined};
 }
 
 export async function startEngine(worker, decodeReply, {database, expectedFiles, readers = 0, writers = 1, startPeer, startWorker, shared, observeDependencies}) {
-  const writer = lane(worker), all = [writer], writePool = [writer], readPool = [];
+  const writeQueue = [], readQueue = [];
+  let queued = 0;
+  const writer = lane(worker, writeQueue), all = [writer], writePool = [writer], readPool = [];
   const postgres = /^postgres(?:ql)?:\/\//i.test(database);
   let store, committed, retired = false;
   function retire() {
@@ -96,7 +109,7 @@ export async function startEngine(worker, decodeReply, {database, expectedFiles,
     } else if (readers) throw error(503, 'Read workers require a stored or PostgreSQL router.');
     if (retired) throw unavailable();
     while (all.length < writers + readers) {
-      const slot = lane(startPeer());
+      const slot = lane(startPeer(), all.length < writers ? writeQueue : readQueue);
       (all.length < writers ? writePool : readPool).push(slot);
       all.push(slot);
       slot.worker.closed.then(retire);
@@ -131,7 +144,7 @@ export async function startEngine(worker, decodeReply, {database, expectedFiles,
         let failed = false;
         reply = await slot.worker.exchange(line, decodeReply, async payload => {
           const before = trace?.measureSql ? performance.now() : 0;
-          if (trace) trace.statements++;
+          if (trace?.statements !== undefined) trace.statements += statementCount(payload);
           try {
             let result;
             if (pg) {
@@ -222,7 +235,9 @@ export async function startEngine(worker, decodeReply, {database, expectedFiles,
   function enqueue(slot, task) {
     slot.pending++;
     const pending = slot.tail.then(task);
-    const done = () => { slot.pending--; };
+    const done = () => {
+      if (--slot.pending === 0 && slot.waiting.length) slot.waiting.shift()(slot);
+    };
     slot.tail = pending.then(done, done);
     return pending;
   }
@@ -263,9 +278,11 @@ export async function startEngine(worker, decodeReply, {database, expectedFiles,
   return {
     file:store?.file ?? writer.file,
     available,
+    get queued() { return queued; },
     // Disconnected callers can have a write in flight after the HTTP listener closes.
     async settled() {
-      await Promise.all(all.map(slot => slot.tail));
+      // A completion can assign the next queued request to that same lane.
+      while (all.some(slot => slot.pending)) await Promise.all(all.map(slot => slot.tail));
       if (postgres) await Promise.all(all.map(slot => slot.closePg()));
     },
     // Queue the entire tick, including Redis acquisition and post-commit
@@ -281,9 +298,18 @@ export async function startEngine(worker, decodeReply, {database, expectedFiles,
       const read = !['POST', 'PUT', 'PATCH', 'DELETE'].includes(method);
       if (trace) trace.queued = performance.now();
       const pool = read && readPool.length ? readPool : writePool;
-      let slot = pool[0];
-      for (let i = 1; i < pool.length; i++) if (pool[i].pending < slot.pending) slot = pool[i];
-      return enqueue(slot, () => run(slot, line, read, res, trace, active, prepare));
+      queued++;
+      const dispatch = slot => enqueue(slot, () => {
+        queued--;
+        return run(slot, line, read, res, trace, active, prepare);
+      });
+      if (pool.length === 1) return dispatch(pool[0]);
+      for (const slot of pool) if (!slot.pending) return dispatch(slot);
+      // A slow transaction must not strand work behind it while a peer is idle.
+      // Only unassigned requests move; a running handler never changes sessions.
+      return new Promise((resolve, reject) => {
+        pool[0].waiting.push(slot => dispatch(slot).then(resolve, reject));
+      });
     },
   };
 }

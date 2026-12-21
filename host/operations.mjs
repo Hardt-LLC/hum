@@ -9,6 +9,7 @@ const bounds = [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30];
 const milliseconds = n => Math.round(n * 1000) / 1000;
 
 const methods = new Set(['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS']);
+const recoveryMetrics = {attempts:'recovery_attempts', failures:'recovery_failures', recoveries:'recoveries'};
 const zeroTrace = '0'.repeat(32), zeroSpan = '0'.repeat(16);
 const parent = /^00-([0-9a-f]{32})-([0-9a-f]{16})-[0-9a-f]{2}$/;
 
@@ -168,10 +169,11 @@ function registry() {
       if (trace.sqlMs !== undefined) stages.sql.observe(trace.sqlMs / 1000);
       if (trace.finishMs !== undefined) stages[trace.finishOperation].observe(trace.finishMs / 1000);
     },
-    render({admitted, limit}, dependencies, traces) {
+    render({admitted, limit, queued}, dependencies, traces) {
       const name = 'hum_http_request_duration_seconds', stageName = 'hum_http_stage_duration_seconds';
       const lines = ['# TYPE hum_http_requests_in_flight gauge', `hum_http_requests_in_flight ${active}`,
         '# TYPE hum_http_admitted gauge', `hum_http_admitted ${admitted}`,
+        '# TYPE hum_http_queued gauge', `hum_http_queued ${queued}`,
         '# TYPE hum_http_admission_limit gauge', `hum_http_admission_limit ${limit}`,
         '# TYPE hum_http_requests_total counter'];
       for (const [labels, total] of requests) lines.push(`hum_http_requests_total{${labels}} ${total}`);
@@ -181,14 +183,22 @@ function registry() {
       duration.render(lines, name);
       lines.push(`# TYPE ${stageName} histogram`);
       for (const [stage, hist] of Object.entries(stages)) hist.render(lines, stageName, `stage="${stage}"`);
-      const {worker, sql, redis, attempts, failures, recoveries, lastHealthy} = dependencies();
+      const {worker, sql, redis, recoveryCounts, lastHealthy} = dependencies();
       lines.push('# TYPE hum_dependency_up gauge', `hum_dependency_up{dependency="worker"} ${Number(worker)}`);
       if (sql !== undefined) lines.push(`hum_dependency_up{dependency="sql"} ${Number(sql)}`);
       if (redis !== undefined) lines.push(`hum_dependency_up{dependency="redis"} ${Number(redis)}`);
-      lines.push('# TYPE hum_recovery_attempts_total counter', `hum_recovery_attempts_total ${attempts}`,
-        '# TYPE hum_recovery_failures_total counter', `hum_recovery_failures_total ${failures}`,
-        '# TYPE hum_recoveries_total counter', `hum_recoveries_total ${recoveries}`,
-        '# TYPE hum_last_healthy_timestamp_seconds gauge', `hum_last_healthy_timestamp_seconds ${lastHealthy}`);
+      for (const key in recoveryMetrics) {
+        const suffix = recoveryMetrics[key] + '_total', name = 'hum_dependency_' + suffix;
+        let total = 0;
+        lines.push(`# TYPE ${name} counter`);
+        for (const dependency in recoveryCounts) {
+          const count = recoveryCounts[dependency][key];
+          lines.push(`${name}{dependency="${dependency}"} ${count}`);
+          total += count;
+        }
+        lines.push(`# TYPE hum_${suffix} counter`, `hum_${suffix} ${total}`);
+      }
+      lines.push('# TYPE hum_last_healthy_timestamp_seconds gauge', `hum_last_healthy_timestamp_seconds ${lastHealthy}`);
       traces?.metrics(lines);
       return lines.join('\n') + '\n';
     },
@@ -205,7 +215,7 @@ export function createOperations({metrics, log, sessions, saturation, dependenci
       const exportSpan = traces && !(stats && path === endpoint);
       const recording = log || exportSpan;
       const ids = recording ? spanIds() : randomBytes(16).toString('hex');
-      const trace = {requestId: recording ? ids.slice(0, 32) : ids, route, statements: 0, measureSql: !!(log || measure)};
+      const trace = {requestId: recording ? ids.slice(0, 32) : ids, route, statements: log ? 0 : undefined, measureSql: !!(log || measure)};
       res.setHeader('X-Request-ID', trace.requestId);
       if (recording) {
         trace.traceId = trace.requestId;

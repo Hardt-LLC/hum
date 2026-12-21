@@ -139,6 +139,77 @@ function filesIn(dir) {
   return result;
 }
 
+test('model update checks and JSON plans describe only pending files without touching the project or database', t => {
+  const {cwd, dir, save, generate} = evolution(t);
+  const before = filesIn(dir), empty = {version:1,project:'tracker',pending:false,migrations:[],files:[],pageSizes:[]};
+  const plan = (...flags) => generate('--update','--plan-json',...flags);
+  const current = plan('--check');
+  assert.equal(current.status, 0, current.stderr);
+  assert.deepEqual(JSON.parse(current.stdout), empty);
+  const [projects, tasks] = models.models;
+  save({models:[{...projects,fields:[...projects.fields,'caption:text'],defaults:{caption:'Private literal'},backfill:{caption:'title'}},
+    {...tasks,indexes:[['project_id','done']]}, {name:'notes',fields:['count:integer']}]});
+  const check = generate('--update','--check');
+  assert.equal(check.status, 2, check.stderr);
+  assert.match(check.stdout, /pending/i);
+  const pending = plan('--check'), preview = plan();
+  assert.equal(pending.status, 2, pending.stderr);
+  assert.equal(preview.status, 0, preview.stderr);
+  assert.equal(preview.stdout, pending.stdout);
+  assert.doesNotMatch(pending.stdout, /Private literal|CREATE INDEX|ALTER TABLE/);
+  assert.ok(!pending.stdout.includes(cwd));
+  const result = JSON.parse(pending.stdout);
+  assert.equal(result.pending, true);
+  const migrations = ['add-8-caption','copy-9-caption','search-1-tasks','create-resource-notes','create-sequence-notes','seed-sequence-notes'];
+  assert.deepEqual(result.migrations, migrations.map((id,i) => ({id,path:`app/src/migrations/${String(i+8).padStart(3,'0')}-${id}.sql`})));
+  assert.deepEqual(result.pageSizes, [{model:'projects',before:46,after:23}, {model:'notes',before:null,after:64}]);
+  assert.deepEqual(filesIn(dir), before);
+  assert.equal(existsSync(join(cwd,'data.sqlite')), false);
+  const applied = generate('--update','--apply');
+  assert.equal(applied.status, 0, applied.stderr);
+  const after = filesIn(dir), changed = Object.keys(after).filter(p => after[p] !== before[p]);
+  assert.deepEqual(result.files.map(f => join(dir,f.path)).sort(), changed.sort());
+  for (const f of result.files) assert.equal(f.action, Object.hasOwn(before,join(dir,f.path)) ? 'edit' : 'create');
+  const clean = plan('--check');
+  assert.equal(clean.status, 0, clean.stderr);
+  assert.deepEqual(JSON.parse(clean.stdout), empty);
+  assert.equal(existsSync(join(cwd,'data.sqlite')), false);
+});
+
+test('model update checks reject drift, locked projects and invalid switches rather than reporting a valid pending plan', t => {
+  const {cwd, dir, generate, save} = evolution(t), unchanged = filesIn(dir);
+  for (const [flags,hint] of [[['--check'],/require.*--update/], [['--plan-json'],/require.*--update/],
+    [['--update','--apply','--check'],/--apply/], [['--update','--apply','--plan-json'],/--apply/],
+    [['--update','--check','--check'],/duplicate/i], [['--update','--plan-json','--plan-json'],/duplicate/i],
+    [['--update','--check','--dry-run'],/--dry-run/]]) {
+    const run = generate(...flags);
+    assert.equal(run.status, 1, flags.join(' '));
+    assert.equal(run.stdout, '');
+    assert.match(run.stderr.split('\n')[0], hint);
+  }
+  for (const flag of ['--check','--plan-json']) assert.equal(cli(cwd,...tickets,flag).status, 1);
+  const reject = hint => {
+    const run = generate('--update','--check','--plan-json');
+    assert.equal(run.status, 1, run.stderr);
+    assert.equal(run.stdout, '');
+    assert.match(run.stderr, hint);
+  };
+  save({models:[models.models[0]]});
+  reject(/removal/);
+  save(models);
+  assert.deepEqual(filesIn(dir), unchanged);
+  const lock = join(dir,'.hum-models-update');
+  mkdirSync(lock);
+  reject(/interrupted/);
+  assert.deepEqual(readdirSync(lock), []);
+  rmSync(lock,{recursive:true});
+  const sql = join(dir,'app/src/migrations/001-create-resource-projects.sql');
+  writeFileSync(sql, 'local edits');
+  reject(/modified generated file/);
+  save({models:[...models.models,{name:'notes',fields:['body:text']}]});
+  reject(/modified generated file/);
+  assert.equal(readFileSync(sql,'utf8'), 'local edits');
+});
 test('model evolution preserves two migration prefixes and backfills only when SQL runs', t => {
   const {cwd, dir, save, generate} = evolution(t), database = join(cwd,'data.sqlite');
   const migrationDir = join(dir, 'app/src/migrations');
@@ -304,6 +375,14 @@ test('custom admin policies cannot be discarded by an update or used on an unpro
   assert.notEqual(generate('--update','--apply').status, 0);
   save(undefined);
   assert.notEqual(generate('--update','--apply').status, 0);
+  save({...config,title:'Inbound'});
+  const screen = generate('--update','--check','--plan-json');
+  assert.equal(screen.status, 2, screen.stderr);
+  const plan = JSON.parse(screen.stdout);
+  assert.equal(plan.pending, true);
+  assert.deepEqual(plan.migrations, []);
+  assert.deepEqual(plan.pageSizes, []);
+  assert.doesNotMatch(screen.stdout, /Inbound|stock-team/);
   writeFileSync(file, JSON.stringify({models:[models.models[0], {...models.models[1], admin:{...config, title:'Inbound',columns:['title']}}, {name:'notes', fields:['body:text']}]}));
   const applied = generate('--update','--apply');
   assert.equal(applied.status, 0, applied.stderr);

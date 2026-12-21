@@ -14,6 +14,7 @@ services:
       HUM_REQUESTS_PER_MINUTE: ${HUM_REQUESTS_PER_MINUTE:-240}
       HUM_IDLE_TIMEOUT_MS: ${HUM_IDLE_TIMEOUT_MS:-900000}
       HUM_FRAME_TIMEOUT_MS: ${HUM_FRAME_TIMEOUT_MS:-30000}
+      HUM_PRE_DRAIN_MS: ${HUM_PRE_DRAIN_MS:-0}
       HUM_READERS: ${HUM_READERS:-0}
       HUM_WRITERS: ${HUM_WRITERS:-1}
       HUM_ACCOUNTS:
@@ -36,7 +37,8 @@ services:
     cpus: 2.0
     mem_limit: 768m
     pids_limit: 256
-    stop_grace_period: 25s
+    # At most 60s of routing convergence, then 15s for active work and 10s margin.
+    stop_grace_period: 85s
 
   proxy:
     image: caddy:2-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0

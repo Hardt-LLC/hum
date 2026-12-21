@@ -44,6 +44,8 @@ Prefer not to clone the repository? [Install the project generator](https://hard
 
 For a [shared incident desk](https://hardt-llc.github.io/hum/docs/gin.html#start), run `hum new --oncall incidents` or [download the starter](https://hardt-llc.github.io/hum/hum-oncall.tar.gz). The browser and API share a transaction that changes the report and appends a timeline entry. Try acknowledging the same revision in two tabs. A stale action gets `409`. Both this example and the [task server](https://hardt-llc.github.io/hum/hum-server.tar.gz) support optional [region visits](https://hardt-llc.github.io/hum/docs/views.html#visits) with `HUM_VISITS=1 ./hum dev`.
 
+[Try the JSON API in your browser](https://hardt-llc.github.io/hum/try/dispatch/). Create a handoff, run a two-note update with a missing ID, then check the actual stored rows. The demo runs the compiled Rattle app with a private SQLite database in your tab. No installation or sign-in.
+
 Open [127.0.0.1:4317](http://127.0.0.1:4317/). In a second terminal, add a task and mark it complete on a fresh server:
 
 ```sh
@@ -58,6 +60,8 @@ Refresh the page, stop the server and run `./hum serve`. The edit survives. The 
 Run `./hum test` in the starter to exercise the same form and API with an [isolated HTTP test client](https://hardt-llc.github.io/hum/docs/http.html#testing). Edit `tests/board.test.mjs` alongside the routes. To run the built board without Node, use `HUM_NATIVE_WORKERS=4 ./hum native app 4318` with Docker Engine 28+. Native mode is anonymous unless you set [`HUM_NATIVE_KEYS`](https://hardt-llc.github.io/hum/docs/native.html#keys). It does not terminate TLS. It resets on restart unless you create a private, empty directory and set `HUM_NATIVE_STORE` to its absolute path. Never point it at the hosted SQLite database.
 
 Open [the API reference](http://127.0.0.1:4317/docs) or fetch [the OpenAPI 3.1 document](http://127.0.0.1:4317/openapi.json). Hum takes paths and methods from the router. `#[derive(ApiInput)]` generates the request binder and schema; `#[derive(ApiObject)]` generates the JSON encoder and schema. [Operations](https://hardt-llc.github.io/hum/docs/openapi.html) associate those schemas with each route, status and media type.
+
+Use [`api_routes!`](https://hardt-llc.github.io/hum/docs/openapi.html#api-route) to register a group of typed handlers and document their domain errors in one place. `no_content` returns a schema-free `204`. See [On-call](examples/oncall/src/main.rt) for a router shared with HTML forms. For a generated project, `hum generate models PROJECT next.json --update --check` detects pending changes without applying them; `--plan-json` prints the [file and migration plan](https://hardt-llc.github.io/hum/docs/first-app.html#update-models).
 
 Filter `/docs` by method and path, or bookmark an operation. Browsing a write operation never sends the write. Run `./hum routes` to list the published operations, `./hum routes --json` to inspect them in a script, and `./hum openapi > board.json` to export the contract without starting a listener or opening a database.
 
@@ -191,6 +195,8 @@ Inspect the last built app with `./hum migrate --status`. Use `./hum migrate --c
 The [walkthrough](https://hardt-llc.github.io/hum/docs/dispatch-app.html) covers reusable `Component` and `Layout` implementations, validation and per-row permissions. `./hum add identity` installs the [OpenID Connect and JWT adapters](https://hardt-llc.github.io/hum/docs/identity.html). An issuer identifies the user; the operator assigns local roles. For WebSockets, use `./hum add websocket`. Commit the generated manifest and lock under `host/`, not `node_modules`. Use `npm ci --prefix host --ignore-scripts` to restore installed adapters.
 
 On PostgreSQL, `HUM_READERS=2 ./hum serve` runs two [parallel readers](https://hardt-llc.github.io/hum/docs/postgres.html#pool) and a writer on three connections. Only identical reads inside one read-only transaction share cached rows. The [typed SQL builder](https://hardt-llc.github.io/hum/docs/sql.html#queries) binds runtime values and requires a predicate on updates and deletes. `run_schema` accepts generated table definitions and existing migration history together.
+
+Use [`execute_batch`](https://hardt-llc.github.io/hum/docs/sql.html#pipeline) to send up to 16 bound mutations together. Each returns a separate count. [Dispatch](examples/dispatch/src/main.rt) uses it to insert a handoff and advance the sequence in one exchange on SQLite, hosted PostgreSQL or native PostgreSQL. Commit still waits for the application response and database acknowledgement.
 
 For independent PostgreSQL writes, set `HUM_WRITERS=4` to run four writers instead of one. Confirmed serialization conflicts, deadlocks and lock timeouts return `409` without replay. A lost connection during commit has an unknown outcome: check the stored state before resubmitting.
 
@@ -547,6 +553,7 @@ Methods other than `GET`, `HEAD` and `OPTIONS` require an `Origin` matching `HUM
 | `HUM_REQUESTS_PER_MINUTE` | 240 | App requests share a 60-second window starting at the user's first request. Excess requests get `429` with `Retry-After`. |
 | `HUM_IDLE_TIMEOUT_MS` | 900000 | The idle document worker exits. Further events get `410`. |
 | `HUM_FRAME_TIMEOUT_MS` | 30000 | The host stops the unresponsive worker and returns `504`. |
+| `HUM_PRE_DRAIN_MS` | 0 | Withdraw readiness on SIGTERM, then serve routed traffic for 0–60000 ms before closing admission. [Rolling deployments](https://hardt-llc.github.io/hum/docs/operations.html#rolling-drain) need overlapping replicas. |
 
 The idle timeout applies only to live documents. A router admits up to 32 requests, including bodies in transit. Overload returns `503`. A failed worker or uncertain database commit makes `/readyz` return `503`. Established file-backed and PostgreSQL routers [rebuild the pool](https://hardt-llc.github.io/hum/docs/operations.html#recovery) once dependencies recover. Volatile state and snapshots on Node 22.13–22.14 or 23.0–23.9 require an explicit restart. The host never replays writes or silently resets the application.
 
@@ -556,7 +563,7 @@ Events are limited to 64 KiB and 64 fields. Worker frames are limited to 2 MiB. 
 
 - **Startup.** Before listening, the host reads the worker greeting. It keeps a router alive or checks that invalid input leaves an initial live view unchanged. `GET /healthz` and `GET /readyz` are loopback-only probes inside the container. Neither opens a session. Readiness doesn't imply spare capacity. Don't publish the probes.
 - **Logs.** Watch `status`, `ms`, and `sessions` in the host's JSON logs. For `429` or `503`, check request rates and capacity. For `502` or `504`, check worker failures and latency. Logs omit user IDs, query strings, headers, and form values. Worker stdout is reserved for the protocol. Only the development host forwards worker stderr. Don't automatically retry actions with unknown outcomes.
-- **Shutdown.** `docker compose -f deploy/compose.yaml stop` sends `SIGTERM`. The host stops accepting connections, waits up to 15 seconds for in-flight requests, then closes remaining connections and workers. Compose allows 25 seconds. Warn users that replacing the instance interrupts service and resets their pages.
+- **Shutdown.** `docker compose -f deploy/compose.yaml stop` sends `SIGTERM`. After any configured pre-drain interval the host stops accepting connections, waits up to 15 seconds for in-flight requests, then closes remaining connections and workers. Compose allows 85 seconds. Replacing a single instance interrupts service and resets local pages.
 - **Upgrades and rollback.** Keep the previous image digest, settings and secrets. For stored apps, stop the app and back up `app_data` before changing the snapshot format. There is no automatic migration. Set `HUM_IMAGE` to the new digest, bring the project up with the same Compose files, then sign in and make an edit. A rollback needs a compatible database as well as the old image. Don't use `down --volumes` on a deployment you intend to keep: it deletes the CA and application data.
 
 ## Design notes

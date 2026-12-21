@@ -61,6 +61,17 @@ li p { font-size: 1.09rem; }
 footer { border-top: 1px solid var(--line); padding-top: 1rem; flex-wrap: wrap; }
 .preview { background: var(--hover); margin-top: 1rem; padding: .6rem 1rem; border-radius: .5rem; }
 pre { max-width: 100%; }
+#lesson { margin-top: .5rem; border-bottom: 1px solid var(--line); padding-bottom: .5rem; }
+#lesson summary { cursor: pointer; color: var(--accent); font-weight: 600; padding: .65rem 0; }
+#lesson form { display: grid; gap: .8rem; padding-block: .4rem .7rem; }
+#lesson input { display: block; width: 100%; color: inherit; font: inherit; font-weight: 400; background: transparent;
+  border: 1px solid var(--muted); border-radius: .45rem; padding: .65rem .8rem; margin-top: .35rem; }
+#lesson code { padding: .8rem 1rem; background: var(--hover); border-radius: .45rem; white-space: pre-wrap; font-size: .9rem; }
+#lesson code:empty { display: none; }
+#lesson button { justify-self: start; background: var(--accent); color: var(--paper); padding-inline: 1.25rem; }
+#lesson button:hover { background: var(--ink); }
+#lesson output { display: block; color: var(--accent); font-weight: 600; }
+#lesson output:not(:empty) { padding-bottom: .85rem; }
 @media (max-width: 36rem) {
   li { align-items: start; flex-direction: column; gap: .4rem; }
   .actions { margin-left: -.85rem; }

@@ -85,7 +85,7 @@ When a baseline is supplied, both versions of the **single-session** Unix listen
 
 ## Compare two Hum revisions {#paired}
 
-The benchmark workflow checks out the shipped [alpha.18 revision](https://github.com/Hardt-LLC/hum/tree/9ff22a8787ee5c11e50c1520f76353d58dcbe700) and builds the same SQL app and codec probe at both revisions. It measures both versions on the same machine and PostgreSQL cluster with fresh databases, switching which revision goes first by round. Each pair uses the same client, workload, installed dependencies, CPU placement and durability checks.
+The benchmark workflow checks out the shipped [alpha.19 revision](https://github.com/Hardt-LLC/hum/tree/0b86b27fc4a410e867cba98caea1d4d329d1ddcf) and builds the same SQL app and codec probe at both revisions. It measures both versions on the same machine and PostgreSQL cluster with fresh databases, switching which revision goes first by round. Each pair uses the same client, workload, installed dependencies, CPU placement and durability checks.
 
 Compare like deployments: hosted, one-worker single-connection Unix (`hum-native`), eight-worker split Unix (`hum-split`) or eight-worker split TCP (`hum-tcp`). Each split revision starts on a fresh `native` database. The driver checks for exactly two named readers and one named writer on the expected transport. TCP trials also verify those roles under contention.
 

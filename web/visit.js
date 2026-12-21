@@ -66,6 +66,15 @@ function prepare(root, base) {
   return true;
 }
 
+const htmlResponse = response => response.headers.get('content-type')?.split(';')[0].trim().toLowerCase() === 'text/html' &&
+  !/^attachment\b/i.test(response.headers.get('content-disposition') || '');
+const samePageActor = doc => doc.getElementById('hum-root')?.dataset.humActor === actor && !doc.querySelector('input[type="password" i]');
+function markedURL(value) {
+  if (!value || !value.startsWith('/') || value.startsWith('//') || /[\\\x00-\x20\x7f]/.test(value)) return null;
+  const url = httpURL(value, location.origin);
+  return publicURL(url) ? url : null;
+}
+
 let scope = history.state?.humVisit;
 let shown = location.href;
 let sequence = 0, generation = 0, reading, writing, queued;
@@ -82,7 +91,7 @@ function remember(name, url, traversing) {
 }
 
 function start(request) {
-  const {name, url, body, trigger, traversing = false} = request;
+  const {name, url, body, after, trigger, traversing = false} = request;
   // Only a newer read may supersede a read. Don't invalidate an outstanding
   // POST: consume its response before running the last requested filter.
   if (writing) {
@@ -90,6 +99,7 @@ function start(request) {
     return;
   }
   const id = ++generation;
+  cancelRefresh();
   reading?.abort();
   if (!status.isConnected) document.body.append(status);
   status.textContent = body ? 'Submitting. Other submissions are paused.' : '';
@@ -108,26 +118,31 @@ function start(request) {
   async function run() {
     let destination;
     try {
-      const response = await fetch(url, {method: body ? 'POST' : 'GET', body, mode: 'same-origin',
+      let response = await fetch(url, {method: body ? 'POST' : 'GET', body, mode: 'same-origin',
         credentials: 'same-origin', headers: body ? {Accept: 'text/html', 'X-Hum-Visit': actor} : {Accept: 'text/html'},
-        cache: 'no-store', signal: controller?.signal});
+        cache: 'no-store', signal: controller?.signal, redirect: after ? 'error' : 'follow'});
       if (id !== generation) return;
+      const published = after && response.status === 204;
+      if (published) {
+        destination = after; // Confirmed write. Even a failed read may only fall back to this GET.
+        response = await fetch(after, {mode:'same-origin', credentials:'same-origin', headers:{Accept:'text/html'}, cache:'no-store'});
+        if (id !== generation) return;
+      }
       destination = httpURL(response.url);
       const validation = response.status >= 400 && response.status < 500 && ![401, 403].includes(response.status);
       if (!publicURL(destination) || (!response.ok && !validation) ||
-          response.headers.get('content-type')?.split(';')[0].trim().toLowerCase() !== 'text/html' ||
-          /^attachment\b/i.test(response.headers.get('content-disposition') || '')) {
-        if (body && !response.redirected) destination = [401, 403].includes(response.status) || response.headers.get('X-Hum-Visit') === 'reload'
+          !htmlResponse(response)) {
+        if (body && !published && !response.redirected) destination = [401, 403].includes(response.status) || response.headers.get('X-Hum-Visit') === 'reload'
           ? httpURL(location.href) : null;
         throw Error('Not a visit page');
       }
       const finalURL = destination.href;
-      if (body && !response.redirected) destination = null; // POST-only URLs are not bookmarks or GET fallbacks.
+      if (body && !published && !response.redirected) destination = null; // POST-only URLs are not bookmarks or GET fallbacks.
       const html = await response.text();
       if (id !== generation) return;
       const doc = new DOMParser().parseFromString(html, 'text/html');
       const old = region(document, name), next = region(doc, name);
-      if (doc.getElementById('hum-root')?.dataset.humActor !== actor || doc.querySelector('input[type="password" i]')) {
+      if (!samePageActor(doc)) {
         destination ??= httpURL(location.href);
         throw Error('Page identity changed');
       }
@@ -168,12 +183,18 @@ function start(request) {
     }
   }
   const result = run();
-  if (body) result.then(accepted => {
+  result.then(accepted => {
+    if (id === generation) livePaused = !accepted; // Never erase validation or an uncertain submission.
+    if (!body) {
+      if (reading === controller) reading = null;
+      syncStreams();
+      return;
+    }
     for (const button of writing) button.disabled = false;
     const next = queued;
     queued = writing = null;
     // A filter must not hide a rejected draft or a lost-response warning.
-    if (!next || id !== generation) return;
+    if (!next || id !== generation) { syncStreams(); return; }
     if (accepted) {
       if (next.traversing) restore(next.entry);
       else start(next);
@@ -219,9 +240,16 @@ document.addEventListener('submit', event => {
     if (typeof value !== 'string' || privateName.test(key)) return;
     fields.append(key.replace(/\r\n|[\r\n]/g, '\r\n'), value.replace(/\r\n|[\r\n]/g, '\r\n'));
   }
+  // Browser submitter overrides always keep their native destination. A publisher
+  // is an explicit alternative, never a retry of the original form action.
+  const publishing = method === 'post' && attr(submitter, 'formaction') === null && attr(submitter, 'formmethod') === null &&
+    attr(form, 'data-hum-publish') !== null;
+  const publish = publishing && markedURL(attr(form, 'data-hum-publish'));
+  const after = publishing && markedURL(attr(form, 'data-hum-after'));
+  if (publishing && (!publish || !after)) return;
   event.preventDefault();
   if (method === 'get') url.search = fields.toString();
-  start({name, url, body: method === 'post' ? fields : undefined, trigger: submitter || form});
+  start({name, url:publish || url, after, body: method === 'post' ? fields : undefined, trigger: submitter || form});
 });
 
 function restore(entry) {
@@ -240,6 +268,8 @@ function restore(entry) {
 function cancelRead() {
   ++generation;
   reading?.abort();
+  reading = null;
+  cancelRefresh();
 }
 
 function fragmentChanged() {
@@ -257,5 +287,120 @@ addEventListener('popstate', event => {
   if (writing) queued = {traversing:true, entry};
   else restore(entry);
 });
-addEventListener('hashchange', fragmentChanged);
-addEventListener('pagehide', cancelRead);
+addEventListener('hashchange', () => { fragmentChanged(); syncStreams(); });
+
+// A stream is only an invalidation signal. Never use its data as markup, a
+// selector, an identity, or a URL. All reads use the current visible bookmark.
+const streams = new Map(), pending = new Set(), edited = new WeakSet();
+let refresh, livePaused = false, away = false, interruptedWrite = false;
+function cancelRefresh() {
+  if (!refresh) return;
+  for (const name of refresh.targets.keys()) pending.add(name);
+  refresh.controller.abort();
+  refresh = null;
+}
+function disconnect() {
+  for (const {source} of streams.values()) source.close();
+  streams.clear();
+  pending.clear();
+}
+function syncStreams() {
+  if (!actor || away || !window.EventSource || !publicURL(httpURL(location.href)) || !samePageActor(document)) {
+    disconnect();
+    return;
+  }
+  const desired = new Map();
+  for (const node of document.querySelectorAll('#hum-root [data-hum-region][data-hum-events]')) {
+    const name = attr(node, 'data-hum-region'), url = markedURL(attr(node, 'data-hum-events'));
+    if (!url || region(document, name) !== node) continue;
+    if (!desired.has(url.href)) desired.set(url.href, []);
+    desired.get(url.href).push(name);
+  }
+  for (const [key, stream] of streams) {
+    if (!desired.has(key) || stream.source.readyState === EventSource.CLOSED) {
+      stream.source.close(); streams.delete(key);
+    }
+  }
+  for (const [key, names] of desired) {
+    const existing = streams.get(key);
+    if (existing) { existing.names = names; continue; }
+    const source = new EventSource(key);
+    const stream = {source, names};
+    streams.set(key, stream);
+    const invalidate = () => {
+      if (streams.get(key) !== stream) return;
+      for (const name of stream.names) pending.add(name);
+      flushRefresh();
+    };
+    source.onopen = invalidate; // Subscribe before reading: catch up on initial connect and every reconnect.
+    source.onmessage = event => { if (event.origin === location.origin) invalidate(); };
+  }
+  flushRefresh();
+}
+
+// A foreground visit establishes a new baseline. Until then, even a blurred
+// select, file input or contenteditable draft belongs to the user, not the stream.
+function markEdit(event) {
+  const selector = '[data-hum-events][data-hum-region]';
+  for (let node = event.target.closest?.(selector); node; node = node.parentElement?.closest(selector)) edited.add(node);
+}
+function editing(node) {
+  const active = document.activeElement;
+  return edited.has(node) || (element.contains.call(node, active) &&
+    (node !== active || node.isContentEditable || element.matches.call(node, 'input,textarea,select,button,a[href]')));
+}
+
+async function flushRefresh() {
+  if (reading || writing || refresh || livePaused || away || !pending.size || shown !== location.href) return;
+  const url = httpURL(shown);
+  if (!publicURL(url)) return;
+  const targets = new Map();
+  for (const name of pending) {
+    const old = region(document, name);
+    if (!old || !attr(old, 'data-hum-events')) { pending.delete(name); continue; }
+    if (editing(old)) continue;
+    targets.set(name, old);
+    pending.delete(name);
+  }
+  if (!targets.size) return;
+  const controller = new AbortController();
+  refresh = {controller, targets};
+  try {
+    const response = await fetch(url, {mode:'same-origin', credentials:'same-origin', redirect:'error',
+      cache:'no-store', headers:{Accept:'text/html'}, signal:controller.signal});
+    if (!response.ok || response.url !== url.href || !htmlResponse(response)) return;
+    const html = await response.text();
+    if (controller.signal.aborted || location.href !== url.href) return;
+    const doc = new DOMParser().parseFromString(html, 'text/html');
+    if (!samePageActor(doc) || !doc.getElementById('hum-root')?.hasAttribute('data-hum-get')) {
+      disconnect();
+      livePaused = true;
+      return;
+    }
+    for (const [name, old] of targets) {
+      const next = region(doc, name);
+      if (region(document, name) !== old || !next || !prepare(next, url.href)) continue;
+      if (editing(old)) { pending.add(name); continue; }
+      const focused = document.activeElement === old;
+      old.replaceWith(next);
+      if (focused) { next.tabIndex = -1; HTMLElement.prototype.focus.call(next, {preventScroll:true}); }
+    }
+    syncStreams();
+  } catch { /* A background read never navigates, retries a write or hides the current page. */ }
+  finally {
+    if (refresh?.controller === controller) { refresh = null; flushRefresh(); }
+  }
+}
+
+document.addEventListener('input', markEdit);
+document.addEventListener('change', markEdit);
+document.addEventListener('focusout', () => { if (pending.size) queueMicrotask(flushRefresh); });
+addEventListener('pagehide', () => { away = true; interruptedWrite = Boolean(writing); cancelRead(); disconnect(); });
+addEventListener('pageshow', event => {
+  if (!event.persisted) return;
+  away = false;
+  // The frozen document cannot confirm the outcome. Restore the GET bookmark,
+  // never a disabled form or a stale success and never the original POST.
+  if (interruptedWrite) location.reload(); else syncStreams();
+});
+syncStreams();

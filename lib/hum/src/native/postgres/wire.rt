@@ -336,6 +336,20 @@ fn packet(out: &mut Vec<u8>, sql: &str, params: &[Json]) -> Option<()> {
     bind(out, "", params, true)
 }
 
+fn batch_packets(out: &mut Vec<u8>, writes: &[(&str, Vec<Json>)]) -> Option<()> {
+    // An error skips later Parse messages up to Sync. Unnamed statements
+    // leave no speculative plan names behind, even on a partial failure.
+    for (i, (sql, params)) in writes.iter().enumerate() {
+        // Flush completed commands before the next statement can block. A
+        // group can outlast the socket's idle timeout; Flush is not a Sync.
+        if i != 0 { out.extend_from_slice(b"H\0\0\0\x04"); }
+        let program = super::statement("execute", sql, params.len())?;
+        parse(out, "", &program, signature(params, &mut [0; 64])?)?;
+        bind(out, "", params, false)?;
+    }
+    Some(())
+}
+
 fn prepare(out: &mut Vec<u8>, plans: &Plans, op: &str, sql: &str, params: &[Json]) -> Option<Preparation> {
     let query = match op { "query" => true, "execute" => false, _ => return None };
     let mut buffer = [0; 64];
@@ -389,7 +403,7 @@ impl Connection {
         None
     }
 
-    pub(super) fn statement(&mut self, read: bool, op: &str, sql: &str, params: &[Json]) -> Option<ResultSet> {
+    fn start_transaction(&mut self, read: bool) -> Option<Option<usize>> {
         if !matches!(self.state, b'I' | b'T') { return None; }
         self.output.clear();
         let opening = (self.state == b'I').then_some(read as usize);
@@ -401,14 +415,28 @@ impl Connection {
             }
             bind(&mut self.output, name, &[], false)?;
         }
+        Some(opening)
+    }
+
+    pub(super) fn statement(&mut self, read: bool, op: &str, sql: &str, params: &[Json]) -> Option<ResultSet> {
+        let opening = self.start_transaction(read)?;
         let prepared = prepare(&mut self.output, &self.plans, op, sql, params)?;
-        self.send(opening, prepared, op == "query")
+        self.send(opening, prepared, op == "query", &mut [])
+    }
+
+    pub(crate) fn batch(&mut self, writes: &[(&str, Vec<Json>)]) -> Option<Vec<u32>> {
+        if !super::batch_fits(writes) { return None; }
+        let opening = self.start_transaction(false)?;
+        batch_packets(&mut self.output, writes)?;
+        let mut counts = vec![0; writes.len()];
+        self.send(opening, Preparation::Unnamed, false, &mut counts)?;
+        if self.state == b'T' { Some(counts) } else { None }
     }
 
     pub(super) fn exchange(&mut self, sql: &str, params: &[Json]) -> Option<ResultSet> {
         self.output.clear();
         packet(&mut self.output, sql, params)?;
-        self.send(None, Preparation::Unnamed, true)
+        self.send(None, Preparation::Unnamed, true, &mut [])
     }
 
     // Only fixed, standalone transaction commands use simple Query. It
@@ -419,18 +447,19 @@ impl Connection {
         let start = begin(&mut self.output, b'Q');
         string(&mut self.output, sql);
         end(&mut self.output, start);
-        let reply = self.send(None, Preparation::Control, false)?;
+        let reply = self.send(None, Preparation::Control, false, &mut [])?;
         if reply.command == expected && self.state == ready { Some(()) } else { None }
     }
 
     // Never Sync between BEGIN and its dependent statement. On error the
     // server skips the remaining messages instead of autocommitting a write.
-    fn send(&mut self, mut opening: Option<usize>, prepared: Preparation, describe: bool) -> Option<ResultSet> {
+    fn send(&mut self, mut opening: Option<usize>, prepared: Preparation, describe: bool, counts: &mut [u32]) -> Option<ResultSet> {
         if !matches!(prepared, Preparation::Control) { self.output.extend_from_slice(b"S\0\0\0\x04"); }
         self.state = 0;
         self.input.socket.get_mut().write_all(&self.output).ok()?;
         let mut result = ResultSet { command: Command::Other, rows: Vec::new(), columns: false };
         let mut rejected = false;
+        let mut completed = 0;
         let mut budget = RowBudget::new();
         // Extended statements start at ParseComplete (or BindComplete for a
         // saved plan). A simple transaction command starts at its tag.
@@ -474,6 +503,12 @@ impl Connection {
                     if frame.bytes != b"BEGIN\0" { return None; }
                     opening = None;
                     step = first;
+                },
+                b'C' if step == 3 && !counts.is_empty() => {
+                    let Command::Changed(n) = command(frame)? else { return None; };
+                    counts[completed] = n;
+                    completed += 1;
+                    step = if completed == counts.len() { 4 } else { 0 };
                 },
                 b'C' if step == 3 => { result.command = command(frame)?; step = 4; },
                 b'E' => {
@@ -595,6 +630,23 @@ fn invalid_types_and_incomplete_frames_never_yield_rows() {
     assert!(packet(&mut Vec::new(), "SELECT $1", &[Json::i64(9007199254740992)]).is_none());
     assert_eq!(error_code(Frame { bytes: b"SERROR\0C40001\0\0" }), Some("40001"));
     assert_eq!(error_code(Frame { bytes: b"M40001\0C23505\0\0" }), Some("23505"));
+}
+
+#[cfg(test)]
+#[test]
+fn long_write_groups_flush_progress_without_intermediate_syncs() {
+    let mut bytes = Vec::new();
+    batch_packets(&mut bytes, &[("UPDATE logs SET n = ?", vec![Json::u32(1)]),
+        ("DELETE FROM logs WHERE n = ?", vec![Json::u32(2)]), ("INSERT INTO logs VALUES (3)", vec![])]).unwrap();
+    let mut tags = Vec::new();
+    let mut frames = bytes.as_slice();
+    while !frames.is_empty() {
+        tags.push(frames[0]);
+        let length = u32::from_be_bytes(frames[1..5].try_into().unwrap()) as usize;
+        if frames[0] == b'H' { assert_eq!(length, 4); }
+        frames = &frames[1 + length..];
+    }
+    assert_eq!(tags.as_slice(), b"PBEHPBEHPBE");
 }
 
 #[cfg(test)]

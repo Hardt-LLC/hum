@@ -6,6 +6,8 @@ Dispatch lets two shifts share a list of notes. Write a note in a plain HTML for
 
 [Open Dispatch](https://hardt-llc.github.io/hum/try/dispatch/). Add a handoff and select **Resolve**. Choose **View JSON** and find the note’s ID and status. Go back to reopen it or remove it. You can try this offline after the first render.
 
+Open **Try the JSON API** above the board. Edit the example note, create it and try changing two IDs at once. The second ID does not exist. Look at the saved status after the `409`, then send just the valid change. The demo reads the list again in a new transaction after each step. It does not infer the result from the response code.
+
 The public demo runs the actual [Dispatch executable](https://github.com/Hardt-LLC/hum/blob/main/examples/dispatch/src/main.rt) in a Web Worker. A small adapter sends form requests through its worker protocol and executes its SQL using [sql.js](https://sql.js.org/). Each tab has a separate in-memory SQLite database. Reloading clears your edits. Your notes are not posted to GitHub Pages, and there is no shared server, account or private credential. Do not enter sensitive data.
 
 ## Run a shared database {#start}
@@ -38,6 +40,19 @@ Check the ID returned by the first request if you already added notes. Refresh t
 `POST /notes` binds a URL-encoded form and `POST /api/notes` binds a JSON object. Both use `Draft` and the same insertion function. Only `body` is accepted. The validator trims it and requires 1–180 Unicode scalar values. Invalid form input returns the page with an editable draft and status `422`; the API gets a JSON error. A valid form redirects with `303`; the API returns the new row with `201`.
 
 The app reserves a fresh ID and inserts the row in one [request transaction](sql.html#transactions). The board holds 32 notes. When full, adding one returns `409`. An ID is never reassigned to a later note, so a stale form cannot change a replacement row. A client can set `open` or `resolved` with `PATCH /api/notes/:id`. Only a resolved note can be removed. A successful change or deletion returns `204`.
+
+## Change several notes or none {#batch}
+
+`PATCH /api/notes` accepts 1–16 distinct IDs, each with a new status. On a fresh board, compare the result of these two requests:
+
+```
+curl -i -X PATCH --json '[{"id":2,"status":"resolved"},{"id":99,"status":"resolved"}]' "$base"
+curl "$base"
+curl -i -X PATCH --json '[{"id":2,"status":"resolved"},{"id":3,"status":"resolved"}]' "$base"
+curl "$base"
+```
+
+The first request returns `409` because note 99 is missing. Note 2 stays open. The second returns `204` and both notes are resolved. The handler validates the entire array, sorts by ID to take locks in a consistent order, then calls [`execute_batch`](sql.html#pipeline). A missing row vetoes the entire transaction. Duplicate IDs or extra fields return `422` before any write.
 
 ## Share the page layout {#layout}
 

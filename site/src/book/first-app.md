@@ -208,9 +208,37 @@ hum generate models tracker next.json --update
 
 The plan lists the schema differences, column defaults and files it would change. Adding fields can reduce the maximum `size` accepted by a collection’s `GET` route because each row is larger. Check the old and new limits in the plan: clients requesting a larger page will receive `400`. The preview writes nothing, does not connect to a database and cannot tell you which migrations your database has applied.
 
+### Check generated files in CI
+
+From the same directory, run:
+
+```sh
+hum generate models tracker next.json --update --check
+```
+
+The exit status is **0** when the generated files already match, **2** when the declaration is valid but files would change, and **1** when the check cannot produce a valid plan. A missing or edited generated file, an incompatible schema or an interrupted update returns `1`, not `2`. A screen-only change can return `2` without adding a SQL migration. The check uses the same manifest replay and file checks as the preview. It never applies changes or opens a database.
+
+For a CI job on a generated service, commit the desired declaration (for example, `tracker/schema.json`), check the service out in a directory named `tracker`, and run `hum generate models tracker tracker/schema.json --update --check` from its parent with the current generator installed. This makes a pending change fail the job without automatically rewriting checked-in files.
+
+To save a machine-readable plan, use `--plan-json`:
+
+```sh
+hum generate models tracker next.json --update --plan-json > plan.json
+```
+
+With no pending changes, `plan.json` contains:
+
+```json
+{"version":1,"project":"tracker","pending":false,"migrations":[],"files":[],"pageSizes":[]}
+```
+
+`migrations` lists only the new steps in application order, each with its exact `id` and project-relative `path`. `files` lists every affected `path` and its `action` (`create` or `edit`). `pageSizes` lists changed collection limits as `{model, before, after}`; `before` is `null` for a new model. The JSON includes no SQL, column defaults, screen text or file contents. A valid JSON plan exits `0` even when pending, unless you also pass `--check` to select the three exit statuses above. On failure no JSON is written; diagnostics go to stderr. Neither flag can be combined with `--apply`.
+
+### Apply an additive update
+
 Every added scalar on an **existing** model needs a `defaults` entry, even if the database happens to be empty. Use a JSON `true` or `false`, a signed 32-bit integer, or 1–200 Unicode characters of text without surrounding whitespace or NUL. The generator quotes text as a SQL literal; expressions and references are not backfills. Defaults on **new models** are optional. Future declarations may omit recorded defaults or repeat them unchanged.
 
-Projects generated with alpha.18 or alpha.19 (version 4 in `.hum-models.json`) can initialize a new scalar from a different value on **each existing row**. For example, add `caption:text` to the existing projects model, set `"defaults":{"caption":"Untitled"}`, and set `"backfill":{"caption":"title"}` on that model. The column addition and copy run in the same migration transaction. Existing captions take their own project title; changing a title later does not change its caption. The default remains a literal for inserts that omit the SQL column; API callers must still supply it. The source must already exist on that model, have the same scalar type and not be a reference. A later declaration may omit the recorded copy instruction, but cannot change it.
+Projects generated with version 4 of `.hum-models.json` (alpha.18 through alpha.20) can initialize a new scalar from a different value on **each existing row**. For example, add `caption:text` to the existing projects model, set `"defaults":{"caption":"Untitled"}`, and set `"backfill":{"caption":"title"}` on that model. The column addition and copy run in the same migration transaction. Existing captions take their own project title; changing a title later does not change its caption. The default remains a literal for inserts that omit the SQL column; API callers must still supply it. The source must already exist on that model, have the same scalar type and not be a reference. A later declaration may omit the recorded copy instruction, but cannot change it.
 
 When the plan looks right, commit or back up the project. Stop the development watcher and pause editors, formatters and other writers until the update finishes:
 

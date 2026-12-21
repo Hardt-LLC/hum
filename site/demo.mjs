@@ -26,7 +26,17 @@ export async function exportDispatch() {
   writeFileSync(new URL('sqlite.js', dir), 'let module;\n' + source + '\nexport default initSqlJs;\n');
   writeFileSync(new URL('emu.wasm', dir), await emulator());
   const page = {title: 'Dispatch · Hum', stylesheet: './app.css', script: './dispatch.js'};
-  const body = '<aside class="preview">Private demo. Reloading clears your notes.</aside>' +
-    '<div id="app"><p role="status">Starting Rattle and SQLite…</p><noscript>Enable JavaScript and WebAssembly to try Dispatch.</noscript></div>';
+  const body = `<aside class="preview">Private demo. Reloading clears your notes.</aside>
+    <details id="lesson" hidden>
+      <summary>Try the JSON API</summary>
+      <form>
+        <p id="step"></p>
+        <label>Example note<input name="example" value="Test the backup alarm." autocomplete="off"></label>
+        <code id="request"></code>
+        <button></button>
+      </form>
+      <output aria-live="polite"></output>
+    </details>
+    <div id="app"><p role="status">Starting Rattle and SQLite…</p><noscript>Enable JavaScript and WebAssembly to try Dispatch.</noscript></div>`;
   writeFileSync(new URL('index.html', dir), renderDocument(page, body));
 }

@@ -22,10 +22,11 @@ macro_rules! typed {
     (@bind $req:ident, body) => { $req.bind_body() };
 }
 
-/// Register a JSON-producing handler and return the OpenAPI operation for the same route.
+/// Register a typed handler and return its OpenAPI operation.
 /// `request,` optionally passes the original request before the typed arguments.
 #[macro_export]
 macro_rules! api_route {
+    (@method delete; path) => { $crate::ApiMethod::Delete };
     (@method read; query) => { $crate::ApiMethod::Get };
     (@method read; path $(, query)?) => { $crate::ApiMethod::Get };
     (@method $method:ident; $(path,)? json) => { $crate::api_route!(@write $method) };
@@ -39,31 +40,50 @@ macro_rules! api_route {
     (@input $op:ident, json, $ty:ty) => { $op.json_body(<$ty>::api_schema(), "JSON object") };
     (@input $op:ident, form, $ty:ty) => { $op.form_body(<$ty>::api_schema(), "URL-encoded fields") };
     (@input $op:ident, body, $ty:ty) => { $op.json_or_form_body(<$ty>::api_schema(), "JSON object or URL-encoded fields") };
-    (@register [$($context:ident)?] $app:expr, $method:ident, $path:expr, $summary:expr,
-        $($source:ident: $input:ty),+ => $status:expr, $output:ty, $handler:path $(,)?) => {{
+    (@contract empty, $op:ident, $status:expr, $ty:ty) => { $op.typed_no_content() };
+    (@contract json, $op:ident, $status:expr, $ty:ty) => { $op.typed_result::<$ty>($status) };
+    (@reply empty, $status:expr, $value:ident, $ty:ty) => {{ let () = $value; $crate::Response::empty($status) }};
+    (@reply json, $status:expr, $value:ident, $ty:ty) => { $crate::Response::json($status, <$ty as $crate::ApiValue>::to_json(&$value)) };
+    (@register [$($setup:tt)*] no_content, $handler:path $(,)?) => {
+        $crate::api_route!(@route $($setup)* => empty, 204, (), $handler)
+    };
+    (@register [$($setup:tt)*] $status:expr, $output:ty, $handler:path $(,)?) => {
+        $crate::api_route!(@route $($setup)* => json, $status, $output, $handler)
+    };
+    (@route [$($context:ident)?] $app:expr, $method:ident, $path:expr, $summary:expr,
+        $($source:ident: $input:ty),+ => $kind:ident, $status:expr, $output:ty, $handler:path) => {{
         const STATUS: u16 = $status;
         ($app).register_api($crate::api_route!(@method $method; $($source),+), $path, $summary, |router, path, op| {
             $(let op = $crate::api_route!(@input op, $source, $input);)+
-            let op = op.typed_result::<$output>(STATUS);
+            let op = $crate::api_route!(@contract $kind, op, STATUS, $output);
             router.$method(path, |state, req| {
-                let result: ::std::result::Result<$output, $crate::Response> = $handler(state,
+                let result: ::std::result::Result<$output, _> = $handler(state,
                     $($crate::typed!(@arg req, $context),)? $({
                         let value: $input = $crate::typed!(@arg req, $source);
                         value
                     }),+);
                 match result {
-                    ::std::result::Result::Ok(value) => $crate::Response::json(STATUS, <$output as $crate::ApiValue>::to_json(&value)),
-                    ::std::result::Result::Err(response) => response,
+                    ::std::result::Result::Ok(value) => $crate::api_route!(@reply $kind, STATUS, value, $output),
+                    ::std::result::Result::Err(error) => error.into(),
                 }
             });
             op
         })
     }};
-    ($app:expr, $method:ident, $path:expr, $summary:expr, request, $($args:tt)+) => {
-        $crate::api_route!(@register [request] $app, $method, $path, $summary, $($args)+)
+    ($app:expr, $method:ident, $path:expr, $summary:expr, request, $($src:ident: $ty:ty),+ => $($result:tt)+) => {
+        $crate::api_route!(@register [[request] $app, $method, $path, $summary, $($src: $ty),+] $($result)+)
     };
-    ($app:expr, $method:ident, $path:expr, $summary:expr, $($args:tt)+) => {
-        $crate::api_route!(@register [] $app, $method, $path, $summary, $($args)+)
+    ($app:expr, $method:ident, $path:expr, $summary:expr, $($src:ident: $ty:ty),+ => $($result:tt)+) => {
+        $crate::api_route!(@register [[] $app, $method, $path, $summary, $($src: $ty),+] $($result)+)
+    };
+}
+
+/// Register related operations on one router or group. Each parenthesized entry
+/// is an `api_route!` declaration; `errors` documents additional ApiError statuses.
+#[macro_export]
+macro_rules! api_routes {
+    ($app:ident; $(($($route:tt)+) $(errors [$($code:expr => $description:expr),+ $(,)?])?),+ $(,)?) => {
+        vec![$($crate::api_route!($app, $($route)+) $($(.error_response($code, $description))+)?),+]
     };
 }
 

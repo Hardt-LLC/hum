@@ -219,8 +219,11 @@ jobs:
           cd ..
           cli="$RUNNER_TEMP/installer/.local/bin/hum"
           jq '.models[0] += {fields:["title:text","priority:integer","caption:text"],defaults:{priority:0,caption:"Untitled"},backfill:{caption:"title"}} | .models += [{name:"notes",fields:["task_id:ref:tasks","body:text"]}]' models.json > next.json
-          "$cli" generate models tracker next.json --update
+          code=0; "$cli" generate models tracker next.json --update --check --plan-json > plan.json || code=$?
+          test "$code" = 2
+          jq -e '.pending and (.migrations | length > 0) and any(.files[]; .action == "create")' plan.json
           "$cli" generate models tracker next.json --update --apply
+          "$cli" generate models tracker next.json --update --check --plan-json | jq -e '.pending == false and .files == []'
           cd tracker
           ./hum test
           ./hum routes --json | jq -e 'any(.[]; .method=="POST" and .path=="/notes")'

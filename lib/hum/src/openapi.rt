@@ -179,9 +179,7 @@ impl ApiOperation {
         self
     }
 
-    /// Finish a JSON route's binding and success contract before registering it.
-    pub fn typed_result<T: ApiValue>(self, status: u16) -> Self {
-        assert!((200..300).contains(&status), "expected a success status for a typed result");
+    fn typed_binding(self) -> Self {
         for name in self.pattern.as_ref().split('/').filter_map(|s| s.strip_prefix(':')) {
             assert!(self.parameters.iter().any(|p| p.location == "path" && p.name == name), "missing typed path parameter");
         }
@@ -192,13 +190,29 @@ impl ApiOperation {
             }
         }
         let body = self.body.is_some();
-        let op = self.json_response(status, T::api_schema(), "Success")
-            .json_response(400, crate::ApiError::api_schema(), "Malformed request or invalid path or query fields");
+        let op = self.error_response(400, "Malformed request or invalid path or query fields");
         if body {
-            op.json_response(413, crate::ApiError::api_schema(), "Request body too large")
-                .json_response(415, crate::ApiError::api_schema(), "Unsupported request body type")
-                .json_response(422, crate::ApiError::api_schema(), "Invalid request body fields")
+            op.error_response(413, "Request body too large")
+                .error_response(415, "Unsupported request body type")
+                .error_response(422, "Invalid request body fields")
         } else { op }
+    }
+
+    /// Finish a JSON route's binding and success contract before registering it.
+    pub fn typed_result<T: ApiValue>(self, status: u16) -> Self {
+        assert!((200..300).contains(&status), "expected a success status for a typed result");
+        self.typed_binding().json_response(status, T::api_schema(), "Success")
+    }
+
+    pub fn typed_no_content(self) -> Self {
+        assert!(!matches!(self.method, ApiMethod::Get), "expected a mutation for no_content");
+        self.typed_binding().response(204, "No content")
+    }
+
+    /// Document a response matching the standard JSON error envelope.
+    pub fn error_response(self, status: u16, description: &'static str) -> Self {
+        assert!((400..=599).contains(&status), "expected an HTTP error status");
+        self.json_response(status, crate::ApiError::api_schema(), description)
     }
 
     fn with_response(mut self, status: u16, schema: Option<ApiSchema>, description: &'static str) -> Self {

@@ -121,23 +121,34 @@ impl<'a, T: ApiInputField<'a>> ApiInputField<'a> for Option<T> {
 
 /// Implement ApiValue for a named struct, optionally borrowing one lifetime.
 #[macro_export]
+#[macro_derive(attributes(api))]
 macro_rules! ApiObject {
     derive() ($vis:vis struct $name:ident $(<$life:lifetime>)? {
-        $($(#[doc = $doc:literal])* $fv:vis $field:ident: $ty:ty),* $(,)?
+        $($(#[doc = $doc:literal])* $(#[api($mode:ident)])? $fv:vis $field:ident: $ty:ty),* $(,)?
     }) => {
         impl $(<$life>)? $crate::ApiValue for $name $(<$life>)? {
             fn schema_at(depth: usize) -> $crate::ApiSchema {
                 assert!(depth < 32, "recursive or too deeply nested API schema");
-                $crate::ApiSchema::object(vec![$(<$ty as $crate::ApiProperty>::property(stringify!($field), depth + 1)),*])
+                $crate::ApiSchema::object(vec![$($crate::ApiObject!(@property [$($mode)?] $ty, stringify!($field), depth + 1)),*])
             }
             fn to_json(&self) -> $crate::Json {
                 let names: &[&str] = &[$(stringify!($field)),*];
                 let mut out = ::std::vec::Vec::with_capacity(names.len());
-                $(<$ty as $crate::ApiProperty>::write_property(&self.$field, stringify!($field), &mut out);)*
+                $($crate::ApiObject!(@write [$($mode)?] $ty, &self.$field, stringify!($field), out);)*
                 $crate::Json::Object(out)
             }
         }
     };
+    (@property [] $ty:ty, $name:expr, $depth:expr) => { <$ty as $crate::ApiProperty>::property($name, $depth) };
+    (@property [nullable] $ty:ty, $name:expr, $depth:expr) => {{
+        let (_, inner, _) = <$ty as $crate::ApiProperty>::property($name, $depth);
+        ($name, $crate::ApiSchema::nullable(inner), true)
+    }};
+    (@write [] $ty:ty, $value:expr, $name:expr, $out:ident) => { <$ty as $crate::ApiProperty>::write_property($value, $name, &mut $out) };
+    (@write [nullable] $ty:ty, $value:expr, $name:expr, $out:ident) => {{
+        let value = match $value { Some(item) => $crate::ApiValue::to_json(item), None => $crate::Json::Null };
+        $out.push(($name.to_string(), value));
+    }};
 }
 
 /// Implement Bind and derive a closed input schema from the same named fields.

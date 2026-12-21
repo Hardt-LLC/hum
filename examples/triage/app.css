@@ -112,6 +112,12 @@ button:hover,.button:hover { background:#30465c; color:white; }
 .history small { font-size:.72rem; } .history p { font-size:.84rem; }
 .welcome,.saved-copy { max-width:44rem; margin-bottom:1.4rem; }
 .prose { white-space:pre-wrap; margin:.7rem 0; }
+.comments { list-style:none; padding:0; }
+.comments li { padding:1rem 0; border-bottom:1px solid var(--rule); }
+.comments .prose { max-width:65ch; }
+.comment-retry { max-width:42rem; }
+.comment-actions { display:flex; flex-wrap:wrap; gap:.6rem; margin-top:1.2rem; }
+#comment-help { margin:0 0 .4rem; color:var(--muted); }
 .meta { color:var(--muted); font-size:.85rem; }
 .access { width:min(29rem,calc(100% - 2rem)); margin:clamp(2rem,10vh,7rem) auto; background:var(--sheet); border:1px solid var(--rule); border-top:5px solid var(--night); padding:clamp(1.25rem,5vw,2.5rem); }
 .access::before { content:"Triage"; display:block; color:var(--night); font-weight:760; letter-spacing:-.06em; font-size:1.7rem; }

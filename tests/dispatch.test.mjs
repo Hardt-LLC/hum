@@ -86,6 +86,49 @@ for (const driver of ['SQLite', 'PostgreSQL']) {
         assert.equal((await update()).status, 204);
         assert.equal((await fetch(base + '/readyz')).status, 200);
       });
+      await t.test('the next free writer takes the queue even if the first writer is locked', async t => {
+        const base = await serve(t, 'dispatch', undefined, {database, writers: 2, metrics: true});
+        const edit = id => fetch(base + '/api/notes/' + id, json('PATCH', {status: id === 1 ? 'resolved' : 'open'}));
+        const other = new Client({connectionString: database});
+        await other.connect();
+        const writes = [];
+        try {
+          for (const [index, owner] of [admin, other].entries()) {
+            await owner.query('BEGIN');
+            await owner.query('SELECT id FROM notes WHERE id = $1 FOR UPDATE', [index + 1]);
+            writes.push(edit(index + 1));
+            const until = Date.now() + 2500;
+            for (;;) {
+              const {rows} = await owner.query(`SELECT count(*)::int AS n FROM pg_stat_activity
+                WHERE datname=current_database() AND application_name='hum' AND wait_event_type='Lock'`);
+              if (rows[0].n === writes.length) break;
+              assert.ok(Date.now() < until, 'each writer should reach its lock');
+              await owner.query('SELECT pg_stat_clear_snapshot()');
+              await new Promise(resolve => setTimeout(resolve, 20));
+            }
+          }
+          const free = edit(3);
+          writes.push(free);
+          const until = Date.now() + 1500;
+          for (;;) {
+            const metrics = await (await fetch(base + '/_hum/metrics')).text();
+            if (/^hum_http_queued 1$/m.test(metrics)) {
+              assert.match(metrics, /^hum_http_admitted 3$/m);
+              break;
+            }
+            assert.ok(Date.now() < until, 'the third write should be waiting for a lane');
+            await new Promise(resolve => setTimeout(resolve, 10));
+          }
+          await other.query('ROLLBACK');
+          assert.equal((await free).status, 204);
+          assert.equal((await other.query(`SELECT count(*)::int AS n FROM pg_stat_activity
+            WHERE datname=current_database() AND application_name='hum' AND wait_event_type='Lock'`)).rows[0].n, 1);
+        } finally {
+          await admin.query('ROLLBACK');
+          await other.end();
+          assert.ok((await Promise.all(writes)).every(reply => reply.status === 204));
+        }
+      });
       await t.test('two read connections can wait on the same table without sharing a transaction', async t => {
         const base = await serve(t, 'dispatch', undefined, {database, readers: 2});
         await admin.query('BEGIN');
@@ -112,6 +155,28 @@ for (const driver of ['SQLite', 'PostgreSQL']) {
         }
       });
     }
+    await t.test('a batch changes every listed note or none, even when a late ID is missing', async t => {
+      const events = [];
+      const base = await serve(t, 'dispatch', entry => events.push(entry), {database});
+      const api = base + '/api/notes';
+      const list = async () => (await fetch(api)).json();
+      const before = await list();
+      const changes = [2, 3].map(id => ({id, status: 'resolved'}));
+      for (const invalid of [[], [changes[0], changes[0]], [changes[0], {id: 3, status: 'closed'}],
+        [{...changes[0], author: 'guest'}], Array.from({length:17}, (_, i) => ({id:i + 1, status:'open'}))]) {
+        assert.equal((await fetch(api, json('PATCH', invalid))).status, 422);
+      }
+      const missing = await fetch(api, json('PATCH', [...changes, {id: 99, status: 'resolved'}]));
+      assert.equal(missing.status, 409);
+      assert.deepEqual(await list(), before);
+      const event = events.find(e => e.requestId === missing.headers.get('x-request-id'));
+      assert.equal(event.statements, 3);
+      assert.equal(event.finishOperation, 'rollback');
+      assert.equal((await fetch(api, json('PATCH', changes))).status, 204);
+      assert.ok((await list()).every(note => note.status === 'resolved'));
+      assert.equal((await fetch(api, json('PATCH', changes.map(({id}) => ({id, status:'open'}))))).status, 204);
+      assert.deepEqual(await list(), before);
+    });
     const body = 'Escalate <b>unconfirmed</b> & 50% · 雪';
     let id;
     await t.test('untrusted fields cannot choose the author or status', async t => {
@@ -143,6 +208,20 @@ for (const driver of ['SQLite', 'PostgreSQL']) {
     });
   });
 }
+
+test('full boards keep the rejected draft and never advance the sequence on refusal', async t => {
+  const base = await serve(t, 'dispatch', undefined, {database:':memory:'});
+  const api = base + '/api/notes';
+  for (let id = 4; id <= 32; id++) {
+    const result = await fetch(api, json('POST', {body:`Note ${id}`}));
+    assert.equal((await result.json()).id, id);
+  }
+  const refusal = await fetch(base + '/notes', {method:'POST', body:new URLSearchParams({body:'Save this draft'})});
+  assert.equal(refusal.status, 409);
+  assert.match(await refusal.text(), /Save this draft<\/textarea>/);
+  assert.equal((await fetch(api + '/1', {method:'DELETE'})).status, 204);
+  assert.equal((await (await fetch(api, json('POST', {body:'Saved'}))).json()).id, 33);
+});
 
 test('only the author or an assigned moderator may remove a resolved note', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'hum-signatures-'));

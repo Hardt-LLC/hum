@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFile, execFileSync } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
 import { channel } from 'node:diagnostics_channel';
 import { once } from 'node:events';
 import { createServer as httpServer, request } from 'node:http';
@@ -321,12 +321,94 @@ for (const enabled of [false, true]) {
   });
 }
 
+test('SIGTERM withdraws readiness while routed traffic can still commit during a rolling stop', {skip:process.platform === 'win32', timeout:8000}, async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'hum-rolling-stop-'));
+  t.after(() => rmSync(dir, {recursive:true, force:true}));
+  const journal = join(dir, 'in-flight'), gate = join(dir, 'release'), database = join(dir, 'app.sqlite');
+  const child = spawn(process.execPath, [resolve('host/server.mjs'), '--port', '0', '--', process.execPath, '-e', sqlRouter, journal, gate], {
+    env:{HUM_DATABASE:database, HUM_PRE_DRAIN_MS:'1000'}, stdio:['ignore','pipe','inherit']});
+  const exited = once(child, 'exit');
+  t.after(async () => { child.kill('SIGKILL'); await exited; });
+  const [line] = await once(child.stdout, 'data', {signal:AbortSignal.timeout(3000)});
+  const base = line.toString().trim();
+  assert.equal((await fetch(base + '/readyz')).status, 200);
+  child.kill('SIGTERM');
+  await until(async () => (await fetch(base + '/readyz')).status === 503);
+  assert.equal((await fetch(base + '/healthz')).status, 200);
+  const write = fetch(base + '/held', {method:'PUT'}).then(res => res.text());
+  try {
+    await until(() => existsSync(journal)); // The old host accepted this write AFTER becoming unready.
+    child.kill('SIGTERM');
+    const {hostname, port} = new URL(base);
+    await until(() => new Promise((resolve, reject) => {
+      const socket = connect(Number(port), hostname);
+      socket.once('connect', () => { socket.destroy(); resolve(false); });
+      socket.once('error', err => err.code === 'ECONNREFUSED' ? resolve(true) : reject(err));
+    }));
+    assert.equal(child.exitCode, null); // The listener is closed but the transaction is still running.
+  } finally { writeFileSync(gate, 'release'); }
+  assert.equal(await write, '1');
+  assert.deepEqual(await exited, [0, null]);
+  rmSync(gate);
+  const replacement = createServer({command:process.execPath, args:['-e', sqlRouter, journal, gate], database});
+  const next = await listen(t, replacement);
+  await replacement.probe();
+  assert.deepEqual(await (await fetch(next + '/stored')).json(), [{value:71}]);
+});
+
+test('drain answers a pending readiness probe without waiting for its SQL connection', {skip:process.platform === 'win32', timeout:5000}, async t => {
+  const server = createServer({command:process.execPath, args:['-e', sqlRouter], database:':memory:', preDrainMs:700, frameTimeoutMs:2000});
+  const base = await listen(t, server);
+  const children = [], spawned = channel('child_process'), capture = ({process}) => children.push(process);
+  spawned.subscribe(capture);
+  try { await server.probe(); } finally { spawned.unsubscribe(capture); }
+  const sql = children.find(child => child.spawnargs.includes(resolve('host/sql-worker.mjs')));
+  assert.ok(sql && sql.kill('SIGSTOP'));
+  try {
+    const started = once(server, 'request');
+    const pending = fetch(base + '/readyz', {headers:{Connection:'close'}});
+    await started;
+    server.drain();
+    assert.equal((await pending).status, 503);
+    assert.equal(server.listening, true, 'the monitor must see withdrawal before the listener closes');
+    assert.equal((await fetch(base + '/healthz')).status, 200);
+  } finally { sql.kill('SIGCONT'); }
+  await server.drain();
+});
+
+test('drain during preflight skips grace, cancels the worker and shares the first probe outcome', async t => {
+  const server = createServer({command:process.execPath, args:['-e','process.stdin.resume()'], preDrainMs:60_000});
+  await listen(t, server);
+  const probe = server.probe(), rejected = assert.rejects(probe);
+  const stopping = server.drain();
+  assert.equal(server.drain(), stopping);
+  assert.equal(server.probe(), probe);
+  assert.equal(server.listening, false);
+  await Promise.all([stopping, rejected]);
+});
+
+test('a late startup probe cannot interrupt traffic on a serving document listener during grace', async t => {
+  const server = createServer({command:process.execPath, preDrainMs:500});
+  const base = await listen(t, server);
+  const stopping = server.drain();
+  await assert.rejects(server.probe(), {status:503});
+  assert.equal((await fetch(base + '/readyz')).status, 503);
+  assert.equal((await fetch(base + '/hum.js')).status, 200);
+  await stopping;
+});
+
+test('embedded hosts reject an unbounded or fractional pre-drain grace', () => {
+  for (const preDrainMs of [-1, 60_001, 0.5, NaN, Infinity]) {
+    assert.throws(() => createServer({command:process.execPath, preDrainMs}), /pre-drain/i);
+  }
+});
+
 test('readiness stays closed before a required preflight and after a failed first probe', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'hum-first-probe-'));
   t.after(() => rmSync(dir, {recursive:true, force:true}));
   const gate = join(dir, 'down'); writeFileSync(gate, '');
   const server = createServer({command:process.execPath, args:['-e', sqlRouter, join(dir,'attempts'), gate],
-    metrics:true, database:join(dir, 'app.sqlite')});
+    metrics:true, database:join(dir, 'app.sqlite'), preDrainMs:60_000});
   const base = await listen(t, server);
   assert.equal((await fetch(base + '/healthz')).status, 200);
   assert.equal((await fetch(base + '/readyz')).status, 503);
@@ -335,6 +417,9 @@ test('readiness stays closed before a required preflight and after a failed firs
   rmSync(gate);
   assert.equal(server.probe(), first);
   assert.equal((await fetch(base + '/readyz')).status, 503);
+  const stopping = server.drain();
+  assert.equal(server.listening, false);
+  await stopping;
 });
 
 test('a durable router recovers after failed re-probes without replaying an interrupted write', async t => {
@@ -353,6 +438,9 @@ test('a durable router recovers after failed re-probes without replaying an inte
   await until(async () => /^hum_recovery_attempts_total [2-9]/m.test(await (await fetch(base + endpoint)).text()));
   const down = await (await fetch(base + endpoint)).text();
   assert.match(down, /^hum_recovery_failures_total [1-9]/m);
+  assert.match(down, /^hum_dependency_recovery_failures_total\{dependency="pool"\} [1-9]/m);
+  assert.match(down, /^hum_dependency_recovery_attempts_total\{dependency="pool"\} [2-9]/m);
+  assert.doesNotMatch(down, /dependency="redis"/);
   assert.match(down, /^hum_last_healthy_timestamp_seconds [1-9]/m);
   assert.match(down, /^hum_dependency_up\{dependency="worker"\} 0$/m);
   assert.match(down, /^hum_dependency_up\{dependency="sql"\} 0$/m);
@@ -363,6 +451,7 @@ test('a durable router recovers after failed re-probes without replaying an inte
   const up = await (await fetch(base + endpoint)).text();
   assert.match(up, /^hum_dependency_up\{dependency="sql"\} 1$/m);
   assert.match(up, /^hum_recoveries_total 1$/m);
+  assert.match(up, /^hum_dependency_recoveries_total\{dependency="pool"\} 1$/m);
   assert.equal(readFileSync(journal, 'utf8'), 'attempt\n');
 });
 
@@ -491,6 +580,7 @@ test('metrics alone observe completed SQL stages and distinguish capacity from o
   await accepted;
   const inFlight = await (await client.request(endpoint)).text();
   assert.match(inFlight, /^hum_http_admitted 1$/m);
+  assert.match(inFlight, /^hum_http_queued 0$/m); // An incomplete body does not hold a place in the worker queue.
   assert.match(inFlight, /^hum_http_admission_limit 32$/m);
   const completed = once(pending, 'response');
   pending.end('{}');

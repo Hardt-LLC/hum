@@ -165,7 +165,7 @@ export async function httpApplication(worker, render, pageCsp, options) {
   return {
     files:{database:engine.file, accounts:accounts?.file},
     get available() { return engine.available(); },
-    saturation: () => ({admitted, limit:admissionLimit}),
+    saturation: () => ({admitted, limit:admissionLimit, queued:engine.queued}),
     settled: () => Promise.all([engine.settled(), Promise.allSettled(accountTasks)]),
     stopScheduling,
     async serve(req, res, user, type, path, trace) {

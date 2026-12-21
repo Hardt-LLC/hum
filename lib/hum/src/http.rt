@@ -156,6 +156,15 @@ pub type Page = View<NoMessage>;
 /// Wrap a page body in shared navigation or other chrome, without raw HTML.
 pub trait Layout {
     fn render<C: FnOnce(&mut Page)>(&self, ui: &mut Page, title: &str, content: C);
+
+    /// Compose two shells in rendering order. Both may borrow request-local data.
+    fn nest<I: Layout>(self, inner: I) -> (Self, I) where Self: Sized { (self, inner) }
+}
+
+impl<O: Layout, I: Layout> Layout for (O, I) {
+    fn render<C: FnOnce(&mut Page)>(&self, ui: &mut Page, title: &str, content: C) {
+        self.0.render(ui, title, |ui| self.1.render(ui, title, content));
+    }
 }
 
 #[derive(Clone)]
@@ -655,7 +664,7 @@ impl<S> Routes<S> {
             Err(response) => return response,
         };
         let body = match content_type {
-            _ if bodyless => Body::None,
+            _ if bodyless || (method == "DELETE" && body.is_empty() && content_type == "application/json") => Body::None,
             "application/json" => match Json::parse(body) {
                 Some(value) => Body::Json(value),
                 None => return Response::error(400, "Invalid JSON"),

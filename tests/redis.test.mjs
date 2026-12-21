@@ -117,6 +117,9 @@ test('stalled session Redis withdraws readiness; recovery respects revocation an
   await until(async () => /^hum_recovery_failures_total [1-9]/m.test(await metrics()));
   const down = await metrics();
   assert.match(down, /^hum_dependency_up\{dependency="redis"\} 0$/m);
+  assert.match(down, /^hum_dependency_recovery_attempts_total\{dependency="redis"\} [1-9]/m);
+  assert.match(down, /^hum_dependency_recovery_failures_total\{dependency="redis"\} [1-9]/m);
+  assert.match(down, /^hum_dependency_recovery_attempts_total\{dependency="pool"\} 0$/m);
   const timestamp = snapshot => Number(snapshot.match(/^hum_last_healthy_timestamp_seconds (\S+)$/m)[1]);
   assert.ok(timestamp(down) > 0);
   assert.equal(await status(endpoint), 401);
@@ -127,6 +130,8 @@ test('stalled session Redis withdraws readiness; recovery respects revocation an
   const up = await metrics();
   assert.match(up, /^hum_dependency_up\{dependency="redis"\} 1$/m);
   assert.match(up, /^hum_recoveries_total 1$/m);
+  assert.match(up, /^hum_dependency_recoveries_total\{dependency="redis"\} 1$/m);
+  assert.match(up, /^hum_dependency_recoveries_total\{dependency="pool"\} 0$/m);
   assert.ok(timestamp(up) > timestamp(down));
   assert.ok(!up.includes(key) && !up.includes(options.redisNamespace) && !up.includes(revoked.cookie));
   assert.equal((await sessionRequest(base, 'GET', endpoint, {Cookie:revoked.cookie})).status, 401);
@@ -158,6 +163,56 @@ test('a Redis disconnect does not reset an in-memory application', {skip: !redis
   await Promise.all([host.drain(), closed]);
   assert.equal(host.listening, false);
 });
+
+async function rollingHost(t, relay) {
+  const dir = mkdtempSync(join(tmpdir(), 'hum-redis-drain-'));
+  t.after(() => rmSync(dir, {recursive:true, force:true}));
+  const key = randomBytes(32).toString('base64url'), keys = join(dir, 'keys');
+  writeFileSync(keys, `reader ${createHash('sha256').update(key).digest('hex')}\n`);
+  const router = `console.log('http\\t1'); require('node:readline').createInterface({input:process.stdin}).on('line', () =>
+    console.log(JSON.stringify({status:200,kind:'text',body:'served',title:'',allow:'',location:''})));`;
+  const host = createServer({command:process.execPath, args:['-e', router], keys, metrics:true,
+    redis:relay.url, redisNamespace:namespace(), preDrainMs:1500});
+  t.after(() => host.drain());
+  await host.probe();
+  host.listen(0, '127.0.0.1'); await once(host, 'listening');
+  const base = `http://127.0.0.1:${host.address().port}`;
+  const get = path => fetch(base + path, {headers:{Authorization:`Bearer ${key}`}});
+  return {host, get, metrics:async () => (await get('/_hum/metrics')).text()};
+}
+
+test('drain withdraws a pending Redis probe before the stalled PING is released', {skip: !redis}, async t => {
+  const relay = await redisRelay(t), {host, get} = await rollingHost(t, relay);
+  relay.stall();
+  const pending = get('/readyz');
+  await until(() => relay.stalledBytes > 0);
+  const stopping = host.drain();
+  assert.equal((await get('/readyz')).status, 503);
+  assert.equal((await pending).status, 503); // Neither response waits behind the PING.
+  relay.restore();
+  assert.equal(await (await get('/')).text(), 'served');
+  await stopping;
+});
+
+for (const success of [true, false]) {
+  test(`a Redis reconnect that ${success ? 'succeeds' : 'fails'} during grace counts its outcome without readmitting the host`, {skip: !redis}, async t => {
+    const relay = await redisRelay(t), {host, get, metrics} = await rollingHost(t, relay);
+    const [handshake] = await relay.stallReconnect();
+    const stopping = host.drain();
+    const before = await metrics();
+    assert.match(before, /^hum_dependency_recovery_attempts_total\{dependency="redis"\} 1$/m);
+    const healthy = sample => sample.match(/^hum_last_healthy_timestamp_seconds (\S+)$/m)[1];
+    if (success) relay.restore(); else handshake.destroy();
+    const outcome = success ? 'recoveries' : 'recovery_failures';
+    let after;
+    await until(async () => (after = await metrics()).includes(`hum_dependency_${outcome}_total{dependency="redis"} 1\n`));
+    assert.ok(after.includes(`hum_${outcome}_total 1\n`));
+    assert.equal(healthy(after), healthy(before));
+    assert.equal((await get('/readyz')).status, 503);
+    assert.equal((await get('/')).status, success ? 200 : 503);
+    await stopping;
+  });
+}
 
 test('a reservation or running consumer excludes other producers until SQL finishes', {skip: !redis}, async t => {
   const ns = namespace(), a = createRedis(redis, ns), b = createRedis(redis, ns);

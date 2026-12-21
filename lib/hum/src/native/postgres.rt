@@ -76,33 +76,45 @@ fn statement(op: &str, sql: &str, count: usize) -> Option<String> {
     else { Some(parsed) }
 }
 
+// Size of [sql,params], including JSON punctuation, without encoding a copy.
+// In the common case even replacing every text byte with a six-byte escape fits.
+fn pair_size(sql: &str, params: &[Json], exact: bool) -> Option<usize> {
+    let mut bytes = 7 + params.len().saturating_sub(1) + sql.len();
+    let extra = |s: &str| if exact { wire::escape_extra(s) } else { 5 * s.len() };
+    bytes += extra(sql);
+    for value in params {
+        bytes += match value {
+            Json::String(s) if s.len() <= 65536 => 2 + s.len() + extra(s),
+            Json::Number(number) => number.as_str().len(),
+            Json::Null => 4,
+            _ => return None,
+        };
+        if bytes > 65536 { return None; }
+    }
+    Some(bytes)
+}
+
 fn fits(op: &str, sql: &str, params: &[Json]) -> bool {
-    // Most calls fit even if every string byte becomes a six-byte JSON escape.
-    // Count actual escapes only when that upper bound is inconclusive.
-    let mut fixed = 10 + params.len().saturating_sub(1); // delimiters, commas and op/SQL quotes
-    let mut text = op.len() + sql.len();
-    for value in params {
-        match value {
-            Json::String(s) => { text += s.len(); fixed += 2; },
-            Json::Number(number) => fixed += number.as_str().len(),
-            Json::Null => fixed += 4,
-            _ => return false,
+    let fits = |exact| pair_size(sql, params, exact).is_some_and(|n| n + 3 + op.len() <= 65536);
+    fits(false) || fits(true)
+}
+
+fn batch_fits(writes: &[(&str, Vec<Json>)]) -> bool {
+    let fits = |exact| {
+        let mut size = 12 + writes.len().saturating_sub(1); // ["batch",[]] plus commas
+        for (sql, params) in writes {
+            let Some(n) = pair_size(sql, params, exact) else { return false; };
+            size += n;
+            if size > 65536 { return false; }
         }
-    }
-    let bytes = fixed + text;
-    if bytes > 65536 { return false; }
-    if bytes + 5 * text <= 65536 { return true; }
-    let mut exact = bytes + wire::escape_extra(op) + wire::escape_extra(sql);
-    for value in params {
-        if let Json::String(s) = value { exact += wire::escape_extra(s); }
-        if exact > 65536 { return false; }
-    }
-    exact <= 65536
+        true
+    };
+    fits(false) || fits(true)
 }
 
 impl Connection {
 
-    fn request(&mut self, read: bool, op: &str, sql: &str, params: &[Json]) -> Option<Json> {
+    pub(crate) fn request(&mut self, read: bool, op: &str, sql: &str, params: &[Json]) -> Option<Json> {
         if !fits(op, sql, params) { return None; }
         let reply = self.statement(read, op, sql, params)?;
         if self.state != b'T' { return None; }
@@ -316,7 +328,7 @@ pub(crate) struct Lease {
 }
 
 impl Lease {
-    pub(crate) fn request(&self, read: bool, op: &str, sql: &str, params: &[Json]) -> Option<Json> {
+    pub(crate) fn with<T>(&self, run: impl FnOnce(&mut Connection) -> Option<T>) -> Option<T> {
         let session = self.session.take()?;
         let start = if self.timed && !matches!(session, Session::Ready(_)) { Some(Instant::now()) } else { None };
         let connection = session.connection();
@@ -325,7 +337,7 @@ impl Lease {
         }
         let mut connection = connection?;
         let start = if self.timed { Some(Instant::now()) } else { None };
-        let result = connection.request(read, op, sql, params);
+        let result = run(&mut connection);
         if let (Some(at), Some(mut t)) = (start, self.timing.get()) {
             t.sql += micros(at);
             self.timing.set(Some(t));
@@ -438,6 +450,12 @@ fn two_returns_grant_two_fifo_waiters_before_either_resumes() {
 #[test]
 fn request_budget_includes_actual_utf8_and_escape_bytes() {
     // ["query","SELECT ?",["..."]] costs 25 bytes before the parameter contents.
+    // ["batch",[["UPDATE t SET a = ?",["..."]]]] has 39 fixed bytes.
+    let sql = "UPDATE t SET a = ?";
+    let available = 65536 - 12 - 7 - sql.len() - 2;
+    assert!(batch_fits(&[(sql, vec![Json::string(&"x".repeat(available))])]));
+    assert!(!batch_fits(&[(sql, vec![Json::string(&"x".repeat(available + 1))])]));
+    assert!(!batch_fits(&[(sql, vec![Json::string(&"\t".repeat(16384))]), (sql, vec![Json::string(&"\t".repeat(16384))])]));
     let text = "a".repeat(65511);
     assert!(fits("query", "SELECT ?", &[Json::string(&text)]));
     assert!(!fits("query", "SELECT ?", &[Json::string(&(text + "a"))]));

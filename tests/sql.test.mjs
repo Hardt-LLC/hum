@@ -153,6 +153,36 @@ test('foreign databases are left intact', t => {
   finally { check.close(); }
 });
 
+test('a batch returns ordered counts and charges every write to the transaction', t => {
+  const db = openSql(':memory:', schema);
+  t.after(() => db.close());
+  const add = ['INSERT INTO notes(body) VALUES (?)', ['first']];
+  const remove = ['DELETE FROM notes WHERE body = ?', ['absent']];
+  const batch = statements => JSON.parse(db.request(JSON.stringify(['batch', statements])));
+  db.begin(false);
+  assert.deepEqual(batch([add, remove, ['UPDATE notes SET body = ?', ['雪']]]), [1, 0, 1]);
+  assert.deepEqual(rows(db), [{body: '雪'}]);
+  assert.equal(db.finish(true), true);
+  for (const inputs of [[], Array(17).fill(remove), [add, add], [remove, ['SELECT 1', []]],
+    [add, [remove[0], [false]]], [add, [remove[0], []]], [remove, ['DELETE FROM notes', Array(65).fill(1)]],
+    [add, ['DELETE FROM notes; COMMIT', []]], [remove, ['DELETE FROM notes WHERE body = ?', ['x'.repeat(65500)]]]]) {
+    db.begin(false);
+    assert.equal(insert(db, 'rollback'), 1);
+    assert.equal(batch(inputs), null);
+    assert.equal(db.finish(true), false);
+  }
+  db.begin(true);
+  assert.equal(batch([add]), null);
+  assert.equal(db.finish(true), false);
+  db.begin(false);
+  for (let i = 0; i < 8; i++) assert.deepEqual(batch(Array(16).fill(remove)), Array(16).fill(0));
+  assert.equal(insert(db, 'over budget'), null);
+  assert.equal(db.finish(true), false);
+  db.begin(true);
+  assert.deepEqual(rows(db), [{body: '雪'}]);
+  assert.equal(db.finish(true), true);
+});
+
 test('failed or refused requests discard earlier writes even if the handler ignores the error', () => {
   const db = openSql(':memory:', schema);
   try {

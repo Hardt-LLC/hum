@@ -39,8 +39,25 @@ test('opening an incident validates both sources before reserving a number', asy
   const schema = value => value.content['application/json'].schema;
   assert.deepEqual(schema(spec[api].post.requestBody).required.sort(), ['service','title']);
   assert.deepEqual(Object.keys(schema(spec[api].post.responses['201']).properties).sort(), Object.keys(first).sort());
-  assert.ok(spec[api + '/{id}/transition'].post.responses['409']);
-  assert.ok(schema(spec[api + '/{id}'].get.responses['200']).properties.timeline);
+  const advance = spec[api + '/{id}/transition'].post;
+  assert.deepEqual(Object.keys(advance.requestBody.content), ['application/json']);
+  assert.equal(schema(advance.requestBody).additionalProperties, false);
+  assert.deepEqual(schema(advance.responses['409']).required, ['error']);
+  assert.deepEqual(advance.parameters.map(p => [p.name, p.in, p.required, p.schema.minimum]), [['id', 'path', true, 1]]);
+  const timeline = schema(spec[api + '/{id}'].get.responses['200']).properties.timeline.items;
+  assert.ok(timeline.required.includes('actor'));
+  assert.deepEqual(timeline.properties.actor.anyOf.map(s => s.type).sort(), ['null', 'string']);
+  const queue = schema(spec[api].get.responses['200']);
+  assert.ok(queue.required.includes('next_before'));
+  assert.deepEqual(queue.properties.next_before.anyOf.map(s => s.type).sort(), ['integer', 'null']);
+  for (const bad of ['0','01','2147483647','not-a-number']) {
+    assert.equal((await app.json('POST', `${api}/${bad}/transition`, {})).status, 400);
+  }
+  assert.equal((await app.form(`${api}/1/transition`, {action:'acknowledge', revision:'1'})).status, 415);
+  assert.equal((await app.json('POST', `${api}/1/transition`, {action:'acknowledge', revision:1, actor:'forged'})).status, 422);
+  const detail = await json(await app.request(`${api}/1`));
+  assert.deepEqual(detail.incident, first);
+  assert.equal(detail.timeline.length, 1);
 });
 
 test('one revision wins; filters, attribution and the timeline survive restart', async t => {
@@ -58,7 +75,10 @@ test('one revision wins; filters, attribution and the timeline survive restart',
     assert.equal((await move('ignore',1)).status, 422);
     const acknowledged = await json(await move('acknowledge',1));
     assert.equal(acknowledged.revision, 2);
-    assert.equal((await app.form('/incidents/1/transition',{action:'acknowledge',revision:'1'})).status, 409);
+    const stale = await app.form('/incidents/1/transition',{action:'acknowledge',revision:'1'});
+    assert.equal(stale.status, 409);
+    assert.match(stale.headers.get('content-type'), /text\/html/);
+    assert.match(await stale.text(), /Review latest incident/);
     assert.equal((await move('resolve',1)).status, 409);
     assert.deepEqual((await json(await app.request(api + '?status=open'))).incidents, []);
     assert.deepEqual((await json(await app.request(api + '?status=acknowledged'))).incidents, [acknowledged]);
