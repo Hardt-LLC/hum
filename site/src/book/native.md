@@ -2,6 +2,18 @@
 
 Run a website and JSON API directly over TCP. The compiled Rattle process accepts a connection, dispatches a Hum route, and writes the response. No Node process sits between the browser and the application. Choose the counter for a minimal example, the [task board](#board) for forms and an API reference, or [PostgreSQL](#postgres) for a database-backed application.
 
+## Run the prebuilt board {#prebuilt}
+
+On a trusted **x86-64-v3 Linux** machine, save `hum-board-linux-amd64.tar.gz` and `SHA256SUMS` from the [alpha.22 release](https://github.com/Hardt-LLC/hum/releases/tag/v0.1.0-alpha.22) in an empty directory. This is the archive tested on Linux, not the [editable starter](../hum-native-server.tar.gz). As an unprivileged user, check the archive before extracting it:
+
+```sh
+sha256sum --check --ignore-missing SHA256SUMS &&
+  tar -xzf hum-board-linux-amd64.tar.gz &&
+  ./app --hum-local 4317 2
+```
+
+Open `http://127.0.0.1:4317/` and add a task. Visit `/api/tasks/3` to read it as JSON or `/docs` to browse the API. The board accepts anonymous requests on loopback and forgets changes when you stop it with Ctrl-C. Keep the license files with `app`. You do not need Node, Docker or the compiler to run it.
+
 ## Build a site without Node.js {#project}
 
 Use Bash, `tar`, standard Unix utilities and [Docker Engine 28+](index.html#prerequisites) on the build machine. The first build fetches the pinned `linux/amd64` Rattle toolchain and Bazel dependencies. Start from a Hum checkout:
@@ -349,7 +361,7 @@ The native entry point consumes the router and returns `std::io::Result<()>`. Ro
 
 ## Use multiple workers {#workers}
 
-By default one socket loop serves every client. For an unkeyed app whose state is neither `Send` nor `Sync`, use `app.run_native()` directly. `run_native()`, `run_native_workers()` and `Native::new(...)` do not load the launcher's credential mapping and refuse to bind if it requested `--keys`. For a keyed listener, use `Native::from_args()` as shown above. The configurable `Native::serve` entry point requires `S: Send + Sync`. To opt into multiple workers, start the example with:
+By default one socket loop serves every client. For an unkeyed app whose state is neither `Send` nor `Sync`, use `app.run_native()` directly. `run_native()`, `run_native_workers()` and `Native::new(...)` support anonymous `watch`, `routes` and `openapi`. They refuse launcher options for credentials, storage or a local port instead of silently ignoring them. Use `Native::from_args()` as shown above for those options, `pack` and `release`. The configurable `Native::serve` entry point requires `S: Send + Sync`. To opt into multiple workers, start the example with:
 
 ```
 HUM_NATIVE_WORKERS=4 ./hum native examples/native 4317

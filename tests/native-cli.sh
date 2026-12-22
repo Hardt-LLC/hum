@@ -30,8 +30,29 @@ done
     cd inbox
     # No keys or PostgreSQL: introspection must not start the app.
     ./hum routes --json > ../inbox.json
+    cd ..
+    # A direct router can run a single loop without supporting keyed launches.
+    "$root/hum" new --native direct
+    cd direct
+    cat > app/src/main.rt <<'RT'
+#![dialect(Rust)]
+use hum::{ApiMethod, ApiOperation, Response, Router};
+fn main() -> std::io::Result<()> {
+    let mut app = Router::new(());
+    app.read("/direct", |_, _| Response::empty(204));
+    app.openapi("Direct", "1.0", vec![ApiOperation::new(ApiMethod::Get, "/direct", "Check").response(204, "Ready")]);
+    app.run_native()
+}
+RT
+    mkdir ../candidate
+    HUM_WATCH_DIR="$work/candidate" ./hum check
+    test -x ../candidate/app
+    ./hum routes --json > ../direct.json
+    ./hum openapi > ../direct-api.json
 )
 cd "$work"
+jq -e 'any(.[]; .method=="GET" and .path=="/direct")' direct.json
+jq -e '.paths["/direct"].get.responses["204"].description == "Ready"' direct-api.json
 jq -e 'any(.[]; .method == "PATCH" and .path == "/api/tasks/:id") and any(.[]; .path == "/app.css") and all(.[]; .path != "/board/events")' routes.json
 jq -e '.paths["/api/tasks/{id}"].patch.responses["200"] and (.paths | has("/board/events") | not)' openapi.json
 jq -e 'any(.[]; .method == "POST" and .path == "/api/workspaces/:team/billing/activate")' inbox.json
@@ -64,3 +85,10 @@ else
         -ec "$smoke" > ../served.json
 fi
 jq -es '.[0] == .[1]' ../served.json ../openapi.json
+
+# Only hand off the archive that passed the loopback and HTTP checks above.
+if [[ $# == 1 ]]; then
+    cd "$root"
+    mkdir -- "$1"
+    mv "$work/board/.hum/dist/app-linux-amd64.tar.gz" "$1/hum-board-linux-amd64.tar.gz"
+fi

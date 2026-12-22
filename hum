@@ -103,7 +103,11 @@ build() (
     # executable before publishing either half of a watched build.
     if [[ -n ${HUM_WATCH_DIR:-} ]]; then
         if [[ $native_project = true ]]; then
-            probe_native "$stage/$package/${package##*/}" auth
+            local probe=router
+            if [[ -n ${HUM_NATIVE_KEYS+x}${HUM_NATIVE_STORE+x}${HUM_NATIVE_PG_SOCKET+x}${HUM_NATIVE_PG_TCP_CONTAINER+x}${HUM_NATIVE_PG_TUNNEL+x} ]]; then
+                probe=auth
+            fi
+            probe_native "$stage/$package/${package##*/}" "$probe"
         elif [[ $package = site && -f host/new.mjs ]]; then
             HUM_CANDIDATE="$stage/site/site" node site/build.mjs --bundle "$HUM_WATCH_DIR"
         else
@@ -123,11 +127,15 @@ build() (
     done
 )
 
-# Probe the compiled entry point without keys, storage or a published port.
+# Bound offline commands even when a custom entry point ignores the flag.
+inspect_native() {
+    "${container[@]}" --init --network none --read-only --pids-limit 32 --user 65534:65534 \
+        -v "$1:/app:ro" "$image" timeout -k 1 3 /app "$2"
+}
+
 probe_native() {
     local capability
-    if ! capability=$("${container[@]}" --init --network none --read-only --pids-limit 32 --user 65534:65534 \
-            -v "$1:/app:ro" "$image" timeout -k 1 3 /app "--hum-probe-native-$2" | head -c 64) ||
+    if ! capability=$(inspect_native "$1" "--hum-probe-native-$2" | head -c 64) ||
             [[ $capability != "hum-native-$2-v1" ]]; then
         echo 'Native access probe failed. Rebuild with the current Hum library and use Native::from_args().' >&2
         exit 2
@@ -289,7 +297,8 @@ case "$command" in
         if [[ $native_project = true ]]; then
             flag=--hum-$command
             if [[ ${3:-} = --json ]]; then flag=--hum-routes-json; fi
-            exec ./hum worker "$package" "$flag"
+            inspect_native "$binary" "$flag"
+            exit
         fi
         if [[ $command = routes ]]; then exec node host/openapi.mjs "$package" --routes "${@:3}"; fi
         exec node host/openapi.mjs "$package" ;;
@@ -298,7 +307,7 @@ case "$command" in
         if [[ $default = app ]]; then
             build test app
             if [[ $native_project = true ]]; then
-                probe_native "$binary" local
+                probe_native "$binary" router
                 shopt -s nullglob
                 for script in tests/*.test.sh; do bash "$script"; done
                 exit

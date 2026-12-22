@@ -72,9 +72,16 @@ while :; do
         if wait "$build"; then
             build=''
             if ! after=$(inputs) || [[ $after != "$current" ]]; then last=''; continue; fi
-            stop
-            mv -f "$stage/rattle-licenses.tar.gz" "$out/"
-            mv -f "$stage/app" "$out/$package/${package##*/}"
+            if [[ -n $server ]]; then
+                stop
+                # A save during shutdown invalidates the candidate. Restart
+                # the installed pair while the next pass checks the new edit.
+                if ! after=$(inputs) || [[ $after != "$current" ]]; then last=''; fi
+            fi
+            if [[ -n $last ]]; then
+                mv -f "$stage/rattle-licenses.tar.gz" "$out/"
+                mv -f "$stage/app" "$out/$package/${package##*/}"
+            fi
             ./hum native "$package" "$port" &
             server=$!
         else

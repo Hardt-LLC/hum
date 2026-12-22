@@ -27,7 +27,10 @@ const READ_SECONDS: u64 = 5;
 const WRITE_SECONDS: u64 = 2;
 const DRAIN_MILLIS: u64 = 250;
 
-enum Inspect { Routes, Json, OpenApi }
+#[derive(Clone, Copy)]
+enum Inspect { Probe, Routes, Json, OpenApi }
+
+enum Launch { Direct, Serve, Inspect(Inspect) }
 
 /// Options for a loopback-published native HTTP site. No host services are enabled.
 pub struct Native {
@@ -35,7 +38,7 @@ pub struct Native {
     keys: Option<Keys>,
     keys_required: bool,
     local_port: Option<u16>,
-    inspect: Option<Inspect>,
+    launch: Launch,
     store: bool,
     postgres: Option<postgres::Endpoint>,
     pg_pool: Option<usize>,
@@ -50,7 +53,7 @@ impl Native {
         if !(1..=MAX_WORKERS).contains(&workers) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "Expected 1 to 8 native workers"));
         }
-        Ok(Self { workers, keys: None, keys_required: false, local_port: None, inspect: None, store: false,
+        Ok(Self { workers, keys: None, keys_required: false, local_port: None, launch: Launch::Direct, store: false,
                   postgres: None, pg_pool: None, pg_readers: 0, pg_burst: 0, timing: false, stylesheet: None })
     }
 
@@ -86,12 +89,7 @@ impl Native {
             b"--hum-native" => None,
             _ => {
                 let mut options = Self::new(1)?;
-                options.inspect = Some(match flag {
-                    b"--hum-routes" => Inspect::Routes,
-                    b"--hum-routes-json" => Inspect::Json,
-                    b"--hum-openapi" => Inspect::OpenApi,
-                    _ => return Err(invalid()),
-                });
+                options.launch = Launch::Inspect(Inspect::command(flag).ok_or_else(invalid)?);
                 if next().is_some() { return Err(invalid()); }
                 return Ok(Some(options));
             }
@@ -101,6 +99,7 @@ impl Native {
             Some(value) => count(value)?,
         };
         let mut native = Self::new(workers)?;
+        native.launch = Launch::Serve;
         native.local_port = local_port;
         let mut storage = next();
         let keyed = storage == Some(b"--keys".as_slice());
@@ -574,23 +573,6 @@ fn wait_ready(listener: &TcpListener, clients: &[Client], capacity: usize) -> io
 
 #[unconfined]
 fn bind(keys: Option<&Keys>, local_port: Option<u16>) -> io::Result<TcpListener> {
-    if keys.is_none() && local_port.is_none() {
-        // Direct entry points (run_native or Native::new) do not parse launcher options.
-        // Never publish an anonymous listener when the launcher explicitly required keys.
-        let mut args = std::env::args();
-        let _program = args.next_bytes();
-        let flag = args.next_bytes();
-        if flag == Some(b"--hum-local".as_slice()) {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "Local binding requires Native::from_args"));
-        }
-        if flag == Some(b"--hum-native".as_slice()) {
-            while let Some(arg) = args.next_bytes() {
-                if arg == b"--keys" || arg == b"--sessions" || arg == b"--rate-limit" {
-                    return Err(io::Error::new(io::ErrorKind::InvalidInput, "Native access policies require Native::from_args"));
-                }
-            }
-        }
-    }
     // Never forward a keyed launch to a cached pre-authentication server on 4317.
     let listener = match local_port {
         Some(port) => TcpListener::bind(format!("127.0.0.1:{}", port).as_str())?,
@@ -653,7 +635,10 @@ fn serve<A: Handler>(listener: &TcpListener, mut site: Site<'_, A>, capacity: us
 impl<S> Router<S> {
     /// Serve inside the CLI's loopback-published container. State need not be Send or Sync.
     #[unconfined]
-    pub fn run_native(self) -> io::Result<()> { self.serve_local(false, None, None) }
+    pub fn run_native(mut self) -> io::Result<()> {
+        Native::new(1)?.mount(&mut self)?;
+        self.serve_local(false, None, None)
+    }
 
     #[unconfined]
     fn serve_local(mut self, styled: bool, keys: Option<&Keys>, local_port: Option<u16>) -> io::Result<()> {
@@ -669,7 +654,18 @@ impl<S: Send + Sync> Router<S> {
 }
 
 impl Inspect {
+    fn command(flag: &[u8]) -> Option<Self> {
+        match flag {
+            b"--hum-probe-native-router" => Some(Self::Probe),
+            b"--hum-routes" => Some(Self::Routes),
+            b"--hum-routes-json" => Some(Self::Json),
+            b"--hum-openapi" => Some(Self::OpenApi),
+            _ => None,
+        }
+    }
+
     fn write<S>(&self, app: &Router<S>, out: &mut impl Write) -> io::Result<()> {
+        if matches!(self, Self::Probe) { return out.write_all(b"hum-native-router-v1\n"); }
         if matches!(self, Self::OpenApi) {
             let document = app.openapi_document().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput,
                 "Register router.openapi(title, version, operations) before exporting OpenAPI"))?;
@@ -697,13 +693,41 @@ impl Inspect {
 }
 
 impl Native {
+    // A direct router can describe itself, but cannot honor credentials,
+    // persistence or a local port that the caller never parsed.
+    fn direct<'a>(mut next: impl FnMut() -> Option<&'a [u8]>) -> io::Result<Option<Inspect>> {
+        let Some(flag) = next() else { return Ok(None); };
+        if flag == b"--hum-native" {
+            while let Some(arg) = next() {
+                if arg.starts_with(b"--") {
+                    return Err(io::Error::new(io::ErrorKind::InvalidInput, "Native launcher options require Native::from_args"));
+                }
+            }
+        } else if flag.starts_with(b"--hum-") {
+            if let Some(mode) = Inspect::command(flag) {
+                if next().is_none() { return Ok(Some(mode)); }
+            }
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "Unsupported direct native option; use Native::from_args"));
+        }
+        Ok(None)
+    }
+
     fn mount<S>(&self, app: &mut Router<S>) -> io::Result<()> {
         if let Some(css) = self.stylesheet {
             if css.len() > MAX_REPLY { return Err(io::Error::new(io::ErrorKind::InvalidInput, "Native stylesheet exceeds 2 MiB")); }
             // Middleware and the socket writer see the same borrowed bytes.
             app.document("/app.css", Response::new(200, "native-css", css));
         }
-        if let Some(inspect) = &self.inspect {
+        let inspection = match &self.launch {
+            Launch::Serve => None,
+            Launch::Inspect(mode) => Some(*mode),
+            Launch::Direct => {
+                let mut args = std::env::args();
+                let _program = args.next_bytes();
+                Self::direct(|| args.next_bytes())?
+            },
+        };
+        if let Some(inspect) = inspection {
             let mut out = io::stdout().lock();
             inspect.write(app, &mut out)?;
             out.flush()?;
@@ -846,6 +870,17 @@ mod tests {
             assert!(matches!(parse(args), Err(error) if error.kind() == io::ErrorKind::InvalidInput));
         }
     }
+    #[test]
+    fn direct_routers_never_ignore_requests_for_restricted_launches() {
+        for args in [&["--hum-native", "1", "--keys"][..], &["--hum-native", "1", "--store"],
+                     &["--hum-native", "1", "--postgres"], &["--hum-local", "4317"],
+                     &["--hum-probe-native-auth"], &["--hum-probe-native-local"], &["--hum-routes", "--keys"]] {
+            let mut words = args.iter();
+            assert!(matches!(Native::direct(|| words.next().map(|word| word.as_bytes())),
+                Err(error) if error.kind() == io::ErrorKind::InvalidInput));
+        }
+    }
+
     #[test]
     fn stylesheet_is_visible_to_response_middleware() {
         let mut app = Router::new(());

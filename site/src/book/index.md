@@ -4,7 +4,7 @@ Start a website and JSON API, or try an interactive app in a browser tab.
 
 ## Try it now {#try}
 
-[Download the native server starter](../hum-native-server.tar.gz) or create it with the [installed CLI](deployment.html#install). The site, form, CSS and JSON API run in one Rattle executable. No Node.js or npm required.
+On x86-64-v3 Linux, [run the prebuilt task board](native.html#prebuilt) without Docker. To edit the code, [download the native server source](../hum-native-server.tar.gz) or create it with the [installed CLI](deployment.html#install). The site, form, CSS and JSON API run in one Rattle executable. No Node.js or npm required.
 
 ```sh
 hum new --native --server board

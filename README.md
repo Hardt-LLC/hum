@@ -31,7 +31,9 @@ In the [task server](examples/server/src/main.rt), the HTML form and JSON API sh
 
 ## Serve a website and API
 
-**No Node.js or npm required.** Use Bash, `tar` and Docker Engine 28+ with `linux/amd64`, AVX2 and at least 8 GiB of memory on your build machine. The first build downloads the pinned toolchain and Bazel dependencies. Or [download the native board](https://hardt-llc.github.io/hum/hum-native-server.tar.gz) and start at `./hum doctor` in the unpacked directory.
+**Run the demo without building.** On x86-64-v3 Linux, [verify and unpack the task board](https://hardt-llc.github.io/hum/docs/native.html#prebuilt) and run `./app --hum-local 4317 2`. The executable serves HTML, CSS and JSON on loopback without Node, Docker or a database.
+
+**Build your own app without Node.js or npm.** Use Bash, `tar` and Docker Engine 28+ with `linux/amd64`, AVX2 and at least 8 GiB of memory on your build machine. The first build downloads the pinned toolchain and Bazel dependencies. Or [download the native board source](https://hardt-llc.github.io/hum/hum-native-server.tar.gz) and start at `./hum doctor` in the unpacked directory.
 
 ```sh
 git clone https://github.com/Hardt-LLC/hum.git
@@ -79,7 +81,7 @@ Use `hum new --list` to see every starter. Preview a project with `hum new --nat
 - **Validation.** Implement `Bind` once and call `req.bind_json::<NewTask>()` or `req.bind_form::<NewTask>()`. [Validate one source at a time](https://hardt-llc.github.io/hum/docs/http.html#binding), including parameters and query fields. A title can borrow from the request until you decide to store it.
 - **Permissions.** An authenticated account is not an authorization policy. The example shares all tasks. Use [groups, guards and middleware](https://hardt-llc.github.io/hum/docs/http.html#guards) to enforce access before a handler runs.
 
-To require sign-in, stop the starter, issue a key outside the project and restart:
+For the native board, use [machine keys](https://hardt-llc.github.io/hum/docs/native.html#keys). To require browser sign-in on the **hosted** board, stop the starter, issue a key outside the project and restart:
 
 ```sh
 keys=$(mktemp -d)/accounts
