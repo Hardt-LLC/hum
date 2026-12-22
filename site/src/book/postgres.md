@@ -39,7 +39,7 @@ HUM_NATIVE_PG_TUNNEL=records ./hum native examples/api 4317
 
 `up` builds only the connector from pinned inputs and prints a fresh private Docker volume name **after** a real verified login. Only one connector may own a given instance name. The app mounts its socket volume read-only at `/pg` and receives neither certificate material nor credentials. Treat access to the socket like access to the database role: never share the volume with other apps. Only the configured role/database and Hum's native startup parameters are accepted. UTF8, `search_path=public`, standard-conforming strings, a five-second statement timeout and a two-second lock timeout apply from startup, including migrations. Established sessions forward the PostgreSQL wire stream; the connector never retries a query or a commit.
 
-The upstream `application_name` is `hum-native` by default. With [reserved read sessions](native.html#readers) it is `hum-native-reader` or `hum-native-writer`. These labels are for monitoring, not authorization. Recreate an older connector with `down` and `up` before enabling this split.
+The upstream `application_name` is `hum-native` by default. With [reserved read sessions](native.html#readers) it is `hum-native-reader` or `hum-native-writer`. Opting into `HUM_NATIVE_PG_BURST` adds [`hum-native-flex` sessions](native.html#burst). These labels are for monitoring, not authorization. Recreate an older connector with `down` and `up` before enabling these modes.
 
 `HUM_NATIVE_PG_TUNNEL=records` selects an existing **running** connector by name. Alternatively, pass the output of `./hum pg-tunnel socket records` as `HUM_NATIVE_PG_SOCKET`; do not set both. Stop the app before running `./hum pg-tunnel down records`, which removes the connector and its socket volume, not the database. To rotate the password, CA or client identity, stop the app, run `down`, replace the files, run `up` again and restart the app. The name can stay the same; the volume changes.
 
@@ -120,6 +120,34 @@ The first SQL call starts a repeatable-read, read-only transaction for reads or 
 The same public limits apply to both drivers: 128 migration steps, 128 SQL calls per request, 8,192 UTF-8 bytes per statement, 64 bindings, 256 rows per query and 65,536 bytes per migration declaration, call or reply. Excess rows are rejected, not truncated. Use indexed predicates, bounded fields and `LIMIT` for pagination. A single PostgreSQL protocol message larger than 256 KiB, including a row before conversion to JSON, causes the host to retire the connection and withdraw readiness rather than buffer an unbounded result. These are wire limits, not a cap on database memory or execution cost. The PostgreSQL connection uses a five-second connection/lock timeout and a 30-second statement timeout; the host request deadline can expire first.
 
 [`execute_batch`](sql.html#pipeline) sends several parameterized writes in a single exchange with one trailing `Sync`. If the batch opens the transaction it also includes `BEGIN`. PostgreSQL skips later commands after a statement error. A zero-row update is a successful command, so check counts before returning a success response. Commit is still a separate, confirmed operation. Batched writes use unnamed statements and do not occupy application plan slots.
+
+## Keep an older release available during an expansion {#compatible-rollout}
+
+Normally an older SQL router refuses a database with even one additional migration. To keep an **older application on an alpha.21-or-newer Node host** available across one reviewed expansion, set `HUM_MIGRATIONS_COMPAT` **only on that older deployment**. The value is an absolute path to the next release’s complete JSON migration declaration, not a version number or a list of allowed IDs. This does not change native listeners or add the feature to already deployed alpha.20 release images.
+
+**Export and review.** Back up the database. In strict mode (variable unset), bring it to the older binary’s full ledger. From the **built candidate** in its own checkout, export the actual compiled steps, not a generator plan or hand-written SQL file:
+
+```sh
+./hum migrate app --manifest > next-migrations.json
+```
+
+This prints an array of `{id, sql}` objects without connecting to a database. The file can contain application SQL and seed data; protect it accordingly. The limit is 128 steps and 65,536 bytes of compact JSON, with at most 128 KiB on disk including formatting.
+
+Compare it with `./hum migrate app --manifest` from the older build. All old steps must have the same position, ID and SQL text, including whitespace. Review **every** additional statement and test both builds against an expanded copy of the database. The extra steps may create ordinary tables, create non-unique indexes on named columns, or add `TEXT`, `INTEGER`, `BIGINT` or `REAL` columns. An added column must be nullable or have a quoted string or integer default; a column `CHECK` is allowed. Use plain, unqualified identifiers. Renames, drops, unique indexes, data backfills and seed inserts are not eligible. Existing embedded history is not reclassified.
+
+Eligible SQL is **not proof of application compatibility**. For example, an added column can break `INSERT … VALUES` without a column list, change a `SELECT *` result, or reject an old write via a new constraint. Check reads, writes, jobs, locks and the data written by the new release before approving a rollback. If either binary needs a backfill or a destructive change first, use a separate rollout or maintenance window.
+
+**Prepare the older hosts.** Mount the approved file read-only from an operator-controlled directory. Restart **all older hosts** with the file, for example:
+
+```sh
+HUM_MIGRATIONS_COMPAT=/run/secrets/hum_migrations ./hum serve app
+```
+
+Wait for readiness before deploying the candidate. The host reads its manifest once per process and uses that same approval on every SQL connection and automatic pool recovery. It accepts exactly the complete older ledger or the complete next ledger; a missing ledger, partial suffix, changed step or extra step fails closed. It never initializes the database or applies a migration in this mode. This checks recorded history, not arbitrary schema or data changes made outside Hum. An already open session does not monitor DDL or enforce what another deployment can migrate.
+
+**Apply from the candidate.** Without `HUM_MIGRATIONS_COMPAT`, apply `./hum migrate app` from the verified new build to the same database, or start it normally. PostgreSQL commits the expansion and its ledger together. For SQLite, stop the host first: compatibility supports reopening the same file, not simultaneous hosts sharing its exclusive lock. On the older build, `./hum migrate app --status` or `--check` with the manifest shows future steps as `reviewed-only` before expansion and `reviewed-applied` after it. They are never reported as pending work for that build.
+
+**Shift traffic after readiness.** To return to the older build, retain **that same** manifest on its host; rollback changes the running application, **not** the database. Once the rollback window ends, retire those hosts and remove the setting. Keep normal strict checks on the new release. A later expansion needs a new review; never edit the migration ledger to force a match.
 
 ## Test against a real server {#testing}
 

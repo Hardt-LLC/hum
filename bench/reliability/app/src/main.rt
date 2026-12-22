@@ -8,7 +8,10 @@ use std::io::Write;
 use std::time::Duration;
 
 const SCHEMA: &[(&str, &str)] = &[("counters", "CREATE TABLE counters(slot INTEGER PRIMARY KEY, hits INTEGER NOT NULL CHECK(hits > 0)) STRICT")];
-const PG_SCHEMA: &[(&str, &str)] = &[("receipts", "CREATE TABLE receipts(slot INTEGER NOT NULL, seq BIGINT NOT NULL, PRIMARY KEY(slot,seq))")];
+const PG_SCHEMA: &[(&str, &str)] = &[
+    ("receipts", "CREATE TABLE receipts(slot INTEGER NOT NULL, seq BIGINT NOT NULL, PRIMARY KEY(slot,seq))"),
+    ("receipt_writer", "ALTER TABLE receipts ADD COLUMN writer TEXT NOT NULL DEFAULT SESSION_USER"),
+];
 
 fn slot(req: &Request) -> Result<Json, Response> {
     req.params().u32("slot").filter(|n| *n <= 32).map(Json::u32)

@@ -61,8 +61,9 @@ test('real Hum exports under a deployment prefix', async t => {
   const workerDownloads = new Set();
   t.after(() => browser.close());
 
-  async function open(t, demo, { clock = false, hash = '' } = {}) {
+  async function open(t, demo, { clock = false, hash = '', javaScriptEnabled = true } = {}) {
     const context = await browser.newContext({
+      javaScriptEnabled,
       viewport: { width: 375, height: 812 }, isMobile: true,
       proxy: { server: site.origin, bypass: new URL(site.origin).host },
     });
@@ -95,6 +96,8 @@ test('real Hum exports under a deployment prefix', async t => {
     const results = page.getByRole('navigation', {name: 'Search results'}).getByRole('link');
     await search.fill('not-an-existing-topic');
     assert.equal(await results.count(), 0);
+    await search.fill('live_draft');
+    assert.equal(await results.first().getAttribute('href'), './views.html#live-drafts');
     await search.fill('RESET_ON_SUBMIT');
     assert.equal(await results.first().getAttribute('href'), './events.html#reset');
     await page.context().setOffline(false);
@@ -224,6 +227,113 @@ test('real Hum exports under a deployment prefix', async t => {
     await page.getByRole('link', {name:'View JSON'}).click();
     const notes = JSON.parse(await page.locator('pre').innerText());
     assert.deepEqual(notes.filter(n => n.body === body), [{id:4, body, author:null, status:'resolved'}]);
+  });
+
+  await t.test('the offline API console edits the real board and keeps request and handoff drafts', async t => {
+    const page = await open(t, 'try/dispatch');
+    const draft = page.getByLabel('Handoff note');
+    await draft.fill('Not submitted');
+    await page.context().setOffline(true);
+    await page.getByText('API console', {exact:true}).click();
+    const panel = page.locator('#workbench');
+    const method = panel.getByLabel('Method');
+    const route = panel.getByLabel('Route');
+    const editor = panel.getByLabel('JSON body');
+    const run = async status => {
+      await panel.getByRole('button', {name:'Run request'}).click();
+      await panel.locator('output').filter({hasText:`HTTP ${status} ·`}).waitFor();
+    };
+    // Move focus in the same turn, before the real worker can answer.
+    await panel.locator('form').evaluate(form => {
+      form.requestSubmit();
+      document.querySelector('#lesson summary').focus();
+    });
+    await panel.locator('output').filter({hasText:'HTTP 200 · GET'}).waitFor();
+    assert.ok(await page.locator('#lesson summary').evaluate(el => el === document.activeElement));
+    const response = panel.locator('samp');
+    const body = 'Sensor <b>west</b> · 15%\n雪';
+    const payload = JSON.stringify({body}, null, 2);
+    await method.selectOption('POST');
+    await editor.fill(payload);
+    await run(201);
+    const note = {id:4, body, author:null, status:'open'};
+    assert.deepEqual(JSON.parse(await response.innerText()), note);
+    const row = page.getByRole('listitem').filter({has: page.getByText(body.replace('\n', ' '), {exact:true})});
+    await row.getByRole('button', {name:'Resolve', exact:true}).waitFor();
+    assert.equal(await row.locator('b').count(), 0);
+    await method.selectOption('PATCH');
+    await editor.fill('[{"id":4,"status":"resolved"},{"id":99,"status":"resolved"}]');
+    await run(409);
+    assert.match(JSON.parse(await response.innerText()).error, /missing/i);
+    await method.selectOption('GET');
+    await run(200);
+    assert.deepEqual(JSON.parse(await response.innerText()).find(n => n.id === 4), note);
+    await route.selectOption('item');
+    await panel.getByLabel('Note ID').fill('4');
+    await method.selectOption('PATCH');
+    await run(204);
+    assert.equal(await response.innerText(), 'No response body.');
+    await row.getByRole('button', {name:'Reopen'}).waitFor();
+    await method.selectOption('DELETE');
+    await run(204);
+    await row.waitFor({state:'detached'});
+    await route.selectOption('collection');
+    await method.selectOption('POST');
+    assert.equal(await editor.inputValue(), payload);
+    await page.getByRole('link', {name:'View JSON'}).click();
+    assert.equal(JSON.parse(await page.locator('#app pre').innerText()).some(n => n.id === 4), false);
+    await page.goBack();
+    assert.equal(await draft.inputValue(), 'Not submitted');
+    assert.equal(await editor.inputValue(), payload);
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  });
+
+  await t.test('bad offline requests are recoverable without sending a URL or reloading the database', async t => {
+    const page = await open(t, 'try/dispatch');
+    await page.getByLabel('Handoff note').waitFor();
+    await page.context().setOffline(true);
+    const traffic = [];
+    page.context().on('request', req => traffic.push(req.url()));
+    await page.getByText('API console', {exact:true}).click();
+    const panel = page.locator('#workbench');
+    const method = panel.getByLabel('Method');
+    const route = panel.getByLabel('Route');
+    const editor = panel.getByLabel('JSON body');
+    const run = async expected => {
+      await panel.getByRole('button', {name:'Run request'}).click();
+      await panel.locator('output').filter({hasText:expected}).waitFor();
+    };
+    await route.selectOption('item');
+    await panel.getByLabel('Note ID').fill('//no.test');
+    await run(/Not sent.*note ID/i);
+    await panel.getByLabel('Note ID').fill('2');
+    await run('HTTP 405');
+    assert.match(JSON.parse(await panel.locator('samp').innerText()).error, /method/i);
+    await route.selectOption('collection');
+    await method.selectOption('POST');
+    await editor.fill('{"body":');
+    await run('HTTP 400');
+    assert.match(JSON.parse(await panel.locator('samp').innerText()).error, /JSON/);
+    assert.equal(await editor.inputValue(), '{"body":');
+    // A JS parse-and-stringify adapter would silently discard the first body.
+    await editor.fill('{"body":"first","body":"second"}');
+    await run('HTTP 400');
+    await editor.fill('{"body":"Should not be saved"}'.padEnd(4200));
+    await run(/Not sent.*4 KiB/);
+    await editor.fill(JSON.stringify({body:'雪'.repeat(1500)}));
+    await run(/Not sent.*4 KiB/);
+    await panel.getByRole('button', {name:'Restore example'}).click();
+    const {body} = JSON.parse(await editor.inputValue());
+    await run('HTTP 201');
+    assert.equal(JSON.parse(await panel.locator('samp').innerText()).id, 4, 'no invalid or truncated body was saved');
+    await page.getByRole('listitem').getByText(body, {exact:true}).waitFor();
+    assert.deepEqual(traffic, []);
+  });
+
+  await t.test('Dispatch without JavaScript explains how to use the app instead of offering inert controls', async t => {
+    const page = await open(t, 'try/dispatch', {javaScriptEnabled:false});
+    await page.getByRole('link', {name:'Read the Dispatch guide'}).waitFor();
+    assert.equal(await page.getByRole('button', {name:'Run request'}).isVisible(), false);
   });
 
   await t.test('a rejected form can be corrected without losing the model', async t => {

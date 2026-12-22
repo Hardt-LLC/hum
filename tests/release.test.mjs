@@ -89,11 +89,11 @@ async function release(t, image, useKeys = false) {
   assert.match(scheme, /^Basic\s/i);
 
   browser = await chromium.launch({ channel: process.env.HUM_BROWSER });
-  async function login(credentials) {
+  async function login(credentials, path = '/') {
     const context = await browser.newContext({ ignoreHTTPSErrors: true, httpCredentials: { ...credentials, origin } });
     const page = await context.newPage();
     page.setDefaultTimeout(10000);
-    const response = await page.goto(origin);
+    const response = await page.goto(origin + path);
     assert.equal(response.status(), 200);
     return page;
   }
@@ -154,6 +154,13 @@ test('preview protects a stopped local login and rejects liveness-only images', 
   const ok = preview(image);
   assert.equal(ok.status, 0, ok.stderr);
   assert.doesNotMatch(ok.stdout + ok.stderr, /private-(accounts|tasks|outbox)/);
+  const manifest = join(dir, 'migrations.json');
+  assert.match(preview(image, {HUM_MIGRATIONS_COMPAT:join(dir, 'other')}).stderr, /HUM_MIGRATIONS_COMPAT/);
+  assert.match(preview(image, {HUM_MIGRATIONS_COMPAT:manifest}).stderr, /migrations.json/);
+  await writeFile(manifest, JSON.stringify([{id:'expand', sql:'CREATE TABLE next_release(id INTEGER)'}]), {mode:0o444});
+  const rollout = preview(image, {HUM_MIGRATIONS_COMPAT:manifest, HUM_INSTANCE_ID:'west-1'});
+  assert.equal(rollout.status, 0, rollout.stderr);
+  assert.doesNotMatch(rollout.stdout + rollout.stderr, /next_release/);
   for (const settings of [{HUM_ACCOUNTS:undefined}, {HUM_ACCOUNTS:'/var/lib/hum/other.sqlite'}, {HUM_AUTH_MODE:'local-oidc'},
     {HUM_DATABASE:undefined}, {HUM_DATABASE:'postgres://user:private-password@localhost/other'},
     {HUM_MAIL_DIR:undefined}, {HUM_MAIL_DIR:'/var/lib/hum/other-mail'}]) {
@@ -207,6 +214,64 @@ test('released desk authenticates over TLS and binds edits and close to the docu
   await owner.locator('#hum-root[data-hum-revision="1"]').waitFor();
   const probes = await other.evaluate(async () => Promise.all(['/healthz', '/readyz'].map(async path => (await fetch(path)).status)));
   assert.deepEqual(probes, [404, 404]);
+});
+
+test('guarded rollback requires the predecessor’s exact approval after a real schema expansion', async t => {
+  const work = await mkdtemp(join(tmpdir(), 'hum-expansion-'));
+  const cli = fileURLToPath(new URL('../hum', import.meta.url));
+  const project = join(work, 'tracker'), schema = join(work, 'models.json');
+  const tag = `hum-test-${randomUUID()}`;
+  const run = (cwd, command, ...args) => execFileSync(command, args, {cwd, encoding:'utf8', stdio:'pipe'}).trim();
+  async function build(version, model, ...flags) {
+    await writeFile(schema, JSON.stringify({models:[model]}));
+    run(work, cli, 'generate', 'models', 'tracker', schema, ...flags);
+    run(project, './hum', 'release', 'app', `${tag}:${version}`);
+    return run(work, 'docker', 'image', 'inspect', '-f', '{{.Id}}', `${tag}:${version}`);
+  }
+  const notes = {name:'notes', fields:['title:text']};
+  let old, next, stack;
+  try {
+    old = await build('old', notes);
+    next = await build('next', {...notes, fields:[...notes.fields,'priority:integer'], defaults:{priority:0}}, '--update','--apply');
+    stack = await release(t, old);
+  } finally {
+    t.after(async () => {
+      spawnSync('docker', ['image','rm',`${tag}:old`,`${tag}:next`]);
+      await rm(work, {recursive:true, force:true});
+    });
+  }
+  const {deploy, compose, dir, login, alice} = stack;
+  const manifest = join(dir, 'migrations.json'), approved = {HUM_MIGRATIONS_COMPAT:manifest};
+  const text = run(project, './hum', 'migrate', '--manifest');
+  async function install(content) {
+    await writeFile(manifest + '.tmp', content, {mode:0o444});
+    await rename(manifest + '.tmp', manifest);
+  }
+  await install(text);
+  deploy([old,'--apply'], approved);
+  deploy([next,'--apply']);
+  deploy([next,'--apply']); // Keep the last distinct image and its approval together.
+  const active = () => compose(['ps','-q','app']);
+  const current = active(), rollback = [old,'--rollback-from',next,'--apply'];
+  assert.throws(() => deploy(rollback), /migration approval/i);
+  await install(text + '\n');
+  assert.throws(() => deploy(rollback, approved), /migration approval/i);
+  await install(text);
+  assert.throws(() => deploy(rollback, {...approved, HUM_INSTANCE_ID:'different'}), /configuration/i);
+  assert.equal(active(), current);
+  const owner = await login(alice, '/notes');
+  const saved = await owner.evaluate(async () => {
+    const reply = await fetch('/notes', {method:'POST', headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({title:'Retained', priority:8})});
+    return [reply.status, await reply.json()];
+  });
+  assert.deepEqual(saved, [201, {id:1, revision:1, title:'Retained', priority:8}]);
+  deploy(rollback, approved);
+  assert.deepEqual(await (await owner.reload()).json(), {items:[{id:1, revision:1, title:'Retained'}], next_after:null});
+  const forward = [next,'--rollback-from',old,'--apply'];
+  assert.throws(() => deploy(forward, approved), /migration approval/i);
+  deploy(forward);
+  assert.deepEqual(await (await owner.reload()).json(), {items:[saved[1]], next_after:null});
 });
 
 test('guarded rollback restores the exact previous server, proxy login and committed tasks', async t => {

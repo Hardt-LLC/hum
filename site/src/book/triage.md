@@ -76,7 +76,11 @@ The capture and plan change are one write. If the authorization is missing or to
 
 ## Work the inbox {#workflow}
 
-The newest issue numbers come first. **Status** filters Incoming, In progress or Resolved. **Assignment** filters everyone, issues assigned to you or unassigned issues. The inbox shows up to twelve issues per page. **Older issues** retains both filters.
+For an intake shift, choose **Incoming** under **Status** and **Unassigned** under **Assignment**, then **Apply filters**. To follow one incident, enter a word or phrase under **Title contains**. It matches any part of an issue title, not its details or comments. Punctuation such as `%` is literal. Leave the search empty to include every title.
+
+Bookmark the resulting URL or share it with an accepted teammate. The link does not grant access. **Assigned to me** always means the person opening the link, not the person who shared it. Search text is part of the URL, so do not put secrets in it.
+
+The newest matching issue numbers come first, up to twelve per page. **Older issues** keeps the title, status and assignment filters; **Latest matching issues** returns to the front of the same queue. Changing a filter starts at the newest page. **Reset inbox filters** opens the full workspace inbox. These controls work without JavaScript, including when no issues match.
 
 Open an issue and choose a member under **Assigned to**. Set **Status** to **In progress** and **Save changes**. The next person sees the assignee and the new revision. Mark it **Resolved** when finished, or return it to **Incoming** to reopen. Reopen a resolved issue before moving it into progress again. Each changed revision records the actor, time, resulting status and assignment in **Activity history**. Saving unchanged fields does not create activity.
 
@@ -106,7 +110,7 @@ team="$base/1"
 api --json '{"title":"Receipt missing","details":"Download returns a blank PDF."}' "$team/issues"
 # Use the issue ID and current revision from the create response.
 api -X PATCH --json '{"title":"Receipt missing","details":"Export now reproduces locally.","status":"active","assignee":"operator","revision":1}' "$team/issues/1"
-api "$team/issues?status=active&scope=mine"
+api --get --data-urlencode 'q=receipt' "$team/issues?status=active&scope=mine"
 api "$team/issues/1"
 api --json '{"body":"The new receipt prints correctly."}' "$team/issues/1/comments"
 api "$team/issues/1/comments"
@@ -145,7 +149,7 @@ Replace `:team` with the workspace ID and `:issue` with the issue number in that
 `POST /api/workspaces/:team/billing/activate`
 : Owner only, from active or canceled Starter. Send the current billing `revision`, `payment` (original authorization) and `reference` (unused external capture reference), e.g. `{"revision":2,"payment":"team-order-84","reference":"team-cap-84"}`. Do not send a plan or amount. Returns `204` after recording a 2,500-cent capture and switching to active Team in one new billing revision. A missing workspace authorization returns `404`; insufficient remaining authorization, a used reference, stale revision or ineligible plan returns `409`. Read billing again for the new revision and balance.
 `GET /api/workspaces/:team/issues`
-: Returns `issues`, `next_before` and `usage` (`plan`, `status`, `period`, `issues_used`, `issue_limit`). Filter by `status` (`all`, `open`, `active` or `closed`) and `scope` (`all`, `mine` or `unassigned`). Both filters are optional.
+: Returns `issues`, `next_before` and workspace-wide `usage` (`plan`, `status`, `period`, `issues_used`, `issue_limit`). Combine `status` (`all`, `open`, `active` or `closed`), `scope` (`all`, `mine` or `unassigned`) and `q` (a literal title substring, up to 80 Unicode scalar values after trimming). All are optional; blank `q` skips title search. Case folding follows the database. URL-encode `q`; use `%2B` for a literal plus. Retain the same filters when sending `before=NEXT_BEFORE`. The cursor is an exclusive issue number, not a snapshot: a teammate can change whether an older issue matches. Unknown fields, duplicate filters or cursors, and invalid values return `400`.
 `POST /api/workspaces/:team/issues`
 : Send `title` (one line, 1–100 characters) and `details` (1–1,600 characters). Returns the new issue. Canceled subscriptions and exhausted monthly allowances return `409`; the issue, its activity and one usage unit either all commit or none do.
 `GET /api/workspaces/:team/issues/:issue`

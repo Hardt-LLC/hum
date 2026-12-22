@@ -1,10 +1,12 @@
 //! A shared incident queue. Each request uses one SQL transaction, including its audit event.
 #![dialect(Rust)]
 
-use hum::{api_routes, ApiError, ApiInput, ApiObject, ApiSchema, ApiValue, Bind, Fields, Invalid};
+use hum::{api_routes, ApiError, ApiFault, ApiInput, ApiObject, ApiSchema, ApiValue, Bind, Fields, Invalid};
 use hum::{Attr, Component, Database, Json, Layout, Page, Request, Response, Router, Tag::*, View};
 
 const MAX: u32 = 2147483647;
+const MISSING: ApiFault = ApiFault::new(404, "Incident not found.");
+const STALE: ApiFault = ApiFault::new(409, "This action no longer matches the incident. Review its latest status before trying again.");
 const MIGRATIONS: &[(&str, &str)] = &[
     ("sequence", "CREATE TABLE oncall_sequence(last_id INTEGER NOT NULL CHECK(last_id BETWEEN 0 AND 2147483646))"),
     ("first-number", "INSERT INTO oncall_sequence VALUES(0)"),
@@ -53,18 +55,14 @@ fn main() -> std::io::Result<()> {
     app.try_read("/incidents/:id", show_incident);
     app.post("/incidents", |db, req| form_receipt(req, open_form(db, req)));
     app.post("/incidents/:id/transition", |db, req| form_receipt(req, transition_form(db, req)));
-    let mut operations = Vec::new();
-    app.group("/api/incidents", |api| {
-        operations = api_routes!(api;
-            (read, "/", "Read the incident queue", query: Filter<'_> => 200, Queue, queue),
-            (post, "/", "Open an incident", request, json: Open<'_> => 201, Incident, create)
-                errors [409 => "Conflicting opening or exhausted incident numbers"],
-            (read, "/:id", "Read an incident and its timeline", path: Key => 200, Detail, detail)
-                errors [404 => "Incident not found"],
-            (post, "/:id/transition", "Advance the incident", request, path: Key, json: Change<'_> => 200, Incident, transition)
-                errors [404 => "Incident not found", 409 => "Stale revision or unavailable action"],
-        );
-    });
+    let operations = api_routes!(app; resource "/api/incidents", id: Key;
+        list ("Read the incident queue", query: Filter<'_> => Queue, queue),
+        create request ("Open an incident", json: Open<'_> => Incident, create)
+            errors [409 => "Conflicting opening or exhausted incident numbers"],
+        get ("Read an incident and its timeline" => Detail, detail) errors [MISSING],
+        action "transition" request ("Advance the incident", json: Change<'_> => Incident, transition)
+            errors [MISSING, STALE],
+    );
     app.openapi("On-call", "1.0", operations);
     app.run_sql(MIGRATIONS)
 }
@@ -86,25 +84,25 @@ impl Incident {
     }
 }
 
-enum DeskError { Database(Response), Notice(u16, &'static str) }
+enum DeskError { Database(Response), Notice(ApiFault) }
 impl From<Response> for DeskError {
     fn from(fault: Response) -> Self { Self::Database(fault) }
 }
 impl From<DeskError> for Response {
     fn from(fault: DeskError) -> Self {
-        match fault { DeskError::Database(response) => response, DeskError::Notice(code, message) => Response::error(code, message) }
+        match fault { DeskError::Database(response) => response, DeskError::Notice(fault) => fault.into() }
     }
 }
 impl DeskError {
     fn page(self, req: &Request) -> Response {
-        match self { Self::Database(response) => response, Self::Notice(code, message) => problem(req, code, message) }
+        match self { Self::Database(response) => response, Self::Notice(fault) => problem(req, fault.status(), fault.message()) }
     }
 }
 fn page_key(req: &Request) -> Result<Key, Response> {
     req.bind_params().map_err(|_| problem(req, 400, "Use a positive incident number."))
 }
 fn found(mut rows: Vec<Json>) -> Result<Json, DeskError> {
-    rows.pop().ok_or(DeskError::Notice(404, "Incident not found."))
+    rows.pop().ok_or(DeskError::Notice(MISSING))
 }
 fn incident(db: &Database, id: u32) -> Result<Incident, DeskError> {
     found(db.query("SELECT id,title,service,status,revision FROM oncall_incidents WHERE id = ?", vec![Json::u32(id)])?)
@@ -156,14 +154,14 @@ fn open_form(db: &mut Database, req: &Request) -> Reply {
 fn advance(db: &mut Database, req: &Request, id: u32, input: Change<'_>) -> Result<(), DeskError> {
     let (from, to) = match input.action {
         "acknowledge" => ("open", "acknowledged"), "resolve" => ("acknowledged", "resolved"),
-        _ => return Err(DeskError::Notice(422, "Use acknowledge or resolve.")),
+        _ => return Err(DeskError::Notice(ApiFault::new(422, "Use acknowledge or resolve."))),
     };
-    if !(1..=3).contains(&input.revision) { return Err(DeskError::Notice(422, "Use an incident revision between 1 and 3.")); }
+    if !(1..=3).contains(&input.revision) { return Err(DeskError::Notice(ApiFault::new(422, "Use an incident revision between 1 and 3."))); }
     let changed = db.execute("UPDATE oncall_incidents SET status = ?, revision = revision + 1 WHERE id = ? AND status = ? AND revision = ?",
         vec![Json::string(to), Json::u32(id), Json::string(from), Json::u32(input.revision)])?;
     if changed == 0 {
         found(db.query("SELECT id FROM oncall_incidents WHERE id = ?", vec![Json::u32(id)])?)?;
-        return Err(DeskError::Notice(409, "This action no longer matches the incident. Review its latest status before trying again."));
+        return Err(DeskError::Notice(STALE));
     }
     record(db, req, id)?;
     Ok(())
@@ -182,7 +180,7 @@ fn queue(db: &Database, input: Filter<'_>) -> Result<Queue, DeskError> {
     let status = input.status.unwrap_or("all");
     let before = input.before.unwrap_or(MAX);
     if !matches!(status, "all" | "open" | "acknowledged" | "resolved") || before == 0 || before > MAX {
-        return Err(DeskError::Notice(400, "Unknown status or page cursor."));
+        return Err(DeskError::Notice(ApiFault::new(400, "Unknown status or page cursor.")));
     }
     let mut rows = if status == "all" {
         db.query("SELECT id,title,service,status,revision FROM oncall_incidents WHERE id < ? ORDER BY id DESC LIMIT 13", vec![Json::u32(before)])?

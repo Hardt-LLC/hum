@@ -404,7 +404,17 @@ let groups = db.select(links.through::<Brand, Item>(FEATURE_ITEM, ID, Order::Des
 
 Start with a left join from the parent ID to the link's parent key. Pass the link's **other** column and the child ID to `through`. Declare all three distinct tables and all four integer keys in application code, never from request strings. The parent and child models must include their respective IDs; both must be unique and non-null in their tables. A link table needs no model. A second left join allows Hum to distinguish an empty group from a link pointing at a missing child: the latter fails the request. Duplicate members of a group also fail rather than being silently dropped.
 
-One SQL call selects the parent page, then loads **all** its members. Parents always sort by ascending ID; `Order::Asc` or `Order::Desc` controls only the child IDs within each group. `after_id` is the exclusive **parent** cursor. The same parent-page, row and byte limits as [direct collections](#collections) apply. Two of the 64 projection slots are used to check the link keys, leaving at most 62 fields across both models. A `.filter(...)` can qualify parents before paging; `through` does not filter individual members. Do not add another limit, page or order.
+One SQL call selects the parent page, then loads its members. Parents always sort by ascending ID; `Order::Asc` or `Order::Desc` controls only the child IDs within each group. `after_id` is the exclusive **parent** cursor. The same parent-page, row and byte limits as [direct collections](#collections) apply. Two of the 64 projection slots are used to check the link keys, leaving at most 62 fields across both result models. A `.filter(...)` can qualify parents before paging. Do not add another limit, page or order.
+
+Use `through_where` to restrict the members, not the parent page. Its middle model declares both link keys and any other link fields you filter on; it is not fetched as a third result. Each filter slice uses its own model’s columns. Both slices must match the **same association**. Pass `&[]` for either unrestricted side.
+
+```rt Inside the catalog
+hum::model! { struct FeatureLink(FEATURES) { brand: i64 => FEATURE_BRAND, item: i64 => FEATURE_ITEM } }
+let groups = db.select(links.through_where::<Brand, FeatureLink, Item>(FEATURE_ITEM, ID, Order::Desc,
+    &[FEATURE_ITEM.ge(10)], &[NAME.eq("Almanac"), RANK.ge(1)], after_id, size))?;
+```
+
+A parent with no links, or only nonmatching members, gets an empty list. Such a parent still counts toward `size` and its ID is a valid cursor. Nonmatching members do not consume SQL result rows. A link that passes the link filters but points to a missing child still fails the request. Parent, link and child filters share the same 64 predicate leaves and 64 bindings (including cursor and page size).
 
 After the sample [shipment](#batches), try featuring Loose leaf, then replacing it with Almanac:
 
@@ -415,7 +425,9 @@ curl "$base?size=1"
 curl -i --json '{"brand_id":1,"item_id":17,"replaces":4}' "$base"
 ```
 
-Each successful write returns `201`. If either ID is unknown, the link already exists, or the old item is not featured by that brand, the request returns `409` and the feature list is unchanged. A successful replacement changes only the link, not the publisher of either item. `GET /brands/featured` returns the same `brand` and `items` shape as `/brands/items`, but uses the link table and orders items by descending ID.
+Each successful write returns `201`. If either ID is unknown, the link already exists, or the old item is not featured by that brand, the request returns `409` and the feature list is unchanged. A successful replacement changes only the link, not the publisher of either item.
+
+After the replacement, `GET /brands/featured?min_item_id=10&name=Almanac&min_rank=1&size=1` returns Field Press with Almanac. Raise `min_item_id` to `18` and the same brand returns with `items:[]`. `min_item_id` filters the link’s target ID; `name`, `min_rank` and `publisher_id` filter the referenced item. For example, `publisher_id=1` shows what each brand recommends from Field Press, excluding unbranded items. Use `order=asc` or `order=desc` (default) for child IDs. To continue, keep these settings and send the last `brand.id` as `after_id`.
 
 ## Bind values and read rows {#binding}
 

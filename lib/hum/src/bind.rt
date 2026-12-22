@@ -27,6 +27,8 @@ macro_rules! typed {
 #[macro_export]
 macro_rules! api_route {
     (@method delete; path) => { $crate::ApiMethod::Delete };
+    (@method read;) => { $crate::ApiMethod::Get };
+    (@context $req:ident, request) => { $req };
     (@method read; query) => { $crate::ApiMethod::Get };
     (@method read; path $(, query)?) => { $crate::ApiMethod::Get };
     (@method $method:ident; $(path,)? json) => { $crate::api_route!(@write $method) };
@@ -51,17 +53,17 @@ macro_rules! api_route {
         $crate::api_route!(@route $($setup)* => json, $status, $output, $handler)
     };
     (@route [$($context:ident)?] $app:expr, $method:ident, $path:expr, $summary:expr,
-        $($source:ident: $input:ty),+ => $kind:ident, $status:expr, $output:ty, $handler:path) => {{
+        $($source:ident: $input:ty),* => $kind:ident, $status:expr, $output:ty, $handler:path) => {{
         const STATUS: u16 = $status;
-        ($app).register_api($crate::api_route!(@method $method; $($source),+), $path, $summary, |router, path, op| {
-            $(let op = $crate::api_route!(@input op, $source, $input);)+
+        ($app).register_api($crate::api_route!(@method $method; $($source),*), $path, $summary, |router, path, op| {
+            $(let op = $crate::api_route!(@input op, $source, $input);)*
             let op = $crate::api_route!(@contract $kind, op, STATUS, $output);
-            router.$method(path, |state, req| {
+            router.$method(path, |state, _req| {
                 let result: ::std::result::Result<$output, _> = $handler(state,
-                    $($crate::typed!(@arg req, $context),)? $({
-                        let value: $input = $crate::typed!(@arg req, $source);
+                    $($crate::api_route!(@context _req, $context),)? $({
+                        let value: $input = $crate::typed!(@arg _req, $source);
                         value
-                    }),+);
+                    }),*);
                 match result {
                     ::std::result::Result::Ok(value) => $crate::api_route!(@reply $kind, STATUS, value, $output),
                     ::std::result::Result::Err(error) => error.into(),
@@ -80,11 +82,56 @@ macro_rules! api_route {
 
 /// Register related operations on one router or group. Each parenthesized entry
 /// is an `api_route!` declaration; `errors` documents additional ApiError statuses.
+/// With `resource "/items", id: Key;`, declare only the operations the app supports:
+/// list/create on the collection; get/update/replace/delete and named POST actions on a member.
 #[macro_export]
 macro_rules! api_routes {
-    ($app:ident; $(($($route:tt)+) $(errors [$($code:expr => $description:expr),+ $(,)?])?),+ $(,)?) => {
-        vec![$($crate::api_route!($app, $($route)+) $($(.error_response($code, $description))+)?),+]
+    ($app:ident; resource $base:literal, $id:ident: $key:ty;
+        $($verb:ident $($suffix:literal)? $($ctx:ident)? ($($args:tt)+) $(errors [$($errors:tt)+])?),+ $(,)?) => {
+        vec![$($crate::api_routes!(@errors $crate::api_routes!(@op $verb [$($suffix)?] [$($ctx)?]
+            [$app, $base, concat!($base, "/:", stringify!($id) $(, "/", $suffix)?), $key] ($($args)+)); $($($errors)+)?)),+]
     };
+    (@op list [] $ctx:tt [$app:ident, $base:expr, $member:expr, $key:ty]
+        ($summary:expr $(, query: $query:ty)? => $out:ty, $handler:path)) => {
+        $crate::api_route!(@route $ctx $app, read, $base, $summary, $(query: $query)? => json, 200, $out, $handler)
+    };
+    (@op get [] $ctx:tt [$app:ident, $base:expr, $member:expr, $key:ty]
+        ($summary:expr $(, query: $query:ty)? => $out:ty, $handler:path)) => {
+        $crate::api_route!(@route $ctx $app, read, $member, $summary, path: $key $(, query: $query)? => json, 200, $out, $handler)
+    };
+    (@op delete [] $ctx:tt [$app:ident, $base:expr, $member:expr, $key:ty] ($summary:expr, $handler:path)) => {
+        $crate::api_route!(@route $ctx $app, delete, $member, $summary, path: $key => empty, 204, (), $handler)
+    };
+    (@op create [] $ctx:tt [$app:ident, $base:expr, $member:expr, $key:ty] $args:tt) => {
+        $crate::api_routes!(@write $ctx $app, post, $base, 201; [] $args)
+    };
+    (@op update [] $ctx:tt [$app:ident, $base:expr, $member:expr, $key:ty] $args:tt) => {
+        $crate::api_routes!(@write $ctx $app, patch, $member, 200; [path: $key,] $args)
+    };
+    (@op replace [] $ctx:tt [$app:ident, $base:expr, $member:expr, $key:ty] $args:tt) => {
+        $crate::api_routes!(@write $ctx $app, put, $member, 200; [path: $key,] $args)
+    };
+    (@op action [$suffix:literal] $ctx:tt [$app:ident, $base:expr, $member:expr, $key:ty] $args:tt) => {
+        $crate::api_routes!(@write $ctx $app, post, $member, 200; [path: $key,] $args)
+    };
+    (@write $ctx:tt $app:ident, $method:ident, $path:expr, $status:literal; [$($key:tt)*]
+        ($summary:expr, $src:ident: $input:ty => $out:ty, $handler:path)) => {
+        $crate::api_route!(@route $ctx $app, $method, $path, $summary, $($key)* $src: $input => json, $status, $out, $handler)
+    };
+    ($app:ident; $(($($route:tt)+) $(errors [$($errors:tt)+])?),+ $(,)?) => {
+        vec![$($crate::api_routes!(@errors $crate::api_route!($app, $($route)+); $($($errors)+)?)),+]
+    };
+    (@errors $operation:expr;) => { $operation };
+    (@errors $operation:expr; $($err:expr $(=> $description:expr)?),+ $(,)?) => {{
+        let op = $operation;
+        $(let op = $crate::api_routes!(@error op, $err $(=> $description)?);)+
+        op
+    }};
+    (@error $op:ident, $code:expr => $description:expr) => { $op.error_response($code, $description) };
+    (@error $op:ident, $fault:expr) => {{
+        let fault: $crate::ApiFault = $fault;
+        $op.error_response(fault.status(), fault.message())
+    }};
 }
 
 pub trait Bind<'a>: Sized {
@@ -96,6 +143,24 @@ pub trait Bind<'a>: Sized {
 pub struct ApiError<'a> {
     pub error: &'a str,
     pub field: Option<&'a str>,
+}
+
+/// One public JSON domain error, shared by a handler and its OpenAPI declaration.
+#[derive(Clone, Copy)]
+pub struct ApiFault { status: u16, message: &'static str }
+
+impl ApiFault {
+    pub const fn new(status: u16, message: &'static str) -> Self {
+        assert!(status >= 400 && status <= 599, "expected an HTTP error status");
+        Self { status, message }
+    }
+
+    pub fn status(self) -> u16 { self.status }
+    pub fn message(self) -> &'static str { self.message }
+}
+
+impl From<ApiFault> for Response {
+    fn from(fault: ApiFault) -> Self { Response::error(fault.status, fault.message) }
 }
 
 /// Only application-supplied names and explanations go back to the client.

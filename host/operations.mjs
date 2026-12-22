@@ -36,14 +36,16 @@ function traceEndpoint(value) {
 
 const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 
-function exporter(value) {
+function exporter(value, instanceId) {
   const url = traceEndpoint(value), post = url.protocol === 'https:' ? httpsPost : httpPost;
+  const resource = {attributes:[{key:'service.name', value:{stringValue:'hum'}}]};
+  if (instanceId !== undefined) resource.attributes.push({key:'service.instance.id', value:{stringValue:instanceId}});
   const queue = [], capacity = 128, batchSize = 32;
   let active = 0, flight, timer, request, draining = false, expired = false;
   let openResponses = 0, responsesClosed;
   let exported = 0, dropped = 0, failures = 0;
   function send(spans) {
-    const body = JSON.stringify({resourceSpans:[{resource:{attributes:[{key:'service.name', value:{stringValue:'hum'}}]},
+    const body = JSON.stringify({resourceSpans:[{resource,
       scopeSpans:[{scope:{name:'hum.host'}, spans}]}]});
     return new Promise((resolve, reject) => {
       const req = post(url, {method:'POST', agent:false, rejectUnauthorized:true,
@@ -98,6 +100,12 @@ function exporter(value) {
       const attributes = [{key:'http.request.method', value:{stringValue:method}},
         {key:'hum.request_id', value:{stringValue:trace.requestId}}, {key:'hum.outcome', value:{stringValue:outcome}}];
       if (status !== undefined) attributes.push({key:'http.response.status_code', value:{intValue:String(status)}});
+      if (trace.queueMs !== undefined) attributes.push({key:'hum.queue_ms', value:{doubleValue:milliseconds(trace.queueMs)}});
+      if (trace.queueAbandonedMs !== undefined) attributes.push({key:'hum.queue_abandoned_ms', value:{doubleValue:milliseconds(trace.queueAbandonedMs)}});
+      if (trace.workerMs !== undefined) attributes.push({key:'hum.worker_ms', value:{doubleValue:milliseconds(trace.workerMs)}});
+      if (trace.sqlMs !== undefined) attributes.push({key:'hum.sql_ms', value:{doubleValue:milliseconds(trace.sqlMs)}});
+      if (trace.finishMs !== undefined) attributes.push({key:trace.finishOperation === 'commit' ? 'hum.commit_ms' : 'hum.rollback_ms',
+        value:{doubleValue:milliseconds(trace.finishMs)}});
       queue.push({traceId:trace.traceId, spanId:trace.spanId, parentSpanId:trace.parentSpanId, flags:trace.parentSpanId ? 0x301 : 1,
         kind:2, name:method, startTimeUnixNano:String(startNs), endTimeUnixNano:String(startNs + BigInt(Math.round(elapsed * 1e6))),
         status:{code:status >= 500 || outcome === 'disconnected' ? 2 : 0}, attributes});
@@ -150,11 +158,11 @@ function histogram() {
   };
 }
 
-// Only closed vocabularies enter time series. Never label by route or ID.
-function registry() {
+// Request labels are closed vocabularies. Only the separate info gauge identifies a replica.
+function registry(instanceId) {
   const requests = new Map(), outcomes = new Map();
   const duration = histogram();
-  const stages = {queue: histogram(), worker: histogram(), sql: histogram(), commit: histogram(), rollback: histogram()};
+  const stages = {queue: histogram(), queue_abandoned: histogram(), worker: histogram(), sql: histogram(), commit: histogram(), rollback: histogram()};
   let active = 0;
   return {
     enter() { active++; },
@@ -165,6 +173,7 @@ function registry() {
       outcomes.set(outcome, (outcomes.get(outcome) ?? 0) + 1);
       duration.observe(seconds);
       if (trace.queueMs !== undefined) stages.queue.observe(trace.queueMs / 1000);
+      if (trace.queueAbandonedMs !== undefined) stages.queue_abandoned.observe(trace.queueAbandonedMs / 1000);
       if (trace.workerMs !== undefined) stages.worker.observe(trace.workerMs / 1000);
       if (trace.sqlMs !== undefined) stages.sql.observe(trace.sqlMs / 1000);
       if (trace.finishMs !== undefined) stages[trace.finishOperation].observe(trace.finishMs / 1000);
@@ -199,15 +208,18 @@ function registry() {
         lines.push(`# TYPE hum_${suffix} counter`, `hum_${suffix} ${total}`);
       }
       lines.push('# TYPE hum_last_healthy_timestamp_seconds gauge', `hum_last_healthy_timestamp_seconds ${lastHealthy}`);
+      if (instanceId !== undefined) lines.push('# TYPE hum_instance_info gauge', `hum_instance_info{instance_id="${instanceId}"} 1`);
       traces?.metrics(lines);
       return lines.join('\n') + '\n';
     },
   };
 }
 
-export function createOperations({metrics, log, sessions, saturation, dependencies, otlpTracesUrl}) {
-  const stats = metrics ? registry() : null;
-  const traces = otlpTracesUrl === undefined ? null : exporter(otlpTracesUrl);
+export function createOperations({metrics, log, sessions, saturation, dependencies, otlpTracesUrl, instanceId}) {
+  if (instanceId !== undefined && (typeof instanceId !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(instanceId)))
+    throw error(400, 'Expected HUM_INSTANCE_ID to be 1–64 ASCII letters, digits, dots, underscores or hyphens, starting with a letter or digit.');
+  const stats = metrics ? registry(instanceId) : null;
+  const traces = otlpTracesUrl === undefined ? null : exporter(otlpTracesUrl, instanceId);
   return {
     flush: ms => traces?.flush(ms),
     start(req, res, path, route) {
@@ -215,7 +227,7 @@ export function createOperations({metrics, log, sessions, saturation, dependenci
       const exportSpan = traces && !(stats && path === endpoint);
       const recording = log || exportSpan;
       const ids = recording ? spanIds() : randomBytes(16).toString('hex');
-      const trace = {requestId: recording ? ids.slice(0, 32) : ids, route, statements: log ? 0 : undefined, measureSql: !!(log || measure)};
+      const trace = {requestId: recording ? ids.slice(0, 32) : ids, route, statements: log ? 0 : undefined, measureSql: !!(recording || measure)};
       res.setHeader('X-Request-ID', trace.requestId);
       if (recording) {
         trace.traceId = trace.requestId;
@@ -233,13 +245,16 @@ export function createOperations({metrics, log, sessions, saturation, dependenci
           const outcome = disconnected ? 'disconnected' : status >= 500 ? 'server_error' : status >= 400 ? 'client_error' :
             status >= 300 ? 'redirect' : 'success';
           const method = methods.has(req.method) ? req.method : 'OTHER';
-          const elapsed = performance.now() - start;
+          const end = performance.now(), elapsed = end - start;
+          if (disconnected && trace.queued !== undefined && trace.queueMs === undefined) trace.queueAbandonedMs = end - trace.queued;
           if (measure) stats.record(method, status, outcome, elapsed / 1000, trace);
           if (exportSpan) traces.record(trace, method, disconnected && !res.headersSent ? undefined : res.statusCode, outcome, startNs, elapsed);
           if (log) {
             const entry = {event: 'request', requestId: trace.requestId, traceId: trace.traceId, spanId: trace.spanId,
               method, route: trace.route, status, outcome, ms: milliseconds(elapsed), sessions: sessions.size};
             if (trace.parentSpanId) entry.parentSpanId = trace.parentSpanId;
+            if (instanceId !== undefined) entry.instanceId = instanceId;
+            if (trace.queueAbandonedMs !== undefined) entry.queueAbandonedMs = milliseconds(trace.queueAbandonedMs);
             if (trace.queueMs !== undefined) {
               entry.queueMs = milliseconds(trace.queueMs);
               entry.statements = trace.statements;

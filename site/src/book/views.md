@@ -144,7 +144,7 @@ Nothing loads by default. Set `HUM_VISITS=1` when starting the hosted HTTP app t
 
 For mutations, use `ui.post(action).visit(name)` and redirect to a bookmarkable GET after success. A validation response can return the complete HTML page with a 4xx status, a matching region, the rejected values and `aria-invalid` fields. The module updates the region, moves focus to the first invalid field or the updated region, announces the result and updates the document title. A POST-only URL is never added to history. Back and Forward read the server again rather than saving form values or stale HTML in history; crossing unrelated region histories can require a full-page GET.
 
-Keep unsaved controls **outside** regions updated by unrelated actions. The task board puts its composer outside the filtered list: the input and button use `Attr::Form` to reference the form by ID, so changing filters keeps the draft but submits to the current filter’s action. Adding a task updates a larger region containing both the composer and the list.
+Keep unsaved controls **outside** regions targeted by unrelated links and submissions. The task board's input and button use `Attr::Form` to reference the add form by ID. Filters and row actions replace the smaller task list, including the form’s current action, without replacing the composer. Adding a task replaces the larger board: success shows a fresh composer; a validation response shows the server's rejected title and error. Both the composer and the list can still receive **background** updates together.
 
 While a submission is pending, marked POST buttons are disabled. The last requested filter runs after a successful update. A validation error or an uncertain outcome stays visible instead. Pages loaded directly through POST keep native navigation until the next GET. If another tab switches accounts, the next visit reloads the complete page. The host rejects an enhanced submission from the old identity before running the handler. This check does not replace authentication or route permissions.
 
@@ -162,9 +162,30 @@ HUM_KEYS="$keys" HUM_VISITS=1 ./hum dev examples/server
 
 Open the board, sign in with the printed key, then open the **signed-in address** in a second tab. Select **Open** there and type a draft without submitting it. Add a task in the first tab, then mark it complete. The second tab shows the new row and then removes it; its draft, focus and filter do not change. The task board shares one list among all admitted users. This example's notification channel is reserved for signed-in sessions; its messages contain only `changed`, never task titles, identities or HTML.
 
-Use `.live_region("tasks", "/board/events")` **instead of** `.region("tasks")` on the list container. The stream is a same-origin, root-relative GET handled by `Response::events` on a server-selected channel. Each connection (including a reconnect) and each message invalidate the region. Hum reads the **current** bookmark, checks its identity and replaces only the matching region with the server’s HTML. It never executes or renders event data. Connections to the same endpoint are shared; leaving the page closes them. There is no replay log, polling loop or claim that every write was delivered. A disconnected reader can always navigate normally.
+Use `.live_region("board", "/board/events")` **instead of** `.region("board")` on the container. The stream is a same-origin, root-relative GET handled by `Response::events` on a server-selected channel. Each connection (including a reconnect) and each message invalidate the region. Hum reads the **current** bookmark, checks its identity and replaces only the matching region with the server’s HTML. It never executes or renders event data. Connections to the same endpoint are shared; leaving the page closes them. There is no replay log, polling loop or claim that every write was delivered. A disconnected reader can always navigate normally.
 
-Keep drafts outside the live region. Focus inside a control or an edited field in the region defers its automatic replacement; a user-requested visit can still replace it. Background reads don't push history, change the title, steal focus, or navigate on failure. An explicit visit wins a race with a pending refresh, and a failed submission stays visible.
+## Keep an edit inside a live region {#live-drafts}
+
+Mark each **non-sensitive** field separately with `.live_draft(key)`. This example edits a specific review’s note. Render the form and its controls inside the same live region on every GET:
+
+```rt Preserve a review note while its surroundings refresh
+let action = format!("/reviews/{}", review.id);
+let note_key = format!("review-{}-note", review.id);
+ui.post(&action).visit("reviews").with(|ui| {
+    ui.el(Tag::Textarea).live_draft(&note_key)
+        .attr(Attr::Name, "note").label("Review note").text(&review.note);
+    ui.el(Tag::Button).text("Save note");
+});
+```
+
+Use a stable, unique key for **one resource and field** within the live region (ASCII letters, digits, `-`, `_`). Include the tenant or workspace if record IDs are local to it. A new record, editing context or permission boundary needs a new key. Never use a list index, display label, secret or session token. The key identifies the field, **not** the user; Hum also checks the page identity, bookmark, stream, field name/type and POST form destination. Authorization still belongs in the handler.
+
+* A text input, textarea, checkbox or single select can keep its **unsent** edit. For a select, give choices distinct explicit values; a removed or disabled choice cannot be restored. A focused select waits for blur so a native picker is not interrupted. Text composition waits until it finishes.
+* The latest server markup supplies hidden CSRF values, labels, options, constraints and untouched defaults. Hum keeps an unchanged focused text editor mounted when its enclosing markup still matches. If that markup changes, Hum uses the new field and restores its edit, focus and selection; a replaced control may lose its native Undo history.
+* Only use this on ordinary same-origin POST forms. Submit natively or target a `.visit(...)` region that contains the marked controls and their errors, so success can replace the submitted draft. **Never mark private fields**: the library cannot infer that a field called `note` is really a recovery phrase. Passwords, files, hidden controls, identity/payment fields, credential autocomplete and account routes are not draft targets. A missing, ambiguous or incompatible match gets the server's control, not another record’s draft.
+* An **unmarked** focused control or unmarked edit still defers the background swap. Explicit visits win over live reads; they do **not** merge drafts. Return rejected public values and field errors on validation and a fresh form after success. Background updates leave a rejected region alone until a foreground visit replaces it; visiting a smaller list inside it does not erase the error. An uncertain submission stays visible and is never retried automatically.
+
+Nothing is saved to history, storage or the server by this helper. A reload or navigation can discard the draft. With JavaScript off, the field is still an ordinary native control.
 
 To publish without changing a native form’s redirect, give a visited POST form a **separate** checked write endpoint and a bookmark to read after success:
 

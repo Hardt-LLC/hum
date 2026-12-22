@@ -7,8 +7,8 @@ let db;
 try {
   for await (const line of input) {
     if (!db) {
-      const [database, steps, expectedFile] = JSON.parse(line);
-      db = await openDatabase(database, steps, undefined, expectedFile);
+      const [database, steps, expectedFile, reviewed] = JSON.parse(line);
+      db = await openDatabase(database, steps, undefined, expectedFile, reviewed);
       console.log(JSON.stringify({ready:true, file:db.file}));
     } else if (line === 'commit' || line === 'rollback') {
       console.log(db.finish(line === 'commit') ? 'committed' : 'discarded');

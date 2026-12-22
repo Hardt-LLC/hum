@@ -61,17 +61,23 @@ li p { font-size: 1.09rem; }
 footer { border-top: 1px solid var(--line); padding-top: 1rem; flex-wrap: wrap; }
 .preview { background: var(--hover); margin-top: 1rem; padding: .6rem 1rem; border-radius: .5rem; }
 pre { max-width: 100%; }
-#lesson { margin-top: .5rem; border-bottom: 1px solid var(--line); padding-bottom: .5rem; }
-#lesson summary { cursor: pointer; color: var(--accent); font-weight: 600; padding: .65rem 0; }
-#lesson form { display: grid; gap: .8rem; padding-block: .4rem .7rem; }
-#lesson input { display: block; width: 100%; color: inherit; font: inherit; font-weight: 400; background: transparent;
+:is(#lesson, #workbench) { margin-top: .5rem; border-bottom: 1px solid var(--line); padding-bottom: .5rem; }
+:is(#lesson, #workbench) summary { cursor: pointer; color: var(--accent); font-weight: 600; padding: .65rem 0; }
+:is(#lesson, #workbench) form { display: grid; grid-template-columns: minmax(0, 1fr); gap: .8rem; padding-block: .4rem .7rem; }
+:is(#lesson, #workbench) :is(input, select) { display: block; width: 100%; color: var(--ink); font: inherit; font-weight: 400; background: var(--paper);
   border: 1px solid var(--muted); border-radius: .45rem; padding: .65rem .8rem; margin-top: .35rem; }
-#lesson code { padding: .8rem 1rem; background: var(--hover); border-radius: .45rem; white-space: pre-wrap; font-size: .9rem; }
-#lesson code:empty { display: none; }
-#lesson button { justify-self: start; background: var(--accent); color: var(--paper); padding-inline: 1.25rem; }
-#lesson button:hover { background: var(--ink); }
-#lesson output { display: block; color: var(--accent); font-weight: 600; }
-#lesson output:not(:empty) { padding-bottom: .85rem; }
+#lesson code, #workbench samp { padding: .8rem 1rem; background: var(--hover); border-radius: .45rem; white-space: pre-wrap; font-size: .9rem; }
+#lesson code:empty, #workbench samp:empty { display: none; }
+#lesson button, #workbench button[type=submit] { justify-self: start; background: var(--accent); color: var(--paper); padding-inline: 1.25rem; }
+#lesson button:hover, #workbench button[type=submit]:hover { background: var(--ink); }
+:is(#lesson, #workbench) output { display: block; color: var(--accent); font-weight: 600; }
+:is(#lesson, #workbench) output:not(:empty) { padding-bottom: .85rem; }
+#workbench .request-line, #workbench .request-buttons { display: flex; flex-wrap: wrap; align-items: end; gap: .5rem .8rem; }
+#workbench .request-line label { flex: 1 1 7rem; min-width: 0; }
+#workbench .request-line label:nth-child(2) { flex-basis: 11rem; }
+#workbench textarea { font: 1rem/1.5 ui-monospace, monospace; margin-bottom: 0; }
+#workbench :is(#route-help, #body-limit) { color: var(--muted); font-size: .9rem; }
+#workbench samp { display: block; max-height: 20rem; overflow: auto; margin-bottom: .5rem; }
 @media (max-width: 36rem) {
   li { align-items: start; flex-direction: column; gap: .4rem; }
   .actions { margin-left: -.85rem; }

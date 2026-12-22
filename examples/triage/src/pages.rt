@@ -289,8 +289,25 @@ pub(super) fn dashboard(req: &Request, space: &Json, people: &[Json], log: &[Jso
         });
     })
 }
-pub(super) fn queue(req: &Request, space: &Json, rows: &[Json], next: Option<u32>, status: &str, scope: &str, meter: &Json) -> Response {
+fn inbox_links(ui: &mut Page, path: &str, filters: &InboxFilters<'_>, older: bool, next: Option<u32>) {
+    use std::fmt::Write;
+    if older || next.is_some() {
+        let mut url = format!("{}?status={}&scope={}", path, filters.status, filters.scope);
+        if !filters.term.is_empty() {
+            url.push_str("&q=");
+            for b in filters.term.bytes() {
+                if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { url.push(b as char); }
+                else { write!(url, "%{:02X}", b).unwrap(); }
+            }
+        }
+        if older { pager(ui, &url, "Latest matching issues"); }
+        if let Some(n) = next { write!(url, "&before={}", n).unwrap(); pager(ui, &url, "Older issues"); }
+    }
+    if filters.status != "all" || filters.scope != "all" || !filters.term.is_empty() { pager(ui, path, "Reset inbox filters"); }
+}
+pub(super) fn queue(req: &Request, space: &Json, rows: &[Json], next: Option<u32>, filters: &InboxFilters<'_>, meter: &Json) -> Response {
     let team = num(space, "id"); let path = workspace_path(team);
+    let older = req.query().get("before").is_some();
     page(req, 200, txt(space, "name"), |ui| {
         trail(ui, space, "Issue inbox");
         ui.el(Header).class("queue-head").with(|ui| {
@@ -306,21 +323,27 @@ pub(super) fn queue(req: &Request, space: &Json, rows: &[Json], next: Option<u32
         ui.el(Div).class("split").with(|ui| {
             ui.el(Section).class("panel").with(|ui| {
                 ui.el(H2).class("panel-title").text("Issue inbox");
-                ui.el(Form).class("filters").label("Filter issue inbox").with(|ui| {
+                ui.get(&path).class("filters").label("Filter issue inbox").with(|ui| {
+                    ui.el(Div).class("title-filter").with(|ui| {
+                        ui.el(Label).attr(Attr::For, "q").text("Title contains");
+                        ui.el(Input).attr(Attr::Id, "q").attr(Attr::Name, "q").attr(Attr::Type, "search")
+                            .attr(Attr::Value, filters.term).attr(Attr::MaxLength, "160").attr(Attr::Placeholder, "Word or phrase (up to 80 characters)").empty();
+                    });
                     ui.el(Div).with(|ui| { ui.el(Label).attr(Attr::For, "status").text("Status");
                         ui.el(Select).attr(Attr::Id, "status").attr(Attr::Name, "status").with(|ui| {
-                            for key in ["all", "open", "active", "closed"] { option(ui, key, status_name(key), status); }
+                            for key in ["all", "open", "active", "closed"] { option(ui, key, status_name(key), filters.status); }
                         }); });
                     ui.el(Div).with(|ui| { ui.el(Label).attr(Attr::For, "scope").text("Assignment");
                         ui.el(Select).attr(Attr::Id, "scope").attr(Attr::Name, "scope").with(|ui| {
-                            for (key, label) in [("all", "Everyone"), ("mine", "Assigned to me"), ("unassigned", "Unassigned")] { option(ui, key, label, scope); }
+                            for (key, label) in [("all", "Everyone"), ("mine", "Assigned to me"), ("unassigned", "Unassigned")] { option(ui, key, label, filters.scope); }
                         }); });
                     ui.el(Button).class("secondary").text("Apply filters");
                 });
                 if rows.is_empty() {
-                    if status == "all" && scope == "all" && req.query().get("before").is_none() {
-                        empty(ui, "The inbox is clear", "Report the first issue using the intake form. New issues arrive unassigned.");
-                    } else { empty(ui, "No matching issues", "Try another status or assignment to see more of the inbox."); }
+                    if older { empty(ui, "No older issues on this page", "Open the latest matching issues or change the filters above."); }
+                    else if filters.status == "all" && filters.scope == "all" && filters.term.is_empty() {
+                        empty(ui, "The inbox is clear", "No issues have been reported in this workspace yet.");
+                    } else { empty(ui, "No matching issues", "Try a shorter title search, change the assignment or status, or reset the filters to see the whole inbox."); }
                 } else { ui.el(Ol).class("queue").with(|ui| { for row in rows {
                     let issue = num(row, "id");
                     ui.el(Li).with(|ui| {
@@ -332,8 +355,7 @@ pub(super) fn queue(req: &Request, space: &Json, rows: &[Json], next: Option<u32
                         status_chip(ui, txt(row, "status"));
                     });
                 } }); }
-                if let Some(n) = next { pager(ui, &format!("{}?status={}&scope={}&before={}", path, status, scope, n), "Older issues"); }
-                if status != "all" || scope != "all" || req.query().get("before").is_some() { pager(ui, &path, "Reset inbox filters"); }
+                inbox_links(ui, &path, filters, older, next);
             });
             ui.el(Aside).class("rail").with(|ui| {
                 ui.el(Section).class("station").with(|ui| {

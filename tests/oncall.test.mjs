@@ -44,7 +44,15 @@ test('opening an incident validates both sources before reserving a number', asy
   assert.equal(schema(advance.requestBody).additionalProperties, false);
   assert.deepEqual(schema(advance.responses['409']).required, ['error']);
   assert.deepEqual(advance.parameters.map(p => [p.name, p.in, p.required, p.schema.minimum]), [['id', 'path', true, 1]]);
-  const timeline = schema(spec[api + '/{id}'].get.responses['200']).properties.timeline.items;
+  const member = spec[api + '/{id}'].get;
+  assert.deepEqual(member.parameters, advance.parameters);
+  const missing = await json(await app.request(`${api}/2`), 404);
+  assert.deepEqual(missing, {error:'Incident not found.'});
+  assert.ok(schema(member.responses['404']).required.includes('error'));
+  const conflict = await json(await app.json('POST', `${api}/1/transition`, {action:'resolve', revision:1}), 409);
+  assert.deepEqual(Object.keys(conflict), schema(advance.responses['409']).required);
+  assert.equal(conflict.error, advance.responses['409'].description);
+  const timeline = schema(member.responses['200']).properties.timeline.items;
   assert.ok(timeline.required.includes('actor'));
   assert.deepEqual(timeline.properties.actor.anyOf.map(s => s.type).sort(), ['null', 'string']);
   const queue = schema(spec[api].get.responses['200']);
@@ -55,6 +63,9 @@ test('opening an incident validates both sources before reserving a number', asy
   }
   assert.equal((await app.form(`${api}/1/transition`, {action:'acknowledge', revision:'1'})).status, 415);
   assert.equal((await app.json('POST', `${api}/1/transition`, {action:'acknowledge', revision:1, actor:'forged'})).status, 422);
+  const deletion = await app.request(`${api}/1`, {method:'DELETE'});
+  assert.equal(deletion.status, 405);
+  assert.equal(deletion.headers.get('allow'), 'GET, HEAD, OPTIONS');
   const detail = await json(await app.request(`${api}/1`));
   assert.deepEqual(detail.incident, first);
   assert.equal(detail.timeline.length, 1);

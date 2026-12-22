@@ -2,8 +2,10 @@ import {boot, step} from './process.js';
 import initSqlJs from './sqlite.js';
 
 // A disposable, single-user host for Dispatch only. SQL comes from the
-// compiled program; the page can send only a path and native form fields.
+// compiled program. The page supplies only bounded request data, never SQL.
 const decoder = new TextDecoder('utf-8', {fatal: true});
+const encoder = new TextEncoder();
+const maxBodyBytes = 4096;
 const read = line => decoder.decode(step(line));
 const escapeField = value => value.replaceAll('%', '%25').replaceAll('\t', '%09').replaceAll('\n', '%0A').replaceAll('\r', '%0D');
 
@@ -22,10 +24,7 @@ function statement(db, [operation, sql, params]) {
   } finally { stmt.free(); }
 }
 
-function request(db, path, form, api) {
-  const method = api ? api.method : form === undefined ? 'GET' : 'POST';
-  const type = api ? 'application/json' : form === undefined ? '' : 'application/x-www-form-urlencoded';
-  const body = api ? JSON.stringify(api.body) : form ?? '';
+function request(db, path, method = 'GET', type = '', body = '') {
   const line = `${method}\t${escapeField(path)}\t\t${type}\t${escapeField(body)}\n`;
   db.run(method === 'GET' ? 'PRAGMA query_only=ON; BEGIN' : 'PRAGMA query_only=OFF; BEGIN IMMEDIATE');
   let reply;
@@ -47,7 +46,6 @@ function request(db, path, form, api) {
     db.run('ROLLBACK');
     throw error;
   }
-  if (reply.kind === 'redirect' && reply.location === '/' && form !== undefined) return request(db, '/');
   return reply;
 }
 
@@ -60,14 +58,31 @@ Promise.all([boot(), initSqlJs({locateFile: name => new URL(name, import.meta.ur
   db.run('BEGIN');
   for (const step of JSON.parse(greeting.slice(prefix.length))) db.run(step.sql);
   db.run('COMMIT');
-  self.onmessage = ({data: {path, form, api}}) => {
+  self.onmessage = ({data: {path, form, api, guided}}) => {
     try {
-      if (!api) return postMessage(request(db, path, form));
-      if (api.method !== 'POST' && api.method !== 'PATCH') throw new Error('Unexpected method.');
-      const result = request(db, '/api/notes', undefined, api);
-      // Read again in a separate transaction. Never infer rollback from a status.
-      const notes = JSON.parse(request(db, '/api/notes').body);
-      postMessage({...request(db, '/'), lesson:{result, notes}});
+      if (!api) {
+        if (form === undefined && (path === '/' || path === '/api/notes')) return postMessage(request(db, path));
+        if (!/^\/notes(?:\/[0-9]{1,10}(?:\/remove)?)?$/.test(path) || typeof form !== 'string' || form.length > 65536) {
+          throw new Error('Unexpected board request.');
+        }
+        const result = request(db, path, 'POST', 'application/x-www-form-urlencoded', form);
+        return postMessage(result.kind === 'redirect' && result.location === '/' ? request(db, '/') : result);
+      }
+      const {method, body} = api;
+      if (typeof path !== 'string' || !/^\/api\/notes(?:\/[0-9]{1,10})?$/.test(path) ||
+          !['GET', 'POST', 'PATCH', 'DELETE'].includes(method) || typeof body !== 'string') {
+        return postMessage({inputError:'Choose a Dispatch route and method.'});
+      }
+      if (body.length > maxBodyBytes || (body.length * 3 > maxBodyBytes && encoder.encode(body).length > maxBodyBytes)) {
+        return postMessage({inputError:'Keep the JSON body within 4 KiB of UTF-8.'});
+      }
+      // Pass the original JSON text (including invalid JSON) to the router.
+      const result = request(db, path, method, 'application/json', body);
+      // Re-read after writes in new transactions. A GET cannot have changed the board.
+      const board = method === 'GET' ? {} : request(db, '/');
+      if (guided) board.lesson = {result, notes:JSON.parse(request(db, '/api/notes').body)};
+      else board.api = {method, path, result};
+      postMessage(board);
     } catch { stop(); }
   };
   postMessage({ready: true});

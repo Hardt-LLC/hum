@@ -247,6 +247,20 @@ HUM_NATIVE_WORKERS=8 HUM_NATIVE_PG_SOCKET="$socket" HUM_NATIVE_PG_POOL=3 HUM_NAT
 
 Check `pg_stat_activity.application_name` for `hum-native-reader` and `hum-native-writer` (unsplit sessions remain `hum-native`). Both use the same database, user and migration history. These are not replicas or separate privileges. For a SQL router, idle workers get first choice of new HTTP connections. On return of a pooled session, Hum wakes the first waiting worker rather than every waiter. A slow SQL call still occupies its HTTP worker. Reserving sessions does not reserve HTTP workers or guarantee a latency bound.
 
+## Let writes use idle read capacity {#burst}
+
+For short bursts of **independent** writes, share part of the read budget without opening more connections:
+
+```sh
+HUM_NATIVE_WORKERS=8 HUM_NATIVE_PG_SOCKET="$socket" \
+  HUM_NATIVE_PG_POOL=4 HUM_NATIVE_PG_READERS=3 HUM_NATIVE_PG_BURST=2 \
+  ./hum native examples/api 4317
+```
+
+This passes `--postgres 4 --readers 3 --burst 2`. One session stays available exclusively for reads, one exclusively for writes and two can do either. A request prefers an available dedicated connection, then an available shared one, before attempting to replace a lost connection. A returned session goes to the oldest eligible waiter, including when its connection needs replacing. Check `hum-native-flex` in `pg_stat_activity` for the shared sessions. No lease is preempted. The same limit applies over TCP and through the current TLS connector.
+
+The burst count must be positive and smaller than the reader count. Omit it for a strict split. Multiple writers can now overlap; serializable transactions can conflict. Handle `409` by reloading current state. After a lost commit response, check durable state before deciding whether to retry. Never enable this to parallelize work that relies on a single writer's ordering. Compare checkout time with [request timing](#timing), and test both read and write latency on your workload.
+
 ## Time a PostgreSQL request {#timing}
 
 On the private [records database](#postgres), start a listener with diagnostics enabled:

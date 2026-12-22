@@ -3,7 +3,8 @@ const namePattern = /^[A-Za-z0-9_-]+$/;
 const accountPath = /\/(?:_hum|accounts?|auth|session|log[-_]?out|sign[-_]?out|log[-_]?in|sign[-_]?in)(?:\/|$)/i;
 const privateName = /password|passwd|passphrase|credential|secret|token|csrf|otp|^(?:pass|pin|key|authorization|session(?:[_-]?id)?)$|(?:api|access|private)[_-]?key|log[-_]?out|sign[-_]?out/i;
 const logout = /^(?:log[-_]?out|sign[-_]?out)$/i;
-const accountAction = (key, value) => /^(?:action|intent|op|operation)$/i.test(key) && logout.test(value);
+const intentName = /^(?:action|intent|op|operation)$/i;
+const accountAction = (key, value) => intentName.test(key) && logout.test(value);
 // A document rendered by a native POST has no safe GET history entry.
 const actor = document.querySelector('#hum-root[data-hum-get]')?.dataset.humActor;
 const status = document.createElement('p');
@@ -36,7 +37,7 @@ function region(doc, name) {
 // Adopt passive Hum markup only. Never import scripts, embedded documents, custom elements,
 // event handlers or executable URLs from a fetched document into the active page.
 const tags = new Set('main section article aside header footer nav div span h1 h2 h3 h4 p em strong small a code pre kbd time ul ol li dl dt dd form label input textarea select option button output fieldset legend details summary progress img dialog br table thead tbody tr th td'.split(' '));
-const attrs = new Set('id class title role lang for form type name value placeholder maxlength min max step rows autocomplete disabled readonly checked selected multiple required hidden open tabindex width height download closedby accept method enctype alt target rel referrerpolicy ping accept-charset novalidate formmethod formenctype formtarget formnovalidate'.split(' '));
+const attrs = new Set('id class title role lang for form type name value placeholder maxlength min max step rows autocomplete disabled readonly checked selected multiple required hidden inert open tabindex width height download closedby accept method enctype alt target rel referrerpolicy ping accept-charset novalidate formmethod formenctype formtarget formnovalidate'.split(' '));
 const element = Element.prototype;
 const attr = (node, key) => node ? element.getAttribute.call(node, key) : null;
 function prepare(root, base) {
@@ -150,6 +151,13 @@ function start(request) {
       const focus = document.activeElement;
       const moveFocus = focus === document.body || old.contains(focus) || focus === trigger || focus?.form === trigger;
       if (!queued?.traversing) remember(name, traversing && !response.redirected ? location.href : destination?.href ?? location.href, traversing);
+      // A narrower foreground visit (a filter inside a rejected form region)
+      // has not accepted or replaced that form. Keep protecting its server errors.
+      for (const failed of rejected) {
+        const previous = region(document, failed);
+        if (!previous || element.contains.call(old, previous)) rejected.delete(failed);
+      }
+      if (validation) rejected.add(name);
       old.replaceWith(next);
       document.title = doc.title;
       if (moveFocus) {
@@ -184,7 +192,7 @@ function start(request) {
   }
   const result = run();
   result.then(accepted => {
-    if (id === generation) livePaused = !accepted; // Never erase validation or an uncertain submission.
+    if (id === generation) livePaused = accepted === undefined; // Uncertain outcomes pause all reads; validation protects its own region.
     if (!body) {
       if (reading === controller) reading = null;
       syncStreams();
@@ -291,7 +299,12 @@ addEventListener('hashchange', () => { fragmentChanged(); syncStreams(); });
 
 // A stream is only an invalidation signal. Never use its data as markup, a
 // selector, an identity, or a URL. All reads use the current visible bookmark.
-const streams = new Map(), pending = new Set(), edited = new WeakSet();
+const streams = new Map(), pending = new Set(), rejected = new Set();
+// Weak flags only; never cache field values, HTML or selections between reads.
+const edited = new WeakSet(), touched = new WeakSet();
+const controlsSelector = 'input,textarea,select,[contenteditable]';
+const liveSelector = '[data-hum-events][data-hum-region]';
+const composing = new WeakSet();
 let refresh, livePaused = false, away = false, interruptedWrite = false;
 function cancelRefresh() {
   if (!refresh) return;
@@ -338,16 +351,168 @@ function syncStreams() {
   flushRefresh();
 }
 
-// A foreground visit establishes a new baseline. Until then, even a blurred
-// select, file input or contenteditable draft belongs to the user, not the stream.
-function markEdit(event) {
-  const selector = '[data-hum-events][data-hum-region]';
-  for (let node = event.target.closest?.(selector); node; node = node.parentElement?.closest(selector)) edited.add(node);
+function markEdit({target}) {
+  const root = target.closest?.(liveSelector);
+  if (!root) return;
+  edited.add(target);
+  const known = element.matches.call(target, controlsSelector);
+  for (let node = root; node; node = node.parentElement?.closest(liveSelector)) {
+    touched.add(node);
+    if (!known) edited.add(node); // Unknown editors keep their original subtree.
+  }
+}
+function draftKey(field) {
+  const key = attr(field, 'data-hum-draft');
+  return key && namePattern.test(key) && ['input','textarea','select'].includes(field.localName) ? key : null;
+}
+function regionFocus(node) {
+  const name = attr(node, 'data-hum-region');
+  return name && region(document, name) === node && !node.isContentEditable &&
+    !element.matches.call(node, 'input,textarea,select,button,a[href]');
 }
 function editing(node) {
   const active = document.activeElement;
-  return edited.has(node) || (element.contains.call(node, active) &&
-    (node !== active || node.isContentEditable || element.matches.call(node, 'input,textarea,select,button,a[href]')));
+  if (edited.has(node)) return true;
+  for (const name of rejected) {
+    const failed = region(document, name);
+    if (failed && (element.contains.call(node, failed) || element.contains.call(failed, node))) return true;
+  }
+  // Native select pickers have no portable open-state API. Wait for blur.
+  if (element.contains.call(node, active) && (active.localName === 'select' || composing.has(active) || (!draftKey(active) && !regionFocus(active)))) return true;
+  if (touched.has(node)) {
+    for (const field of element.querySelectorAll.call(node, controlsSelector)) if (edited.has(field) && !draftKey(field)) return true;
+  }
+  return false;
+}
+
+const personalName = /account|user|login|e[-_]?mail|phone|address|billing|payment|card|cvc|cvv|xsrf|auth|verification|recovery|session|(?:^|[_-])(?:id|pin|key)(?:$|[_-])/i;
+const accountFormPath = /\/(?:users?|profiles?|credentials?|register|sign[-_]?up|payments?|billing|passwords?)(?:\/|$)/i;
+function publicDraftURL(value, base) {
+  const url = value && httpURL(value, base);
+  return publicURL(url) && !accountFormPath.test(decodeURIComponent(url.pathname)) ? url.href : null;
+}
+// Only regular local POST forms entirely owned by this replacement. Hidden
+// anti-forgery fields can rotate: neither their names nor values identify a draft.
+function draftAction(form, root, base, cache) {
+  if (!form || !element.contains.call(root, form)) return null;
+  if (cache.has(form)) return cache.get(form);
+  let action = publicDraftURL(attr(form, 'action'), base);
+  if (action && (attr(form, 'method')?.toLowerCase() !== 'post' || !targetOK(attr(form, 'target')) ||
+      !/^(?:application\/x-www-form-urlencoded)?$/i.test(attr(form, 'enctype') || '') ||
+      ['data-hum-publish','data-hum-after'].some(key => attr(form, key) !== null && !publicDraftURL(attr(form, key), base)))) action = null;
+  if (action) for (const control of Reflect.get(HTMLFormElement.prototype, 'elements', form)) {
+    const name = attr(control, 'name') || '';
+    // Other submit destinations and account/credential workflows are not draft editors.
+    if (attr(control, 'formaction') !== null || attr(control, 'formmethod') !== null || ['password','file','email','tel'].includes(control.type) ||
+        !/^(?:on|off)?$/i.test(attr(control, 'autocomplete') || '') ||
+        ((privateName.test(name) || personalName.test(name)) && !(control.type === 'hidden' && /csrf|xsrf/i.test(name))) ||
+        (intentName.test(name) && logout.test(attr(control, 'value') || '')) || (control.type === 'submit' && logout.test(control.value))) { action = null; break; }
+  }
+  cache.set(form, action);
+  return action;
+}
+function publicField(field) {
+  const visit = attr(field.form, 'data-hum-visit');
+  const target = visit !== null && region(field.ownerDocument, visit);
+  return (visit === null || (target && element.contains.call(target, field))) &&
+    ['text','textarea','checkbox','select-one'].includes(field.type) && field.name &&
+    !privateName.test(field.name) && !personalName.test(field.name) && !privateName.test(field.id) && !personalName.test(field.id) &&
+    !intentName.test(field.name) && /^(?:on|off)?$/i.test(attr(field, 'autocomplete') || '') &&
+    !field.readOnly && !element.matches.call(field, ':disabled') && !field.closest('[hidden],[inert]');
+}
+function draftIndex(root) {
+  const index = new Map();
+  for (const field of element.querySelectorAll.call(root, '[data-hum-draft]')) {
+    const key = draftKey(field);
+    if (key) index.set(key, index.has(key) ? null : field); // Ambiguous identities never match.
+  }
+  return index;
+}
+function copyEdit(from, to) {
+  if (from.type === 'checkbox') {
+    if (from.checked === from.defaultChecked) return false;
+    to.checked = from.checked;
+  } else if (from.type === 'select-one') {
+    const selected = from.selectedOptions[0];
+    if (!selected || !selected.hasAttribute('value') || selected.matches(':disabled')) return false;
+    let first, defaultOption, occurrences = 0;
+    for (const option of from.options) {
+      if (!first && !option.matches(':disabled')) first = option;
+      if (option.defaultSelected) defaultOption = option;
+      if (option.value === selected.value) ++occurrences;
+    }
+    if (occurrences !== 1 || selected === (defaultOption || (from.size <= 1 && first))) return false;
+    let match;
+    for (const option of to.options) if (option.value === selected.value) {
+      if (match || !option.hasAttribute('value') || option.matches(':disabled')) return false;
+      match = option;
+    }
+    if (!match) return false;
+    match.selected = true;
+  } else {
+    if (from.value === from.defaultValue) return false;
+    to.value = from.value;
+  }
+  return true;
+}
+// Do not detach a focused, unchanged text editor: the browser's native editing
+// transaction (including Undo) belongs to the mounted node, not its value.
+// Keep only the path to that editor, and only if its complete opening markup
+// still matches. Every sibling on that path comes from the prepared response.
+function keepEditor(field, peer, old, next) {
+  if (field.value !== peer.value || !Node.prototype.isEqualNode.call(field, peer)) return false;
+  const at = (node, property) => Reflect.get(Node.prototype, property, node); // Forms can shadow DOM properties.
+  const branch = [];
+  let kept = field, fresh = peer;
+  while (kept !== old && fresh !== next) {
+    branch.push([kept, fresh]);
+    kept = at(kept, 'parentElement'); fresh = at(fresh, 'parentElement');
+    if (at(kept, 'nodeName') !== at(fresh, 'nodeName')) return false;
+    const attrs = Reflect.get(element, 'attributes', kept);
+    if (attrs.length !== Reflect.get(element, 'attributes', fresh).length) return false;
+    for (const {name, value} of attrs) if (attr(fresh, name) !== value) return false;
+  }
+  if (kept !== old || fresh !== next) return false;
+  for (const [a, b] of branch) {
+    const dest = at(a, 'parentNode'), source = at(b, 'parentNode');
+    let child;
+    while ((child = at(dest, 'firstChild')) !== a) Node.prototype.removeChild.call(dest, child);
+    while ((child = at(dest, 'lastChild')) !== a) Node.prototype.removeChild.call(dest, child);
+    while ((child = at(source, 'firstChild')) !== b) element.before.call(a, child);
+    while ((child = at(source, 'lastChild')) !== b) element.after.call(a, child);
+  }
+  return true;
+}
+function replaceLive(old, next, base) {
+  const active = document.activeElement;
+  let focus, selection;
+  if (element.contains.call(old, active)) {
+    const nested = regionFocus(active) && region(next.ownerDocument, attr(active, 'data-hum-region'));
+    focus = nested && element.contains.call(next, nested) ? nested : next;
+  }
+  if ((touched.has(old) || draftKey(active)) && publicDraftURL(base, base) && attr(old, 'data-hum-events') === attr(next, 'data-hum-events')) {
+    const incoming = draftIndex(next), forms = new WeakMap();
+    for (const [key, field] of draftIndex(old)) {
+      const peer = incoming.get(key);
+      if (!field || (!edited.has(field) && field !== active) || !peer || field.type !== peer.type || field.localName !== peer.localName ||
+          field.name !== peer.name || attr(field, 'form') !== attr(peer, 'form') || !publicField(field) || !publicField(peer)) continue;
+      const action = draftAction(field.form, old, document.baseURI, forms);
+      if (!action || draftAction(peer.form, next, base, forms) !== action ||
+          ['id','data-hum-publish','data-hum-after'].some(k => attr(field.form, k) !== attr(peer.form, k)) ||
+          (field.type === 'checkbox' && field.value !== peer.value)) continue;
+      if (edited.has(field) && copyEdit(field, peer)) markEdit({target:peer});
+      if (field !== active) continue;
+      focus = peer;
+      if (field.selectionStart != null) selection = [field.selectionStart, field.selectionEnd, field.selectionDirection];
+    }
+  }
+  if (selection && keepEditor(active, focus, old, next)) return;
+  element.replaceWith.call(old, next);
+  if (focus) {
+    if (focus === next || attr(focus, 'data-hum-region') !== null) focus.tabIndex = -1;
+    HTMLElement.prototype.focus.call(focus, {preventScroll:true});
+    if (selection) focus.setSelectionRange(...selection);
+  }
 }
 
 async function flushRefresh() {
@@ -381,9 +546,7 @@ async function flushRefresh() {
       const next = region(doc, name);
       if (region(document, name) !== old || !next || !prepare(next, url.href)) continue;
       if (editing(old)) { pending.add(name); continue; }
-      const focused = document.activeElement === old;
-      old.replaceWith(next);
-      if (focused) { next.tabIndex = -1; HTMLElement.prototype.focus.call(next, {preventScroll:true}); }
+      replaceLive(old, next, url.href);
     }
     syncStreams();
   } catch { /* A background read never navigates, retries a write or hides the current page. */ }
@@ -394,6 +557,17 @@ async function flushRefresh() {
 
 document.addEventListener('input', markEdit);
 document.addEventListener('change', markEdit);
+document.addEventListener('compositionstart', event => { composing.add(event.target); });
+document.addEventListener('compositionend', event => { composing.delete(event.target); if (pending.size) queueMicrotask(flushRefresh); });
+document.addEventListener('reset', event => {
+  // A canceled reset must not forget edits, and the server's fresh defaults remain native defaults.
+  queueMicrotask(() => {
+    if (!event.defaultPrevented && event.target instanceof HTMLFormElement) {
+      for (const field of Reflect.get(HTMLFormElement.prototype, 'elements', event.target)) edited.delete(field);
+      if (pending.size) flushRefresh();
+    }
+  });
+});
 document.addEventListener('focusout', () => { if (pending.size) queueMicrotask(flushRefresh); });
 addEventListener('pagehide', () => { away = true; interruptedWrite = Boolean(writing); cancelRead(); disconnect(); });
 addEventListener('pageshow', event => {

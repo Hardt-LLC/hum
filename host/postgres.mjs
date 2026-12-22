@@ -99,11 +99,12 @@ function statement(mode, sql, params) {
 }
 
 const marker = 'Hum SQL migration ledger v1';
-async function history(client, steps) {
+async function history(client, steps, reviewed) {
   const {rows:[ledger]} = await client.query(`SELECT relkind, relpersistence, relhasrules, relhastriggers, relrowsecurity, relispartition, relhassubclass,
     obj_description(oid, 'pg_class') AS marker FROM pg_class
     WHERE relnamespace = 'public'::regnamespace AND relname = 'hum_migrations'`);
   if (!ledger) {
+    if (reviewed !== undefined) throw invalid();
     const {rows:[{occupied}]} = await client.query(`SELECT EXISTS (SELECT FROM pg_depend
       WHERE refclassid = 'pg_namespace'::regclass AND refobjid = 'public'::regnamespace)
       OR EXISTS (SELECT FROM pg_namespace WHERE nspname <> 'public' AND nspname <> 'information_schema'
@@ -124,7 +125,7 @@ async function history(client, steps) {
   }
   const {rows} = await client.query(`SELECT step, CASE WHEN octet_length(id) <= 64 THEN id END AS id,
     CASE WHEN octet_length(sql) <= 8192 THEN sql END AS sql FROM ONLY public.hum_migrations ORDER BY step LIMIT 129`);
-  return appliedPrefix(rows, steps);
+  return appliedPrefix(rows, steps, reviewed);
 }
 
 function session(database) {
@@ -132,21 +133,21 @@ function session(database) {
   return new Client({...options, connection: new BoundedConnection({ssl: options.ssl})});
 }
 
-export async function appliedMigrations(database, steps) {
+export async function appliedMigrations(database, steps, reviewed) {
   const client = session(database);
   client.on('error', () => client.end());
   try {
     await client.connect();
     await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
-    return await history(client, steps) ?? 0;
+    return await history(client, steps, reviewed) ?? 0;
   } finally { await client.end(); }
 }
 
-async function migrate(client, steps) {
+async function migrate(client, steps, reviewed) {
   // Take a fresh catalog snapshot after waiting for a concurrent startup.
   await client.query('BEGIN ISOLATION LEVEL READ COMMITTED');
   await client.query('SELECT pg_advisory_xact_lock(1215655219, 1)');
-  const next = await history(client, steps);
+  const next = await history(client, steps, reviewed);
   if (next === null) {
     await client.query('CREATE TABLE public.hum_migrations (step integer PRIMARY KEY, id text UNIQUE NOT NULL, sql text NOT NULL)');
     await client.query(`COMMENT ON TABLE public.hum_migrations IS '${marker}'`);
@@ -280,7 +281,7 @@ class Select extends Statement {
 // Never translate a timeout or a lost connection during COMMIT into a conflict.
 const conflict = cause => cause.code === '40001' || cause.code === '40P01' || cause.code === '55P03';
 
-export async function openPostgres(database, migrations, disconnect, registerClose) {
+export async function openPostgres(database, migrations, disconnect, registerClose, reviewed) {
   let client, closing, connected = false, broken = false;
   let phase = 'idle', readOnly = false, failed = false, conflicted = false, calls = 0, started = false;
   // A plan belongs to one server session. The transformed SQL includes the
@@ -322,7 +323,7 @@ export async function openPostgres(database, migrations, disconnect, registerClo
     return closing;
   }
   try {
-    migrationsValid(migrations);
+    migrationsValid(migrations, reviewed);
     const steps = migrations.map(({id, sql}) => ({id, sql}));
     client = session(database);
     registerClose?.(close);
@@ -332,7 +333,7 @@ export async function openPostgres(database, migrations, disconnect, registerClo
     });
     await client.connect();
     connected = true;
-    await migrate(client, steps);
+    await migrate(client, steps, reviewed);
     await new Promise((resolve, reject) => {
       const query = new PrepareBegins({text:'', queryMode:'extended'});
       query.once('error', reject).once('end', resolve);

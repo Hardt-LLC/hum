@@ -30,7 +30,7 @@ function lane(worker, waiting) {
   return {worker, waiting, tail: Promise.resolve(), pending: 0, snapshot: undefined};
 }
 
-export async function startEngine(worker, decodeReply, {database, expectedFiles, readers = 0, writers = 1, startPeer, startWorker, shared, observeDependencies}) {
+export async function startEngine(worker, decodeReply, {database, expectedFiles, reviewedMigrations, readers = 0, writers = 1, startPeer, startWorker, shared, observeDependencies}) {
   const writeQueue = [], readQueue = [];
   let queued = 0;
   const writer = lane(worker, writeQueue), all = [writer], writePool = [writer], readPool = [];
@@ -74,7 +74,7 @@ export async function startEngine(worker, decodeReply, {database, expectedFiles,
       const {openPostgres} = await import('./postgres.mjs');
       if (retired) throw unavailable();
       try {
-        slot.pg = await bounded(openPostgres(database, worker.migrations, retire, close => { slot.closePg = close; }));
+        slot.pg = await bounded(openPostgres(database, worker.migrations, retire, close => { slot.closePg = close; }, reviewedMigrations));
       } catch (cause) {
         if (cause.status === 504) throw cause;
         throw error(503, 'Cannot open or migrate the SQL database.');
@@ -84,7 +84,9 @@ export async function startEngine(worker, decodeReply, {database, expectedFiles,
     slot.sql = startWorker({command: process.execPath, args: [fileURLToPath(new URL('./sql-worker.mjs', import.meta.url))],
       frameTimeoutMs: worker.frameTimeoutMs, idleTimeoutMs: 0, env: {NODE_EXTRA_CA_CERTS: process.env.NODE_EXTRA_CA_CERTS}});
     slot.sql.closed.then(retire);
-    const result = await slot.sql.exchange(JSON.stringify([database, worker.migrations, expectedFiles?.database]) + '\n', decodeText);
+    const setup = [database, worker.migrations, expectedFiles?.database];
+    if (reviewedMigrations !== undefined) setup.push(reviewedMigrations);
+    const result = await slot.sql.exchange(JSON.stringify(setup) + '\n', decodeText);
     if (result === 'unsupported') throw error(503, 'SQL routers require Node 24.16+ LTS or 26.1+.');
     if (result === 'failed') throw error(503, 'Cannot open or migrate the SQL database.');
     const opened = JSON.parse(result);

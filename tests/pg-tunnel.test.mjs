@@ -192,6 +192,12 @@ test('native SQL over verified TLS and SCRAM', {skip: process.env.HUM_TEST_NATIV
   assert.deepEqual(await (await fetch(split)).json(), {key:'split', revision:1, body});
   assert.equal(await db(`SELECT application_name, ssl, count(*) FROM pg_stat_ssl JOIN pg_stat_activity USING(pid)
     WHERE usename='hum' AND datname='hum' GROUP BY 1,2 ORDER BY 1`), 'hum-native-reader|t|2\nhum-native-writer|t|1');
+  app.kill('SIGTERM');
+  await exited;
+  await start({HUM_NATIVE_PG_TUNNEL:name, HUM_NATIVE_WORKERS:'4', HUM_NATIVE_PG_POOL:'3', HUM_NATIVE_PG_READERS:'2', HUM_NATIVE_PG_BURST:'1'});
+  assert.deepEqual(await (await fetch(split)).json(), {key:'split', revision:1, body});
+  assert.equal(await db(`SELECT application_name, ssl, count(*) FROM pg_stat_ssl JOIN pg_stat_activity USING(pid)
+    WHERE usename='hum' AND datname='hum' GROUP BY 1,2 ORDER BY 1`), 'hum-native-flex|t|1\nhum-native-reader|t|1\nhum-native-writer|t|1');
   // The per-session label must not change the connector's default configuration.
   app.kill('SIGTERM');
   await exited;

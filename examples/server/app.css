@@ -83,7 +83,7 @@ button:hover, li button:focus-visible, .task-entry [role=alert] { color: var(--c
 .task-entry button { grid-column: 2; grid-row: 2; }
 .task-entry [role=alert] { grid-column: 1 / -1; }
 .task-entry input[aria-invalid=true] { border-color: var(--copper); }
-.board-live-note { display: block; margin-top: .3rem; color: var(--muted); }
+.board-live-note { grid-column: 1 / -1; margin-top: .3rem; color: var(--muted); }
 .filters { display: flex; flex-wrap: wrap; gap: 1.25rem; margin-top: .5rem; }
 .filters a { display: inline-flex; align-items: center; min-height: 2.75rem; }
 .filters a[aria-current=page] { color: inherit; font-weight: 650; text-decoration-thickness: 2px; }

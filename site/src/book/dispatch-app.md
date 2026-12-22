@@ -8,7 +8,11 @@ Dispatch lets two shifts share a list of notes. Write a note in a plain HTML for
 
 Open **Try the JSON API** above the board. Edit the example note, create it and try changing two IDs at once. The second ID does not exist. Look at the saved status after the `409`, then send just the valid change. The demo reads the list again in a new transaction after each step. It does not infer the result from the response code.
 
-The public demo runs the actual [Dispatch executable](https://github.com/Hardt-LLC/hum/blob/main/examples/dispatch/src/main.rt) in a Web Worker. A small adapter sends form requests through its worker protocol and executes its SQL using [sql.js](https://sql.js.org/). Each tab has a separate in-memory SQLite database. Reloading clears your edits. Your notes are not posted to GitHub Pages, and there is no shared server, account or private credential. Do not enter sensitive data.
+To write your own requests, open **API console**. Choose `POST` and `/api/notes`, edit the example JSON and select **Run request**. The `201` response contains the new note’s ID. Choose `PATCH` and `/api/notes/:id`, enter that ID and run `{"status":"resolved"}`. A `204` has no body; the board shows the saved change. Use `GET /api/notes` to read it back, or `DELETE /api/notes/:id` to remove the resolved note.
+
+Try a missing brace or an unsupported method for the selected route. You’ll see the router’s error without losing your draft. Each editable request keeps its own body when you switch routes or methods; **Restore example** replaces only the selected body. Requests are limited to 4 KiB of UTF-8 JSON. There’s no URL, authorization header or token to enter.
+
+The public demo runs the actual [Dispatch executable](https://github.com/Hardt-LLC/hum/blob/main/examples/dispatch/src/main.rt) in a Web Worker. A small adapter sends form and JSON requests through its worker protocol and executes its SQL using [sql.js](https://sql.js.org/). Each tab has a separate in-memory SQLite database. Reloading clears your edits. Your notes are not posted to GitHub Pages, and there is no shared server, account or private credential. Do not enter sensitive data.
 
 ## Run a shared database {#start}
 

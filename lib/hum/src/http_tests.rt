@@ -351,6 +351,90 @@ fn declared_api_routes_bind_then_encode_the_same_contract_they_publish() {
 }
 
 #[derive(crate::ApiInput)]
+struct LabelKey<'a> { name: &'a str }
+
+#[test]
+fn resource_operations_share_the_key_and_preserve_each_wire_contract() {
+    use crate::Json;
+    const TAKEN: crate::ApiFault = crate::ApiFault::new(409, "Label exists");
+    fn count(names: &Vec<String>) -> Result<u32, Response> { Ok(names.len() as u32) }
+    fn add<'a>(names: &mut Vec<String>, edit: TicketEdit<'a>) -> Result<&'a str, crate::ApiFault> {
+        if names.iter().any(|name| name == edit.title) { return Err(TAKEN); }
+        names.push(edit.title.to_string());
+        Ok(edit.title)
+    }
+    fn find<'a>(names: &Vec<String>, key: LabelKey<'a>) -> Result<&'a str, Response> {
+        if names.iter().any(|name| name == key.name) { Ok(key.name) } else { Err(Response::error(404, "Unknown label")) }
+    }
+    fn rename<'a>(names: &mut Vec<String>, key: LabelKey<'_>, edit: TicketEdit<'a>) -> Result<&'a str, Response> {
+        let old = names.iter_mut().find(|s| s.as_str() == key.name).ok_or_else(|| Response::error(404, "Unknown label"))?;
+        *old = edit.title.to_string();
+        Ok(edit.title)
+    }
+    fn remove(names: &mut Vec<String>, key: LabelKey<'_>) -> Result<(), Response> {
+        let i = names.iter().position(|s| s == key.name).ok_or_else(|| Response::error(404, "Unknown label"))?;
+        names.swap_remove(i);
+        Ok(())
+    }
+    let mut app = Router::new(Vec::<String>::new());
+    let mut ops = Vec::new();
+    app.group("/v1", |api| {
+        ops = crate::api_routes!(api; resource "/labels", name: LabelKey<'_>;
+            list ("Count" => u32, count),
+            create ("Add", body: TicketEdit<'_> => &str, add) errors [TAKEN],
+            get ("Find" => &str, find) errors [404 => "Unknown label"],
+            update ("Edit", json: TicketEdit<'_> => &str, rename) errors [404 => "Unknown label"],
+            replace ("Replace", form: TicketEdit<'_> => &str, rename) errors [404 => "Unknown label"],
+            delete ("Remove", remove) errors [404 => "Unknown label"],
+        );
+    });
+    app.openapi("Labels", "1", ops);
+    let json = "application/json";
+    let form = "application/x-www-form-urlencoded";
+    let labels = "/v1/labels";
+    assert_eq!(app.handle("POST", labels, form, "title=+a+").status(), 201);
+    let conflict = app.handle("POST", labels, json, r#"{"title":"a"}"#);
+    assert_eq!((conflict.status(), conflict.body()), (409, r#"{"error":"Label exists"}"#));
+    assert_eq!(app.handle("GET", labels, "", "").body(), "1");
+    assert_eq!(app.handle("PATCH", "/v1/labels/a", form, "title=b").status(), 415);
+    assert_eq!(app.handle("PUT", "/v1/labels/a", form, "title=b&title=c").status(), 422);
+    assert_eq!(app.handle("PATCH", "/v1/labels/a", json, r#"{"title":"雪"}"#).body(), "\"雪\"");
+    assert_eq!(app.handle("GET", "/v1/labels/%E9%9B%AA", "", "").body(), "\"雪\"");
+    assert_eq!(app.handle("PUT", "/v1/labels/%E9%9B%AA", form, "title=b").body(), "\"b\"");
+    let removed = app.handle("DELETE", "/v1/labels/b", "", "");
+    assert_eq!((removed.status(), removed.kind(), removed.body()), (204, "empty", ""));
+    assert_eq!(app.handle("DELETE", "/v1/labels/b", "", "").status(), 404);
+    let spec = Json::parse(app.handle("GET", "/openapi.json", "", "").body()).unwrap();
+    let paths = spec.get("paths").unwrap();
+    let member = paths.get("/v1/labels/{name}").unwrap();
+    let deleted = member.get("delete").unwrap().get("responses").unwrap();
+    assert!(deleted.get("204").unwrap().get("content").is_none());
+    assert!(deleted.get("404").unwrap().get("content").unwrap().get(json).is_some());
+    let post = paths.get(labels).unwrap().get("post").unwrap().get("responses").unwrap();
+    for status in ["201", "400", "413", "415", "422"] { assert!(post.get(status).is_some()); }
+    assert_eq!(post.get("409").unwrap().get("description").unwrap().as_str(), Some("Label exists"));
+}
+
+#[test]
+#[should_panic(expected = "duplicate HTTP route")]
+fn a_resource_cannot_mount_two_handlers_for_the_same_operation() {
+    fn show(_: &(), key: LabelKey<'_>) -> Result<String, Response> { Ok(key.name.to_string()) }
+    let mut app = Router::new(());
+    crate::api_routes!(app; resource "/labels", name: LabelKey<'_>;
+        get ("Find" => String, show), get ("Other" => String, show));
+}
+
+#[test]
+#[should_panic(expected = "duplicate API response status")]
+fn a_resource_fault_cannot_replace_its_binding_contract() {
+    const INVALID: crate::ApiFault = crate::ApiFault::new(422, "Not available");
+    fn add(_: &mut (), _: TicketEdit<'_>) -> Result<bool, crate::ApiFault> { Err(INVALID) }
+    let mut app = Router::new(());
+    crate::api_routes!(app; resource "/labels", name: LabelKey<'_>;
+        create ("Add", json: TicketEdit<'_> => bool, add) errors [INVALID]);
+}
+
+#[derive(crate::ApiInput)]
 struct Rows { rows: Vec<Vec<u32>> }
 
 #[test]

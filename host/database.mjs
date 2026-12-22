@@ -1,3 +1,6 @@
+import { closeSync, constants, fstatSync, openSync, readSync } from 'node:fs';
+import { isAbsolute } from 'node:path';
+
 // The router protocol is independent of the driver's transport and timing.
 // Loading this module does not load either driver or require a PostgreSQL install.
 function postgres(database) {
@@ -9,32 +12,36 @@ function postgres(database) {
   return false;
 }
 
-export async function openDatabase(database, steps, disconnect, expectedFile) {
+export async function openDatabase(database, steps, disconnect, expectedFile, reviewed) {
   if (postgres(database)) {
     const {openPostgres} = await import('./postgres.mjs');
-    return openPostgres(database, steps, disconnect);
+    return openPostgres(database, steps, disconnect, undefined, reviewed);
   }
   const {openSql} = await import('./sql.mjs');
-  return openSql(database, steps, expectedFile);
+  return openSql(database, steps, expectedFile, reviewed);
 }
 
-export async function migrationStatus(database, steps) {
+export async function migrationStatus(database, steps, reviewed) {
   try {
-    migrationsValid(steps);
+    migrationsValid(steps, reviewed);
     const driver = postgres(database) ? await import('./postgres.mjs') : await import('./sql.mjs');
-    return await driver.appliedMigrations(database, steps);
+    return await driver.appliedMigrations(database, steps, reviewed);
   } catch {
     throw new Error('Could not inspect SQL migration history');
   }
 }
 
-// A prefix is the only compatible history. IDs alone cannot detect edited SQL.
-export function appliedPrefix(rows, steps) {
+// Strict migrations accept an embedded prefix. A rolling host only observes
+// one of two complete histories; a partially installed expansion is not safe.
+export function appliedPrefix(rows, steps, reviewed) {
+  const declared = reviewed ?? steps;
   let next = 0;
   for (const row of rows) {
-    if (row.step !== next + 1 || !steps[next] || steps[next].id !== row.id || steps[next].sql !== row.sql) throw invalid();
+    const step = declared[next];
+    if (row.step !== next + 1 || !step || step.id !== row.id || step.sql !== row.sql) throw invalid();
     next++;
   }
+  if (reviewed !== undefined && next !== steps.length && next !== reviewed.length) throw invalid();
   return next;
 }
 
@@ -55,7 +62,69 @@ export function staticStatement(mode, sql, count) {
   return {source, tokens};
 }
 
-export function migrationsValid(steps) {
+// Read once per host, not once per connection. Limit the actual read even if
+// the file grows after fstat. O_NONBLOCK lets us reject FIFOs without hanging.
+export function loadMigrationCompat(path) {
+  if (path === undefined) return;
+  let fd;
+  try {
+    if (typeof path !== 'string' || !isAbsolute(path)) throw invalid();
+    fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK);
+    const stat = fstatSync(fd);
+    if (!stat.isFile() || !stat.size || stat.size > 2 * maxBytes) throw invalid();
+    const bytes = Buffer.allocUnsafe(stat.size + 1);
+    let size = 0;
+    while (size < bytes.length) {
+      const n = readSync(fd, bytes, size, bytes.length - size, null);
+      if (!n) break;
+      size += n;
+    }
+    if (size !== stat.size) throw invalid();
+    const json = new TextDecoder('utf-8', {fatal:true}).decode(bytes.subarray(0, size));
+    const steps = JSON.parse(json);
+    migrationsValid(steps);
+    if (!steps.length) throw invalid();
+    // JSON.parse keeps the last duplicate key. Reject ambiguous approvals,
+    // counting member separators outside strings after checking the shape.
+    let members = 0;
+    for (const token of json.matchAll(/"(?:[^"\\]|\\.)*"|:/gs)) if (token[0] === ':') members++;
+    if (members !== 2 * steps.length) throw invalid();
+    for (const step of steps) Object.freeze(step);
+    return Object.freeze(steps);
+  } catch {
+    throw new Error('Expected a bounded UTF-8 migration manifest file for HUM_MIGRATIONS_COMPAT.');
+  } finally { if (fd !== undefined) closeSync(fd); }
+}
+
+// This is an eligibility filter, NOT a compatibility proof. Permit simple
+// additive DDL only; the operator must review constraints and both binaries.
+const ident = '[a-z_][a-z_0-9]{0,62}';
+const newTable = new RegExp(`^CREATE\\s+TABLE\\s+${ident}\\s*(?=\\()`, 'i');
+const newIndex = new RegExp(`^CREATE\\s+INDEX\\s+${ident}\\s+ON\\s+${ident}\\s*\\(\\s*${ident}(?:\\s*,\\s*${ident})*\\s*\\)$`, 'i');
+const newColumn = new RegExp(`^ALTER\\s+TABLE\\s+${ident}\\s+ADD\\s+COLUMN\\s+${ident}\\s+(?:TEXT|INTEGER|BIGINT|REAL)` +
+  `(?:(?:\\s+NOT\\s+NULL)?\\s+DEFAULT\\s+(?:#|-?\\d+))?(?:\\s+CHECK\\s*(?=\\()|$)`, 'i');
+function oneGroup(text) {
+  if (!text.startsWith('(') || !text.endsWith(')')) return false;
+  let depth = 0;
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] === '(') depth++;
+    else if (text[i] === ')' && --depth === 0) return i === text.length - 1;
+  }
+  return false;
+}
+function expansion(sql) {
+  const {source} = staticStatement('migrate', sql, 0);
+  const shape = source.replace(/'(?:[^']|'')*'/g, '#').replace(/;$/, '').trimEnd();
+  if (/\b(?:hum_migrations|sqlite_\w*|pg_\w*|information_schema)\b/i.test(shape)) throw invalid();
+  if (newIndex.test(shape)) return;
+  const table = newTable.exec(shape);
+  if (table && oneGroup(shape.slice(table[0].length).replace(/\s+STRICT$/i, ''))) return;
+  const column = newColumn.exec(shape);
+  if (column && (column[0].length === shape.length || oneGroup(shape.slice(column[0].length)))) return;
+  throw invalid();
+}
+
+export function migrationsValid(steps, reviewed) {
   if (!Array.isArray(steps) || steps.length > 128) throw invalid();
   const seen = new Set();
   let size = 2;
@@ -66,6 +135,14 @@ export function migrationsValid(steps) {
     size += Buffer.byteLength(JSON.stringify(step)) + (seen.size ? 1 : 0);
     if (size > maxBytes) throw invalid();
     seen.add(step.id);
+  }
+  if (reviewed !== undefined) {
+    migrationsValid(reviewed);
+    if (reviewed.length <= steps.length) throw invalid();
+    for (let i = 0; i < steps.length; i++) {
+      if (steps[i].id !== reviewed[i].id || steps[i].sql !== reviewed[i].sql) throw invalid();
+    }
+    for (let i = steps.length; i < reviewed.length; i++) expansion(reviewed[i].sql);
   }
 }
 

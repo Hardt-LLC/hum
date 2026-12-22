@@ -1,0 +1,10 @@
+# For the old hosted SQL release only. The new release applies its own migrations.
+services:
+  app:
+    environment:
+      HUM_MIGRATIONS_COMPAT: /run/secrets/hum_migrations
+    secrets: [hum_migrations]
+
+secrets:
+  hum_migrations:
+    file: ${HUM_MIGRATIONS_COMPAT:?set HUM_MIGRATIONS_COMPAT to the reviewed migration manifest}

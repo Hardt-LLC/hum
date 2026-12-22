@@ -223,12 +223,14 @@ An `ApiInput` rejects unknown fields. All fields are required except `Option<T>`
 
 ## Declare a JSON endpoint once {#api-route}
 
-For a typed API, `api_route!` registers a handler **and** returns its `ApiOperation`. `api_routes!` collects several such declarations in a `Vec<ApiOperation>`. The input type controls binding and the request schema; the output type controls JSON encoding and the response schema. Here is a complete `app/src/main.rt` for a server starter:
+Use `api_routes!` to declare a collection and its member key once. Each operation registers a handler and contributes to the OpenAPI document: the input type controls binding and the request schema; the output type controls JSON encoding and the response schema.
+
+Run `hum new --server labels` and `cd labels`, then replace `app/src/main.rt` with the following program. All current starters enable `const_eval = True` in the `rattle_binary` rule in `app/BUILD.bazel`. If your own rule omits it, add it before calling `ApiFault::new` in a constant.
 
 ```rt app/src/main.rt
 #![dialect(Rust)]
 
-use hum::{ApiInput, ApiObject, Response, Router, api_routes};
+use hum::{ApiFault, ApiInput, ApiObject, Router, api_routes};
 
 #[derive(ApiInput)]
 struct Draft<'a> { #[max_chars(40)] name: &'a str, urgent: Option<bool> }
@@ -239,40 +241,51 @@ struct Label<'a> { name: &'a str, urgent: bool }
 #[derive(ApiInput)]
 struct Key<'a> { name: &'a str }
 
-struct Missing;
-impl From<Missing> for Response {
-    fn from(_: Missing) -> Response { Response::error(404, "Label not found") }
-}
+const EXISTS: ApiFault = ApiFault::new(409, "Label exists");
+const MISSING: ApiFault = ApiFault::new(404, "Label not found");
 
-fn label<'a>(names: &mut Vec<String>, input: Draft<'a>) -> Result<Label<'a>, Response> {
+fn label<'a>(names: &mut Vec<String>, input: Draft<'a>) -> Result<Label<'a>, ApiFault> {
     if !input.name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
-        return Err(Response::error(422, "Use letters, digits or hyphens for a label name"));
+        return Err(ApiFault::new(422, "Use letters, digits or hyphens for a label name"));
     }
-    if names.iter().any(|name| name.as_str() == input.name) { return Err(Response::error(409, "Label exists")); }
+    if names.iter().any(|name| name.as_str() == input.name) { return Err(EXISTS); }
     names.push(input.name.to_string());
     Ok(Label { name: input.name, urgent: input.urgent.unwrap_or(false) })
 }
 
-fn remove(names: &mut Vec<String>, key: Key<'_>) -> Result<(), Missing> {
-    let index = names.iter().position(|name| name.as_str() == key.name).ok_or(Missing)?;
+fn remove(names: &mut Vec<String>, key: Key<'_>) -> Result<(), ApiFault> {
+    let index = names.iter().position(|name| name.as_str() == key.name).ok_or(MISSING)?;
     names.swap_remove(index);
     Ok(())
 }
 
 fn main() -> std::io::Result<()> {
     let mut app = Router::new(Vec::<String>::new());
-    let ops = api_routes!(app;
-        (post, "/labels", "Make a label", body: Draft<'_> => 201, Label<'_>, label) errors [409 => "Label exists"],
-        (delete, "/labels/:name", "Remove a label", path: Key<'_> => no_content, remove) errors [404 => "Label not found"],
+    let ops = api_routes!(app; resource "/labels", name: Key<'_>;
+        create ("Make a label", body: Draft<'_> => Label<'_>, label) errors [EXISTS],
+        delete ("Remove a label", remove) errors [MISSING],
     );
     app.openapi("Labels", "1", ops);
     app.run()
 }
 ```
 
-Run `./hum dev`, then `curl -i --data-urlencode 'name= Review ' http://127.0.0.1:4317/labels`. The result is `201` with `{"name":"Review","urgent":false}`. Repeating the form field `name` in that request gives `422`; the handler never runs. Now run `curl -i -X DELETE http://127.0.0.1:4317/labels/Review` twice. The first response is `204` with no body; the second is `404` with `{"error":"Label not found"}`. Visit `/docs` to inspect both operations.
+Run `./hum dev`, then `curl -i --data-urlencode 'name= Review ' http://127.0.0.1:4317/labels`. The result is `201` with `{"name":"Review","urgent":false}`. Run it again for a `409` with `{"error":"Label exists"}`. Repeating the field within a single request instead gives `422` before the handler runs. Run `curl -i -X DELETE http://127.0.0.1:4317/labels/Review` twice: first `204` with no body, then `404` with `{"error":"Label not found"}`. Visit `/docs` or `/openapi.json` to see these same contracts.
 
-The general call is `api_route!(app, method, pattern, summary, sources => status, Output, handler)`. Choose one of these source lists:
+**Resource operations.** Use a literal collection path without a trailing slash. The identifier after it names the capture; its key type must bind that capture. With `resource "/labels", name: Key<'_>;`, the available declarations are:
+
+`list` and `get`
+: GET `/labels` and `/labels/:name`, respectively, returning JSON with `200`. Add `query: Filter<'_>` for a typed query, or omit it. `get` passes the key before any query.
+`create`, `update` and `replace`
+: POST the collection (`201`), PATCH a member (`200`), or PUT a member (`200`). Specify one `json:`, `form:` or `body:` input. `update ("Edit", json: Edit<'_> => Label<'_>, edit)` calls `edit(state, key, input)`.
+`delete`
+: DELETE a member. The handler returns `Result<(), E>`; success is `204` with neither a response body nor an OpenAPI content schema.
+`action "archive"`
+: POST `/labels/:name/archive` with a typed input, returning `200` JSON. Add `request` before the parentheses on any operation to receive `&Request` immediately after the state. [On-call](gin.html#binding) uses this for incident transitions.
+
+Pass the resulting `Vec<ApiOperation>` to `app.openapi`, or extend another group's operation list. Registration rejects duplicate method/path combinations and a key schema that does not match the captures. Hum documents `400` for malformed requests or invalid parameters, and `413`, `415` and `422` for operations with a bound body. Use `errors [MISSING, EXISTS]` for additional public JSON faults, or `errors [409 => "Conflict"]` when several causes share a status. Do not repeat a status already documented on that operation. Listing an error documents it; it does not restrict which errors the handler can return.
+
+For custom statuses or non-resource layouts, the existing `api_route!` and `api_routes!(app; (declaration), ...)` forms remain available. The general call is `api_route!(app, method, pattern, summary, sources => status, Output, handler)`. Choose one of these source lists:
 
 `read`
 : `query: Search<'_>`, `path: Key`, or `path: Key, query: Search<'_>`.

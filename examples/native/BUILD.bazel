@@ -2,6 +2,7 @@ load("@rattle//bazel:rules.bzl", "rattle_binary")
 
 rattle_binary(
     name = "native",
+    const_eval = True,
     o3 = True,
     deps = ["//lib/hum", "@rattle//library/std"],
 )

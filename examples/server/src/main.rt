@@ -287,18 +287,24 @@ impl Layout for Shell<'_> {
     }
 }
 
-struct Composer<'a> { draft: &'a str, error: Option<&'a str> }
+struct Composer<'a> { draft: &'a str, error: Option<&'a str>, live: bool }
 
 impl Layout for Composer<'_> {
     fn render<C: FnOnce(&mut Page)>(&self, ui: &mut Page, _: &str, content: C) {
         ui.el(H1).text("Release tasks");
-        ui.el(Section).region("board").label("Release board").with(|ui| {
+        let section = ui.el(Section);
+        let section = if self.live { section.live_region("board", "/board/events") } else { section.region("board") };
+        section.label("Release board").with(|ui| {
             ui.el(Div).class("task-entry").with(|ui| {
                 ui.input_field("new-task", "New task", self.error, |input| {
-                    input.attr(Attr::Form, "add-task").attr(Attr::Name, "title")
-                        .attr(Attr::Value, self.draft).attr(Attr::Required, "").empty();
+                    let field = input.attr(Attr::Form, "add-task").attr(Attr::Name, "title");
+                    let field = if self.live { field.live_draft("release-board-new-title") } else { field };
+                    field.attr(Attr::Value, self.draft).attr(Attr::Required, "").empty();
                 });
                 ui.el(Button).attr(Attr::Form, "add-task").text("Add task");
+                if self.live {
+                    ui.el(Small).class("board-live-note").text("With live visits enabled, the board updates while you type. Your title stays here until you submit it.");
+                }
             });
             content(ui);
         });
@@ -311,17 +317,12 @@ impl<M: Copy> Component<M> for TaskList<'_> {
     fn render(&self, ui: &mut View<M>) {
         let filter = self.filter;
         let query = suffix(filter);
-        let section = ui.el(Section);
-        let section = if self.live { section.live_region("tasks", "/board/events") } else { section.region("tasks") };
-        section.label("Task list").with(|ui| {
-            // External controls keep their draft; the form follows the active filter.
+        ui.el(Section).region("tasks").label("Task list").with(|ui| {
+            // Filter visits update the action without replacing the composer.
             let add = ui.post(&format!("/tasks{}", query)).visit("board").attr(Attr::Id, "add-task");
             if self.live { add.publish_via(&format!("/board/tasks{}", query), "/").empty(); } else { add.empty(); }
             let open = self.board.tasks.iter().filter(|task| !task.done).count();
             ui.el(P).text(&format!("{} open · {} complete", open, self.board.tasks.len() - open));
-            if self.live {
-                ui.el(Small).class("board-live-note").text("With live visits enabled, this list follows changes from other signed-in tabs.");
-            }
             ui.el(Nav).class("filters").label("Filter tasks").with(|ui| {
                 for (state, label) in [(None, "All"), (Some(false), "Open"), (Some(true), "Done")] {
                     let link = ui.el(A).href(&format!("/{}", suffix(state))).visit("tasks");
@@ -357,7 +358,7 @@ impl<M: Copy> Component<M> for TaskList<'_> {
 
 fn page(board: &Board, req: &Request, filter: Option<bool>, draft: &str, error: Option<&str>) -> Response {
     let title = match filter { None => "Release tasks · Hum", Some(false) => "Open tasks · Hum", Some(true) => "Done tasks · Hum" };
-    let layout = Shell { req, memory: board.memory }.nest(Composer { draft, error });
+    let layout = Shell { req, memory: board.memory }.nest(Composer { draft, error, live: req.has_browser_session() });
     Response::page(if error.is_some() { 422 } else { 200 }, title, &layout, |ui| {
         ui.component(&TaskList { board, filter, live: req.has_browser_session() });
     })

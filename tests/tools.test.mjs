@@ -117,6 +117,53 @@ error: this \`match\` doesn't cover \`SecretVariant\`
   assert.doesNotMatch(run.stderr, /secret-marker|SecretVariant|\/tmp|\/private/i);
 });
 
+test('nested typed macro failures lead to the app call and retain the expansion location and original cause', t => {
+  const log = "error: `Draft` doesn't implement `hum::Bind`\n" +
+    '    --> /workspace/lib/hum/src/bind.rt:20:13\n' +
+    '     |\n  20 |         source_marker\n     |         ^^^^^\n' +
+    'note: in the macro call at lib/hum/src/bind.rt:62:21\n' +
+    'note: in the macro call at /private/tmp/bazel/execroot/_main/app/src/custom_api.rt:28:7\n' +
+    'note: you may mean `source_marker`\n\nfound 1 error';
+  const run = diagnostics(project(t), log);
+  assert.equal(run.stdout, log);
+  assert.match(run.stderr, /^Hum hint: app\/src\/custom_api\.rt:28:7:.*ApiInput/);
+  assert.match(run.stderr, /lib\/hum\/src\/bind\.rt:20:13/);
+  assert.doesNotMatch(run.stderr, /source_marker|Draft|\/private/);
+});
+
+test('Rattle method, field and module errors give distinct fixes at the reported project locations', t => {
+  const log = "error: `Router<Database>` has no method `borrow` in scope\n --> app/src/custom_api.rt:9:8\n" +
+    'error: `Record` has no visible field `captions`\n --> ./app/src/model_tasks.rt:31:6\n' +
+    'error: no file was read for this module; if a macro leads to it, see docs/MACROS.md\n --> /workspace/app/src/main.rt:8:5\n' +
+    "error: can't read app/src/custom_api.rt: No such file or directory (os error 2)\n" +
+    "error: can't read /private/secret.rt: No such file or directory (os error 2)\n";
+  const run = diagnostics(project(t), log);
+  assert.equal(run.stdout, log);
+  assert.match(run.stderr, /app\/src\/custom_api\.rt:9:8:.*method.*trait/i);
+  assert.match(run.stderr, /app\/src\/model_tasks\.rt:31:6:.*field/i);
+  assert.match(run.stderr, /app\/src\/main\.rt:8:5:.*mod.*\.rt/i);
+  assert.match(run.stderr, /app\/src\/custom_api\.rt:.*restore/i);
+  assert.doesNotMatch(run.stderr, /captions|secret/);
+});
+
+test('cross-crate constants point to the consuming build rule without printing the private type', t => {
+  const log = "error: the codegen interfaces don't describe `private::Fault`, so one is out of date, or a constant needs it and the crate's rule lacks `const_eval = True`\n" +
+    '  --> app/src/main.rt:14:1\n';
+  const run = diagnostics(project(t), log);
+  assert.equal(run.stdout, log);
+  assert.match(run.stderr, /app\/src\/main\.rt:14:1:.*const_eval = True.*consuming.*BUILD\.bazel/);
+  assert.doesNotMatch(run.stderr, /private::Fault/);
+});
+
+test('a borrowed request value and a read-only handler get different remedies', t => {
+  const log = 'error: a lifetime may not live long enough\n --> app/src/custom_api.rt:12:23\n' +
+    "error: this place can't be borrowed as mutable\n --> app/src/custom_api.rt:19:6\n";
+  const run = diagnostics(project(t), log);
+  assert.equal(run.stdout, log);
+  assert.match(run.stderr, /app\/src\/custom_api\.rt:12:23:.*outlive/i);
+  assert.match(run.stderr, /app\/src\/custom_api\.rt:19:6:.*read.*write/i);
+});
+
 test('successful logs and diagnostic-looking source text acquire no misleading hints', t => {
   const cwd = project(t);
   const log = 'INFO: build complete\r\n3 | // ERROR: no such package\n4 | println!("error: nothing named x is in scope");';

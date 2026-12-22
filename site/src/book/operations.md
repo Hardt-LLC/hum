@@ -27,6 +27,12 @@ With request logging or [span export](#otlp) enabled, recorded requests also ret
 
 After proxy authentication Hum accepts one lowercase W3C version `00` header with nonzero trace and parent IDs. A valid parent supplies `traceId` and `parentSpanId` in the log, **never** `requestId` or the new `spanId`. Missing, duplicate, malformed and unsupported headers start independent traces without rejecting the application request. Client sampling flags cannot turn logging on or off; the response's `01` flag reflects local recording. Hum does not record or propagate `tracestate` or `baggage`.
 
+## Identify a replica {#replicas}
+
+Set `HUM_INSTANCE_ID=web-02` in this Node host's environment, or pass `instanceId: 'web-02'` to `createServer`. Choose a distinct, stable, **non-secret** name for each concurrently serving replica. The first character must be an ASCII letter or digit; the rest may also include `.`, `_` or `-`, up to 64 characters total. An invalid or empty value prevents startup. Leave it unset to omit it; Hum does not guess from a hostname, client header or request ID.
+
+The same value appears as `instanceId` in structured host logs, `service.instance.id` on the OTLP resource, and one `hum_instance_info{instance_id="web-02"} 1` series on the private metrics endpoint. It is not returned in application headers. Setting the ID does **not** turn on any sink. Anyone with access to a sink can read it: never use credentials, account names or a fresh ID per request.
+
 ## Send completed spans to your collector {#otlp}
 
 Nothing is exported by default, including in release mode. To send OTLP/HTTP JSON to a collector **you operate**, set its exact traces endpoint on the Node host. For example, with an OTLP HTTP receiver listening on the host's own loopback:
@@ -37,7 +43,9 @@ HUM_OTLP_TRACES_URL=http://127.0.0.1:4318/v1/traces ./hum dev examples/gateway
 
 The embedded equivalent is `createServer({command, args, otlpTracesUrl: 'https://collector.example.org/v1/traces'})`. The exporter does not require `HUM_LOG` or `HUM_METRICS`. A remote collector requires HTTPS with a trusted certificate for its hostname. For a private CA, set `NODE_EXTRA_CA_CERTS` before starting Node. Plain HTTP is only accepted on loopback; `localhost` selects `127.0.0.1`. In a container, loopback means **that container**, not another service on its network. URLs cannot contain credentials, queries or fragments. Hum sends no authentication headers and never follows redirects; configure a private receiver accordingly.
 
-One completed server span carries the trace, span and optional authenticated parent IDs, timestamps, method, outcome and local request ID. The response status is the one sent on the wire: a disconnected event stream can have `200`, while a disconnect before headers has no status attribute. Only logs and metrics use `499`. The span name is the method, not the request target. No URL, route capture, headers, identity, body or SQL is exported. Look up `hum.request_id` in the span attributes to match the local log. An upgrade completes at the handshake; an open event stream completes on close. Loopback probes and the enabled metrics endpoint do not generate export traffic.
+One completed server span carries the trace, span and optional authenticated parent IDs, timestamps, method, outcome and local request ID. The response status is the one sent on the wire: a disconnected event stream can have `200`, while a disconnect before headers has no status attribute. Only logs and metrics use `499`. The span name is the method, not the request target. No URL, route capture, headers, caller identity, body or SQL is exported. Look up `hum.request_id` in the span attributes to match the local log. An upgrade completes at the handshake; an open event stream completes on close. Loopback probes and the enabled metrics endpoint do not generate export traffic.
+
+Look at `hum.queue_ms` and `hum.worker_ms` on the server span, then `hum.sql_ms`, `hum.commit_ms` or `hum.rollback_ms` to see where worker time went. These are numeric milliseconds, not child spans; an absent attribute means the timing wasn't available at close, not a zero-duration operation. A client that disconnects while still waiting for dispatch reports `hum.queue_abandoned_ms` **instead** of `hum.queue_ms`. These fields also work when logs and metrics are off.
 
 Export is best-effort: one POST at a time, at most 32 spans per batch and 128 queued or in flight. A full queue drops new spans. The receiver must return `200`, `Content-Type: application/json` and a JSON acknowledgement (`{}` for full success). An empty body is not an acknowledgement. Failed, timed-out or partially rejected batches are not replayed. A collector outage does not fail requests or withdraw readiness. Drain gives the remaining spans at most one second (less with a shorter shutdown timeout), then discards the remainder. Do not use spans as an audit ledger.
 
@@ -53,6 +61,8 @@ To check private CA trust and hostname rejection from a framework checkout, run 
 : HTTP status, result category (`success`, `redirect`, `client_error`, `server_error`, or `disconnected`), and elapsed milliseconds through response close. A disconnect before completion is recorded as `499`, including a forced shutdown of an event stream. An accepted WebSocket handshake is a `101` success; it is not timed for the lifetime of the socket. An SSE request remains open while subscribed.
 `queueMs` and `workerMs`
 : Time waiting for a worker, then time inside the exchange, including any snapshot refresh or database work. The session recheck between those stages is part of `ms`, not either stage. A session rejected at that point can have `queueMs` but no `workerMs`. Completed exchanges also report `queue` and `worker` in `Server-Timing`.
+`queueAbandonedMs`
+: Time from entering the worker queue until the connection closed without a dispatch timing. It does not count as a completed queue wait or show that the request executed. A caller that disconnects before entering the queue has no queue timing.
 `statements` and `sessions`
 : SQL calls made in the exchange and live document sessions at close. Sessions are not a count of signed-in accounts.
 `sqlMs`, `finishMs` and `finishOperation`
@@ -77,7 +87,7 @@ WebSocket messages share the upgrade's request ID. They are not counted as separ
 - `hum_http_requests_total` counts finished requests by method and status. Methods other than `GET`, `HEAD`, `POST`, `PUT`, `PATCH`, `DELETE` and `OPTIONS` share `OTHER`. `hum_http_outcomes_total` counts the five log outcome categories.
 - `hum_http_requests_in_flight` counts open requests, including event streams. `hum_http_admitted / hum_http_admission_limit` measures current HTTP application admission pressure. Reading a body, waiting for a worker, or processing a WebSocket message occupies a slot; an idle subscriber and the scrape itself do not. Slots are not database connections.
 - `hum_http_queued` counts requests and socket messages waiting for a worker. A high admission count with an empty queue points elsewhere: check uploads, active transactions and response times before adding workers.
-- `hum_http_request_duration_seconds` is the cumulative request histogram. `hum_http_stage_duration_seconds` has the same buckets, with a fixed `stage` label: `queue`, `worker`, `sql`, `commit`, or `rollback`. Each stage contributes at most once per HTTP request and only when its timing is available at close. SQL is total statement time, not a per-query latency. Do not add nested stages to `worker`. Histograms have bucket, sum and count series; the unit is seconds, not the milliseconds used in logs.
+- `hum_http_request_duration_seconds` is the cumulative request histogram. `hum_http_stage_duration_seconds` uses the same buckets, with a fixed `stage` label: `queue`, `queue_abandoned`, `worker`, `sql`, `commit`, or `rollback`. Compare `queue` waits with `queue_abandoned` waits; callers who gave up before dispatch are not in the completed `queue` distribution. Each observed stage contributes at most once per HTTP request. SQL is total statement time, not per-query latency. Do not add nested stages to `worker`. Histograms have bucket, sum and count series; the unit is seconds, not the milliseconds used in spans and logs.
 
 - `hum_dependency_up{dependency="worker"}` is 1 when all workers in the active HTTP pool are running. SQL routers also expose `dependency="sql"` for their usable connections. Hosts using shared sessions or jobs expose `dependency="redis"`. Redis can be down while the worker and SQL remain up. An unconfigured dependency has no series. A scrape reads the last observed state; it does not run a probe.
 - `hum_recovery_attempts_total` counts worker-pool replacement and Redis reconnection attempts after successful startup. `hum_recovery_failures_total` counts failed attempts, not denied requests; `hum_recoveries_total` counts successful attempts. None of these counters means a write was replayed.
@@ -86,6 +96,15 @@ WebSocket messages share the upgrade's request ID. They are not counted as separ
 - With export enabled, `hum_otlp_spans_pending` counts spans queued or in flight. `hum_otlp_spans_exported_total` counts collector-accepted spans; `hum_otlp_spans_dropped_total` counts local drops and unacknowledged or rejected spans. `hum_otlp_export_failures_total` counts failed or partially rejected POSTs. Alert on increasing drops, not just failed POSTs: overload can drop a span without sending it.
 
 For example, `histogram_quantile(0.95, sum by (le) (rate(hum_http_stage_duration_seconds_bucket{stage="queue"}[5m])))` estimates p95 queue wait across hosts. Compare it with the admission ratio before increasing worker counts.
+
+To locate a replica losing queued callers, scrape each replica directly as a separate private target. With standard Prometheus `job` and `instance` target labels, the following query attaches the configured replica ID at query time, without adding it to every request series:
+
+```promql
+rate(hum_http_stage_duration_seconds_count{stage="queue_abandoned"}[5m])
+  * on (job, instance) group_left(instance_id) hum_instance_info
+```
+
+The join omits targets without a configured ID. For a rising rate on one replica, compare its admission and dependency gauges, then filter spans by its `service.instance.id` and `hum.outcome=disconnected`. To locate failing recovery attempts, use `increase(hum_dependency_recovery_failures_total[5m])` on the left side of the same join; `dependency` distinguishes pool replacement from Redis reconnection. A shared scrape URL behind a load balancer cannot distinguish individual replicas reliably.
 
 The counters reset when the host restarts. They have no user, path, SQL or request-ID labels. Look at the response status distribution first. For `429` check the quota and `Retry-After`. For `503` check readiness and worker capacity before increasing limits. A missing response does not tell you whether a write committed; read current state before retrying.
 
@@ -138,21 +157,25 @@ Use the same Linux runner and checked app as above. Run `npm ci` from the checko
 npm ci
 ./hum build bench/reliability/app
 ./hum release examples/server hum-server:local
-bash bench/reliability/postgres.sh smoke       # two seconds of load, then crash and drain
+bash bench/reliability/postgres.sh smoke       # one second of load on each side of the crash
 bash bench/reliability/postgres.sh 900 8       # fifteen minutes, eight clients
 ```
 
-The duration and client limits match the SQLite drill. Each client posts uniquely numbered receipts and checks each one through HTTP. Disk usage grows with the number of receipts; the client keeps only its last acknowledged sequence. After load, the driver waits for the worker to insert a distinct receipt **before commit**, then kills PostgreSQL with `SIGKILL`. It requires a failed response, live but unready host, rejected new write and a retry after a failed replacement while the database is down. The same database restarts on its original volume. A fresh request must commit, the interrupted receipt must be absent and its handler must have been entered exactly once.
+Two hosts serve the same database under distinct PostgreSQL logins. With `900 8`, four clients write to each host for 450 seconds before the crash and 450 seconds after recovery. Even `1` client uses two lanes to exercise both hosts. Each client reads its numbered receipts through the opposite host. PostgreSQL records the writer's login. Disk usage grows with the number of receipts; clients retain only their last acknowledged sequence.
 
-For changeover, a second host starts with the same binary and database. The old worker signals that its insert has completed and waits before returning to the host. The driver sends that host `SIGTERM`, checks that its listener has closed, writes a different receipt through the replacement and verifies that the original insert is still uncommitted. It then releases the worker. The old request must still receive `204`, both hosts must exit cleanly, and the replacement must be able to read the drained write.
+At the midpoint, the old worker inserts a distinct receipt **before commit**. The other host commits another write while that transaction is open. The driver kills PostgreSQL with `SIGKILL`. Both hosts must stay live, withdraw readiness, reject writes and retry recovery. After restart on the original volume, each host must recover and commit a new write. The interrupted receipt must be absent and its handler must have run exactly once.
 
-Look for JSON `audit` records after the database restart and after both hosts exit. An independent SQL connection checks the unique receipt IDs against each client's acknowledged sequence, detecting gaps, extras or an unexpected client. A zero exit and a final `type: pass` require both audits, not just matching row totals or a green readiness probe. This is a single-node PostgreSQL crash/restart with ordinary durable settings and a driver-directed handoff between two processes. It does not test a proxy rollout, replicated failover, power loss, recovery from backup or the fate of arbitrary writes whose replies are lost.
+For changeover, the driver suspends another insert before commit and sends `SIGTERM` to the old host. The replacement must commit three writes: during the three-second readiness withdrawal, after the listener closes but before the old transaction commits, and after the old host exits. The drained request must receive `204`, the replacement must read it back and both hosts must exit cleanly.
+
+Look for JSON `audit` records after the database restart and after both hosts exit. An independent SQL connection checks the unique receipt IDs and writer login against each client's acknowledged sequence, detecting gaps, extras or an unexpected client or host. A zero exit and a final `type: pass` require both audits, not just matching row totals or a green readiness probe. This is a single-node PostgreSQL crash/restart with ordinary durable settings and a driver-directed handoff between two processes. It does not test a proxy rollout, replicated failover, power loss, recovery from backup or the fate of arbitrary writes whose replies are lost.
 
 The benchmark workflow runs both drills independently. Download `postgres-recovery-drill` for `postgres-recovery.jsonl` and `recovery-drill` for the SQLite results.
 
 ## Roll back the app image only {#rollback}
 
 For an experimental [private Compose deployment](deployment.html#deploy), keep the full **local image IDs** printed by the rollout preview and retain both images. Use the same Docker daemon, project name, checkout, exported settings, secret files and authentication overlay. Do not use a tag, shortened ID or registry manifest digest. Stop competing deploys, secret rotations and manual Compose changes during preflight and apply.
+
+For a [reviewed expansion](postgres.html#compatible-rollout), first deploy the older image **with** its approval using `./hum deploy … --apply`, then deploy the new image **without** it. To roll back, export `HUM_MIGRATIONS_COMPAT="$HUM_SECRETS_DIR/migrations.json"` again before both commands below. The launcher checks the older image's original approval, including file contents, owner and mode, separately from the current shared settings. Omitting it, replacing it or adding an approval to a previously strict image fails preflight. Unset it to return to the strict new image. An unmanaged approval cannot be recovered from the mounted file alone.
 
 With `PREVIOUS` and `CURRENT` set to the reviewed `sha256:…` IDs from the rollout, for a deployment using access keys:
 

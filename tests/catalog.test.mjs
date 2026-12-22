@@ -164,6 +164,28 @@ for (const driver of ['SQLite', 'PostgreSQL']) {
         [board(7, 'Archive', b.id, b.name, b.rank)]);
       assert.deepEqual(await list('/brands/featured?after_id=1&size=1'), [{brand:archive, items:[b]}]);
       assert.deepEqual(await list('/brands/featured?size=1'), [{brand:first, items:[a, c]}]);
+      const byFeature = '/brands/featured?min_item_id=4&min_rank=1&order=asc';
+      const selected = await fetch(base + byFeature + '&size=3');
+      assert.equal(selected.status, 200);
+      assert.deepEqual(await selected.json(), [{brand:first, items:[a]}, {brand:archive, items:[b]}, {brand, items:[]}]);
+      assert.equal(events.find(e => e.event === 'request' && e.requestId === selected.headers.get('x-request-id'))?.statements, 1);
+      assert.deepEqual(await list('/brands/featured?size=1&order=asc'), [{brand:first, items:[c, a]}]);
+      assert.deepEqual(await list('/brands/featured?min_item_id=2&publisher_id=1'),
+        [{brand:first, items:[c]}, {brand:archive, items:[b]}, {brand, items:[]}], 'an item with a NULL publisher does not satisfy equality');
+      const named = byFeature + '&name=' + encodeURIComponent(b.name);
+      assert.deepEqual(await list(named + '&size=1'), [{brand:first, items:[]}]);
+      assert.deepEqual(await list(named + '&size=1&after_id=1'), [{brand:archive, items:[b]}]);
+      assert.deepEqual(await list(named + '&after_id=8'), []);
+      assert.deepEqual(await list('/brands/featured?min_item_id=4&min_rank=2'),
+        [{brand:first, items:[]}, {brand:archive, items:[]}, {brand, items:[]}], 'the link and child tests must match the same feature');
+      for (const args of ['min_item_id=1.5', 'min_item_id=9007199254740992', 'order=rank', 'name=', 'min_rank=1&min_rank=2', 'size=65']) {
+        const invalid = await fetch(`${base}/brands/featured?${args}`);
+        assert.equal(invalid.status, 400, args);
+        await invalid.arrayBuffer();
+        const event = events.find(e => e.event === 'request' && e.requestId === invalid.headers.get('x-request-id'));
+        assert.ok(event, args);
+        assert.equal(event.statements ?? 0, 0, args);
+      }
       assert.equal((await feature(7, 17)).status, 409);
       assert.equal((await feature(7, 99)).status, 409);
       assert.equal((await feature(7, 17, 17)).status, 422);
@@ -293,6 +315,14 @@ for (const driver of ['SQLite', 'PostgreSQL']) {
       assert.equal((await fetch(base + '/brands/items?after_id=0&size=1')).status, 500, 'more than 256 joined rows cannot be truncated');
       assert.equal((await fetch(base + '/brands/featured?after_id=0&size=1')).status, 500, 'a through page never splits a parent with 257 links');
       assert.deepEqual((await (await fetch(base + '/brands/featured?after_id=1&size=1')).json())[0].items, []);
+      const through = base + '/brands/featured?after_id=0&size=1&order=asc&min_item_id=';
+      assert.equal((await fetch(through + '500&name=Page')).status, 500, '257 matching links must still fail');
+      const exact = await fetch(through + '501&name=Page');
+      assert.equal(exact.status, 200);
+      assert.deepEqual((await exact.json())[0].items.map(item => item.id), Array.from({length:256}, (_, i) => 501 + i));
+      const emptyFeatures = await fetch(through + '500&name=Absent');
+      assert.equal(emptyFeatures.status, 200, '257 nonmatching children consume only one empty parent row');
+      assert.deepEqual(await emptyFeatures.json(), [{brand:{id:1,name:'Field Press',imprint:'Independent'},items:[]}]);
       const parents = await fetch(base + '/brands/matching-items?name=Page');
       assert.equal(parents.status, 200);
       assert.deepEqual((await parents.json()).map(brand => brand.id), [1], 'a large child set must not exhaust the parent row budget');
@@ -300,6 +330,16 @@ for (const driver of ['SQLite', 'PostgreSQL']) {
       assert.equal(response.status, 200);
       assert.deepEqual(await response.json(), [{brand_id:1, items:2050, ranked:2050, min:-9007199254740991, max:9007199254740991, total:0}]);
       assert.deepEqual(await (await fetch(base + '/items/stats?metric=sum')).json(), [{brand_id:1, value:0}]);
+    });
+    if (driver === 'SQLite') await t.test('a selected dangling link is not mistaken for a filtered child', async t => {
+      const {DatabaseSync} = await import('node:sqlite');
+      const db = new DatabaseSync(database);
+      try { db.exec('PRAGMA foreign_keys = OFF; INSERT INTO catalog_features(brand_id,item_id) VALUES (7,2999)'); }
+      finally { db.close(); }
+      const base = await serve(t, 'catalog', undefined, {database});
+      const url = base + '/brands/featured?after_id=1&size=1&name=Absent&min_item_id=';
+      assert.equal((await fetch(url + '2999')).status, 500, 'the missing target cannot justify excluding its link');
+      assert.deepEqual(await (await fetch(url + '3000')).json(), [{brand:{id:7,name:'Archive',imprint:'Independent'},items:[]}]);
     });
     if (driver === 'SQLite') await t.test('an interior fractional measure is not a valid integer extremum or sum', async t => {
       const {DatabaseSync} = await import('node:sqlite');
