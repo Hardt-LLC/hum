@@ -91,7 +91,9 @@ The counters reset when the host restarts. They have no user, path, SQL or reque
 
 ## Drain one replica during a rolling deployment {#rolling-drain}
 
-Start the replacement first. Check `GET /readyz` **from its own loopback interface** and add it to the routing pool only after it returns `200`. Arrange for a local readiness monitor to remove an unready replica from the balancer; do not expose loopback probes or use `/healthz` to pick backends. Setting a grace period does not itself change any balancer's routing table.
+First confirm that **both builds can open the same storage**. A SQL host checks the full migration history on startup and recovery. Even an additive migration can prevent an older build from reopening the database. If the histories differ, do not start the replacement against the live database as a compatibility test: startup can apply pending steps. Inspect the [migration plan](sql.html#migrations) first. For example, [Triage's discussion upgrade](triage.html#persistence) requires a coordinated stop.
+
+For compatible replicas, start the replacement first. Check `GET /readyz` **from its own loopback interface** and add it to the routing pool only after it returns `200`. Arrange for a local readiness monitor to remove an unready replica from the balancer; do not expose loopback probes or use `/healthz` to pick backends. Setting a grace period does not itself change any balancer's routing table.
 
 On hosts being rolled, set `HUM_PRE_DRAIN_MS` in the **Node host service environment before startup**. It accepts integer milliseconds from `0` to `60000`; the default `0` closes the listener immediately as before. For example, to try a five-second grace locally, start `HUM_PRE_DRAIN_MS=5000 ./hum serve examples/gateway`. An embedded host takes `createServer({command, args, preDrainMs: 5000})`.
 
