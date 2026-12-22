@@ -205,9 +205,15 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Resolve the same baseline as the benchmark and report
+        id: baseline
+        run: |
+          revision=$(<bench/service/baseline)
+          [[ $revision =~ ^[0-9a-f]{40}$ ]] || exit 1
+          echo "revision=$revision" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ef075925d55d630a0c35a79cd191bd400cbc22be # v0.1.0-alpha.22
+          ref: ${{ steps.baseline.outputs.revision }}
           path: prior
           persist-credentials: false
       - name: Test service evidence checks and the paired regression detector

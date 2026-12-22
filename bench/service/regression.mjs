@@ -4,7 +4,7 @@ import {mkdirSync, readFileSync, writeFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {createHash} from 'node:crypto';
 
-const BASELINE = '0fd06e5c3d406b62bfe93894d0aac5301c8ff0d0';
+const BASELINE = readFileSync(new URL('./baseline', import.meta.url), 'utf8').trimEnd();
 const diagnostics = new Map();
 const THRESHOLD = 10; // percent in the worse direction, inclusive
 const [profile, directory, ...flags] = process.argv.slice(2);
@@ -64,7 +64,7 @@ const positionOf = (index, round, count) => (index + count - (round - 1) % count
 function service(text) {
   const data = indexRows(text);
   const base = data.take('baseline'), env = data.take('environment'), smoke = profile === 'smoke';
-  check(base.revision === BASELINE && digest(base.app_sha256), 'Missing or incorrect alpha.21 baseline identity.');
+  check(/^[0-9a-f]{40}$/.test(BASELINE) && base.revision === BASELINE && digest(base.app_sha256), 'Missing or incorrect pinned baseline identity.');
   const [rounds,clients,warm,units] = smoke ? [1,2,2,4] : [4,8,256,2048];
   check(env.profile === (smoke ? 'smoke' : 'run') && env.platform === 'linux/x64' && env.rounds === rounds &&
     env.clients === clients && env.warmup_units === warm && env.measured_units === units, `Incorrect environment or workload for ${profile}.`);
@@ -178,7 +178,7 @@ function codec(text) {
 const pct = n => `${n > 0 ? '+' : ''}${n.toFixed(2)}%`;
 function markdown() {
   const out = ['## Hum paired service benchmark', '', `Profile: **${profile}** · Result: **${report.status}** · Policy: ${report.enforce ? 'enforce' : 'warn'}`,
-    '', `Baseline: \`${BASELINE}\` (alpha.21) · Candidate: \`${report.candidate ?? 'unavailable'}\``, ''];
+    '', `Baseline: \`${BASELINE}\` · Candidate: \`${report.candidate ?? 'unavailable'}\``, ''];
   if (report.errors.length) out.push(...report.errors.map(e => `- ${e}`), '', 'Do not use timings from this run.');
   else if (profile === 'smoke') out.push('Correctness only. No performance verdict or publishable timings.');
   else {

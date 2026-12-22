@@ -4,7 +4,7 @@ examples/gateway BUILD.bazel app.css src/main.rt
 examples/ledger BUILD.bazel src/main.rt
 examples/catalog BUILD.bazel src/main.rt
 bench/http Dockerfile .dockerignore bench.sh client/main.go client/main_test.go gin/go.mod gin/go.sum gin/main.go axum/Cargo.toml axum/Cargo.lock axum/src/main.rs
-bench/service Dockerfile bench.sh client.mjs client.test.mjs regression.mjs regression.test.mjs rows.mjs app/BUILD.bazel app/src/main.rt authenticated.sh gin/go.mod gin/connector/main.go gin/connector/main_test.go gin/go.sum gin/main.go axum/Cargo.toml axum/Cargo.lock axum/src/main.rs codec/BUILD.bazel codec/src/main.rt
+bench/service Dockerfile baseline bench.sh client.mjs client.test.mjs regression.mjs regression.test.mjs rows.mjs app/BUILD.bazel app/src/main.rt authenticated.sh gin/go.mod gin/connector/main.go gin/connector/main_test.go gin/go.sum gin/main.go axum/Cargo.toml axum/Cargo.lock axum/src/main.rs codec/BUILD.bazel codec/src/main.rt
 bench/routes BUILD.bazel src/main.rt
 bench/batch Dockerfile bench.sh driver.mjs driver.test.mjs evidence.jq pg_hba.conf app/BUILD.bazel app/src/main.rt
 bench/reliability app/BUILD.bazel app/src/main.rt run.sh drill.mjs postgres.sh postgres.mjs failover.sh
