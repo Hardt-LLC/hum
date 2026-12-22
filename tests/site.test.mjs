@@ -19,7 +19,7 @@ test('a relative guide bundle includes a standalone starter even when tar change
 });
 
 test('the live-only guide cannot silently ignore an authentication configuration', () => {
-  for (const key of ['HUM_KEYS', 'HUM_NATIVE_KEYS', 'HUM_NATIVE_SESSION_TTL', 'HUM_NATIVE_RATE_LIMIT', 'HUM_NATIVE_TIMING', 'HUM_S3', 'HUM_IDENTITY', 'HUM_AUTH_MODE', 'HUM_ACCOUNTS', 'HUM_MAIL_DIR', 'HUM_REDIS', 'HUM_JOB_ROLE', 'HUM_WRITERS', 'HUM_PAGE_SCRIPT', 'HUM_VISITS', 'HUM_TRUST_TRACEPARENT', 'HUM_PRE_DRAIN_MS', 'HUM_MIGRATIONS_COMPAT', 'HUM_NATIVE_PG_BURST']) {
+  for (const key of ['HUM_KEYS', 'HUM_NATIVE_KEYS', 'HUM_NATIVE_SESSION_TTL', 'HUM_NATIVE_RATE_LIMIT', 'HUM_NATIVE_TIMING', 'HUM_NATIVE_SQLITE', 'HUM_NATIVE_LOGIN', 'HUM_S3', 'HUM_IDENTITY', 'HUM_AUTH_MODE', 'HUM_ACCOUNTS', 'HUM_MAIL_DIR', 'HUM_REDIS', 'HUM_JOB_ROLE', 'HUM_WRITERS', 'HUM_PAGE_SCRIPT', 'HUM_VISITS', 'HUM_TRUST_TRACEPARENT', 'HUM_PRE_DRAIN_MS', 'HUM_MIGRATIONS_COMPAT', 'HUM_NATIVE_PG_BURST']) {
     assert.throws(() => execFileSync('./hum', ['serve', 'site', '0'], {
       env: {...process.env, [key]: 'missing'}, timeout: 3000, stdio: 'pipe',
     }), {status: 1});
@@ -98,8 +98,8 @@ test('the overview and guide are independent Hum sessions, including a delayed s
     assert.deepEqual(packed, await readFile(join(projects, args.at(-1), 'app/src/main.rt')));
   }
   await catalog.getByRole('article', {name: 'Relay', exact: true}).getByRole('link', {name: 'Guide'}).click();
-  await plain.waitForURL(`${base}/docs/streams.html#relay`);
-  assert.equal(await plain.locator('#relay').count(), 1);
+  await plain.waitForURL(`${base}/docs/streams.html#native-relay`);
+  await plain.getByRole('heading', {name: 'Run native Relay'}).waitFor();
   await plain.goto(`${base}/docs/native.html#pack`);
   const binding = plain.locator('strong').filter({hasText:'127.0.0.1'});
   assert.equal(await binding.locator('code').textContent(), '127.0.0.1');

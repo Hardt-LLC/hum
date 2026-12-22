@@ -31,12 +31,16 @@ export COPYFILE_DISABLE=1
 tar -C "$stage/before" -cf - . | "$@" bash -euc '
     set -o pipefail
     stage=$(mktemp -d)
+    trap "rm -rf -- \"\$stage\"" EXIT
+    options=()
+    if [[ -n ${HUM_LOCAL_RATTLE+x} ]]; then options+=("--override_module=rattle=$HUM_LOCAL_RATTLE"); fi
     tar --no-same-owner -C "$stage" -xf -
     chmod -R u+rwX "$stage"
     bazel --batch --host_jvm_args=-Xmx900m --host_jvm_args=-XX:ActiveProcessorCount=4 \
-        run --lockfile_mode=off --symlink_prefix=/tmp/hum- --script_path=/tmp/hum-rattle-format \
+        run --lockfile_mode=off --symlink_prefix="$stage/hum-" --script_path="$stage/hum-rattle-format" "${options[@]}" \
         @rattle//tools/format/cli:rattle_format >&2
-    find "$stage" -type f -name "*.rt" -print0 | LC_ALL=C sort -z | xargs -0 /tmp/hum-rattle-format >&2
+    find "$stage" -type f -name "*.rt" -print0 | LC_ALL=C sort -z | xargs -0 "$stage/hum-rattle-format" >&2
+    rm -f -- "$stage"/hum-*
     tar -C "$stage" -cf - .
 ' | tar --no-same-owner -C "$stage/after" -xf -
 

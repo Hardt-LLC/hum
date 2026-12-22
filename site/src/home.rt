@@ -88,7 +88,7 @@ const EXAMPLES: &[Example] = &[
         guide: "triage.html", command: "hum new --triage inbox", archive: Some("triage"), demo: false },
     Example { app: "relay", name: "Relay", topic: "WebSockets · Live updates",
         task: "Open two browser tabs on one local server. Send an update from one and watch it arrive in the other without refreshing.",
-        guide: "streams.html#relay", command: "hum new --relay relay", archive: Some("relay"), demo: false },
+        guide: "streams.html#native-relay", command: "hum new --native --relay relay", archive: Some("native-relay"), demo: false },
     Example { app: "api", name: "Records API", topic: "JSON · Versioned writes",
         task: "Edit a record with curl, then send a second edit against the old revision. Inspect the conflict without overwriting the first edit.",
         guide: "sql.html#records", command: "hum new --api records", archive: Some("api"), demo: false },

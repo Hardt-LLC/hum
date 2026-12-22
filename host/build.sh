@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# Runs on Linux, either in the pinned image or on a trusted local toolchain.
+# Standard output is a tar stream; diagnostics must never be mixed into it.
+set -euo pipefail
+operation=$1; shift
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
+targets=() binaries=() options=()
+for package in "$@"; do
+    targets+=("//$package")
+    binaries+=("$package/${package##*/}")
+done
+if [[ $operation = test ]]; then
+    targets+=(//lib/hum:hum_test)
+    if [[ -f host/new.mjs ]]; then targets+=(//lib/hum_csv:hum_csv_test //lib/hum_pagination:hum_pagination_test); fi
+fi
+if [[ -n ${HUM_LOCAL_RATTLE+x} ]]; then
+    options+=("--override_module=rattle=$HUM_LOCAL_RATTLE")
+fi
+bazel --batch --host_jvm_args=-Xmx900m --host_jvm_args=-XX:ActiveProcessorCount=4 \
+    "$operation" --lockfile_mode=off --symlink_prefix="$tmp/hum-" "${options[@]}" "${targets[@]}" >&2
+cd "$tmp/hum-bin"
+for binary in "${binaries[@]}"; do test -s "$binary.verdict"; done
+if [[ -n ${HUM_LOCAL_RATTLE+x} ]]; then
+    # Include the bootstrap notices as well as the source distribution licenses.
+    mkdir "$tmp/upstream"
+    cp "$HUM_LOCAL_RATTLE/../LICENSE" "$HUM_LOCAL_RATTLE/../NOTICE" "$tmp/upstream/"
+    cp -R "$HUM_LOCAL_RATTLE/build/notices" "$tmp/upstream/"
+    licenses=$tmp
+else
+    licenses=/opt/licenses/runtime
+fi
+tar -czf "$tmp/rattle-licenses.tar.gz" -C "$licenses" upstream
+tar -chf - "${binaries[@]}" -C "$tmp" rattle-licenses.tar.gz

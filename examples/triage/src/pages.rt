@@ -12,7 +12,9 @@ impl Layout for Shell<'_> {
                     if account_id(self.req).is_some() { ui.el(A).href("/").text("Workspaces"); }
                     if self.req.has_browser_session() { ui.post("/_hum/session").with(|ui| {
                         ui.el(Button).class("bar-button").attr(Attr::Name, "logout").attr(Attr::Value, "1").text("Sign out");
-                    }); }
+                    }); } else if self.req.has_native_browser_session() {
+                        ui.post("/_hum/native/logout").with(|ui| { ui.el(Button).class("bar-button").text("Sign out"); });
+                    }
                 });
             });
         });

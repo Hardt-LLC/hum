@@ -629,6 +629,18 @@ test('native PostgreSQL binds text, rolls back refused moves and checks history 
   await sql('-c', 'CREATE ROLE hum LOGIN', '-c', 'CREATE DATABASE hum OWNER hum');
   const db = command => sql('-d', 'hum', '-c', command);
   // Stop all native listeners before the parent removes the socket volume.
+  await t.test('native migration status is read-only and apply is idempotent', async () => {
+    const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('HUM_')));
+    env.HUM_NATIVE_PG_SOCKET = socket;
+    const migrate = (...flags) => docker('./hum', ['migrate','--native','examples/api',...flags], {env});
+    assert.match((await migrate('--status')).stdout, /pending\thum-records-v1/);
+    await assert.rejects(migrate('--check'), {code:2});
+    assert.equal(await db("SELECT to_regclass('public.hum_migrations')"), '');
+    await migrate();
+    await migrate();
+    assert.match((await migrate('--check')).stdout, /1 applied, 0 pending/);
+    assert.equal(await db('SELECT id FROM hum_migrations'), 'hum-records-v1');
+  });
   await t.test('native sessions denied by quota cannot create SQL records', async t => {
     const {path, bot} = await nativeKeys(t);
     const port = await startNative(t, 4, 'api', undefined, socket, 1, path, undefined, {ttl: 60, rate: 1});

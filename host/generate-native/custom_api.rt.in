@@ -1,0 +1,15 @@
+//! App-owned routes and OpenAPI. Edit this file to extend the generated API.
+use hum::{ApiMethod, ApiOperation, ApiSchema, Database, HttpResult, Request, Response, Router, typed};
+
+const COUNT_PATH: &str = "/_custom/count";
+
+fn count(db: &Database, _: &Request) -> HttpResult {
+    let row = db.query("SELECT COUNT(*) AS count FROM resource_@RESOURCE@", vec![])?.pop().unwrap();
+    Ok(Response::json(200, row))
+}
+
+pub(super) fn register(app: &mut Router<Database>, ops: &mut Vec<ApiOperation>) {
+    app.read(COUNT_PATH, typed!(count; request));
+    ops.push(ApiOperation::new(ApiMethod::Get, COUNT_PATH, "Count @RESOURCE@")
+        .json_response(200, ApiSchema::object(vec![("count", ApiSchema::Integer(0, 2147483647), true)]), "Current number of @RESOURCE@"));
+}

@@ -1,7 +1,9 @@
 //! A bounded HTTP/1.1 socket loop for a loopback-published container.
 mod auth;
+mod live;
 mod persistence;
 pub(crate) mod postgres;
+pub(crate) mod sqlite;
 
 use auth::{Admission, Keys};
 use crate::{Page, Response, Router, Snapshot};
@@ -15,6 +17,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
+const LOGIN_STYLE: &str = include_str!("native/login.css");
 const MAX_HEAD: usize = 8192;
 const MAX_BODY: usize = 65536;
 const MAX_REPLY: usize = 2 * 1024 * 1024;
@@ -30,7 +33,29 @@ const DRAIN_MILLIS: u64 = 250;
 #[derive(Clone, Copy)]
 enum Inspect { Probe, Routes, Json, OpenApi }
 
-enum Launch { Direct, Serve, Inspect(Inspect) }
+#[derive(Clone, Copy)]
+enum MigrationMode { Manifest, Status, Check, Apply }
+
+impl MigrationMode {
+    fn report(self, steps: &[(&str, &str)], applied: usize) -> io::Result<()> {
+        if applied > steps.len() || (matches!(self, Self::Apply) && applied != steps.len()) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "Invalid migration status"));
+        }
+        let mut out = io::stdout().lock();
+        for (i, (id, _)) in steps.iter().enumerate() {
+            writeln!(out, "{}\t{}", if i < applied { "applied" } else { "pending" }, id)?;
+        }
+        writeln!(out, "{} applied, {} pending.", applied, steps.len() - applied)?;
+        out.flush()?;
+        if matches!(self, Self::Check) && applied != steps.len() { std::process::exit(2); }
+        Ok(())
+    }
+}
+
+enum Launch { Direct, Serve, Inspect(Inspect), Migrate(MigrationMode) }
+
+#[derive(Clone, Copy)]
+struct Assets { styled: bool, scripted: bool }
 
 /// Options for a loopback-published native HTTP site. No host services are enabled.
 pub struct Native {
@@ -40,12 +65,14 @@ pub struct Native {
     local_port: Option<u16>,
     launch: Launch,
     store: bool,
+    sqlite: bool,
     postgres: Option<postgres::Endpoint>,
     pg_pool: Option<usize>,
     pg_readers: usize,
     pg_burst: usize,
     timing: bool,
     stylesheet: Option<&'static str>,
+    script: Option<&'static str>,
 }
 
 impl Native {
@@ -54,7 +81,7 @@ impl Native {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "Expected 1 to 8 native workers"));
         }
         Ok(Self { workers, keys: None, keys_required: false, local_port: None, launch: Launch::Direct, store: false,
-                  postgres: None, pg_pool: None, pg_readers: 0, pg_burst: 0, timing: false, stylesheet: None })
+                  sqlite: false, postgres: None, pg_pool: None, pg_readers: 0, pg_burst: 0, timing: false, stylesheet: None, script: None })
     }
 
     /// No arguments selects the hosted worker. Native keys and storage require an explicit worker count.
@@ -74,7 +101,7 @@ impl Native {
             out.flush()?;
             std::process::exit(0);
         }
-        let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "Expected --hum-native [WORKERS [--keys [--sessions TTL] [--rate-limit REQUESTS]] [--store|[--timing] (--postgres|--postgres-tcp 127.0.0.1:PORT) [POOL [--readers COUNT [--burst N]]]]] (1 <= N < COUNT < POOL <= WORKERS <= 8; TTL 1..3600; REQUESTS 1..10000)");
+        let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "Expected --hum-native [WORKERS [--keys [--sessions TTL [--login]] [--rate-limit REQUESTS]] [--store|--sqlite|[--timing] (--postgres|--postgres-tcp 127.0.0.1:PORT) [POOL [--readers COUNT [--burst N]]]]] or --hum-migrate MODE [DATABASE]");
         let count = |s: &[u8]| -> io::Result<usize> {
             if s.len() == 1 && matches!(s[0], b'1'..=b'8') { Ok((s[0] - b'0') as usize) }
             else { Err(invalid()) }
@@ -84,6 +111,25 @@ impl Native {
             if value.starts_with('0') || !value.bytes().all(|b| b.is_ascii_digit()) { return Err(invalid()); }
             value.parse::<u16>().map_err(|_| invalid())
         };
+        if flag == b"--hum-migrate" {
+            let mut native = Self::new(1)?;
+            let mode = match next().ok_or_else(invalid)? {
+                b"manifest" => MigrationMode::Manifest, b"status" => MigrationMode::Status,
+                b"check" => MigrationMode::Check, b"apply" => MigrationMode::Apply,
+                _ => return Err(invalid()),
+            };
+            native.launch = Launch::Migrate(mode);
+            if !matches!(mode, MigrationMode::Manifest) {
+                match next().ok_or_else(invalid)? {
+                    b"--sqlite" => native.sqlite = true,
+                    b"--postgres" => native.postgres = Some(postgres::Endpoint::Unix),
+                    b"--postgres-tcp" => native.postgres = Some(postgres::Endpoint::Loopback(port(next().ok_or_else(invalid)?.strip_prefix(b"127.0.0.1:").ok_or_else(invalid)?)?)),
+                    _ => return Err(invalid()),
+                }
+            }
+            if next().is_some() { return Err(invalid()); }
+            return Ok(Some(native));
+        }
         let local_port = match flag {
             b"--hum-local" => Some(port(next().ok_or_else(invalid)?)?),
             b"--hum-native" => None,
@@ -104,6 +150,7 @@ impl Native {
         let mut storage = next();
         let keyed = storage == Some(b"--keys".as_slice());
         let (mut ttl, mut rate) = (0, 0);
+        let mut login = false;
         if keyed {
             let bounded = |value: Option<&[u8]>, max: usize| -> io::Result<usize> {
                 let s = value.ok_or_else(invalid)?;
@@ -112,7 +159,11 @@ impl Native {
                 if n > max { Err(invalid()) } else { Ok(n) }
             };
             storage = next();
-            if storage == Some(b"--sessions".as_slice()) { ttl = bounded(next(), 3600)?; storage = next(); }
+            if storage == Some(b"--sessions".as_slice()) {
+                ttl = bounded(next(), 3600)?;
+                storage = next();
+                if storage == Some(b"--login".as_slice()) { login = true; storage = next(); }
+            }
             if storage == Some(b"--rate-limit".as_slice()) { rate = bounded(next(), 10000)?; storage = next(); }
         }
         if storage == Some(b"--timing".as_slice()) {
@@ -121,6 +172,7 @@ impl Native {
         }
         if let Some(flag) = storage {
             if flag == b"--store" { native.store = true; }
+            else if flag == b"--sqlite" { native.sqlite = true; }
             else if flag == b"--postgres" || flag == b"--postgres-tcp" {
                 native.postgres = Some(if flag == b"--postgres" { postgres::Endpoint::Unix } else {
                     let address = std::str::from_utf8(next().ok_or_else(invalid)?).map_err(|_| invalid())?;
@@ -148,7 +200,7 @@ impl Native {
         }
         if native.timing && native.postgres.is_none() { return Err(invalid()); }
         // Authenticate the configuration before opening a store or migrating a database.
-        if keyed { native.keys = Some(Keys::load(ttl, rate)?); }
+        if keyed { native.keys = Some(Keys::load(ttl, rate, login)?); }
         Ok(Some(native))
     }
 
@@ -166,18 +218,35 @@ impl Native {
         self.stylesheet = Some(css);
         self
     }
+
+    /// Serve a trusted, compiled module on /app.js and load it on application pages.
+    pub fn script(mut self, js: &'static str) -> Self {
+        self.script = Some(js);
+        self
+    }
+
+    fn assets(&self) -> Assets { Assets { styled: self.stylesheet.is_some(), scripted: self.script.is_some() } }
 }
 
 struct Head<'a> {
     method: &'a str,
     target: &'a str,
     media: &'a str,
-    authorization: &'a str,
-    session: bool,
+    host: &'a str,
+    origin: Option<&'a str>,
+    authorization: Option<&'a str>,
+    cookie: Option<&'a str>,
+    lease: Option<auth::Lease>,
+    ws_key: Option<&'a str>,
+    socket_post: bool,
     user: &'a str,
     roles: &'a str,
     length: usize,
     close: bool,
+}
+
+impl Head<'_> {
+    fn session(&self) -> Option<crate::http::SessionKind> { self.lease.and_then(auth::Lease::session) }
 }
 
 fn loopback(host: &str) -> bool {
@@ -204,7 +273,8 @@ fn parse_head<'a>(input: &'a str, keys: Option<&Keys>) -> Result<Head<'a>, u16> 
         return Err(400);
     }
     let (mut host, mut origin, mut media, mut length) = (None, None, None, None);
-    let mut authorization = None;
+    let (mut authorization, mut cookie) = (None, None);
+    let mut upgrade = live::Upgrade::new();
     let mut close = false;
     for (i, line) in lines.enumerate() {
         if i >= 32 { return Err(431); }
@@ -212,12 +282,16 @@ fn parse_head<'a>(input: &'a str, keys: Option<&Keys>) -> Result<Head<'a>, u16> 
         if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') ||
            !value.bytes().all(|b| b == b'\t' || (32..=126).contains(&b)) { return Err(400); }
         let value = value.trim();
+        upgrade.header(name, value)?;
         if name.eq_ignore_ascii_case("Host") {
             if host.is_some() || !loopback(value) { return Err(403); }
             host = Some(value);
         } else if keys.is_some() && name.eq_ignore_ascii_case("Authorization") {
             if authorization.is_some() { return Err(401); }
             authorization = Some(value);
+        } else if keys.is_some_and(Keys::login_enabled) && name.eq_ignore_ascii_case("Cookie") {
+            if cookie.is_some() { return Err(401); }
+            cookie = Some(value);
         } else if name.eq_ignore_ascii_case("Origin") {
             if origin.is_some() { return Err(403); }
             origin = Some(value);
@@ -242,7 +316,7 @@ fn parse_head<'a>(input: &'a str, keys: Option<&Keys>) -> Result<Head<'a>, u16> 
             let bare = bare.trim();
             if !matches!(bare, "application/json" | "text/plain" | "application/x-www-form-urlencoded") { return Err(415); }
             media = Some(bare);
-        } else if name.eq_ignore_ascii_case("Transfer-Encoding") || name.eq_ignore_ascii_case("Upgrade") ||
+        } else if name.eq_ignore_ascii_case("Transfer-Encoding") ||
                   name.eq_ignore_ascii_case("Trailer") || name.eq_ignore_ascii_case("Expect") { return Err(400); }
         else if name.eq_ignore_ascii_case("Content-Encoding") { return Err(415); }
     }
@@ -253,8 +327,9 @@ fn parse_head<'a>(input: &'a str, keys: Option<&Keys>) -> Result<Head<'a>, u16> 
     let length = length.unwrap_or(0);
     if length != 0 && matches!(method, "GET" | "HEAD" | "OPTIONS") { return Err(400); }
     if length != 0 && media.is_none() { return Err(415); }
-    Ok(Head { method, target, length, media: media.unwrap_or(""), close, authorization: authorization.unwrap_or(""),
-        session: false, user: "", roles: "" })
+    let ws_key = upgrade.finish(method, origin, close, length)?;
+    Ok(Head { method, target, length, media: media.unwrap_or(""), close, host, origin, authorization, cookie,
+        ws_key, socket_post: false, lease: None, user: "", roles: "" })
 }
 
 fn reason(status: u16) -> &'static str {
@@ -262,7 +337,7 @@ fn reason(status: u16) -> &'static str {
         200 => "OK", 201 => "Created", 204 => "No Content", 205 => "Reset Content", 303 => "See Other", 304 => "Not Modified",
         400 => "Bad Request", 401 => "Unauthorized", 403 => "Forbidden", 404 => "Not Found", 405 => "Method Not Allowed",
         408 => "Request Timeout", 409 => "Conflict", 413 => "Content Too Large", 414 => "URI Too Long", 415 => "Unsupported Media Type", 422 => "Unprocessable Content",
-        429 => "Too Many Requests", 431 => "Request Header Fields Too Large", 500 => "Internal Server Error", 501 => "Not Implemented", 503 => "Service Unavailable", _ => "",
+        426 => "Upgrade Required", 429 => "Too Many Requests", 431 => "Request Header Fields Too Large", 500 => "Internal Server Error", 501 => "Not Implemented", 503 => "Service Unavailable", _ => "",
     }
 }
 
@@ -277,8 +352,23 @@ struct Reply {
 }
 
 // Check the final middleware response before any stored write can commit.
-fn checked(response: Response) -> Response {
-    if !matches!(response.kind(), "html" | "json" | "text" | "empty" | "redirect" | "native-css") {
+fn checked(head: &Head<'_>, response: Response) -> Response {
+    checked_size(live::checked(head, response))
+}
+
+fn sql_conflict(response: Response, read: bool) -> Response {
+    if !read {
+        if let Some(html) = response.conflict {
+            let mut page = Response::new(409, "html", html);
+            page.title = "Transaction conflict".to_string();
+            return checked_size(page);
+        }
+    }
+    Response::error(409, "Transaction conflict. Reload and try again.")
+}
+
+fn checked_size(response: Response) -> Response {
+    if !matches!(response.kind(), "html" | "json" | "text" | "empty" | "redirect" | "native-css" | "native-js" | "events" | "websocket" | "publish" | "native-events-head") {
         Response::error(501, "Response kind requires the Hum host")
     } else if response.body().len() > MAX_REPLY || response.title().len() > 4096 {
         Response::error(500, "Response too large")
@@ -286,12 +376,16 @@ fn checked(response: Response) -> Response {
 }
 
 impl Reply {
-    fn new(head: &mut String, head_only: bool, response: Response, close: bool, styled: bool, keyed: bool, timing: Option<postgres::Timing>) -> Self {
+    fn new(head: &mut String, head_only: bool, response: Response, close: bool, assets: Assets, keyed: bool, timing: Option<postgres::Timing>, cookie: Option<&str>) -> Self {
         head.clear();
         let status = response.status();
         let connection = if close { "close" } else { "keep-alive" };
-        let style_policy = if styled { " style-src 'self';" } else { "" };
-        write!(head, "HTTP/1.1 {} {}\r\nConnection: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: same-origin\r\nContent-Security-Policy: default-src 'none';{} form-action 'self'; frame-ancestors 'none'; base-uri 'none'\r\n", status, reason(status), connection, style_policy).unwrap();
+        let login = response.kind() == "native-login";
+        let style_policy = if assets.styled || login { " style-src 'self';" } else { "" };
+        let script_policy = if assets.scripted { " script-src 'self'; connect-src 'self';" } else { "" };
+        write!(head, "HTTP/1.1 {} {}\r\nConnection: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: same-origin\r\nContent-Security-Policy: default-src 'none';{}{} form-action 'self'; frame-ancestors 'none'; base-uri 'none'\r\n", status, reason(status), connection, style_policy, script_policy).unwrap();
+        if status == 426 { head.push_str("Upgrade: websocket\r\n"); }
+        if let Some(value) = cookie { head.push_str("Set-Cookie: "); head.push_str(value); head.push_str("\r\n"); }
         if let Some(timing) = timing { timing.write(head); }
         if keyed && status == 401 { head.push_str("WWW-Authenticate: Bearer realm=\"Hum\"\r\n"); }
         for (name, value) in [("Allow", response.allow()), ("Location", response.location())] {
@@ -303,24 +397,29 @@ impl Reply {
         else if status == 205 { head.push_str("Content-Length: 0\r\n\r\n"); }
         else {
             let mime = match response.kind() {
-                "html" => "text/html; charset=utf-8",
+                "html" | "native-login" => "text/html; charset=utf-8",
                 "native-css" => "text/css; charset=utf-8",
+                "native-js" => "text/javascript; charset=utf-8",
+                "native-events-head" => "text/event-stream; charset=utf-8",
                 "json" => "application/json", _ => "text/plain; charset=utf-8",
             };
             let mut length = response.body().len();
-            let link = if styled { "<link rel=\"stylesheet\" href=\"/app.css\">" } else { "" };
+            let link = if login { "<link rel=\"stylesheet\" href=\"/_hum/native/login.css\">" }
+                else if assets.styled { "<link rel=\"stylesheet\" href=\"/app.css\">" } else { "" };
+            let script = if assets.scripted { "<script type=\"module\" src=\"/app.js\"></script>" } else { "" };
             let before = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>";
             let icon = "</title><link rel=\"icon\" href=\"data:,\">";
             let after = "</head><body><div id=\"hum-root\">";
             let mut title = Page::new();
-            if response.kind() == "html" {
+            let html = login || response.kind() == "html";
+            if html {
                 title.text(response.title());
                 suffix = "</div></body></html>";
-                length += before.len() + title.html().len() + icon.len() + link.len() + after.len() + suffix.len();
+                length += before.len() + title.html().len() + icon.len() + link.len() + script.len() + after.len() + suffix.len();
             }
             write!(head, "Content-Type: {}\r\nContent-Length: {}\r\n\r\n", mime, length).unwrap();
-            if send_body && response.kind() == "html" {
-                for part in [before, title.html(), icon, link, after] { head.push_str(part); }
+            if send_body && html {
+                for part in [before, title.html(), icon, link, script, after] { head.push_str(part); }
             }
         }
         Self { response, suffix, send_body, close, sent: 0 }
@@ -364,31 +463,35 @@ fn head_end(bytes: &[u8], previous: usize) -> Option<usize> {
 }
 
 trait Handler {
-    /// Return a checked native response; any successful durable write is already on disk.
+    /// Commit and enqueue publications under the same writer guard. Only the socket owner sends them.
     #[unconfined]
-    fn response(&mut self, head: &Head<'_>, body: &str, timing: &mut Option<postgres::Timing>) -> Response;
+    fn response(&mut self, head: &Head<'_>, body: &str, timing: &mut Option<postgres::Timing>, hub: &live::Hub) -> Response;
 }
 
 impl<S> Handler for &mut Router<S> {
-    fn response(&mut self, head: &Head<'_>, body: &str, _timing: &mut Option<postgres::Timing>) -> Response {
-        checked(self.dispatch(head.method, head.target, head.user, head.session.then_some(crate::http::SessionKind::Native), head.roles, "", head.media, body))
+    fn response(&mut self, head: &Head<'_>, body: &str, _timing: &mut Option<postgres::Timing>, hub: &live::Hub) -> Response {
+        hub.committed(checked(head, self.dispatch(head.method, head.target, head.user, head.session(), head.roles, "", head.media, body)))
     }
 }
 
 impl<S> Handler for (&Routes<S>, &RwLock<S>) {
-    fn response(&mut self, head: &Head<'_>, body: &str, _timing: &mut Option<postgres::Timing>) -> Response {
-        checked(self.0.handle_native(self.1, head.method, head.target, head.media, body, head.user, head.roles, head.session))
+    fn response(&mut self, head: &Head<'_>, body: &str, _timing: &mut Option<postgres::Timing>, hub: &live::Hub) -> Response {
+        let response = self.0.handle_native(self.1, head.method, head.target, head.media, body, head.user, head.roles, head.session(), |r| {
+            if r.kind() == "publish" { hub.committed(checked(head, r)) } else { r }
+        });
+        checked(head, response)
     }
 }
 
 struct Site<'a, A> {
     app: A,
-    styled: bool,
+    assets: Assets,
     keys: Option<&'a Keys>,
+    hub: &'a live::Hub,
 }
 
 enum Turn { Wait, Progress, Done }
-enum Phase { Reading, Writing(Reply), Draining }
+enum Phase { Reading, Writing(Reply), Live(live::Stream), Draining }
 
 struct Client {
     stream: TcpStream,
@@ -456,11 +559,20 @@ impl Client {
         let mut head = parse_head(std::str::from_utf8(&bytes[..end]).map_err(|_| 400u16)?, site.keys)?;
         let frame_len = end + head.length;
         let complete = bytes.len() >= frame_len;
+        if head.ws_key.is_some() {
+            let route = crate::Route::parse(head.target).ok_or(400u16)?;
+            if route.path().starts_with("/_hum/") || (site.assets.styled && route.path() == "/app.css") ||
+               (site.assets.scripted && route.path() == "/app.js") { return Err(400); }
+        }
         let mut control = None;
         if let Some(keys) = site.keys {
-            match keys.admit(head.authorization, head.method, head.target, head.length, complete)? {
-                Admission::Principal(user, roles, session) => { head.user = user; head.roles = roles; head.session = session; }
-                Admission::Control(response) => { control = Some(response); }
+            let payload = if complete { Some(&bytes[end..frame_len]) } else { None };
+            match keys.admit(&head, payload)? {
+                Admission::Principal(user, roles, lease) => {
+                    head.user = user; head.roles = roles; head.lease = Some(lease);
+                }
+                Admission::Control(response, cookie) => { control = Some((response, cookie)); }
+                Admission::Pending => {},
             }
         }
         if !complete {
@@ -471,9 +583,23 @@ impl Client {
         let body = std::str::from_utf8(&bytes[end..frame_len]).map_err(|_| 400u16)?;
         self.requests += 1;
         let mut timing = None;
-        let response = match control { Some(response) => response, None => site.app.response(&head, body, &mut timing) };
+        let (response, cookie, assets) = match control {
+            Some((response, cookie)) => (response, cookie, Assets { styled: false, scripted: false }),
+            None => {
+                let response = site.app.response(&head, body, &mut timing, site.hub);
+                match live::open(site.hub, &head, response, &bytes[frame_len..])? {
+                    live::Outcome::Http(reply) => (reply, None, site.assets),
+                    live::Outcome::Live(stream) => {
+                        self.phase = Phase::Live(stream);
+                        self.input.clear();
+                        self.start = 0;
+                        return Ok(Turn::Progress);
+                    },
+                }
+            },
+        };
         self.phase = Phase::Writing(Reply::new(&mut self.output, head.method == "HEAD", response,
-            head.close || self.requests == MAX_REQUESTS, site.styled, site.keys.is_some(), timing));
+            head.close || head.ws_key.is_some() || self.requests == MAX_REQUESTS, assets, site.keys.is_some(), timing, cookie.as_deref()));
         self.since = Instant::now();
         self.start += frame_len;
         self.scanned = 0;
@@ -494,13 +620,14 @@ impl Client {
                 Ok(turn) => return turn,
                 Err(status) => {
                     let head_only = self.input[self.start..].starts_with(b"HEAD ");
-                    self.phase = Phase::Writing(Reply::new(&mut self.output, head_only, Response::error(status, reason(status)), true, site.styled, site.keys.is_some(), None));
+                    self.phase = Phase::Writing(Reply::new(&mut self.output, head_only, Response::error(status, reason(status)), true, site.assets, site.keys.is_some(), None, None));
                     self.since = now;
                 },
             }
         }
         match &mut self.phase {
             Phase::Reading => Turn::Progress,
+            Phase::Live(stream) => stream.tick(&mut self.stream, scratch, now, site),
             Phase::Writing(reply) => {
                 if !reading && now.duration_since(self.since) >= Duration::from_secs(WRITE_SECONDS) { return Turn::Done; }
                 match reply.write(&mut self.stream, &self.output) {
@@ -552,6 +679,15 @@ fn wait_ready(listener: &TcpListener, clients: &[Client], capacity: usize) -> io
     for client in clients {
         let (set, limit) = match &client.phase {
             Phase::Reading => (&mut read, Duration::from_secs(READ_SECONDS)),
+            Phase::Live(stream) => {
+                if stream.wants_write() { watch(&mut write, client.stream.as_raw_fd())?; }
+                else {
+                    watch(&mut read, client.stream.as_raw_fd())?;
+                    watch(&mut read, stream.wake_fd())?;
+                }
+                wait = wait.min(Duration::from_millis(250));
+                continue;
+            },
             Phase::Writing(_) => (&mut write, Duration::from_secs(WRITE_SECONDS)),
             Phase::Draining => (&mut read, Duration::from_millis(DRAIN_MILLIS)),
         };
@@ -637,13 +773,13 @@ impl<S> Router<S> {
     #[unconfined]
     pub fn run_native(mut self) -> io::Result<()> {
         Native::new(1)?.mount(&mut self)?;
-        self.serve_local(false, None, None)
+        self.serve_local(Assets { styled: false, scripted: false }, None, None)
     }
 
     #[unconfined]
-    fn serve_local(mut self, styled: bool, keys: Option<&Keys>, local_port: Option<u16>) -> io::Result<()> {
+    fn serve_local(mut self, assets: Assets, keys: Option<&Keys>, local_port: Option<u16>) -> io::Result<()> {
         let listener = bind(keys, local_port)?;
-        serve(&listener, Site { app: &mut self, styled, keys }, MAX_CLIENTS, &AtomicBool::new(false), None)
+        serve(&listener, Site { app: &mut self, assets, keys, hub: &live::Hub::new() }, MAX_CLIENTS, &AtomicBool::new(false), None)
     }
 }
 
@@ -718,8 +854,13 @@ impl Native {
             // Middleware and the socket writer see the same borrowed bytes.
             app.document("/app.css", Response::new(200, "native-css", css));
         }
+        if let Some(js) = self.script {
+            if js.len() > MAX_REPLY { return Err(io::Error::new(io::ErrorKind::InvalidInput, "Native script exceeds 2 MiB")); }
+            app.document("/app.js", Response::new(200, "native-js", js));
+        }
         let inspection = match &self.launch {
             Launch::Serve => None,
+            Launch::Migrate(_) => return Err(io::Error::new(io::ErrorKind::InvalidInput, "Migrations require a native SQL router")),
             Launch::Inspect(mode) => Some(*mode),
             Launch::Direct => {
                 let mut args = std::env::args();
@@ -742,9 +883,9 @@ impl Native {
     /// Serve one router and its optional embedded stylesheet. All workers share the same state.
     #[unconfined]
     pub fn serve<S: Send + Sync>(self, mut app: Router<S>) -> io::Result<()> {
-        if self.store || self.postgres.is_some() { return Err(io::Error::new(io::ErrorKind::InvalidInput, "This application does not support a native store")); }
+        if self.store || self.sqlite || self.postgres.is_some() { return Err(io::Error::new(io::ErrorKind::InvalidInput, "This application does not support a native store")); }
         self.mount(&mut app)?;
-        if self.workers == 1 { return app.serve_local(self.stylesheet.is_some(), self.keys.as_ref(), self.local_port); }
+        if self.workers == 1 { return app.serve_local(self.assets(), self.keys.as_ref(), self.local_port); }
         let (state, routes) = app.into_parts();
         self.workers(vec![(&routes, &RwLock::new(state)); self.workers])
     }
@@ -764,11 +905,12 @@ impl Native {
     #[unconfined]
     fn workers<A: Handler + Send>(&self, mut apps: Vec<A>) -> io::Result<()> {
         let workers = apps.len();
-        let styled = self.stylesheet.is_some();
+        let assets = self.assets();
+        let hub = &live::Hub::new();
         let keys = self.keys.as_ref();
         let listener = bind(keys, self.local_port)?;
         let stopping = AtomicBool::new(false);
-        if workers == 1 { return serve(&listener, Site { app: apps.pop().unwrap(), styled, keys }, MAX_CLIENTS, &stopping, None); }
+        if workers == 1 { return serve(&listener, Site { app: apps.pop().unwrap(), assets, keys, hub }, MAX_CLIENTS, &stopping, None); }
         let idle = self.postgres.map(|_| AtomicUsize::new(workers));
         thread::scope(|scope| {
             let mut handles = Vec::with_capacity(workers);
@@ -776,7 +918,7 @@ impl Native {
                 let capacity = MAX_CLIENTS / workers + if index < MAX_CLIENTS % workers { 1 } else { 0 };
                 let (listener, stopping, idle) = (&listener, &stopping, idle.as_ref());
                 let started = thread::Builder::new().spawn_scoped(scope, move || {
-                    let result = serve(listener, Site { app, styled, keys }, capacity, stopping, idle);
+                    let result = serve(listener, Site { app, assets, keys, hub }, capacity, stopping, idle);
                     if result.is_err() { stopping.store(true, Ordering::Relaxed); }
                     result
                 });
@@ -817,6 +959,13 @@ mod tests {
         assert_eq!(parse(&["--hum-native"]).unwrap().unwrap().workers, 1);
         assert_eq!(parse(&["--hum-native", "8"]).unwrap().unwrap().workers, 8);
         assert!(parse(&["--hum-native", "1", "--store"]).unwrap().unwrap().is_stored());
+        assert!(parse(&["--hum-native", "2", "--sqlite"]).unwrap().unwrap().sqlite);
+        assert!(parse(&["--hum-migrate", "check", "--sqlite"]).unwrap().unwrap().sqlite);
+        for args in [&["--hum-migrate", "apply"][..], &["--hum-migrate", "manifest", "--sqlite"],
+                     &["--hum-native", "1", "--sqlite", "--store"], &["--hum-native", "1", "--timing", "--sqlite"],
+                     &["--hum-native", "1", "--keys", "--login"], &["--hum-native", "1", "--login"]] {
+            assert!(parse(args).is_err());
+        }
         assert!(matches!(parse(&["--hum-native", "2", "--postgres"]).unwrap().unwrap().postgres, Some(postgres::Endpoint::Unix)));
         let tcp = parse(&["--hum-native", "8", "--postgres-tcp", "127.0.0.1:5432", "3", "--readers", "2"]).unwrap().unwrap();
         assert!(matches!(tcp.postgres, Some(postgres::Endpoint::Loopback(5432))));
@@ -914,7 +1063,7 @@ mod tests {
         let state = RwLock::new(state);
         for (method, path, shared) in [("GET", "/read", true), ("HEAD", "/read", true), ("HEAD", "/increment", false)] {
             thread::scope(|scope| {
-                let worker = scope.spawn(|| routes.handle_native(&state, method, path, "", "", "", "", false).status());
+                let worker = scope.spawn(|| routes.handle_native(&state, method, path, "", "", "", "", None, |r| r).status());
                 gate.wait(); // The handler holds its borrow until the next rendezvous.
                 let can_read = state.try_read().is_ok();
                 let can_write = state.try_write().is_ok();

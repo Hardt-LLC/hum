@@ -2,7 +2,37 @@
 
 Subscribe once to receive the next message without polling. A Rattle route chooses the channel; a separate write route decides what may be published. WebSocket clients can send and receive text. Server-sent event (SSE) clients receive the same updates over an ordinary HTTP response.
 
-## Run the Relay room {#relay}
+## Run native Relay {#native-relay}
+
+Create a native room from a Hum checkout. The CLI does not need Node, npm, `ws` or `HUM_PAGE_SCRIPT`. It compiles the reviewed `app.js` and stylesheet into the application. Use the [native build prerequisites](native.html#project).
+
+```sh
+./hum new --native --relay ../team-wire
+cd ../team-wire
+./hum dev
+```
+
+Open `http://127.0.0.1:4317/` in two tabs. Once both show **Live**, post a note in one. The other receives its WebSocket update without reloading. Pause and reconnect to catch up from `/history`. Without JavaScript the page is a read-only snapshot. History lives in memory unless you configure a [snapshot directory](native.html#store). For a private room, enable [native browser login](native.html#login) and sign in before opening the room. Admission lets you read and post; messages have no byline.
+
+To watch the same room over SSE, leave this running in a terminal:
+
+```sh
+curl -N http://127.0.0.1:4317/events
+```
+
+After `: connected`, post from the browser, or run the following in another terminal on the anonymous example. A `204` means the write was accepted; look for the tag and numbered entry in the first terminal. `/history` returns retained entries, not a delivery receipt.
+
+```sh
+base=http://127.0.0.1:4317
+tag=$(openssl rand -hex 16)
+curl -i -H 'Content-Type: text/plain' --data-binary \
+  "{\"kind\":\"Note\",\"body\":\"Shift started\",\"tag\":\"$tag\"}" "$base/socket"
+curl "$base/history"
+```
+
+**Native subscription limits.** A single listener admits 32 subscribers total across workers, channels and both transports. The 33rd gets `503`. Each subscriber can queue at most 64 messages or 128 KiB of framed output, whichever comes first; a slow reader is disconnected instead of blocking publishers. WebSocket upgrades require the exact same origin. Text messages are limited to 16 KiB; Relay further limits the post body to 320 UTF-8 bytes. A rejected WebSocket post closes the sender without broadcasting. The listener rechecks session validity for writes and delivery. Snapshot-backed Relay publishes only after the write commits. There is no replay queue or cross-process fan-out: subscribe first, then merge `/history` by ID, and check history rather than automatically resending after a disconnect.
+
+## Run hosted Relay {#relay}
 
 Relay is a shared team wire for notes, decisions and questions. To create a standalone room, run:
 
@@ -92,6 +122,6 @@ Channel names are case-sensitive: use 1–64 ASCII letters, digits, underscores,
 
 Subscriptions require the app's own origin. An ordinary HTTP write from an [allowed API origin](security.html) can publish after authorization. On stored and SQL routers the host first validates the publication, then commits the write, then notifies current subscribers. A sender disconnect during the write does not cancel delivery to the others.
 
-An upgrade must pass normal host, origin, quota and route checks before the protocol switches. An ordinary GET of a WebSocket route receives `426 Upgrade Required`. Once connected, binary messages are refused, and a rejected write closes the sender without notifying the channel. Send only one message at a time; submitting another before the previous write finishes closes the connection. The host checks the connection's credentials before writes, before deliveries and on a 15-second heartbeat. A revoked browser session cannot continue reading or writing new messages. Reconnect through the usual authenticated route.
+On the hosted server, an upgrade must pass normal host, origin, quota and route checks before the protocol switches. An ordinary GET of a WebSocket route receives `426 Upgrade Required`. Once connected, binary messages are refused, and a rejected write closes the sender without notifying the channel. Send only one message at a time; submitting another before the previous write finishes closes the connection. The host checks the connection's credentials before writes, before deliveries and on a 15-second heartbeat. A revoked browser session cannot continue reading or writing new messages. Reconnect through the usual authenticated route.
 
 There are at most 32 subscribers per server, counting both transports and all channels. Channel messages are limited to 16 KiB of UTF-8 before SSE framing; applications may enforce smaller limits. For SSE, each line is transmitted as data, and line endings are normalized to LF by the event-stream format. The host disconnects slow clients instead of queuing unlimited output. Server shutdown or worker loss closes the subscriptions. There is no replay, delivery receipt, or cross-process distribution: after a reconnect, fetch current state from an ordinary read route before relying on new updates.

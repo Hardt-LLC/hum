@@ -13,7 +13,7 @@ import tarfile
 import tempfile
 from urllib.request import build_opener, HTTPRedirectHandler
 
-VERSION = 'v0.1.0-alpha.22'
+VERSION = 'v0.1.0-alpha.23'
 URL = 'https://github.com/Hardt-LLC/hum/releases/download/' + VERSION + '/hum-cli.tar.gz'
 MIB = 1024 * 1024
 
@@ -74,7 +74,8 @@ def unpack(source, directory):
                 shutil.copyfileobj(src, dest)
     for path in ('hum', 'host/new.mjs', 'host/generate.mjs', 'host/generate-admin.mjs', 'host/admin.css',
                  'host/generate-query.mjs', 'host/generate-desk.mjs', 'host/doctor.mjs', 'package-lock.json',
-                 'host/native.files', 'host/new-native.sh', 'host/native.sh', 'host/native-ci.yml'):
+                 'host/native.files', 'host/new-native.sh', 'host/native.sh', 'host/native-ci.yml',
+                 'host/generate-native.sh', 'host/hosted.files', 'host/starters.json', 'deploy/sqlite/Dockerfile'):
         if not (directory / path).is_file():
             raise ValueError(f'Incomplete CLI archive: missing {path}')
     (directory / 'hum').chmod(0o700)
@@ -110,7 +111,7 @@ def install(args):
 case "${{1:-}}" in
   new|generate|doctor) exec {shlex.quote(str(payload / 'hum'))} "$@" ;;
   --version) echo {VERSION} ;;
-  --help|-h|'') echo 'Usage: hum new --list | hum new --native [--server|--api|--sql|--triage] [--ci] [--dry-run] <destination> | hum new [--server|--api|--sql|--jobs|--fieldnotes|--relay|--triage|--oncall] [--postgres] [--ci] [--dry-run] <destination> | hum generate resource <name> <field>:<text|integer|bool>... [--ci] [--dry-run] | hum generate models <name> <schema.json> [--admin] [--ci] [--dry-run] | hum generate models <name> <schema.json> --update [--previous old.json] [--check] [--plan-json] | hum generate models <name> <schema.json> --update [--previous old.json] --apply | hum doctor [--native] | hum --version' ;;
+  --help|-h|'') echo 'Usage: hum new --list | hum new --native [--server|--api|--sql|--triage|--relay] [--ci] [--dry-run] <destination> | hum new [--server|--api|--sql|--jobs|--fieldnotes|--relay|--triage|--oncall] [--postgres] [--ci] [--dry-run] <destination> | hum generate resource <name> <field>:<text|integer|bool>... [--native] [--ci] [--dry-run] | hum generate models <name> <schema.json> [--admin] [--ci] [--dry-run] | hum generate models <name> <schema.json> --update [--previous old.json] [--check] [--plan-json] | hum generate models <name> <schema.json> --update [--previous old.json] --apply | hum doctor [--native] | hum --version' ;;
   *) echo 'Use hum new or hum generate to create a project, then run ./hum inside it.' >&2; exit 2 ;;
 esac
 ''')

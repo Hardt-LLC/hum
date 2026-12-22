@@ -14,7 +14,25 @@ Try a missing brace or an unsupported method for the selected route. You’ll se
 
 The public demo runs the actual [Dispatch executable](https://github.com/Hardt-LLC/hum/blob/main/examples/dispatch/src/main.rt) in a Web Worker. A small adapter sends form and JSON requests through its worker protocol and executes its SQL using [sql.js](https://sql.js.org/). Each tab has a separate in-memory SQLite database. Reloading clears your edits. Your notes are not posted to GitHub Pages, and there is no shared server, account or private credential. Do not enter sensitive data.
 
-## Run a shared database {#start}
+## Run native Dispatch with SQLite {#native}
+
+For a shared board without a Node host, use the [native SQL starter and SQLite companion](native.html#sqlite). From a Hum checkout:
+
+```sh
+./hum new --native --sql ../shift
+cd ../shift
+mkdir -m 700 "$HOME/hum-dispatch-db"
+export HUM_NATIVE_SQLITE="$HOME/hum-dispatch-db"
+./hum build
+./hum migrate --status
+./hum migrate
+./hum migrate --check
+./hum serve
+```
+
+Open `http://127.0.0.1:4317/` and add a handoff. Restart with the same directory to keep the notes. The Docker launcher shares the private directory containing `app.sqlite` with the compiled SQLite companion; the application executable alone cannot open it. For PostgreSQL use [a native database endpoint](native.html#postgres) instead. After a conflict, read the current note; after a lost reply, do not assume the write rolled back or repeat it automatically.
+
+## Run a hosted shared database {#start}
 
 Use Node 24.16+ LTS or 26.1+ and the [build prerequisites](index.html#prerequisites). [Download the SQL starter](../hum-sql.tar.gz) and extract it into an empty directory:
 
@@ -64,4 +82,4 @@ In `app/src/main.rt`, `Shell` implements `Layout` and borrows the current reques
 
 ## Require an account {#access}
 
-Local guests share one anonymous identity. To distinguish users, enable [access keys](state.html#keys) or [a trusted issuer](identity.html#configure). A signed-in writer’s name comes from `req.user()`, never from the submitted JSON. All admitted users can resolve or reopen a note. Only its author or a user with the operator-assigned `moderator` role may remove it. The handler checks the current row again, independently of which buttons the browser displays. Seed and guest rows have no named owner: after enabling authentication, a moderator is needed to remove those rows.
+Local guests share one anonymous identity. For a native board, enable [machine keys](native.html#keys) or [script-free browser login](native.html#login). On the hosted board, enable [access keys](state.html#keys) or [a trusted issuer](identity.html#configure). A signed-in writer’s name comes from `req.user()`, never from the submitted JSON. All admitted users can resolve or reopen a note. Only its author or a user with the operator-assigned `moderator` role may remove it. The handler checks the current row again, independently of which buttons the browser displays. Seed and guest rows have no named owner: after enabling authentication, a moderator is needed to remove those rows.

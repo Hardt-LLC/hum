@@ -4,45 +4,27 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { writeAdapterPins } from './adapters.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
-// Source directory, regular files, and (only for the example) destination directory.
-export const template = [
-  ...readFileSync(join(root,'host/native.files'), 'utf8').trim().split('\n').map(row => {
-    const [dir, ...names] = row.split(' ');
-    return [dir, names];
-  }),
-  ...['lib/hum_csv', 'lib/hum_pagination', 'lib/hum_records', 'lib/hum_records/releases/alpha_10'].flatMap(dir => [
-    [dir, ['BUILD.bazel']], [`${dir}/src`, ['lib.rt']],
-  ]),
-  ['deploy', ['Caddyfile', 'compose.yaml', 'keys.yaml', 'identity.yaml', 'compat.yaml', 'Dockerfile']],
-  ['deploy/pg-tunnel', ['Dockerfile', 'main.go', 'go.mod', 'go.sum']],
-  ['host', ['worker.mjs', 'policy.mjs', 'server.mjs', 'http.mjs', 'auth.mjs', 'engine.mjs', 'store.mjs', 'sql.mjs', 'sql-worker.mjs', 'sqlite-file.mjs',
-    'identity.mjs', 'accounts.mjs', 'database.mjs', 'postgres.mjs', 'redis.mjs', 'adapters.mjs', 'doctor.mjs', 'migrate.mjs',
-    'diagnostics.mjs', 'openapi.mjs', 'package.mjs', 'pg-tunnel.sh', 'deploy.sh',
-    'security.mjs', 'files.mjs', 's3.mjs', 'streams.mjs', 'operations.mjs', 'inspect.mjs', 'export.mjs', 'watch.mjs', 'testing.mjs']],
-  ['web', ['hum.js', 'visit.js', 'wire.mjs', 'local.js', 'machine.js', 'process.js', 'elf-license.txt']],
-];
+const catalog = JSON.parse(readFileSync(join(root, 'host/starters.json'), 'utf8'));
+export const starters = Object.entries(catalog.apps);
 
-const flags = new Map([['--server', 'server'], ['--api', 'api'], ['--sql', 'dispatch'], ['--jobs', 'jobs'], ['--fieldnotes', 'fieldnotes'], ['--relay', 'relay'], ['--triage', 'triage'], ['--oncall', 'oncall']]);
+// Both the Pages publisher and the installed generator use these regular-file lists.
+export const template = ['native.files', 'hosted.files'].flatMap(file =>
+  readFileSync(join(root, 'host', file), 'utf8').trim().split('\n').map(row => {
+    const [dir, ...names] = row.trim().split(/\s+/);
+    return [dir, names];
+  }));
+const flags = new Map(starters.filter(([, app]) => app.archive && app.archive !== 'starter')
+  .map(([example, app]) => [`--${app.archive}`, example]));
 const sqlApps = new Set(['api', 'dispatch', 'jobs', 'fieldnotes', 'triage', 'oncall']);
-const examples = new Set(['counter', ...flags.values()]);
 function appFiles(example) {
-  return [
-    [`examples/${example}`, ['api', 'jobs', 'native'].includes(example) ? ['BUILD.bazel'] : ['BUILD.bazel', 'app.css'], 'app'],
-    [`examples/${example}/src`, example === 'triage' ? ['main.rt', 'pages.rt', 'billing.rt'] : ['main.rt'], 'app/src'],
-    ...(example === 'server' ? [['tests', ['board.test.mjs']]] : []),
-    ...(example === 'relay' ? [['examples/relay', ['app.js'], 'app'], ['tests', ['relay.test.mjs']]] : []),
-    ...(example === 'api' ? [['tests', ['records.test.mjs']]] : []),
-    ...(['triage', 'oncall'].includes(example) ? [['tests', [`${example}.test.mjs`]]] : []),
-  ];
+  const {files = [], tests = []} = catalog.apps[example];
+  return [[`examples/${example}`, ['BUILD.bazel', 'src/main.rt', ...files], 'app'], ['tests', tests]];
 }
-// The installed generator reads the same regular files as a checkout. Never package a whole directory.
-export const cliFiles = [...template, ...Array.from(examples).flatMap(appFiles), ...appFiles('native')]
-  .flatMap(([dir, files]) => files.map(file => join(dir, file))).concat('host/new.mjs', 'host/generate.mjs',
-    'host/generate-admin.mjs', 'host/generate-desk.mjs', 'host/admin.css', 'host/generate-query.mjs', 'host/ci.yml', 'package-lock.json',
-    'host/native.files', 'host/new-native.sh', 'host/native.sh', 'host/native-ci.yml');
+export const cliFiles = [...new Set([...template, ...starters.flatMap(([name]) => appFiles(name))]
+  .flatMap(([dir, files]) => files.map(file => join(dir, file))).concat(catalog.cli))];
 
 export function createProject(destination, example = 'counter', ci = false, customize, postgres = false) {
-  if (!examples.has(example)) throw new Error('Unknown starter.');
+  if (!Object.hasOwn(catalog.apps, example) || !catalog.apps[example].archive) throw new Error('Unknown starter.');
   const project = resolve(destination);
   const filesets = [...template, ...appFiles(example)];
   // The installed templates are private. The generated sources follow the
@@ -52,11 +34,10 @@ export function createProject(destination, example = 'counter', ci = false, cust
   mkdirSync(project, {mode: 0o700});
   try {
     for (const [from, files, to = from] of filesets) {
-      const dir = join(project, to);
-      if (to !== '.') mkdirSync(dir, { recursive: true });
       for (const file of files) {
         const source = join(root, from, file);
-        const target = join(dir, file);
+        const target = join(project, to, file);
+        mkdirSync(dirname(target), {recursive: true});
         const info = lstatSync(source);
         if (!info.isFile()) throw new Error(`Expected a regular file: ${source}`);
         if (to === 'app' && file === 'BUILD.bazel') {
@@ -72,8 +53,8 @@ export function createProject(destination, example = 'counter', ci = false, cust
         }
       }
     }
-    // include_str! resolves inside src/. Keep one editable stylesheet for both transports.
-    if (['server', 'dispatch', 'triage'].includes(example)) symlinkSync('../app.css', join(project, 'app/src/app.css'));
+    // include_str! resolves inside src/. Both transports share the editable assets.
+    for (const file of catalog.apps[example].embed ?? []) symlinkSync(`../${file}`, join(project, 'app/src', file));
     if (ci) {
       const workflow = join(project, '.github/workflows/hum.yml');
       mkdirSync(join(project, '.github/workflows'), {recursive: true});

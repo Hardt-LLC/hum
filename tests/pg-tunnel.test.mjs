@@ -134,6 +134,12 @@ test('native SQL over verified TLS and SCRAM', {skip: process.env.HUM_TEST_NATIV
   // No server listens on the connector's own loopback. Probe and application sessions must independently fail over.
   socket = await tunnel('up', {...clientAuth, HUM_PG_HOST:'127.0.0.1', HUM_PG_FALLBACK_HOST:'primary'});
   assert.equal(await tunnel('socket'), socket);
+  const migrate = (...flags) => exec('./hum', ['migrate','--native','examples/api',...flags], {env:{...env,HUM_NATIVE_PG_TUNNEL:name}});
+  assert.match((await migrate('--status')).stdout, /0 applied, 1 pending/);
+  await assert.rejects(migrate('--check'), {code:2});
+  assert.equal(await db("SELECT to_regclass('public.hum_migrations') IS NULL"), 't');
+  await migrate();
+  assert.match((await migrate('--check')).stdout, /1 applied, 0 pending/);
   const reserve = createServer().listen(0, '127.0.0.1');
   await once(reserve, 'listening');
   const port = reserve.address().port;

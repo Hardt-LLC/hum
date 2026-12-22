@@ -1,0 +1,487 @@
+//! A shared, bounded subscription registry. Socket I/O belongs exclusively to the
+//! owning HTTP worker; publishers never wait for another worker's network I/O.
+use super::{Handler, Head, Site, Turn, READ_SECONDS, WRITE_CHUNK, WRITE_SECONDS, DRAIN_MILLIS, retry};
+use super::auth::Lease;
+use crate::Response;
+use std::collections::VecDeque;
+use std::io::{Read, Write};
+use std::net::{Shutdown, TcpStream};
+use std::os::{fd::AsRawFd, unix::net::UnixDatagram};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, Instant};
+
+const MAX_TEXT: usize = 16384;
+const MAX_SUBSCRIBERS: usize = 32;
+const MAX_FRAGMENTS: usize = 128;
+const MAX_QUEUED: usize = 64;
+// Wire bytes, not payload bytes: even the largest legal multiline SSE event fits.
+const MAX_QUEUED_BYTES: usize = 128 * 1024;
+const HEARTBEAT: u64 = 15;
+const POLICY: &str = "Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: same-origin\r\nContent-Security-Policy: default-src 'none'; frame-ancestors 'none'; base-uri 'none'\r\n";
+
+pub(super) struct Upgrade<'a> {
+    connection: bool, websocket: bool, version: bool, key: Option<&'a str>, extensions: bool, protocols: bool,
+}
+
+fn token(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+}
+
+impl<'a> Upgrade<'a> {
+    pub(super) fn new() -> Self {
+        Self { connection:false, websocket:false, version:false, key:None, extensions:false, protocols:false }
+    }
+    pub(super) fn header(&mut self, name: &str, value: &'a str) -> Result<(), u16> {
+        if name.eq_ignore_ascii_case("Connection") {
+            if value.split(',').any(|v| v.trim().eq_ignore_ascii_case("upgrade")) { self.connection = true; }
+        } else if name.eq_ignore_ascii_case("Upgrade") {
+            if self.websocket || !value.eq_ignore_ascii_case("websocket") { return Err(400); }
+            self.websocket = true;
+        } else if name.get(..14).is_some_and(|prefix| prefix.eq_ignore_ascii_case("sec-websocket-")) {
+            let field = &name[14..];
+            if field.eq_ignore_ascii_case("Key") {
+                let b = value.as_bytes();
+                // 16 octets in canonical base64: 21 full symbols, two bits, ==.
+                if self.key.is_some() || b.len() != 24 || &b[22..] != b"==" || !b"AQgw".contains(&b[21]) ||
+                    !b[..21].iter().all(|c| c.is_ascii_alphanumeric() || matches!(*c, b'+' | b'/')) { return Err(400); }
+                self.key = Some(value);
+            } else if field.eq_ignore_ascii_case("Version") {
+                if self.version || value != "13" { return Err(400); }
+                self.version = true;
+            } else if field.eq_ignore_ascii_case("Extensions") {
+                // No extension is negotiated, including the browser's typical permessage-deflate.
+                // Validate offer syntax anyway; quoted values must reduce to a token (RFC 6455 §9.1).
+                if self.extensions { return Err(400); }
+                for offer in value.split(',') {
+                    let mut parts = offer.split(';');
+                    if !token(parts.next().unwrap_or("").trim()) { return Err(400); }
+                    for parameter in parts {
+                        let (name, v) = parameter.trim().split_once('=').map_or((parameter.trim(), None), |(n,v)| (n.trim(),Some(v.trim())));
+                        if !token(name) { return Err(400); }
+                        if let Some(v) = v {
+                            let unquoted = v.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or(v);
+                            if !token(unquoted) { return Err(400); }
+                        }
+                    }
+                }
+                self.extensions = true;
+            } else if field.eq_ignore_ascii_case("Protocol") {
+                if self.protocols { return Err(400); }
+                for (i, item) in value.split(',').enumerate() {
+                    let item = item.trim();
+                    if i >= 32 || !token(item) || value.split(',').take(i).any(|prev| prev.trim() == item) { return Err(400); }
+                }
+                self.protocols = true;
+            } else { return Err(400); }
+        }
+        Ok(())
+    }
+    pub(super) fn finish(self, method: &str, origin: Option<&str>, close: bool, length: usize) -> Result<Option<&'a str>, u16> {
+        if !self.websocket && !self.connection && self.key.is_none() && !self.version && !self.extensions && !self.protocols { return Ok(None); }
+        if method != "GET" || close || length != 0 || !self.websocket || !self.connection || !self.version || self.key.is_none() { return Err(400); }
+        // parse_head independently matches this origin byte-for-byte against the checked loopback Host.
+        if origin.is_none() { return Err(403); }
+        Ok(self.key)
+    }
+}
+
+// RFC 6455 §4.2.2: the SHA-1 challenge is protocol identification, not authentication.
+// The validated base64 key and GUID are exactly 60 bytes; padding always takes two blocks.
+fn accept_key(key: &str) -> String {
+    let mut padded = [0u8; 128];
+    padded[..24].copy_from_slice(key.as_bytes());
+    padded[24..60].copy_from_slice(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+    padded[60] = 0x80;
+    padded[120..].copy_from_slice(&480u64.to_be_bytes());
+    let mut h = [0x67452301u32, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0];
+    for block in padded.chunks_exact(64) {
+        let mut w = [0u32; 80];
+        for (i, b) in block.chunks_exact(4).enumerate() { w[i] = u32::from_be_bytes([b[0],b[1],b[2],b[3]]); }
+        for i in 16..80 { w[i] = (w[i-3] ^ w[i-8] ^ w[i-14] ^ w[i-16]).rotate_left(1); }
+        let [mut a, mut b, mut c, mut d, mut e] = h;
+        for (i, word) in w.iter().enumerate() {
+            let (f,k) = match i {
+                0..=19 => ((b & c) | (!b & d), 0x5a827999), 20..=39 => (b ^ c ^ d, 0x6ed9eba1),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8f1bbcdc), _ => (b ^ c ^ d, 0xca62c1d6),
+            };
+            let t = a.rotate_left(5).wrapping_add(f).wrapping_add(e).wrapping_add(k).wrapping_add(*word);
+            e = d; d = c; c = b.rotate_left(30); b = a; a = t;
+        }
+        for (i,v) in [a,b,c,d,e].into_iter().enumerate() { h[i] = h[i].wrapping_add(v); }
+    }
+    let mut digest = [0u8; 20];
+    for (i,v) in h.iter().enumerate() { digest[i*4..i*4+4].copy_from_slice(&v.to_be_bytes()); }
+    let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut answer = String::with_capacity(28);
+    for part in digest.chunks(3) {
+        let x = (part[0] as usize) << 16 | (part[1] as usize) << 8 | part.get(2).copied().unwrap_or(0) as usize;
+        for shift in [18,12,6] { answer.push(alphabet[(x >> shift) & 63] as char); }
+        answer.push(if part.len() == 3 { alphabet[x & 63] as char } else { '=' });
+    }
+    answer
+}
+
+// Runs on the final middleware result, inside the handler's transaction and before commit.
+pub(super) fn checked(head: &Head<'_>, response: Response) -> Response {
+    let kind = response.kind();
+    if head.ws_key.is_some() && kind != "websocket" && response.status() < 400 {
+        return Response::error(400, "This route does not accept WebSockets");
+    }
+    if head.socket_post && kind != "publish" && response.status() < 400 {
+        return Response::error(400, "A WebSocket message requires a publication");
+    }
+    if !matches!(kind, "publish" | "events" | "websocket") { return response; }
+    let channel = response.title();
+    if channel.is_empty() || channel.len() > 64 || !channel.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b)) {
+        return Response::error(500, "Invalid channel name");
+    }
+    if kind == "publish" {
+        if !matches!(head.method, "POST" | "PUT" | "PATCH" | "DELETE") { return Response::error(405, "Publishing requires a write route"); }
+        if response.status() != 204 || response.body().len() > MAX_TEXT { return Response::error(500, "Invalid publication"); }
+    } else {
+        if response.status() != 200 || !response.body().is_empty() { return Response::error(500, "Invalid subscription"); }
+        if !matches!(head.method, "GET" | "HEAD") { return Response::error(405, "Subscriptions require GET"); }
+        if kind == "websocket" && head.ws_key.is_none() { return Response::error(426, "A WebSocket upgrade is required"); }
+    }
+    response
+}
+
+fn ws_frame(op: u8, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(payload.len() + 4);
+    out.push(0x80 | op);
+    if payload.len() < 126 { out.push(payload.len() as u8); }
+    else { out.push(126); out.extend_from_slice(&(payload.len() as u16).to_be_bytes()); }
+    out.extend_from_slice(payload);
+    out
+}
+
+fn sse_frame(text: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(text.len() + 8);
+    out.extend_from_slice(b"data: ");
+    let mut cr = false;
+    for byte in text.bytes() {
+        if byte == b'\r' || (byte == b'\n' && !cr) { out.extend_from_slice(b"\ndata: "); }
+        else if byte != b'\n' { out.push(byte); }
+        cr = byte == b'\r';
+    }
+    out.extend_from_slice(b"\n\n");
+    out
+}
+
+type Packet = Arc<Vec<u8>>;
+struct Inbox { pending: VecDeque<Packet>, bytes: usize, overflow: bool, notify: UnixDatagram }
+struct Member { channel: String, ws: bool, inbox: Weak<Mutex<Inbox>> }
+pub(super) struct Hub { members: Mutex<Vec<Member>>, pub(super) publishing: Mutex<()> }
+
+impl Hub {
+    pub(super) fn new() -> Self { Self { members: Mutex::new(Vec::new()), publishing: Mutex::new(()) } }
+    #[unconfined]
+    fn subscribe(&self, channel: &str, ws: bool) -> Result<(Arc<Mutex<Inbox>>,UnixDatagram), u16> {
+        let mut members = self.members.lock().unwrap();
+        members.retain(|m| m.inbox.strong_count() != 0);
+        if members.len() >= MAX_SUBSCRIBERS { return Err(503); }
+        let (notify, wake) = UnixDatagram::pair().map_err(|_| 503u16)?;
+        notify.set_nonblocking(true).map_err(|_| 503u16)?;
+        wake.set_nonblocking(true).map_err(|_| 503u16)?;
+        let inbox = Arc::new(Mutex::new(Inbox { pending:VecDeque::new(), bytes:0, overflow:false, notify }));
+        members.push(Member { channel:channel.to_string(), ws, inbox:Arc::downgrade(&inbox) });
+        Ok((inbox,wake))
+    }
+    pub(super) fn committed(&self, response: Response) -> Response {
+        if response.kind() == "publish" { self.publish(&response); }
+        response
+    }
+    fn publish(&self, response: &Response) {
+        // One encoding per transport, shared by all of its current subscribers. No history,
+        // no per-channel allocation for absent readers, and a hard count even for empty events.
+        let (mut ws, mut sse): (Option<Packet>, Option<Packet>) = (None,None);
+        let mut members = self.members.lock().unwrap();
+        members.retain(|member| {
+            let Some(inbox) = member.inbox.upgrade() else { return false; };
+            if member.channel.as_str() == response.title() {
+                let mut q = inbox.lock().unwrap();
+                if !q.overflow {
+                    let frame = if member.ws { ws.get_or_insert_with(|| Arc::new(ws_frame(1,response.body().as_bytes()))) }
+                                else { sse.get_or_insert_with(|| Arc::new(sse_frame(response.body()))) };
+                    if q.pending.len() >= MAX_QUEUED || frame.len() > MAX_QUEUED_BYTES - q.bytes {
+                        q.overflow = true; q.pending.clear(); q.bytes = 0;
+                    } else {
+                        // One nonblocking local signal while nonempty, including the gap before select.
+                        if q.pending.is_empty() && q.notify.send(&[1]).is_err() { q.overflow = true; }
+                        q.bytes += frame.len(); q.pending.push_back(Arc::clone(frame));
+                    }
+                }
+            }
+            true
+        });
+    }
+}
+
+// A complete frame borrows its wire storage. Only fragmented messages need reassembly.
+struct Input { bytes: Vec<u8>, start: usize, message: Vec<u8>, fragments: usize, since: Instant }
+enum Action<'a> { Text(&'a str), Ping(&'a [u8]), Pong, Close(&'a [u8]), Fragment }
+
+fn text(bytes: &[u8]) -> Result<Action<'_>,u16> {
+    let s = std::str::from_utf8(bytes).map_err(|_| 1007u16)?;
+    if bytes.contains(&0) { return Err(1008); }
+    Ok(Action::Text(s))
+}
+
+impl Input {
+    fn append(&mut self, data: &[u8], now: Instant) {
+        if self.start == self.bytes.len() && self.fragments == 0 { self.since = now; }
+        if self.start != 0 {
+            self.bytes.copy_within(self.start..,0);
+            self.bytes.truncate(self.bytes.len() - self.start);
+            self.start = 0;
+        }
+        self.bytes.extend_from_slice(data);
+    }
+    fn next(&mut self, now: Instant) -> Result<Option<Action<'_>>,u16> {
+        let b = &mut self.bytes[self.start..];
+        // A complete frame can wait behind another handler. Only missing wire bytes time out.
+        let incomplete = if (!b.is_empty() || self.fragments != 0) && now.duration_since(self.since) >= Duration::from_secs(READ_SECONDS) { Err(1008) } else { Ok(None) };
+        if b.len() < 2 { return incomplete; }
+        let op = b[0] & 15;
+        let fin = b[0] & 128 != 0;
+        let n = b[1] & 127;
+        if b[0] & 0x70 != 0 || b[1] & 128 == 0 || !matches!(op,0|1|2|8|9|10) || (op >= 8 && (!fin || n > 125)) { return Err(1002); }
+        if (op == 0 && self.fragments == 0) || ((op == 1 || op == 2) && self.fragments != 0) { return Err(1002); }
+        if op == 2 { return Err(1003); }
+        let (length, header) = match n {
+            126 => {
+                if b.len() < 4 { return incomplete; }
+                let n = u16::from_be_bytes([b[2],b[3]]) as usize;
+                if n < 126 { return Err(1002); }
+                (n,4usize)
+            },
+            127 => {
+                if b.len() < 10 { return incomplete; }
+                if b[2] & 128 != 0 || b[2..8].iter().all(|x| *x == 0) { return Err(1002); }
+                return Err(1009); // All minimally encoded 64-bit lengths exceed MAX_TEXT.
+            },
+            _ => (n as usize,2usize),
+        };
+        if length > MAX_TEXT || (op == 0 && (self.fragments >= MAX_FRAGMENTS || length > MAX_TEXT - self.message.len())) { return Err(1009); }
+        let begin = header + 4;
+        let end = begin + length;
+        if b.len() < end { return incomplete; }
+        let mask = [b[header],b[header+1],b[header+2],b[header+3]];
+        let payload = &mut b[begin..end];
+        for (i,v) in payload.iter_mut().enumerate() { *v ^= mask[i%4]; }
+        self.start += end;
+        let action = match op {
+            1 if fin => text(payload)?,
+            1 => { self.message.clear(); self.message.extend_from_slice(payload); self.fragments = 1; Action::Fragment },
+            0 => {
+                self.message.extend_from_slice(payload);
+                self.fragments += 1;
+                if fin { self.fragments = 0; text(&self.message)? } else { Action::Fragment }
+            },
+            8 => {
+                if length == 1 { return Err(1002); }
+                if length >= 2 {
+                    let code = u16::from_be_bytes([payload[0],payload[1]]);
+                    if !matches!(code,1000..=1003|1007..=1014|3000..=4999) { return Err(1002); }
+                    if std::str::from_utf8(&payload[2..]).is_err() { return Err(1007); }
+                }
+                Action::Close(payload)
+            },
+            9 => Action::Ping(payload),
+            _ => Action::Pong,
+        };
+        if self.fragments == 0 { self.since = now; }
+        Ok(Some(action))
+    }
+}
+
+pub(super) enum Outcome { Http(Response), Live(Stream) }
+pub(super) struct Stream {
+    ws: bool, lease: Option<Lease>, target: String, origin: String,
+    inbox: Arc<Mutex<Inbox>>, wake: UnixDatagram, input: Input,
+    output: Option<Packet>, sent: usize, writing: Instant,
+    established: bool, closing: bool, draining: Option<Instant>,
+    heartbeat: Instant, require_pong: bool, auth_time: Instant,
+}
+
+#[unconfined]
+pub(super) fn open(hub: &Hub, head: &Head<'_>, response: Response, extra: &[u8]) -> Result<Outcome,u16> {
+    match response.kind() {
+        "publish" => return Ok(Outcome::Http(Response::empty(204))),
+        "events" if head.method == "HEAD" => return Ok(Outcome::Http(Response::new(200,"native-events-head",""))),
+        "events" | "websocket" => {}, _ => return Ok(Outcome::Http(response)),
+    }
+    let ws = response.kind() == "websocket";
+    if !ws && !extra.is_empty() { return Err(400); } // No incoming SSE messages or HTTP pipelining after subscription.
+    let (inbox,wake) = hub.subscribe(response.title(),ws)?;
+    let header = if ws {
+        let key = head.ws_key.ok_or(400u16)?;
+        format!("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n{}\r\n", accept_key(key), POLICY)
+    } else { format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nConnection: close\r\nX-Accel-Buffering: no\r\n{}\r\n: connected\n\n", POLICY) };
+    let now = Instant::now();
+    Ok(Outcome::Live(Stream {
+        ws, wake, lease:head.lease, target:if ws { head.target.to_string() } else { String::new() },
+        origin:if ws { head.origin.ok_or(403u16)?.to_string() } else { String::new() }, inbox,
+        input:Input { bytes:extra.to_vec(), start:0, message:Vec::new(), fragments:0, since:now },
+        output:Some(Arc::new(header.into_bytes())), sent:0, writing:now, established:false, closing:false, draining:None,
+        heartbeat:now, require_pong:false, auth_time:now,
+    }))
+}
+
+impl<A: Handler> Site<'_, A> {
+    fn live_active(&self, lease: Option<&Lease>) -> bool {
+        match (self.keys,lease) {
+            (None,None) => true, (Some(keys),Some(lease)) => keys.revalidate(lease,false).is_ok(), _ => false,
+        }
+    }
+    #[unconfined]
+    fn live_post(&mut self, lease: Option<&Lease>, target: &str, origin: &str, body: &str) -> Result<(), u16> {
+        if target.starts_with("/_hum/") { return Err(1008); }
+        let host = origin.strip_prefix("http://").ok_or(1008u16)?;
+        let (user,roles) = match (self.keys,lease) {
+            (None,None) => ("",""), (Some(keys),Some(lease)) => keys.revalidate(lease,true).map_err(|_| 1008u16)?,
+            _ => return Err(1008),
+        };
+        let head = Head { method:"POST", target, media:"text/plain", length:body.len(), host, origin:Some(origin), ws_key:None,
+            authorization:None, cookie:None, lease:lease.copied(), user, roles, close:false, socket_post:true };
+        let response = self.app.response(&head,body,&mut None,self.hub);
+        if response.kind() != "publish" { return Err(if response.status() >= 500 { 1011 } else { 1008 }); }
+        Ok(())
+    }
+}
+
+impl Stream {
+    pub(super) fn wants_write(&self) -> bool { self.output.is_some() }
+    pub(super) fn wake_fd(&self) -> i32 { self.wake.as_raw_fd() }
+    fn queue(&mut self, packet: Packet, now: Instant) {
+        self.output = Some(packet); self.sent = 0; self.writing = now;
+    }
+    fn close_code(&mut self, code: u16, now: Instant) -> Turn {
+        // Never insert a close frame inside an unfinished frame or before the 101.
+        if !self.ws || !self.established || self.sent != 0 { return Turn::Done; }
+        self.closing = true; self.queue(Arc::new(ws_frame(8,&code.to_be_bytes())),now); Turn::Progress
+    }
+    #[unconfined]
+    pub(super) fn tick<A: Handler>(&mut self, socket: &mut TcpStream, scratch: &mut [u8], now: Instant, site: &mut Site<'_,A>) -> Turn {
+        if let Some(since) = self.draining {
+            if now.duration_since(since) >= Duration::from_millis(DRAIN_MILLIS) { return Turn::Done; }
+            return match socket.read(scratch) { Ok(0) => Turn::Done, Ok(_) => Turn::Progress, Err(e) if retry(&e) => Turn::Wait, Err(_) => Turn::Done };
+        }
+        // Recheck immediately before every write (including partial writes). Idle sessions
+        // are checked too, without spending quota and without storing the machine secret.
+        if !self.closing && (self.output.is_some() || now.duration_since(self.auth_time) >= Duration::from_millis(250)) {
+            if !site.live_active(self.lease.as_ref()) { return self.close_code(1008,now); }
+            self.auth_time = now;
+        }
+        if let Some(out) = &self.output {
+            if now.duration_since(self.writing) >= Duration::from_secs(WRITE_SECONDS) { return Turn::Done; }
+            let end = out.len().min(self.sent + WRITE_CHUNK);
+            match socket.write(&out[self.sent..end]) {
+                Ok(0) => return Turn::Done, Ok(n) => self.sent += n,
+                Err(e) if retry(&e) => return Turn::Wait, Err(_) => return Turn::Done,
+            }
+            if self.sent == out.len() {
+                self.output = None; self.sent = 0; self.established = true;
+                if self.closing {
+                    if socket.shutdown(Shutdown::Write).is_err() { return Turn::Done; }
+                    self.draining = Some(now);
+                }
+            }
+            return Turn::Progress;
+        }
+        let mut progress = false;
+        let mut need_read = true;
+        if self.ws {
+            match self.input.next(now) {
+                Err(code) => return self.close_code(code,now),
+                Ok(None) => {},
+                Ok(Some(action)) => {
+                    need_read = false; progress = true;
+                    match action {
+                        Action::Text(s) => if let Err(code) = site.live_post(self.lease.as_ref(),&self.target,&self.origin,s) { return self.close_code(code,Instant::now()); },
+                        Action::Ping(b) => { let packet = Arc::new(ws_frame(10,b)); self.queue(packet,now); },
+                        Action::Close(b) => { let packet = Arc::new(ws_frame(8,b)); self.closing = true; self.queue(packet,now); return Turn::Progress; },
+                        Action::Pong => self.require_pong = false,
+                        Action::Fragment => {},
+                    }
+                },
+            }
+        }
+        if need_read {
+            match socket.read(scratch) {
+                Ok(0) => return Turn::Done,
+                Ok(n) => { if !self.ws { return Turn::Done; } self.input.append(&scratch[..n],now); progress = true; },
+                Err(e) if retry(&e) => {}, Err(_) => return Turn::Done,
+            }
+        }
+        if self.output.is_none() && now.duration_since(self.heartbeat) >= Duration::from_secs(HEARTBEAT) {
+            if self.require_pong { return Turn::Done; }
+            self.heartbeat = now; self.require_pong = self.ws;
+            self.queue(Arc::new(if self.ws { ws_frame(9,&[]) } else { b": keep-alive\n\n".to_vec() }),now);
+        }
+        let next = {
+            let mut q = self.inbox.lock().unwrap();
+            if q.overflow { return Turn::Done; }
+            if self.output.is_some() { return Turn::Progress; }
+            let packet = q.pending.pop_front();
+            if let Some(p) = &packet {
+                q.bytes -= p.len();
+                if q.pending.is_empty() && self.wake.recv(&mut [0]).is_err() { return Turn::Done; }
+            }
+            packet
+        };
+        if let Some(p) = next { self.queue(p,Instant::now()); return Turn::Progress; }
+        if progress { Turn::Progress } else { Turn::Wait }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn handshake_vectors() {
+        assert_eq!(accept_key("dGhlIHNhbXBsZSBub25jZQ=="),"s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
+        assert_eq!(accept_key("AAAAAAAAAAAAAAAAAAAAAA=="),"ICX+Yqv66kxgM0FcWaLWlFLwTAI=");
+    }
+    #[test]
+    fn multiline_events_cannot_introduce_sse_fields() {
+        assert_eq!(sse_frame("one\r\nevent: two\n\rid: three\r").as_slice(), b"data: one\ndata: event: two\ndata: \ndata: id: three\ndata: \n\n");
+    }
+    #[test]
+    fn invalid_frame_headers_fail_before_reading_a_declared_payload() {
+        let now = Instant::now();
+        for (bytes,code) in [(b"\xc1\x80".as_slice(),1002), (b"\x09\x80",1002), (b"\x89\xfe",1002),
+                              (b"\x80\x80",1002), (b"\x81\xfe\x00\x7d",1002),
+                              (b"\x81\xff\x00\x00\x00\x00\x00\x01\x00\x00",1009)] {
+            let mut input = Input { bytes:bytes.to_vec(), start:0, message:Vec::new(), fragments:0, since:now };
+            assert!(matches!(input.next(now),Err(c) if c == code));
+        }
+    }
+    #[test]
+    fn scheduling_delay_expires_incomplete_input_but_not_a_buffered_frame() {
+        let now = Instant::now();
+        let late = now + Duration::from_secs(READ_SECONDS);
+        let mut input = Input { bytes:Vec::new(), start:0, message:Vec::new(), fragments:0, since:now };
+        input.append(b"\x81\x81\0\0\0\0x", now);
+        assert!(matches!(input.next(late),Ok(Some(Action::Text("x")))));
+        for prefix in [b"\x81".as_slice(), b"\x81\xfe", b"\x81\x81\0\0\0\0"] {
+            input.bytes.clear(); input.start = 0;
+            input.append(prefix, now);
+            assert!(matches!(input.next(late),Err(1008)));
+        }
+    }
+    #[test]
+    fn queue_overrun_disconnects_only_the_lagging_channel_member() {
+        let hub = Hub::new();
+        let (old,_old_wake) = hub.subscribe("one",false).unwrap();
+        let (other,other_wake) = hub.subscribe("two",true).unwrap();
+        for _ in 0..MAX_QUEUED { hub.publish(&Response::publish("one","waiting")); }
+        let (new,wake) = hub.subscribe("one",true).unwrap();
+        hub.publish(&Response::publish("one","fresh"));
+        assert_eq!(wake.recv(&mut [0]).unwrap(),1);
+        assert_eq!(other_wake.recv(&mut [0]).unwrap_err().kind(),std::io::ErrorKind::WouldBlock);
+        assert!(old.lock().unwrap().overflow);
+        assert!(other.lock().unwrap().pending.is_empty());
+        assert_eq!(new.lock().unwrap().pending.pop_front().unwrap().as_slice(), b"\x81\x05fresh");
+    }
+}

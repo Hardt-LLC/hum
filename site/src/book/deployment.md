@@ -38,13 +38,14 @@ For **native** projects, use the [native command guide](native.html#project). `h
 
 `hum new --list`
 : List all starters. Pass `--dry-run` before the destination to preview project creation without writing files.
-`hum new --native [--server|--api|--sql|--triage] [--ci] [--dry-run] <destination>`
+`hum new --native [--server|--api|--sql|--triage|--relay] [--ci] [--dry-run] <destination>`
 : Create a [native Rattle HTTP app](native.html#project) without Node or npm. Omit the second flag for the counter. Run `./hum dev` in the new directory after configuring any required storage or keys.
 `hum new [--server|--api|--sql|--jobs|--fieldnotes|--relay|--triage|--oncall] [--postgres] [--ci] [--dry-run] <destination>`
 : With `--api`, `--sql`, `--jobs`, `--fieldnotes`, `--oncall` or `--triage`, add `--postgres` to generate pinned PostgreSQL manifests. Run `npm ci --prefix host --ignore-scripts` and set `HUM_DATABASE` before starting. The flag does not connect to a database or run npm during creation.
 : Choose `--oncall` for the [incident desk and Gin migration guide](gin.html). Use `HUM_VISITS=1 ./hum watch` for [partial page navigation](views.html#visits) on a hosted HTTP router. You can also enable it with `dev`, `serve` or at image build time with `release`. It uses the same module slot as `HUM_PAGE_SCRIPT`; do not set both.
 : Create a [snapshot server](http.html#start) with `--server`, a [versioned records API](sql.html#records) with `--api`, [Dispatch](dispatch-app.html#start) with `--sql`, a [background job service](jobs.html#reports) with `--jobs`, [Fieldnotes](fieldnotes.html) with `--fieldnotes`, [Relay](streams.html#relay) with `--relay`, [Triage](triage.html) with `--triage`, or a [counter](first-app.html#package) without a flag. Add `--ci` for a [GitHub Actions check](#tests). The parent directory must exist and the destination must not. In a framework checkout use `./hum new` instead. Generated projects use SQLite by default when storage is needed. Relay includes pinned WebSocket manifests under `host/`. Commit both manifests so CI can restore the adapter. Run `./hum add websocket` before testing locally.
-`hum generate resource <name> <field>:<text|integer|bool>... [--ci] [--dry-run]`
+`hum generate resource <name> <field>:<text|integer|bool>... [--native] [--ci] [--dry-run]`
+: Add `--native` for a [Rattle resource with SQLite or PostgreSQL](native.html#resource). The generator requires Bash and awk, not Node. Build before using [native migration commands](native.html#migrations).
 : [Generate a standalone SQL API](first-app.html#generate-resource) with a migration, typed inputs, OpenAPI and HTTP tests. Preview with `hum generate resource tickets title:text priority:integer active:bool --dry-run`. Remove `--dry-run` to create `tickets`, then run `cd tickets && ./hum test`. Use `./hum generate` in a framework checkout.
 `hum generate models <name> <schema.json> [--admin] [--ci] [--dry-run]`
 : [Generate related SQL resources](first-app.html#generate-models) with search, sorting, summaries and reference traversal. Declare parents before children. Add `--admin` for [server-rendered pages and a role-protected API](first-app.html#admin). The command reads a local JSON file, not an existing database. It does not overwrite a project or rewrite applied migrations.
@@ -106,12 +107,12 @@ If a check fails, look above the watch status line for the compiler’s original
 
 In a starter, `./hum test` builds the app, runs the Rattle library tests, then runs `tests/*.test.mjs` if present. The server starter includes a [test client example](http.html#testing) that submits a form and completes the new task over HTTP. Adapt this test when changing the example routes.
 
-In a full checkout, use Python 3.8+ for the installer tests and Node 24.16+ LTS or 26.1+, and install the pinned adapters and browser dependencies first. The command builds the examples and [this site](index.html#site) and runs the Node tests. Render the site to exercise the browser examples:
+In a full checkout, use Python 3.8+ for the installer tests, Node 24.16+ LTS or 26.1+ for hosted and browser tests, and Go 1.20+ for the static publisher. Install the pinned adapters and browser dependencies first. The test command builds the examples and [this site](index.html#site). Render the site from those binaries to exercise the browser examples:
 
 ```
 npm ci --ignore-scripts
 ./hum test
-node site/build.mjs
+bash site/build.sh
 HUM_BROWSER=chrome npm run test:browser
 HUM_BROWSER=chrome npm run test:site
 HUM_BROWSER=chrome npm run test:export

@@ -1,10 +1,10 @@
 # Triage
 
-Triage is a team SaaS starter with private workspaces and a shared issue inbox. Each workspace has its own owner, subscription, monthly issue allowance, payment ledger and access log. Use **native PostgreSQL and machine keys** for a private service API, or the [hosted server with browser accounts](#start) for interactive signup and login. Both run the same workspace permissions, transactions and migrations. Hosted forms work with JavaScript disabled.
+Triage gives each workspace an owner, shared issue inbox, subscription, monthly issue allowance, payment ledger and access log. Use native SQLite or PostgreSQL with provisioned keys for a private API or [local browser login](#native-login). Choose the [hosted server](#start) for self-service signup. Both run the same workspace permissions, transactions and migrations. The account and issue forms work without JavaScript.
 
 ## Deploy the private native API {#native}
 
-This walkthrough runs the Rattle executable and PostgreSQL on one trusted Docker host. The API requires a bearer credential on **every** request, including the directory and `/app.css`. Triage refuses unkeyed native startup **before connecting to or migrating PostgreSQL**. It has no anonymous mode, browser login, cookie authentication or incoming TLS. Do not publish the port beyond loopback, paste keys into URLs, or put them in browser storage.
+This walkthrough runs the Rattle executable and PostgreSQL on one trusted Docker host. In the bearer-only configuration below, every request requires a key, including the directory and `/app.css`. Triage refuses unkeyed native HTTP startup before opening the database. It has no anonymous mode or incoming TLS. Do not publish the port beyond loopback, paste keys into URLs, or put them in browser storage.
 
 **Build.** Use the [native build prerequisites](native.html) and run this from the Hum checkout (or use an installed `hum` for the first command). The release image contains the application and its stylesheet, not the compiler, key file, database or Node host. Transfer the image to the trusted target host if it is not the build machine.
 
@@ -90,7 +90,21 @@ as_user operator -o /dev/null -w '%{http_code}\n' --json '{"revision":2,"payment
 as_user operator "$billing?payment=auth-demo"
 ```
 
-**Operate.** Native keys are loaded at startup; restart the app after replacing the private mapping (recreate the container's bind mount if the file was replaced by rename). Persist and back up the PostgreSQL data separately from secrets. Restore the same key labels only for the same principals. If a write's reply is lost, inspect the affected issue or billing history before retrying. This API does not process payments. Starter permits 20 new issues per database calendar month, Team 200, and each workspace has 24 seats including pending invitations. See [key-file limits and optional rate limits](native.html#keys), [SQL transaction limits](sql.html#transactions) and the [protected API reference](#api). For interactive access, use hosted accounts rather than distributing machine credentials to browsers.
+**Operate.** Native keys are loaded at startup; restart the app after replacing the private mapping (recreate the container's bind mount if the file was replaced by rename). Persist and back up the PostgreSQL data separately from secrets. Restore the same key labels only for the same principals. If a write's reply is lost, inspect the affected issue or billing history before retrying. This API does not process payments. Starter permits 20 new issues per database calendar month, Team 200, and each workspace has 24 seats including pending invitations. See [key-file limits and optional rate limits](native.html#keys), [SQL transaction limits](sql.html#transactions) and the [protected API reference](#api).
+
+## Sign in to native Triage {#native-login}
+
+In the generated native Triage project, use the private native key file from the [API walkthrough](#native). For a new inbox backed by SQLite instead of PostgreSQL:
+
+```sh
+mkdir -m 700 "$HOME/hum-inbox-db"
+HUM_NATIVE_SQLITE="$HOME/hum-inbox-db" HUM_NATIVE_KEYS="$keys" \
+  HUM_NATIVE_SESSION_TTL=300 HUM_NATIVE_LOGIN=1 ./hum dev
+```
+
+Open `http://127.0.0.1:4317/_hum/native/login`, enter your own provisioned key, then create a workspace. **Sign out** ends that browser session. To use the existing PostgreSQL inbox instead, replace `HUM_NATIVE_SQLITE` with its `HUM_NATIVE_PG_SOCKET` setting; these stores do not synchronize. A key signs you in as the same `native:USER` that it uses for API requests, not as a hosted account. Workspace invitations still apply. To test an invitation, sign in with a different key label in a separate browser profile.
+
+This is a script-free login, not public signup. Use only a trusted loopback host without untrusted services on other ports. See [native cookie scope and session limits](native.html#login). Keep the hosted service for existing hosted users unless their workspace explicitly invites their new native identities.
 
 ## Open your first hosted workspace {#start}
 
@@ -260,6 +274,8 @@ The client cannot choose a reporter or audit actor, or submit a role when accept
 ## Persistence and tests {#persistence}
 
 The **hosted** starter uses `.hum/data/app.sqlite` by default. To run the example directly from the checkout, use `HUM_DATABASE=.hum/data/triage.sqlite HUM_ACCOUNTS=.hum/data/triage-accounts.sqlite ./hum dev examples/triage`. Use an empty application database, not a database from another example. For [PostgreSQL](postgres.html), set `HUM_DATABASE` to the application database URL. Accounts still use their own SQLite file. Keep both stores when backing up or restoring. Re-registering the same username in a new account store does not recover membership. Restarting requires signing in again, but does not clear invitations, issues or history.
+
+**From alpha.22 to alpha.23.** Browser login does not convert accounts or move data between databases. To keep a PostgreSQL inbox, retain its endpoint and key labels. Stop old writers, back up the database, then inspect the updated executable with [native migration status and check](native.html#migrations) before restarting. Starting a new SQLite directory creates a separate inbox, not a copy of your PostgreSQL workspaces.
 
 **From alpha.21 to alpha.22.** Native Triage uses the existing schema; it does not rename accounts or grant machine keys access to older workspaces. Back up your stores, retain the hosted login for existing members and follow the [native invitation flow](#native) for any machine that should join them. Do not point Triage at an application database belonging to a different starter.
 

@@ -1,0 +1,124 @@
+//! One private connection to the SQLite companion. No DSNs or paths on the wire.
+use super::{Handler, Head, Launch, MigrationMode, Native, checked, postgres};
+use crate::http::Routes;
+use crate::sql::Backend;
+use crate::{Database, Json, Response, Router, dispatch};
+use std::cell::Cell;
+use std::io::{self, BufRead, BufReader, Write};
+use std::os::unix::net::UnixStream;
+use std::rc::Rc;
+use std::sync::Mutex;
+use std::time::Duration;
+
+struct Connection { socket: BufReader<UnixStream>, active: bool }
+
+impl Connection {
+    fn open() -> io::Result<Self> {
+        let socket = UnixStream::connect("/tmp/hum-sqlite.sock")?;
+        // The first exchange can apply the entire migration suffix (five-minute driver budget).
+        socket.set_read_timeout(Some(Duration::from_secs(330)))?;
+        socket.set_write_timeout(Some(Duration::from_secs(2)))?;
+        Ok(Self { socket: BufReader::new(socket), active: false })
+    }
+
+    // Null is a synchronized refusal. An incomplete or malformed frame loses
+    // the session; in particular, never retry an unacknowledged commit.
+    fn exchange(&mut self, frame: &str) -> Option<Json> {
+        self.socket.get_mut().write_all(frame.as_bytes()).ok()?;
+        let mut bytes = Vec::new();
+        loop {
+            let data = self.socket.fill_buf().ok()?;
+            if data.is_empty() { return None; }
+            let end = data.iter().position(|&b| b == b'\n');
+            let n = end.unwrap_or(data.len());
+            if bytes.len() + n > 65536 { return None; }
+            if end.is_some() && bytes.is_empty() {
+                let value = Json::parse(std::str::from_utf8(&data[..n]).ok()?)?;
+                self.socket.consume(n + 1);
+                return Some(value);
+            }
+            bytes.extend_from_slice(&data[..n]);
+            self.socket.consume(if end.is_some() { n + 1 } else { n });
+            if end.is_some() { return Json::parse(std::str::from_utf8(&bytes).ok()?); }
+        }
+    }
+}
+
+pub(crate) struct Lease(Cell<Option<Connection>>);
+
+impl Lease {
+    pub(crate) fn request(&self, read: bool, frame: &str) -> Option<Json> {
+        let mut conn = self.0.take()?;
+        if !conn.active {
+            let begin = if read { "[\"begin\",true]\n" } else { "[\"begin\",false]\n" };
+            match conn.exchange(begin)? {
+                Json::Bool(true) => conn.active = true,
+                Json::Null => { self.0.set(Some(conn)); return None; },
+                _ => return None,
+            }
+        }
+        let reply = conn.exchange(frame)?;
+        self.0.set(Some(conn));
+        Some(reply)
+    }
+}
+
+struct Lane { routes: Routes<Database>, idle: Mutex<Option<Connection>> }
+
+impl Handler for &Lane {
+    fn response(&mut self, head: &Head<'_>, body: &str, _: &mut Option<postgres::Timing>, hub: &super::live::Hub) -> Response {
+        // Serialize the entire dispatch, not individual SQL calls. Take the
+        // connection back even if the handler moved its Database elsewhere.
+        let mut idle = self.idle.lock().unwrap();
+        let unavailable = || Response::error(503, "SQLite session lost. Check stored state before retrying.");
+        let Some(conn) = idle.take() else { return unavailable(); };
+        let lease = Rc::new(Lease(Cell::new(Some(conn))));
+        let guard = Rc::new(Cell::new(false));
+        let read_only = matches!(head.method, "GET" | "HEAD" | "OPTIONS");
+        let mut db = Database { blocked: guard.clone(), read_only, calls: Cell::new(0), backend: Backend::Sqlite(lease.clone()) };
+        let response = checked(head, self.routes.handle_local(&mut db, head.method, head.target, head.media, body, head.user, head.roles, head.session()));
+        let failed = guard.get() || db.blocked.get();
+        guard.set(true);
+        let Some(mut conn) = lease.0.take() else { return unavailable(); };
+        if conn.active {
+            let commit = dispatch::commit_sql(response.status(), failed, conn.active);
+            let frame = if commit { "[\"commit\"]\n" } else { "[\"rollback\"]\n" };
+            let result = conn.exchange(frame);
+            conn.active = false;
+            match result {
+                Some(Json::Bool(true)) => {},
+                // Only a rejected commit with confirmed rollback can return false.
+                Some(Json::Bool(false)) if commit => {
+                    *idle = Some(conn);
+                    return super::sql_conflict(response, read_only);
+                },
+                _ => return unavailable(),
+            }
+        }
+        *idle = Some(conn);
+        if dispatch::sql_status(response.status(), failed) != response.status() { Response::error(500, "Database operation failed") }
+        else { hub.committed(response) }
+    }
+}
+
+impl Native {
+    /// Use the explicitly selected local SQLite companion or PostgreSQL endpoint.
+    pub fn serve_sql(self, mut app: Router<Database>, user: &'static str, database: &'static str, steps: &'static [(&'static str, &'static str)]) -> io::Result<()> {
+        if !self.sqlite { return self.serve_postgres(app, user, database, steps); }
+        if !app.reads_only() { return Err(io::Error::new(io::ErrorKind::InvalidInput, "Native SQL requires read-only GET handlers")); }
+        let manifest = crate::sql::migration_steps(&[crate::query::Migration::History(steps)], false)?;
+        let invalid = || io::Error::new(io::ErrorKind::InvalidData, "Could not open or migrate SQLite database");
+        if let Launch::Migrate(mode) = self.launch {
+            let action = if matches!(mode, MigrationMode::Apply) { "migrate" } else { "status" };
+            let reply = Connection::open()?.exchange(&format!("[\"{}\",{}]\n", action, manifest)).ok_or_else(invalid)?;
+            return mode.report(steps, reply.as_u32().ok_or_else(invalid)? as usize);
+        }
+        self.mount(&mut app)?;
+        let mut conn = Connection::open()?;
+        if !matches!(conn.exchange(&format!("[\"open\",{}]\n", manifest)), Some(Json::Bool(true))) { return Err(invalid()); }
+        conn.socket.get_mut().set_read_timeout(Some(Duration::from_secs(10)))?;
+        let (_, routes) = app.into_parts();
+        let lane = Lane { routes, idle: Mutex::new(Some(conn)) };
+        self.workers(vec![&lane; self.workers])
+    }
+}
