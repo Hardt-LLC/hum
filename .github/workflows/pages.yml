@@ -19,7 +19,8 @@ jobs:
     # The experimental Rattle toolchain is for trusted sources only.
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    # The final legacy starter rebuilds proofs after the current starters.
+    timeout-minutes: 45
     services:
       redis:
         image: redis:7.4-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
