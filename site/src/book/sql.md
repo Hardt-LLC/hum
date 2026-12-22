@@ -494,7 +494,7 @@ Ok(Response::empty(204))
 
 PostgreSQL receives one group of bound statements, not a concatenated SQL script. SQLite executes the same group in one worker exchange. A statement error invalidates the entire request, including any earlier writes. A zero count does **not** stop later statements: use `expect_one` to veto the transaction, or ordinary `execute` calls if the next operation depends on the count. Success is not a commit receipt.
 
-Batching reduces exchanges, not the number of commits. Four `execute` calls in the same handler already share a transaction. In [alpha.21](benchmark.html#native-batch) the batch path parsed each statement again while single writes could reuse a plan. Native batches now [share prepared statements](native.html#postgres) with single writes. Measure both paths with your database connection and workload.
+Batching reduces exchanges, not the number of commits. Four `execute` calls in the same handler already share a transaction. Native batches [share prepared statements](native.html#postgres) with single writes. In the [mixed read and write experiment](benchmark.html#native-batch), batching improved throughput with every pool, but read latency increased with three dedicated writers. Measure both operations separately on your workload.
 
 A group holds 1–16 static `INSERT`, `UPDATE` or `DELETE` statements. Each consumes one of the 128 statements per request and has its own 8,192-byte SQL and 64-binding limits. The entire encoded group must fit in 65,536 bytes. Reads, `RETURNING`, transaction commands and nested batches are not allowed.
 
