@@ -99,14 +99,16 @@ impl Request {
     }
 
     fn authorize(&self, policy: Policy) -> Option<Response> {
-        if self.user().is_none() { return Some(Response::error(401, "Authentication required")); }
-        let allowed = match policy {
+        let authenticated = self.user().is_some();
+        let satisfied = authenticated && match policy {
             Policy::User => true,
             Policy::Session => self.has_session(),
             Policy::AnyRole(roles) => roles.iter().any(|role| self.has_role(role)),
             Policy::AllRoles(roles) => roles.iter().all(|role| self.has_role(role)),
         };
-        if allowed { None } else { Some(Response::error(403, "Forbidden")) }
+        dispatch::policy_denial(authenticated, satisfied).map(|status| {
+            Response::error(status, if status == 401 { "Authentication required" } else { "Forbidden" })
+        })
     }
 
     /// Check the stored owner or an application-selected role, never a submitted user ID.
@@ -662,24 +664,24 @@ impl<S> Routes<S> {
 impl<S> Router<S> {
     /// Dispatch without a socket. Supply the bare media type, not its charset parameters.
     pub fn handle(&mut self, method: &str, target: &str, content_type: &str, body: &str) -> Response {
-        self.routes.handle_local(&mut self.state, method, target, content_type, body, "", "", None)
+        self.dispatch(method, target, "", None, "", "", false, content_type, body)
     }
 
-    pub(crate) fn dispatch(&mut self, method: &str, target: &str, user: &str, session: Option<SessionKind>, roles: &str, id: &str, content_type: &str, body: &str) -> Response {
-        self.routes.dispatch(State::Local(&mut self.state), method, target, user, session, roles, id, content_type, body, |r| r)
+    pub(crate) fn dispatch(&mut self, method: &str, target: &str, user: &str, session: Option<SessionKind>, roles: &str, id: &str, trusted_upload: bool, content_type: &str, body: &str) -> Response {
+        self.routes.dispatch(State::Local(&mut self.state), method, target, user, session, roles, id, trusted_upload, content_type, body, |r| r)
     }
 }
 
 impl<S> Routes<S> {
     pub(crate) fn handle_local(&self, state: &mut S, method: &str, target: &str, content_type: &str, body: &str, user: &str, roles: &str, session: Option<SessionKind>) -> Response {
-        self.dispatch(State::Local(state), method, target, user, session, roles, "", content_type, body, |r| r)
+        self.dispatch(State::Local(state), method, target, user, session, roles, "", true, content_type, body, |r| r)
     }
 
     pub(crate) fn handle_native(&self, state: &RwLock<S>, method: &str, target: &str, content_type: &str, body: &str, user: &str, roles: &str, session: Option<SessionKind>, on_write: impl FnOnce(Response) -> Response) -> Response {
-        self.dispatch(State::Shared(state), method, target, user, session, roles, "", content_type, body, on_write)
+        self.dispatch(State::Shared(state), method, target, user, session, roles, "", true, content_type, body, on_write)
     }
 
-    fn dispatch(&self, state: State<'_, S>, method: &str, target: &str, user: &str, session: Option<SessionKind>, roles: &str, id: &str, content_type: &str, body: &str, on_write: impl FnOnce(Response) -> Response) -> Response {
+    fn dispatch(&self, state: State<'_, S>, method: &str, target: &str, user: &str, session: Option<SessionKind>, roles: &str, id: &str, trusted_upload: bool, content_type: &str, body: &str, on_write: impl FnOnce(Response) -> Response) -> Response {
         if target.len() > 4096 { return Response::error(414, "Target too long"); }
         let bodyless = matches!(method, "GET" | "HEAD" | "OPTIONS");
         if body.contains('\0') || (bodyless && !body.is_empty()) { return Response::error(400, "Unexpected body"); }
@@ -699,7 +701,7 @@ impl<S> Routes<S> {
                 Some(data) => Body::Form(data),
                 None => return Response::error(400, "Invalid form"),
             },
-            "hum/upload" if !id.is_empty() => match Json::parse(body) {
+            "hum/upload" if trusted_upload => match Json::parse(body) {
                 Some(value) => Body::Upload(value),
                 None => return Response::error(400, "Invalid upload metadata"),
             },
@@ -795,7 +797,7 @@ impl<S> Router<S> {
             },
             None => "",
         };
-        Some(self.dispatch(method.as_ref(), target.as_ref(), user.as_ref(), session.then_some(SessionKind::Browser), roles, id, content_type.as_ref(), body.as_ref()))
+        Some(self.dispatch(method.as_ref(), target.as_ref(), user.as_ref(), session.then_some(SessionKind::Browser), roles, id, !id.is_empty(), content_type.as_ref(), body.as_ref()))
     }
 
     /// Reserve stdout for the host protocol. Each input line gets exactly one reply.

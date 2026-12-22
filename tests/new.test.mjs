@@ -11,7 +11,7 @@ import { cliFiles, createProject } from '../host/new.mjs';
 const generator = fileURLToPath(new URL('../host/new.mjs', import.meta.url));
 const installer = fileURLToPath(new URL('../install-hum.py', import.meta.url));
 const root = fileURLToPath(new URL('../', import.meta.url));
-const version = 'v0.1.0-alpha.23';
+const version = 'v0.1.0-alpha.24';
 
 function archive(dir, base, files) {
   const file = join(dir, 'hum-cli.tar.gz');
@@ -82,7 +82,7 @@ test('native projects work outside the installation without a JavaScript runtime
   const env = {PATH:bin, HOME:home};
   const run = (...args) => execFileSync(join(home, '.local/bin/hum'), ['new', ...args], {cwd:home, env, encoding:'utf8', stdio:'pipe'});
   assert.match(run('--list'), /--native/);
-  for (const [flag, example] of [['', 'native'], ['--api','api'], ['--sql','dispatch'], ['--triage','triage'], ['--relay','relay'], ['--server','server']]) {
+  for (const [flag, example] of [['', 'native'], ['--api','api'], ['--sql','dispatch'], ['--jobs','jobs'], ['--triage','triage'], ['--relay','relay'], ['--server','server']]) {
     const dir = join(home, `my ${example}`);
     run(...(flag ? [flag] : []), '--native', '--ci', dir);
     accessSync(join(dir, 'hum'), constants.X_OK);
@@ -100,7 +100,7 @@ test('native projects work outside the installation without a JavaScript runtime
   }
   const dir = join(home, 'my server');
   symlinkSync('not-created', join(home, 'dangling'));
-  for (const args of [['--jobs','bad'],['--server','--sql','bad'],['--native','bad'], ['--dry-run','dangling'], [dir]]) {
+  for (const args of [['--fieldnotes','bad'],['--server','--sql','bad'],['--native','bad'], ['--dry-run','dangling'], [dir]]) {
     assert.throws(() => run('--native', ...args), /usage|already exists/i);
   }
   assert.equal(existsSync(join(home,'bad')), false);

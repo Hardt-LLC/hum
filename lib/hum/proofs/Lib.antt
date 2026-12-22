@@ -1,6 +1,12 @@
-from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌≤◌
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 from std.Path use ◌≡◌
 pub from Rattle.core.specs.Lemmas.Auto use with_elements as default_tactic
+
+pub rank_child_order : (parent bit lower : ℕ) → lower < parent →
+    lower + lower + 1 < parent + parent + bit
+rank_child_order parent bit lower below = omega
+
+pub ruleset dispatch-extend-default_tactic = (default_tactic, rank_child_order)
 
 -- Conservation uses unbounded naturals; the program never adds the two balances.
 pub transfer_sum : (source destination amount : ℕ) → amount ≤ source →

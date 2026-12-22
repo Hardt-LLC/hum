@@ -5,6 +5,7 @@ mod wire;
 use super::{Handler, Head, Launch, MigrationMode, Native, checked};
 use crate::{Database, Json, Response, Router, dispatch};
 use crate::http::Routes;
+use crate::jobs::{Dispatcher, JobHandler};
 use crate::query::Migration;
 use std::cell::Cell;
 use std::collections::VecDeque;
@@ -187,11 +188,27 @@ fn migrate(conn: &mut Connection, steps: &[(&str, &str)], apply: bool) -> Option
     }
     let history = conn.exchange("SELECT step FROM ONLY public.hum_migrations ORDER BY step LIMIT 129", &[])?;
     if history.rows.len() > steps.len() { return None; }
-    for (i, &(id, sql)) in steps.iter().enumerate() {
-        let values = [Json::u32((i + 1) as u32), Json::string(id), Json::string(sql)];
-        if i < history.rows.len() {
-            if conn.exchange("SELECT step FROM ONLY public.hum_migrations WHERE step=$1 AND id COLLATE \"C\"=$2 AND sql COLLATE \"C\"=$3", &values)?.rows.len() != 1 { return None; }
-        } else if apply {
+    // A reconnect holds a writer or reader permit. Verify up to 21 rows in
+    // each exchange (three binds per step, 64 slots). The primary key makes
+    // the count exact; compare every byte under C collation, never a digest.
+    let applied = history.rows.len();
+    for (batch, group) in steps[..applied].chunks(21).enumerate() {
+        let mut check = String::from("SELECT step FROM ONLY public.hum_migrations WHERE (step,id COLLATE \"C\",sql COLLATE \"C\") IN (");
+        let mut values = Vec::with_capacity(group.len() * 3);
+        for (i, &(id, sql)) in group.iter().enumerate() {
+            let n = i * 3;
+            if i != 0 { check.push(','); }
+            write!(check, "(${},${},${})", n + 1, n + 2, n + 3).unwrap();
+            values.push(Json::u32((batch * 21 + i + 1) as u32));
+            values.push(Json::string(id));
+            values.push(Json::string(sql));
+        }
+        check.push(')');
+        if conn.exchange(&check, &values)?.rows.len() != group.len() { return None; }
+    }
+    if apply {
+        for (i, &(id, sql)) in steps.iter().enumerate().skip(applied) {
+            let values = [Json::u32((i + 1) as u32), Json::string(id), Json::string(sql)];
             conn.exchange(&statement("migrate", sql, 0)?, &[])?;
             conn.exchange("INSERT INTO public.hum_migrations(step,id,sql) VALUES ($1,$2,$3)", &values)?;
         }
@@ -287,14 +304,14 @@ struct Pool {
 }
 
 impl Pool {
-    fn open(config: Config, size: usize, native: &Native) -> io::Result<Arc<Self>> {
+    fn open(config: Config, size: usize, native: &Native, clients: usize) -> io::Result<Arc<Self>> {
         let sizes = [size - native.pg_readers, native.pg_readers - native.pg_burst, native.pg_burst];
-        let mut state = Available::new(sizes, native.workers);
+        let mut state = Available::new(sizes, clients);
         for group in [Group::Primary, Group::Reader, Group::Flex] {
             let index = group as usize;
             for _ in 0..sizes[index] { state.slots[index].push_back(group.config(config).startup()?); }
         }
-        let changed = (0..native.workers).map(|_| Condvar::new()).collect();
+        let changed = (0..clients).map(|_| Condvar::new()).collect();
         Ok(Arc::new(Self { config, split: native.pg_readers != 0, changed, available: Mutex::new(state) }))
     }
 
@@ -407,15 +424,15 @@ struct Lane<'a> {
     timed: bool,
 }
 
-impl Handler for Lane<'_> {
-    fn response(&mut self, head: &Head<'_>, body: &str, timing: &mut Option<Timing>, hub: &super::live::Hub) -> Response {
-        // A new request may reconnect on its first SQL call. Static routes do
-        // not depend on recovery and an ambiguous write is never replayed.
-        let read = matches!(head.method, "GET" | "HEAD" | "OPTIONS");
-        let lease = Rc::new(Lease { session: Cell::new(Some(self.supply.session(read))), timed: self.timed, timing: Cell::new(None) });
+impl Supply {
+    fn transaction(&mut self, head: Option<&Head<'_>>, timed: bool, timing: &mut Option<Timing>, hub: &super::live::Hub, run: impl FnOnce(&mut Database) -> Response) -> Response {
+        let read = head.is_some_and(|h| matches!(h.method, "GET" | "HEAD" | "OPTIONS"));
+        // A new transaction may reconnect on its first SQL call. Static routes
+        // do not depend on recovery and an ambiguous write is never replayed.
+        let lease = Rc::new(Lease { session: Cell::new(Some(self.session(read))), timed, timing: Cell::new(None) });
         let guard = Rc::new(Cell::new(false));
         let mut db = Database { blocked: guard.clone(), read_only: read, calls: Cell::new(0), backend: crate::sql::Backend::Postgres(lease.clone()) };
-        let response = checked(head, self.routes.handle_local(&mut db, head.method, head.target, head.media, body, head.user, head.roles, head.session()));
+        let response = run(&mut db);
         let failed = guard.get() || db.blocked.get();
         guard.set(true);
         *timing = lease.timing.get();
@@ -426,22 +443,39 @@ impl Handler for Lane<'_> {
                 else { hub.committed(response) }
             },
             Some(Session::Ready(group, mut connection)) => {
+                let saving = response.kind() == "upload" && !failed && connection.state == b'T';
                 // Only publishing transactions need a shared order across independent connections.
                 let reply = if response.kind() == "publish" {
                     let _order = hub.publishing.lock().unwrap();
                     hub.committed(connection.finish(response, failed, read, timing))
                 } else { connection.finish(response, failed, read, timing) };
-                self.supply.release(group, connection);
+                if saving && reply.status() == 503 {
+                    if let Some(transfer) = head.and_then(|h| h.objects.as_ref()) { transfer.lost_commit(); }
+                }
+                self.release(group, connection);
                 reply
             },
         }
     }
 }
 
+impl Handler for Lane<'_> {
+    fn response(&mut self, head: &Head<'_>, body: &str, timing: &mut Option<Timing>, hub: &super::live::Hub) -> Response {
+        let routes = self.routes;
+        self.supply.transaction(Some(head), self.timed, timing, hub, |db| {
+            checked(head, routes.handle_local(db, head.method, head.target, head.media, body, head.user, head.roles, head.session()))
+        })
+    }
+}
+
 impl Native {
     /// Serve an existing SQL router over a private, local PostgreSQL socket.
-    pub fn serve_postgres(self, mut app: Router<Database>, user: &'static str, database: &'static str, steps: &'static [(&'static str, &'static str)]) -> io::Result<()> {
-        let manifest = crate::sql::migration_steps(&[Migration::History(steps)], false)?;
+    pub fn serve_postgres(self, app: Router<Database>, user: &'static str, database: &'static str, steps: &'static [(&'static str, &'static str)]) -> io::Result<()> {
+        self.postgres_service(app, user, database, steps, None)
+    }
+
+    pub(super) fn postgres_service(self, mut app: Router<Database>, user: &'static str, database: &'static str, steps: &'static [(&'static str, &'static str)], jobs: Option<JobHandler>) -> io::Result<()> {
+        let manifest = crate::sql::migration_steps(&[Migration::History(steps)], jobs.is_some())?;
         if let Launch::Migrate(mode) = self.launch {
             if matches!(mode, MigrationMode::Manifest) {
                 println!("{}", manifest);
@@ -461,10 +495,23 @@ impl Native {
         let (_, routes) = app.into_parts();
         let config = Config { endpoint, user, database, steps, application: if self.pg_readers == 0 { "hum-native" } else { "hum-native-writer" } };
         let mut lanes = Vec::with_capacity(self.workers);
-        if let Some(size) = self.pg_pool {
-            let pool = Pool::open(config, size, &self)?;
+        if jobs.is_some() || self.pg_pool.is_some() {
+            // The timer is another FIFO writer, not an extra connection. Keep
+            // the configured session ceiling and reader reservations intact.
+            let pool = Pool::open(config, self.pg_pool.unwrap_or(self.workers), &self, self.workers + jobs.is_some() as usize)?;
             for worker in 0..self.workers {
                 lanes.push(Lane { routes: &routes, timed: self.timing, supply: Supply::Shared(pool.clone(), worker) });
+            }
+            if let Some(handler) = jobs {
+                let mut dispatcher = Dispatcher::new(handler);
+                return self.workers_scheduled(lanes, |hub| {
+                    // One FIFO checkout spans both commits. Losing a second
+                    // checkout must never exhaust a one-attempt job unseen.
+                    let Some((group, conn)) = pool.checkout(self.workers, false) else { return; };
+                    let mut supply = Supply::Dedicated(group.config(config), Some(conn));
+                    dispatcher.poll(|jobs| supply.transaction(None, false, &mut None, hub, |db| jobs.native_tick(db)));
+                    if let Supply::Dedicated(_, idle) = supply { pool.release(group, idle); }
+                });
             }
         } else {
             for _ in 0..self.workers { lanes.push(Lane { routes: &routes, timed: self.timing, supply: Supply::Dedicated(config, Some(config.startup()?)) }); }

@@ -4,7 +4,7 @@ Build an app, check its behavior, and run a single instance on a private network
 
 ## Install the project generator {#install}
 
-On macOS or Linux, use Python 3.8+ to install the generator under your home directory. Save `install-hum.py` and `hum-cli.tar.gz.sha256` from [v0.1.0-alpha.23](https://github.com/Hardt-LLC/hum/releases/tag/v0.1.0-alpha.23) in a new directory. Inspect the installer before running it. The checksum file must come from the trusted release, not from the copy of the archive you want to check.
+On macOS or Linux, use Python 3.8+ to install the generator under your home directory. Save `install-hum.py` and `hum-cli.tar.gz.sha256` from [v0.1.0-alpha.24](https://github.com/Hardt-LLC/hum/releases/tag/v0.1.0-alpha.24) in a new directory. Inspect the installer before running it. The checksum file must come from the trusted release, not from the copy of the archive you want to check.
 
 ```
 python3 install-hum.py --sha256 "$(awk '{print $1}' hum-cli.tar.gz.sha256)"
@@ -26,7 +26,7 @@ For an offline install, save the same release archive alongside its trusted chec
 node --test tests/new.test.mjs
 ```
 
-Use `--prefix "$HOME/tools"` to choose a different prefix, and put that prefix's `bin` on PATH. Install directories must belong to you and must not be symlinks or writable by group or others. The installer refuses to replace an existing `bin/hum` or version directory. To uninstall, check the target with `readlink "$HOME/.local/bin/hum"`. If it points to this installation, remove just that link and `~/.local/share/hum/v0.1.0-alpha.23`. Substitute your prefix if you used one.
+Use `--prefix "$HOME/tools"` to choose a different prefix, and put that prefix's `bin` on PATH. Install directories must belong to you and must not be symlinks or writable by group or others. The installer refuses to replace an existing `bin/hum` or version directory. To uninstall, check the target with `readlink "$HOME/.local/bin/hum"`. If it points to this installation, remove just that link and `~/.local/share/hum/v0.1.0-alpha.24`. Substitute your prefix if you used one.
 
 Installing a new generator does not upgrade existing projects. Each project owns its launcher, host and Rattle sources. Before using [batched writes](sql.html#pipeline), update the host and library together and rebuild the worker. Check [generic handler error types](http.html#api-route) when recompiling. For Triage, [check the starting version](triage.html#persistence) before switching hosts. An alpha.19 inbox needs the comments migration. An alpha.20 inbox already has the alpha.21 schema.
 
@@ -40,7 +40,7 @@ For **native** projects, use the [native command guide](native.html#project). `h
 
 `hum new --list`
 : List all starters. Pass `--dry-run` before the destination to preview project creation without writing files.
-`hum new --native [--server|--api|--sql|--triage|--relay] [--ci] [--dry-run] <destination>`
+`hum new --native [--server|--api|--sql|--jobs|--triage|--relay] [--ci] [--dry-run] <destination>`
 : Create a [native Rattle HTTP app](native.html#project) without Node or npm. Omit the second flag for the counter. Run `./hum dev` in the new directory after configuring any required storage or keys.
 `hum new [--server|--api|--sql|--jobs|--fieldnotes|--relay|--triage|--oncall] [--postgres] [--ci] [--dry-run] <destination>`
 : With `--api`, `--sql`, `--jobs`, `--fieldnotes`, `--oncall` or `--triage`, add `--postgres` to generate pinned PostgreSQL manifests. Run `npm ci --prefix host --ignore-scripts` and set `HUM_DATABASE` before starting. The flag does not connect to a database or run npm during creation.
@@ -49,6 +49,10 @@ For **native** projects, use the [native command guide](native.html#project). `h
 `hum generate resource <name> <field>:<text|integer|bool>... [--native] [--ci] [--dry-run]`
 : Add `--native` for a [Rattle resource with SQLite or PostgreSQL](native.html#resource). The generator requires Bash and awk, not Node. Build before using [native migration commands](native.html#migrations).
 : [Generate a standalone SQL API](first-app.html#generate-resource) with a migration, typed inputs, OpenAPI and HTTP tests. Preview with `hum generate resource tickets title:text priority:integer active:bool --dry-run`. Remove `--dry-run` to create `tickets`, then run `cd tickets && ./hum test`. Use `./hum generate` in a framework checkout.
+`hum generate models <name> <schema.json> --native [--admin] [--ci] [--dry-run]`
+: Build [related APIs and optional administration pages](native.html#models) with Rattle, Bash and awk. Use `--native --update` instead of the creation flags for a preview, `--check --plan-json` for CI, or `--apply` to replace generated source. Native projects carry their own declaration history and do not use `--previous`.
+`./hum account list FILE`
+: List [native accounts](native.html#accounts) and roles without revealing keys. Use `./hum account add USER FILE --roles admin` to create an administrator. Only the new key goes to standard output. Keep it private.
 `hum generate models <name> <schema.json> [--admin] [--ci] [--dry-run]`
 : [Generate related SQL resources](first-app.html#generate-models) with search, sorting, summaries and reference traversal. Declare parents before children. Add `--admin` for [server-rendered pages and a role-protected API](first-app.html#admin). The command reads a local JSON file, not an existing database. It does not overwrite a project or rewrite applied migrations.
 `hum generate models <name> <schema.json> --update [--previous old.json] [--apply]`

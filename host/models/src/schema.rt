@@ -1,0 +1,168 @@
+//! Only validated names become identifiers. Defaults remain quoted SQL values.
+use hum::Json;
+use std::fmt::Write;
+
+pub type Checked<T> = Result<T, &'static str>;
+
+#[derive(PartialEq, Eq)]
+pub struct Field {
+    pub name: String,
+    pub kind: String,
+    pub parent: String,
+    default: String,
+    copy: String,
+}
+
+pub struct Model { pub name: String, pub fields: Vec<Field>, indexes: Vec<String> }
+
+fn identifier(name: &str) -> bool {
+    let reserved = "id revision as break const continue crate else enum extern false fn for if impl in let loop match mod move mut pub ref return self static struct super trait true type unsafe use where while async await dyn abstract become box do final macro override priv typeof unsized virtual yield try gen union select from join group order by insert update delete create drop alter table with returning null and or not limit offset default primary references check unique constraint conflict into rollback constructor prototype";
+    name.len() <= 40 && name.as_bytes().first().is_some_and(|b| b.is_ascii_lowercase()) &&
+        name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_') &&
+        !name.ends_with('_') && !name.contains("__") && !name.starts_with("sqlite_") && !name.starts_with("pg_") &&
+        !name.starts_with("hum_") && !reserved.split(' ').any(|word| word == name)
+}
+
+fn default_value(kind: &str, value: &Json) -> Checked<String> {
+    let invalid = "Invalid field default: use a typed scalar within the field bounds";
+    match kind {
+        "bool" => Ok(if value.as_bool().ok_or(invalid)? { "1" } else { "0" }.to_string()),
+        "integer" => Ok(value.as_i64().filter(|v| (-2147483648..=2147483647).contains(v)).ok_or(invalid)?.to_string()),
+        "text" => {
+            let s = value.as_str().ok_or(invalid)?;
+            if s.is_empty() || s.trim() != s || s.chars().count() > 200 || s.chars().any(char::is_control) { return Err(invalid); }
+            let mut quoted = String::from("'");
+            for c in s.chars() { if c == '\'' { quoted.push('\''); } quoted.push(c); }
+            quoted.push('\'');
+            Ok(quoted)
+        },
+        _ => Err("A reference cannot have a default"),
+    }
+}
+
+fn model(entry: &Json, previous: &[Model]) -> Checked<Model> {
+    let Json::Object(keys) = entry else { return Err("Expected a model declaration"); };
+    if keys.iter().any(|(k, _)| !matches!(k.as_str(), "name" | "fields" | "defaults" | "indexes" | "backfill")) {
+        return Err("Expected name, fields and optionally defaults, indexes or backfill");
+    }
+    let name = entry.get("name").and_then(Json::as_str).ok_or("Expected a model name")?;
+    if !identifier(name) || matches!(name, "healthz" | "readyz" | "docs" | "admin" | "con" | "prn" | "aux" | "nul") ||
+        previous.iter().any(|m| m.name == name) { return Err("Invalid, duplicate or reserved model name"); }
+    let Some(Json::Array(declarations)) = entry.get("fields") else { return Err("Expected fields"); };
+    if !(1..=12).contains(&declarations.len()) { return Err("Supply 1 to 12 fields per model"); }
+    let mut fields: Vec<Field> = Vec::new();
+    for declaration in declarations {
+        let mut parts = declaration.as_str().ok_or("Expected field:type")?.split(':');
+        let field = parts.next().unwrap();
+        if !identifier(field) || fields.iter().any(|f| f.name == field) { return Err("Invalid, duplicate or reserved field name"); }
+        let kind = parts.next().ok_or("Expected field:type")?;
+        let parent = match kind {
+            "text" | "integer" | "bool" => "",
+            "ref" => {
+                let target = parts.next().ok_or("Expected field:ref:parent")?;
+                if matches!(field, "size" | "after") || !previous.iter().any(|m| m.name == target) {
+                    return Err("Use a previously declared parent; size and after are reserved for pagination");
+                }
+                target
+            },
+            _ => return Err("Expected text, integer, bool or ref:parent"),
+        };
+        if parts.next().is_some() { return Err("Unexpected field suffix"); }
+        fields.push(Field { name: field.to_string(), kind: kind.to_string(), parent: parent.to_string(), default: String::new(), copy: String::new() });
+    }
+    for property in ["defaults", "backfill"] {
+        if let Some(values) = entry.get(property) {
+            let Json::Object(items) = values else { return Err("Expected a field mapping"); };
+            for (key, value) in items {
+                let field = fields.iter_mut().find(|f| &f.name == key).ok_or("No declared field for default or backfill")?;
+                if property == "defaults" { field.default = default_value(&field.kind, value)?; }
+                else { field.copy = value.as_str().filter(|s| identifier(s)).ok_or("Invalid source field")?.to_string(); }
+            }
+        }
+    }
+    let mut indexes = Vec::new();
+    if let Some(values) = entry.get("indexes") {
+        let Json::Array(entries) = values else { return Err("Expected an array of indexes"); };
+        if entries.len() > 8 { return Err("At most eight indexes per model"); }
+        for keys in entries {
+            let Json::Array(keys) = keys else { return Err("Expected an index column list"); };
+            if !(1..=3).contains(&keys.len()) { return Err("Use one to three fields per index"); }
+            let mut columns = String::new();
+            for (i, key) in keys.iter().enumerate() {
+                let k = key.as_str().ok_or("Expected a field name")?;
+                let field = fields.iter().find(|f| f.name == k).ok_or("Unknown index field")?;
+                if keys[..i].contains(key) || (keys.len() == 1 && field.kind == "ref") { return Err("Duplicate index field or implicit reference index"); }
+                write!(columns, "field_{},", k).unwrap();
+            }
+            if indexes.contains(&columns) { return Err("Duplicate index"); }
+            indexes.push(columns);
+        }
+    }
+    Ok(Model { name: name.to_string(), fields, indexes })
+}
+
+fn column(f: &Field) -> String {
+    let key = format!("field_{}", f.name);
+    let mut out = format!("{} {} NOT NULL", key, if f.kind == "text" { "TEXT" } else { "INTEGER" });
+    if !f.default.is_empty() { write!(out, " DEFAULT {}", f.default).unwrap(); }
+    match f.kind.as_str() {
+        "text" => write!(out, " CHECK (length({}) BETWEEN 1 AND 200 AND {} = CAST({} AS TEXT))", key, key, key).unwrap(),
+        "bool" => write!(out, " CHECK ({} IN (0,1))", key).unwrap(),
+        _ => write!(out, " CHECK ({} BETWEEN {} AND 2147483647 AND {} = CAST({} AS INTEGER))", key, if f.kind == "ref" { 1 } else { -2147483648 }, key, key).unwrap(),
+    }
+    // Let either engine arbitrate concurrent parent deletion at commit. A
+    // confirmed rejection becomes 409, never a successful write or a retry.
+    if f.kind == "ref" { write!(out, " REFERENCES resource_{}(id) DEFERRABLE INITIALLY DEFERRED", f.parent).unwrap(); }
+    out
+}
+
+pub struct Step { pub id: String, pub sql: String }
+
+fn extend(m: &Model, old: Option<&Model>, steps: &mut Vec<Step>) -> Checked<()> {
+    let name = &m.name;
+    let mut add = |label: &str, sql: String| steps.push(Step { id: format!("{}-{}", label, name), sql });
+    if let Some(before) = old {
+        if before.name != m.name || !m.fields.starts_with(&before.fields) || !m.indexes.starts_with(&before.indexes) {
+            return Err("Models, fields, defaults, backfills and indexes are append-only; preserve their original order");
+        }
+        for (i, f) in m.fields.iter().enumerate().skip(before.fields.len()) {
+            if f.default.is_empty() { return Err("New fields on existing tables need a typed scalar default"); }
+            add(&format!("add-{}", i + 1), format!("ALTER TABLE resource_{} ADD COLUMN {}", name, column(f)));
+            if !f.copy.is_empty() {
+                if !before.fields.iter().any(|src| src.name == f.copy && src.kind == f.kind) { return Err("Copy from an existing field of the same type"); }
+                add(&format!("copy-{}", i + 1), format!("UPDATE resource_{} SET field_{} = field_{}", name, f.name, f.copy));
+            }
+        }
+    } else {
+        let mut table = format!("CREATE TABLE resource_{} (id INTEGER CONSTRAINT pk_row_{} PRIMARY KEY NOT NULL CHECK (id BETWEEN 1 AND 2147483647), revision INTEGER NOT NULL CHECK (revision BETWEEN 1 AND 2147483647 AND revision = CAST(revision AS INTEGER))", name, name);
+        for f in &m.fields {
+            if !f.copy.is_empty() { return Err("Backfills are only valid on existing tables"); }
+            write!(table, ", {}", column(f)).unwrap();
+        }
+        table.push(')');
+        add("create-resource", table);
+        add("create-sequence", format!("CREATE TABLE sequence_{}(slot INTEGER CONSTRAINT pk_seq_{} PRIMARY KEY CHECK(slot = 1), last_id INTEGER NOT NULL CHECK(last_id BETWEEN 0 AND 2147483647))", name, name));
+        add("seed-sequence", format!("INSERT INTO sequence_{}(slot,last_id) VALUES (1,0)", name));
+        for (i, f) in m.fields.iter().enumerate() {
+            if f.kind == "ref" { add(&format!("ref-{}", i + 1), format!("CREATE INDEX ix_ref_{}_{} ON resource_{}(field_{},id)", name, i + 1, name, f.name)); }
+        }
+    }
+    for (i, cols) in m.indexes.iter().enumerate().skip(old.map_or(0, |m| m.indexes.len())) {
+        add(&format!("index-{}", i + 1), format!("CREATE INDEX ix_search_{}_{} ON resource_{}({}id)", name, i + 1, name, cols));
+    }
+    Ok(())
+}
+
+pub fn evolve(doc: &Json, old: &[Model], steps: &mut Vec<Step>) -> Checked<Vec<Model>> {
+    let Some(Json::Array(entries)) = doc.get("models") else { return Err("Expected a models array"); };
+    if !matches!(doc, Json::Object(keys) if keys.len() == 1) || !(1..=8).contains(&entries.len()) || entries.len() < old.len() {
+        return Err("Supply only models (1 to 8); removing a model is not supported");
+    }
+    let mut models = Vec::new();
+    for (i, entry) in entries.iter().enumerate() {
+        let m = model(entry, &models)?;
+        extend(&m, old.get(i), steps)?;
+        models.push(m);
+    }
+    Ok(models)
+}

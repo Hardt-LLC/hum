@@ -1,0 +1,221 @@
+//! Private raw objects on an operator-owned mount. Names are derived only from
+//! fixed-width IDs; display names, route strings and client paths never reach fs.
+use super::MAX_BODY;
+use crate::Response;
+use std::cell::Cell;
+use std::fs::{self, File, Metadata, OpenOptions, TryLockError};
+use std::sync::Mutex;
+use std::io::{self, Read, Write};
+use std::os::{linux, unix::fs::{MetadataExt, OpenOptionsExt}};
+
+pub(super) const BINARY: &str = "application/octet-stream";
+const ROOT: &str = "/objects";
+const NOFOLLOW: i32 = 0o400000;
+const NONBLOCK: i32 = 0o4000;
+const DIRECTORY: i32 = 0o200000;
+
+// 1,024 objects of at most 64 KiB bound both inodes and bytes. None means a
+// removal failed and the volume must be reconciled before another request.
+const LIMIT: usize = 1024;
+pub(super) struct Store { directory: File, count: Mutex<Option<usize>> }
+
+fn valid_id(id: &str) -> bool {
+    id.len() == 32 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn filename(id: &str) -> String { format!("/objects/hum-{}.blob", id) }
+
+fn readable(meta: &Metadata) -> bool {
+    meta.is_file() && meta.nlink() == 1 && meta.uid() as isize == linux::geteuid() &&
+        matches!(meta.mode() & 0o7777, 0o400 | 0o600) && meta.len() <= MAX_BODY as u64
+}
+
+impl Store {
+    #[unconfined]
+    pub(super) fn configured(enabled: bool) -> io::Result<Option<Self>> {
+        if !enabled { return Ok(None); }
+        let directory = OpenOptions::new().read(true).custom_flags(DIRECTORY | NOFOLLOW).open(ROOT)?;
+        match directory.try_lock() {
+            Ok(()) => {},
+            Err(TryLockError::WouldBlock) => return Err(io::Error::new(io::ErrorKind::WouldBlock, "Native object store is already in use")),
+            Err(TryLockError::Error(error)) => return Err(error),
+        }
+        let mut count = 0;
+        let invalid = || io::Error::new(io::ErrorKind::InvalidData, "Check native object names, permissions, staging files and capacity");
+        for entry in fs::read_dir(ROOT)? {
+            let name = entry?.file_name();
+            let name = std::str::from_utf8(name.as_os_str().as_bytes()).map_err(|_| invalid())?;
+            let id = name.strip_prefix("hum-").and_then(|n| n.strip_suffix(".blob")).ok_or_else(invalid)?;
+            if count == LIMIT || !valid_id(id) || !readable(&fs::symlink_metadata(filename(id).as_str())?) { return Err(invalid()); }
+            count += 1;
+        }
+        let store = Self { directory, count: Mutex::new(Some(count)) };
+        store.private()?;
+        store.directory.sync_all()?;
+        Ok(Some(store))
+    }
+
+    #[unconfined]
+    fn private(&self) -> io::Result<()> {
+        let meta = self.directory.metadata()?;
+        if meta.uid() as isize != linux::geteuid() || meta.mode() & 0o7777 != 0o700 {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "Native objects require an owner-only directory (0700)"));
+        }
+        Ok(())
+    }
+
+    #[unconfined]
+    fn save(&self, upload: &Incoming<'_>) -> Result<(), u16> {
+        self.private().map_err(|_| 503u16)?;
+        let mut count = self.count.lock().unwrap();
+        let current = (*count).ok_or(503u16)?;
+        if current == LIMIT { return Err(507); }
+        let mut clean = true;
+        if self.install(upload, &mut clean).is_err() {
+            if !clean { *count = None; }
+            return Err(503);
+        }
+        *count = Some(current + 1);
+        Ok(())
+    }
+
+    #[unconfined]
+    fn install(&self, upload: &Incoming<'_>, clean: &mut bool) -> io::Result<()> {
+        let target = filename(&upload.id);
+        let stage = format!("/objects/.hum-{}.part", upload.id);
+        let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(stage.as_str())?;
+        let prepared = (|| {
+            let meta = file.metadata()?;
+            if !readable(&meta) || meta.len() != 0 { return Err(io::Error::new(io::ErrorKind::InvalidData, "Invalid object staging file")); }
+            file.write_all(upload.bytes)?;
+            file.sync_all()?;
+            file.close()?;
+            // The destination must not already exist. Never overwrite an older
+            // object, even on an ID collision or a concurrent volume writer.
+            fs::hard_link(stage.as_str(), target.as_str())
+        })();
+        if let Err(error) = prepared {
+            *clean = fs::remove_file(stage.as_str()).and_then(|_| self.directory.sync_all()).is_ok();
+            return Err(error);
+        }
+        if let Err(error) = fs::remove_file(stage.as_str()).and_then(|_| self.directory.sync_all()) {
+            *clean = false;
+            let _ = self.unlink(&upload.id);
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    #[unconfined]
+    fn unlink(&self, id: &str) -> io::Result<()> {
+        fs::remove_file(filename(id).as_str())?;
+        self.directory.sync_all()
+    }
+
+    #[unconfined]
+    fn discard(&self, id: &str) -> bool {
+        let mut count = self.count.lock().unwrap();
+        if self.unlink(id).is_err() { *count = None; return false; }
+        if let Some(n) = *count { *count = Some(n - 1); }
+        true
+    }
+
+    #[unconfined]
+    fn download(&self, id: &str, head_only: bool) -> Result<Download, u16> {
+        if !valid_id(id) { return Err(404); }
+        if self.count.lock().unwrap().is_none() { return Err(503); }
+        self.private().map_err(|_| 503u16)?;
+        let path = filename(id);
+        let lookup = |e: io::Error| if e.kind() == io::ErrorKind::NotFound { 404u16 } else { 503u16 };
+        let listed = fs::symlink_metadata(path.as_str()).map_err(lookup)?;
+        if !readable(&listed) { return Err(404); }
+        let mut file = OpenOptions::new().read(true).custom_flags(NOFOLLOW | NONBLOCK).open(path.as_str()).map_err(lookup)?;
+        let meta = file.metadata().map_err(|_| 503u16)?;
+        if !readable(&meta) || meta.dev() != listed.dev() || meta.ino() != listed.ino() || meta.len() != listed.len() { return Err(404); }
+        let length = meta.len() as usize;
+        let bytes = if head_only { Vec::new() } else {
+            let mut bytes = vec![0; length];
+            file.read_exact(&mut bytes).map_err(|_| 503u16)?;
+            if file.read(&mut [0; 1]).map_err(|_| 503u16)? != 0 { return Err(503); }
+            bytes
+        };
+        file.close().map_err(|_| 503u16)?;
+        Ok(Download { length, bytes })
+    }
+}
+
+pub(super) struct Download { pub(super) length: usize, pub(super) bytes: Vec<u8> }
+
+struct Incoming<'a> { id: String, metadata: String, bytes: &'a [u8] }
+
+impl<'a> Incoming<'a> {
+    #[unconfined]
+    fn new(bytes: &'a [u8]) -> Result<Self, u16> {
+        let mut random = [0u8; 16];
+        if linux::getrandom(&mut random, 1) != 16 { return Err(503); }
+        let hex = b"0123456789abcdef";
+        let mut id = String::with_capacity(32);
+        for b in random { id.push(hex[(b >> 4) as usize] as char); id.push(hex[(b & 15) as usize] as char); }
+        let metadata = format!("{{\"id\":\"{}\",\"name\":\"\",\"content_type\":\"{}\",\"size\":{}}}", id, BINARY, bytes.len());
+        Ok(Self { id, metadata, bytes })
+    }
+}
+
+// This request owns prepared bytes across the application/SQL boundary. The
+// socket never receives an upload receipt or attachment until commit returns.
+pub(super) struct Transfer<'a> {
+    store: &'a Store,
+    upload: Option<Incoming<'a>>,
+    saved: Cell<bool>,
+    uncertain: Cell<bool>,
+    download: Cell<Option<Download>>,
+}
+
+impl<'a> Transfer<'a> {
+    #[unconfined]
+    pub(super) fn new(store: &'a Store, bytes: Option<&'a [u8]>) -> Result<Self, u16> {
+        let upload = match bytes { Some(bytes) => Some(Incoming::new(bytes)?), None => None };
+        Ok(Self { store, upload, saved: Cell::new(false), uncertain: Cell::new(false), download: Cell::new(None) })
+    }
+
+    pub(super) fn metadata(&self) -> Option<&str> { self.upload.as_ref().map(|u| u.metadata.as_str()) }
+
+    #[unconfined]
+    pub(super) fn prepare(&self, method: &str, response: Response) -> Response {
+        if response.kind() == "upload" {
+            if !matches!(method, "POST" | "PUT" | "PATCH") { return Response::error(405, "Saving requires POST, PUT or PATCH"); }
+            let Some(upload) = &self.upload else { return Response::error(400, "Expected a binary upload"); };
+            match self.store.save(upload) {
+                Ok(()) => {},
+                Err(507) => return Response::error(507, "Object store is full"),
+                Err(_) => return Response::error(503, "Cannot save object"),
+            }
+            self.saved.set(true);
+        } else {
+            if !matches!(method, "GET" | "HEAD") { return Response::error(405, "Downloads require GET or HEAD"); }
+            match self.store.download(response.body(), method == "HEAD") {
+                Ok(download) => self.download.set(Some(download)),
+                Err(404) => return Response::error(404, "File not found"),
+                Err(_) => return Response::error(503, "Cannot read object"),
+            }
+        }
+        response
+    }
+
+    pub(super) fn lost_commit(&self) { self.uncertain.set(true); }
+
+    #[unconfined]
+    pub(super) fn finish(self, response: Response) -> (Response, Option<Download>) {
+        if self.saved.get() {
+            let upload = self.upload.unwrap();
+            if response.kind() == "upload" { return (Response::new(201, "json", upload.metadata), None); }
+            // A lost SQL session can mean COMMIT succeeded. Keep its immutable
+            // object for reconciliation, just as on a crash after prepare.
+            if !self.uncertain.get() && !self.store.discard(&upload.id) {
+                return (Response::error(503, "Reconcile native object storage before restarting"), None);
+            }
+        }
+        if response.kind() == "download" { return (response, self.download.take()); }
+        (response, None)
+    }
+}

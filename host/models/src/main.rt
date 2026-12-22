@@ -1,0 +1,94 @@
+//! A pure stdin-to-stdout compiler. No workspace, database or credentials are mounted.
+#![dialect(Rust)]
+mod schema;
+use hum::Json;
+use schema::{Checked, Model, Step, evolve};
+use std::io::{self, Read, Write};
+
+// A single generated module owns both the append-only declarations and the
+// executable migrations. Replay the history, never accept old SQL as input.
+fn render(out: &mut impl Write, history: &str, models: &[Model], steps: &[Step]) -> io::Result<()> {
+    writeln!(out, "{}use hum::{{ApiOperation, Database, Router}};", history)?;
+    writeln!(out, "pub(super) const MIGRATIONS: &[(&str, &str)] = &[")?;
+    for step in steps {
+        // Validated SQL contains no control characters. Escape the two remaining
+        // Rattle string delimiters separately from SQL literal quoting.
+        write!(out, "    (\"{}\", \"", step.id)?;
+        let mut start = 0;
+        for (i, byte) in step.sql.bytes().enumerate() {
+            if byte == b'\\' || byte == b'"' {
+                out.write_all(&step.sql.as_bytes()[start..i])?;
+                out.write_all(b"\\")?;
+                start = i;
+            }
+        }
+        out.write_all(&step.sql.as_bytes()[start..])?;
+        writeln!(out, "\"),")?;
+    }
+    writeln!(out, "];\n\npub(super) fn register(app: &mut Router<Database>, ops: &mut Vec<ApiOperation>) {{")?;
+    for m in models { writeln!(out, "    model_{}::register(app, ops);", m.name)?; }
+    writeln!(out, "}}\n\npub(super) const COLLECTIONS: &[(&str, &str)] = &[")?;
+    for m in models {
+        write!(out, "    (\"{}\", \"", m.name)?;
+        for (i, f) in m.fields.iter().enumerate() { write!(out, "{}{}", if i == 0 { "" } else { ", " }, f.name)?; }
+        writeln!(out, "\"),")?;
+    }
+    writeln!(out, "];")?;
+    // Only checked ASCII names and types reach the shared resource template.
+    for m in models {
+        write!(out, "@record {}", m.name)?;
+        for f in &m.fields {
+            write!(out, " {}:{}", f.name, f.kind)?;
+            if !f.parent.is_empty() { write!(out, ":{}", f.parent)?; }
+        }
+        writeln!(out)?;
+    }
+    Ok(())
+}
+
+fn compile(input: &str, out: &mut impl Write) -> Checked<()> {
+    let (prior, source) = input.split_once('\0').ok_or("Missing schema separator")?;
+    if source.len() > 32768 || prior.len() > 1048576 { return Err("Schema or history exceeds its byte limit"); }
+    let invalid = "Expected valid UTF-8 JSON without duplicate keys";
+    let mut models = Vec::new();
+    let mut steps = Vec::new();
+    let mut history = String::new();
+    for line in prior.lines() {
+        let declaration = line.strip_prefix("// schema ").ok_or("Invalid schema history")?;
+        let count = steps.len();
+        models = evolve(&Json::parse(declaration).ok_or(invalid)?, &models, &mut steps)?;
+        if steps.len() == count || steps.len() > 128 { return Err("Invalid schema history"); }
+        history.push_str(line); history.push('\n');
+    }
+    let failed = "Could not write model plan";
+    if !models.is_empty() { render(out, &history, &models, &steps).map_err(|_| failed)?; }
+    let applied = steps.len();
+    let doc = Json::parse(source).ok_or(invalid)?;
+    let models = evolve(&doc, &models, &mut steps)?;
+    let pending = steps.len() != applied;
+    if pending { history.push_str("// schema "); history.push_str(&doc.encode()); history.push('\n'); }
+    if steps.len() > 128 || history.len() > 1048576 { return Err("Too many migrations or schema history too large"); }
+    let mut size = 1;
+    let mut migrations = Vec::new();
+    for (i, step) in steps.iter().enumerate() {
+        let item = Json::object(vec![("id", Json::string(&step.id)), ("sql", Json::string(&step.sql))]);
+        size += item.encode().len() + 1;
+        if step.sql.len() > 8192 || size > 65500 { return Err("Migration exceeds native SQL limits"); }
+        if i >= applied { migrations.push(item); }
+    }
+    writeln!(out, "@after").map_err(|_| failed)?;
+    render(out, &history, &models, &steps).map_err(|_| failed)?;
+    let plan = Json::object(vec![("pending", Json::Bool(pending)), ("migrations", Json::Array(migrations)),
+        ("files", Json::Array(if pending { vec![Json::string("app/src/models.rt")] } else { vec![] }))]);
+    writeln!(out, "@plan\n{}", plan.encode()).map_err(|_| failed)?;
+    Ok(())
+}
+
+fn main() -> io::Result<()> {
+    let mut bytes = Vec::new();
+    io::stdin().lock().take(1048576 + 32768 + 2).read_to_end(&mut bytes)?;
+    let input = std::str::from_utf8(&bytes).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "Expected UTF-8 schema"))?;
+    let mut out = io::stdout().lock();
+    compile(input, &mut out).map_err(|message| io::Error::new(io::ErrorKind::InvalidData, message))?;
+    out.flush()
+}

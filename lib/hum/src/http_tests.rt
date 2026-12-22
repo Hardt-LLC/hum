@@ -522,6 +522,26 @@ fn head_uses_the_get_routes_guard_but_a_method_miss_only_advertises_routes() {
 }
 
 #[test]
+fn head_cannot_bypass_a_protected_literal_prefix_with_a_longer_literal_suffix() {
+    fn protected(app: &mut Router<()>) {
+        app.scope(|routes| {
+            routes.require(Policy::Session);
+            routes.read("/org/:team/:page", |_, req| Response::text(200, req.method()));
+        });
+    }
+    for protected_first in [true, false] {
+        let mut app = Router::new(());
+        if protected_first { protected(&mut app); }
+        app.read("/:root/current/feed", |_, _| Response::text(200, "public"));
+        if !protected_first { protected(&mut app); }
+        let path = "/org/current/feed";
+        assert_eq!(app.handle("HEAD", path, "", "").status(), 401);
+        assert_eq!(app.receive("HEAD\t/org/current/feed\tlee\t\t").unwrap().status(), 403);
+        assert_eq!(app.receive("HEAD\t/org/current/feed\tlee\t\t\tsession").unwrap().body(), "HEAD");
+    }
+}
+
+#[test]
 fn bodyless_methods_do_not_parse_an_empty_json_document() {
     let mut app = Router::new(());
     app.get("/posts/top", featured);

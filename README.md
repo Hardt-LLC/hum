@@ -47,9 +47,12 @@ Use the [installed generator](https://hardt-llc.github.io/hum/docs/deployment.ht
 
 - **SQL:** add `--api` for versioned records, `--sql` for Dispatch or `--triage` for a [private team inbox](https://hardt-llc.github.io/hum/docs/triage.html#native). Choose [SQLite](https://hardt-llc.github.io/hum/docs/native.html#sqlite) via a separate compiled companion or PostgreSQL directly from Rattle. Triage requires machine keys.
 - **Generate your own API:** `hum generate resource tickets title:text priority:integer active:bool --native` creates a [typed model, migrations, CRUD routes and OpenAPI](https://hardt-llc.github.io/hum/docs/native.html#resource). Inspect pending steps with `./hum migrate --status` after building and selecting a database.
+- **Related records:** `hum generate models office models.json --native --admin` creates [typed joins, database constraints and a form-based dashboard](https://hardt-llc.github.io/hum/docs/native.html#models). Preview additions with `--native --update --plan-json` before editing source or running migrations.
+- **Access:** [manage native accounts](https://hardt-llc.github.io/hum/docs/native.html#accounts) with `./hum account`. Set `HUM_NATIVE_SESSION_DIR` to retain short-lived sessions and revocations across restarts.
+- **Background work and files:** run [SQL jobs](https://hardt-llc.github.io/hum/docs/jobs.html#native) with `hum new --native --jobs reports`. The counter includes [operator-only file routes](https://hardt-llc.github.io/hum/docs/native.html#objects) backed by a private mounted directory.
 - **Live updates:** use `hum new --native --relay room` for [WebSocket and server-sent events](https://hardt-llc.github.io/hum/docs/streams.html#native-relay). The room includes its own browser client.
 
-**Hosted alternative:** omit `--native` for account signup, live visits, background jobs and the hosted package manager. Use Node 24.16+ LTS or 26.1+ for these projects, related-model and admin generation, individual browser exports and the full framework test suite.
+**Hosted alternative:** omit `--native` for account signup, live visits, distributed Redis jobs and the hosted package manager. Use Node 24.16+ LTS or 26.1+ for these projects, individual browser exports and the full framework test suite.
 
 For a [shared incident desk](https://hardt-llc.github.io/hum/docs/gin.html#start), run `hum new --oncall incidents` or [download the starter](https://hardt-llc.github.io/hum/hum-oncall.tar.gz). The browser and API share a transaction that changes the report and appends a timeline entry. Try acknowledging the same revision in two tabs. A stale action gets `409`. Both this example and the [task server](https://hardt-llc.github.io/hum/hum-server.tar.gz) support optional [region visits](https://hardt-llc.github.io/hum/docs/views.html#visits) with `HUM_VISITS=1 ./hum dev`. A live region can [preserve selected unsent fields](https://hardt-llc.github.io/hum/docs/views.html#live-drafts) while the server updates the surrounding rows.
 
@@ -112,7 +115,7 @@ cd tickets
 
 ### Generate related models
 
-Start with two collections in a new project. Declare `projects` first so `tasks` can reference it:
+Start with two collections in a new project. Declare `projects` first so `tasks` can reference it. The commands below use the hosted generator. For a Node-free project use the same schema with `hum generate models tracker models.json --native`, then follow the [native migration workflow](https://hardt-llc.github.io/hum/docs/native.html#models).
 
 ```sh
 cat > models.json <<'JSON'
@@ -440,7 +443,7 @@ Rattle targets x86-64 Linux. Its [toolchain](https://github.com/anthropics/rattl
 
 The [event resolver](lib/hum/src/dispatch.rt) is a `#[total]` function. Its two postconditions and the [AnTT specification](lib/hum/specs/Lib.antt) describe both directions of the lookup: it returns the bound message and the next revision **if and only if** the revision matches, there's room to increment it, the slot exists, and the event kind matches. The last `u32` revision never wraps back to zero. On a rejected lookup, the HTTP host returns `409` with the current view. The browser displays it without retrying the event.
 
-For HTTP routes, `extend` checks each bit appended to a path rank without overflow, and `prefer` accepts a candidate if and only if the method matches and the rank is strictly higher. For a stored write, `commit_size` accepts exactly a 200–399 response and a nonempty snapshot of at most 64 KiB that fits beside its reply in a 2 MiB frame. These [total functions](https://hardt-llc.github.io/hum/docs/dispatch.html) do not prove URL decoding, handler behavior, SQL transactions, disk durability or authorization.
+For HTTP routes, `extend` checks each bit appended to a path rank without overflow and preserves the lead of a more specific prefix. `prefer` accepts a candidate if and only if the method matches and the rank is strictly higher. `policy_denial` distinguishes absent credentials from insufficient authority. `affected_row_error` and `transaction_veto` check cardinality and failure propagation, including when a callback replaces its database handle. For a stored write, `commit_size` accepts exactly a 200–399 response and a nonempty snapshot of at most 64 KiB that fits beside its reply in a 2 MiB frame. These [total functions](https://hardt-llc.github.io/hum/docs/dispatch.html) do not prove URL decoding, handler behavior, SQL transactions, disk durability or authorization.
 
 The [access and transaction contracts](https://hardt-llc.github.io/hum/docs/dispatch.html#access) reject session or role metadata without a principal, require an exact role match in a bounded slot, and prevent a failed SQL transaction from returning a commit-eligible status. `manage` requires an authenticated owner or an elevated grant. `publish` requires authorization, a draft and a matching positive revision with space to advance. `statement` limits SQL work and denies writes during reads. `commit_sql` gates native commits, and `next_revision` rejects stale or overflowing increments. These predicates do not verify the credential source, the application's choice of permissions or the database engine.
 

@@ -1,12 +1,13 @@
 //! Queue and publish reports from the same SQL database that serves requests.
 #![dialect(Rust)]
 
-use hum::{Bind, Database, Fields, Invalid, Job, Json, Request, Response, Router, JOB_MIGRATIONS};
+use hum::{Bind, Database, Fields, Invalid, Job, Json, Native, Request, Response, Router, JOB_MIGRATIONS};
 
-const REPORTS: &[(&str, &str)] = &[
+const MIGRATIONS: &[(&str, &str)] = &[
     ("report-sources", "CREATE TABLE report_sources(name TEXT PRIMARY KEY NOT NULL, published INTEGER NOT NULL, requests INTEGER NOT NULL, completed INTEGER NOT NULL)"),
     ("initial-sources", "INSERT INTO report_sources(name,published,requests,completed) VALUES ('sales',1,0,0),('forecast',0,0,0)"),
     ("reports", "CREATE TABLE reports(id TEXT PRIMARY KEY NOT NULL, source TEXT NOT NULL REFERENCES report_sources(name))"),
+    JOB_MIGRATIONS[0], JOB_MIGRATIONS[1], JOB_MIGRATIONS[2], JOB_MIGRATIONS[3],
 ];
 
 struct Submission<'a> { id: &'a str, source: &'a str, at: u32, every: Option<u32> }
@@ -84,7 +85,8 @@ fn main() -> std::io::Result<()> {
     app.post("/schedules", create);
     app.delete("/schedules/:id", cancel);
     app.post("/sources/:name/publish", publish);
-    let mut steps = REPORTS.to_vec();
-    steps.extend_from_slice(JOB_MIGRATIONS);
-    app.run_sql_jobs(&steps, generate)
+    match Native::from_args()? {
+        Some(native) => native.serve_sql_jobs(app, "hum", "hum", MIGRATIONS, generate),
+        None => app.run_sql_jobs(MIGRATIONS, generate),
+    }
 }

@@ -117,10 +117,14 @@ impl Database {
 
     /// Require exactly one affected row. A mismatch vetoes commit even if the caller ignores the conflict.
     pub fn expect_one(&mut self, changed: u32, conflict: &'static str) -> Result<(), Response> {
-        if self.blocked.get() { return Err(sql_error()); }
-        if changed == 1 { return Ok(()); }
-        self.blocked.set(true);
-        Err(Response::error(409, conflict))
+        match crate::dispatch::affected_row_error(self.blocked.get(), changed) {
+            None => Ok(()),
+            Some(409) => {
+                self.blocked.set(true);
+                Err(Response::error(409, conflict))
+            }
+            Some(_) => Err(sql_error()),
+        }
     }
 
     fn checked(&self, statement: Option<Statement>) -> Result<Statement, Response> {
@@ -139,8 +143,9 @@ impl Database {
         // Pin the request guard: application code may replace its mutable handle.
         let guard = self.blocked.clone();
         let result = work(self);
-        if result.is_err() || self.blocked.get() { guard.set(true); }
-        match result { Ok(_) if guard.get() => Err(sql_error()), other => other }
+        let veto = crate::dispatch::transaction_veto(guard.get(), self.blocked.get(), result.is_err());
+        if veto { guard.set(true); }
+        match result { Ok(_) if veto => Err(sql_error()), other => other }
     }
 
     pub fn insert_model<M: Model>(&mut self, row: &M) -> Result<u32, Response> {
@@ -338,10 +343,21 @@ fn a_domain_error_vetoes_success_outside_the_scope_but_not_the_next_request() {
         *db = original.unwrap();
         Response::empty(204)
     });
+    router.post("/swapped", |db, _| {
+        let mut original = None;
+        let result = db.transaction(|tx| {
+            original = Some(std::mem::replace(tx, Database::new()));
+            Ok(())
+        });
+        *db = original.unwrap();
+        assert_eq!(result.err().unwrap().status(), 500);
+        Response::empty(204)
+    });
     router.post("/reported", |db, _| Response::from(db.transaction(|_| Err(Response::error(409, "Stale selection")))));
     router.post("/next", |db, _| Response::from(db.transaction(|_| Ok(Response::empty(204)))));
     assert_eq!(router.sql_request("POST\t/ignored\t\t\t", None).status(), 500);
     assert_eq!(router.sql_request("POST\t/restore\t\t\t", None).status(), 500);
+    assert_eq!(router.sql_request("POST\t/swapped\t\t\t", None).status(), 500);
     assert_eq!(router.sql_request("POST\t/reported\t\t\t", None).status(), 409);
     assert_eq!(router.sql_request("POST\t/next\t\t\t", None).status(), 204);
 }
@@ -368,9 +384,14 @@ fn a_cardinality_conflict_vetoes_an_ignored_result_inside_a_successful_scope() {
         Ok(Response::empty(204))
     })));
     router.post("/ambiguous", |db, _| Response::from(db.expect_one(2, "Ambiguous link").map(|_| Response::empty(204))));
+    router.post("/poisoned", |db, _| {
+        let _ = db.expect_one(u32::MAX, "Ambiguous link");
+        Response::from(db.expect_one(0, "Missing link").map(|_| Response::empty(204)))
+    });
     router.post("/next", |db, _| Response::from(db.expect_one(1, "Missing link").map(|_| Response::empty(204))));
     assert_eq!(router.sql_request("POST\t/ignored\t\t\t", None).status(), 500);
     assert_eq!(router.sql_request("POST\t/ambiguous\t\t\t", None).status(), 409);
+    assert_eq!(router.sql_request("POST\t/poisoned\t\t\t", None).status(), 500);
     assert_eq!(router.sql_request("POST\t/next\t\t\t", None).status(), 204);
 }
 

@@ -5,11 +5,12 @@ unset CDPATH
 export LC_ALL=C
 host=$(cd -P -- "$(dirname "$0")" && pwd)
 fail() { printf '%s\n' "$1" >&2; exit 1; }
-usage() { printf '%s\n' 'Usage: hum generate resource <name> <field>:<text|integer|bool>... --native [--ci] [--dry-run]'; }
+usage() { printf '%s\n' 'Usage: hum generate resource <name> <field>:<text|integer|bool>... --native [--ci] [--dry-run]' \
+    '       hum generate models <name> <schema.json> --native [--admin] [--ci] [--dry-run]' \
+    '       hum generate models <name> <schema.json> --native --update [--check] [--plan-json] | --apply'; }
 case ${1:-} in
     -h|--help) usage; exit 0 ;;
-    models) fail 'Native generation supports resource only. Related models, admin screens and model updates require the hosted generator.' ;;
-    resource) shift ;;
+    models|resource) command=$1; shift ;;
     *) usage >&2; exit 2 ;;
 esac
 if [[ ${1:-} = --help ]]; then usage; exit 0; fi
@@ -25,6 +26,7 @@ identifier() {
     fi
 }
 name=${1:-}; identifier "$name" Resource; shift
+if [[ $command = models ]]; then exec bash "$host/models.sh" "$name" "$@"; fi
 native=false ci=false preview=false fields='' seen=' ' count=0
 for arg in "$@"; do
     case $arg in

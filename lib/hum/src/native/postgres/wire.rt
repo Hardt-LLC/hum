@@ -54,29 +54,35 @@ impl Socket {
     }
 }
 
-// A frame already in the read buffer can be decoded in place. Delay consume
-// until the next frame so the returned slice remains valid for its caller.
+// Decode complete buffered frames in place. `consumed` tracks their extent
+// until a refill; `fragment` is used only for a body that straddles reads.
 struct Input<R: Read> { socket: BufReader<R>, fragment: Vec<u8>, consumed: usize }
 
 impl<R: Read> Input<R> {
     fn receive(&mut self) -> Option<(u8, Frame<'_>)> {
-        self.socket.consume(self.consumed);
-        self.consumed = 0;
-        // Most results contain many adjacent DataRow frames. Read both the
-        // header and payload from the same buffer, even at a refill boundary.
+        // Walk coalesced frames with a cursor; touch the BufReader's position
+        // only at a refill or fragment, not once per acknowledgement or row.
+        let mut available = self.socket.buffer().len() - self.consumed;
         let mut split = [0u8; 5];
-        let available = loop {
-            match self.socket.fill_buf() {
-                Ok(buffer) => break buffer.len(),
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(_) => return None,
+        if available < 5 {
+            self.socket.consume(self.consumed);
+            self.consumed = 0;
+            if available == 0 {
+                available = loop {
+                    match self.socket.fill_buf() {
+                        Ok(buffer) if buffer.is_empty() => return None,
+                        Ok(buffer) => break buffer.len(),
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(_) => return None,
+                    }
+                };
             }
-        };
-        let offset = if available >= 5 { 5 } else {
+        }
+        let offset = if available >= 5 { self.consumed + 5 } else {
             self.socket.read_exact(&mut split).ok()?;
             0
         };
-        let head = if offset == 0 { split.as_slice() } else { self.socket.buffer() };
+        let head = if offset == 0 { split.as_slice() } else { &self.socket.buffer()[offset - 5..offset] };
         let tag = head[0];
         let size = u32::from_be_bytes([head[1], head[2], head[3], head[4]]) as usize;
         if size < 4 || size > LIMIT + 4096 { return None; }
@@ -86,6 +92,7 @@ impl<R: Read> Input<R> {
             return Some((tag, Frame { bytes: &self.socket.buffer()[offset..self.consumed] }));
         }
         self.socket.consume(offset);
+        self.consumed = 0;
         self.fragment.resize(length, 0);
         self.socket.read_exact(&mut self.fragment).ok()?;
         Some((tag, Frame { bytes: &self.fragment }))
@@ -276,13 +283,14 @@ fn string(out: &mut Vec<u8>, text: &str) {
 
 // Plans belong to this backend session, not a worker or a request. Retain
 // up to 64 names; further shapes use the unnamed statement as before.
-struct Plan { query: bool, source: String, types: Vec<u8>, name: String }
+struct Plan { query: bool, source: String, types: Vec<u8>, binding: Binding }
 // Retiring a plan must not recycle a name still reserved on the server.
-struct Plans { active: Vec<Plan>, next_name: usize, unnamed: Vec<ParseFrame> }
+struct Plans { active: Vec<Plan>, next_name: usize, unnamed: Vec<Plan> }
 
-// The statement name is empty: PostgreSQL still resolves every inferred OID
-// against the current schema. Only the validated frontend Parse bytes repeat.
-struct ParseFrame { query: bool, source: String, types: Vec<u8>, bytes: Vec<u8> }
+// An immutable wire prefix, never parameter data. For inferred OIDs this
+// includes a fresh unnamed Parse on every execution. A parameter-free plan
+// stores the entire Bind/[Describe]/Execute group as a single copy.
+struct Binding { prefix: Vec<u8>, length_at: usize }
 
 impl Plans {
     fn new() -> Self { Self { active: Vec::new(), next_name: 0, unnamed: Vec::new() } }
@@ -318,18 +326,25 @@ fn parse(out: &mut Vec<u8>, name: &str, sql: &str, types: &[u8]) -> Option<()> {
     let start = begin(out, b'P');
     string(out, name);
     string(out, sql);
-    out.extend_from_slice(&(types.len() as u16).to_be_bytes());
-    for &oid in types { out.extend_from_slice(&(oid as u32).to_be_bytes()); }
+    // An omitted trailing OID is inferred, exactly like an explicit zero.
+    let mut explicit = types.len();
+    while explicit != 0 && types[explicit - 1] == 0 { explicit -= 1; }
+    out.extend_from_slice(&(explicit as u16).to_be_bytes());
+    for &oid in &types[..explicit] { out.extend_from_slice(&(oid as u32).to_be_bytes()); }
     end(out, start);
     Some(())
 }
 
-fn bind(out: &mut Vec<u8>, name: &str, params: &[Json], describe: bool) -> Option<()> {
+fn bind_head(out: &mut Vec<u8>, name: &str, count: usize) -> usize {
     let start = begin(out, b'B');
     out.push(0); // unnamed portal
     string(out, name);
     out.extend_from_slice(&[0; 2]); // text formats
-    out.extend_from_slice(&(params.len() as u16).to_be_bytes());
+    out.extend_from_slice(&(count as u16).to_be_bytes());
+    start
+}
+
+fn bind_tail(out: &mut Vec<u8>, start: usize, params: &[Json], describe: bool) -> Option<()> {
     for value in params {
         let text = match value {
             Json::Null => { out.extend_from_slice(&[255; 4]); continue; },
@@ -343,9 +358,29 @@ fn bind(out: &mut Vec<u8>, name: &str, params: &[Json], describe: bool) -> Optio
     out.extend_from_slice(&[0; 2]);
     end(out, start);
     // The whole batch shares a single Sync, appended by send().
-    if describe { out.extend_from_slice(b"D\0\0\0\x06P\0"); }
-    out.extend_from_slice(b"E\0\0\0\x09\0\0\0\0\0");
+    if describe { out.extend_from_slice(b"D\0\0\0\x06P\0E\0\0\0\x09\0\0\0\0\0"); }
+    else { out.extend_from_slice(b"E\0\0\0\x09\0\0\0\0\0"); }
     Some(())
+}
+
+fn bind(out: &mut Vec<u8>, name: &str, params: &[Json], describe: bool) -> Option<()> {
+    let start = bind_head(out, name, params.len());
+    bind_tail(out, start, params, describe)
+}
+
+impl Binding {
+    fn new(mut prefix: Vec<u8>, name: &str, count: usize, describe: bool) -> Option<Self> {
+        let length_at = bind_head(&mut prefix, name, count);
+        if count == 0 { bind_tail(&mut prefix, length_at, &[], describe)?; }
+        Some(Self { prefix, length_at })
+    }
+
+    // The caller has matched the entire validated signature, including arity.
+    fn append(&self, out: &mut Vec<u8>, params: &[Json], describe: bool) -> Option<()> {
+        let start = out.len() + self.length_at;
+        out.extend_from_slice(&self.prefix);
+        if params.is_empty() { Some(()) } else { bind_tail(out, start, params, describe) }
+    }
 }
 
 fn packet(out: &mut Vec<u8>, sql: &str, params: &[Json]) -> Option<()> {
@@ -364,8 +399,7 @@ fn prepare(out: &mut Vec<u8>, plans: &mut Plans, earlier: &[Preparation], op: &s
     if inferred {
         for frame in &plans.unnamed {
             if query == frame.query && frame.source == sql && frame.types.as_slice() == types {
-                out.extend_from_slice(&frame.bytes);
-                bind(out, "", params, query)?;
+                frame.binding.append(out, params, query)?;
                 return Some(Preparation::Unnamed);
             }
         }
@@ -375,7 +409,7 @@ fn prepare(out: &mut Vec<u8>, plans: &mut Plans, earlier: &[Preparation], op: &s
         let pending = earlier.iter().filter_map(|p| match p { Preparation::New(plan) => Some(plan), _ => None });
         for plan in plans.active.iter().chain(pending.clone()) {
             if query == plan.query && plan.source == sql && plan.types.as_slice() == types {
-                bind(out, &plan.name, params, query)?;
+                plan.binding.append(out, params, query)?;
                 return Some(Preparation::Reuse);
             }
         }
@@ -384,17 +418,21 @@ fn prepare(out: &mut Vec<u8>, plans: &mut Plans, earlier: &[Preparation], op: &s
         if next < 64 && !sql.contains('\'') { name = next.to_string(); }
     }
     let program = super::statement(op, sql, params.len())?;
-    let start = out.len();
-    parse(out, &name, &program, types)?;
-    // Never retain Bind data. Bound both the lookup and per-session storage.
-    if inferred && plans.unnamed.len() < 16 && sql.len() <= 1024 {
-        plans.unnamed.push(ParseFrame { query, source: sql.to_string(), types: types.to_vec(), bytes: out[start..].to_vec() });
+    let cache_parse = inferred && plans.unnamed.len() < 16 && sql.len() <= 1024;
+    let mut prefix = Vec::new();
+    if cache_parse { parse(&mut prefix, "", &program, types)?; }
+    else { parse(out, &name, &program, types)?; }
+    if !cache_parse && name.is_empty() {
+        bind(out, "", params, query)?;
+        return Some(Preparation::Unnamed);
     }
-    // The SQL allowlist rejects RETURNING. A mutation needs only its command
-    // tag; a SELECT must still describe every portal, including cached plans.
-    bind(out, &name, params, query)?;
-    if name.is_empty() { return Some(Preparation::Unnamed); }
-    Some(Preparation::New(Plan { query, source: sql.to_string(), types: types.to_vec(), name }))
+    // A mutation needs only its command tag; a SELECT still describes every
+    // portal. A named plan's initial Parse is not part of its reusable bytes.
+    let binding = Binding::new(prefix, &name, params.len(), query)?;
+    binding.append(out, params, query)?;
+    let plan = Plan { query, source: sql.to_string(), types: types.to_vec(), binding };
+    if cache_parse { plans.unnamed.push(plan); Some(Preparation::Unnamed) }
+    else { Some(Preparation::New(plan)) }
 }
 
 impl Connection {
@@ -450,7 +488,10 @@ impl Connection {
                 let isolation = if read { "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY" } else { "BEGIN ISOLATION LEVEL SERIALIZABLE" };
                 parse(&mut self.output, name, isolation, &[])?;
             }
-            bind(&mut self.output, name, &[], false)?;
+            // Fixed unnamed portal, one-byte statement name, no parameters or
+            // format codes. BEGIN never needs Describe or a separate Sync.
+            self.output.extend_from_slice(if read { b"B\0\0\0\x0d\0r\0\0\0\0\0\0\0E\0\0\0\x09\0\0\0\0\0" }
+                else { b"B\0\0\0\x0d\0w\0\0\0\0\0\0\0E\0\0\0\x09\0\0\0\0\0" });
         }
         Some(opening)
     }
@@ -556,7 +597,7 @@ impl Connection {
                 b'C' if step == 3 => { result.command = command(frame)?; step = 4; },
                 b'E' if !rejected => {
                     match error_code(frame)? {
-                        "40001" | "40P01" | "55P03" => self.conflict = true,
+                        "23503" | "40001" | "40P01" | "55P03" => self.conflict = true,
                         // DDL can invalidate multiple projections. Roll back
                         // normally and parse afresh only on a later request.
                         "0A000" | "26000" if opening.is_none() => self.plans.active.clear(),
@@ -840,6 +881,52 @@ fn prepared_names_never_cross_parameter_types_or_bypass_checks() {
     plans.active.clear();
     plans.next_name = 64;
     assert!(matches!(prepare(&mut out, &mut plans, &[], "query", sql, &[Json::u32(7)]), Some(Preparation::Unnamed)));
+}
+
+#[cfg(test)]
+#[test]
+fn cached_bind_preserves_internal_inference_null_and_variable_lengths() {
+    let mut plans = Plans::new();
+    let sql = "UPDATE logs SET note = ? WHERE id = ? AND label = ?";
+    for (note, label) in [(Json::string("multibyte 雪"), Json::Null), (Json::Null, Json::string(""))] {
+        let params = [note, Json::i64(37), label];
+        let mut out = vec![0; 19]; // A preceding exchange changes the Bind length's offset.
+        prepare(&mut out, &mut plans, &[], "execute", sql, &params).unwrap();
+        let mut frames = Frame { bytes: &out[19..] };
+        assert_eq!(frames.take(1), Some(&b"P"[..]));
+        let n = frames.int().unwrap() as usize;
+        let mut p = Frame { bytes: frames.take(n - 4).unwrap() };
+        assert_eq!(p.string(), Some(""));
+        assert_eq!(p.string(), Some("UPDATE logs SET note = $1 WHERE id = $2 AND label = $3"));
+        // First OID inferred, second int4, final inferred OID omitted.
+        assert_eq!(p.bytes, b"\0\x02\0\0\0\0\0\0\0\x17");
+        assert_eq!(frames.take(1), Some(&b"B"[..]));
+        let n = frames.int().unwrap() as usize;
+        let mut b = Frame { bytes: frames.take(n - 4).unwrap() };
+        assert_eq!(b.take(6), Some(&b"\0\0\0\0\0\x03"[..]));
+        if matches!(params[0], Json::Null) { assert_eq!(b.int(), Some(u32::MAX)); }
+        else { assert_eq!(b.int(), Some(13)); assert_eq!(b.take(13), Some("multibyte 雪".as_bytes())); }
+        assert_eq!(b.int(), Some(2));
+        assert_eq!(b.take(2), Some(&b"37"[..]));
+        assert_eq!(b.int(), Some(if matches!(params[2], Json::Null) { u32::MAX } else { 0 }));
+        assert_eq!(b.bytes, b"\0\0");
+        assert_eq!(frames.bytes, b"E\0\0\0\x09\0\0\0\0\0");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn buffered_commit_acknowledgement_requires_the_complete_idle_frame() {
+    for tail in [&b""[..], &b"Z\0\0\0\x05"[..], &b"Z\0\0\0\x06Ix"[..]] {
+        let (mut conn, mut backend) = batch_session();
+        conn.state = b'T';
+        let mut bytes = b"C\0\0\0\x0bCOMMIT\0".to_vec();
+        bytes.extend_from_slice(tail);
+        backend.write_all(&bytes).unwrap();
+        backend.shutdown(std::net::Shutdown::Write).unwrap();
+        assert!(conn.control("COMMIT", Command::Commit, b'I').is_none());
+        assert_eq!(conn.state, 0);
+    }
 }
 
 #[cfg(test)]

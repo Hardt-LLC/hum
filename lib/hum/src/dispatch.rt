@@ -70,6 +70,7 @@ pub(crate) fn extend(rank: u32, bit: u32) -> Option<u32>
     ensures complete {
         rank < 2147483648 → bit < 2 → result ≡ Some (rank + rank + bit)
     }
+    ensures precedence { (n : ℕ) → result ≡ Some n → specs.OutranksChildren rank n }
 {
     if rank >= 2147483648 || bit > 1 { return None; }
     Some(rank + rank + bit)
@@ -104,6 +105,18 @@ pub(crate) fn grants(user: usize, index: usize, role: &str, wanted: &str) -> boo
 {
     if user == 0 || index >= 16 || role.len() == 0 || role.len() > 48 { return false; }
     role == wanted
+}
+
+/// Authentication takes priority over the endpoint's session or role requirement.
+#[total]
+pub(crate) fn policy_denial(authenticated: bool, satisfied: bool) -> Option<u16>
+    ensures anonymous { authenticated ≡ false → result ≡ Some 401 }
+    ensures forbidden { authenticated ≡ true → satisfied ≡ false → result ≡ Some 403 }
+    ensures allowed { authenticated ≡ true → satisfied ≡ true → result ≡ None }
+{
+    if !authenticated { return Some(401); }
+    if !satisfied { return Some(403); }
+    None
 }
 
 /// An empty principal never owns a row, including a row with an empty owner.
@@ -270,6 +283,28 @@ pub(crate) fn statement(calls: u32, read_only: bool, write: bool, bytes: usize, 
 {
     if calls >= 128 || bytes > 8192 || bindings > 64 || (read_only && write) { return None; }
     Some(calls + 1)
+}
+
+/// A poisoned handle reports a database error, not a fresh application conflict.
+#[total]
+pub(crate) fn affected_row_error(blocked: bool, changed: u32) -> Option<u16>
+    ensures poisoned { blocked ≡ true → result ≡ Some 500 }
+    ensures single { blocked ≡ false → changed ≡ 1 → result ≡ None }
+    ensures conflict { blocked ≡ false → changed ≢ 1 → result ≡ Some 409 }
+{
+    if blocked { return Some(500); }
+    if changed != 1 { return Some(409); }
+    None
+}
+
+/// A callback may replace its handle. Neither handle's veto may be forgotten,
+/// and a domain error vetoes the pinned transaction even if both handles are clean.
+#[total]
+pub(crate) fn transaction_veto(pinned: bool, current: bool, failed: bool) -> bool
+    ensures allowed { result ≡ false → (pinned ≡ false) × (current ≡ false) × (failed ≡ false) }
+    ensures clean { pinned ≡ false → current ≡ false → failed ≡ false → result ≡ false }
+{
+    pinned || current || failed
 }
 
 /// Only a live, unpoisoned transaction with a checked success can request COMMIT.

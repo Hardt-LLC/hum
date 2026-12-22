@@ -6,7 +6,7 @@ native_project=false
 if [[ -f $root/host/native.sh && ! -f $root/host/new.mjs ]]; then
     native_project=true
     case ${1:-dev} in
-        dev|watch|serve|native|build|check|test|doctor|fmt|pack|release|routes|openapi|worker) ;;
+        dev|watch|serve|native|build|check|test|doctor|fmt|pack|release|routes|openapi|worker|account) ;;
         migrate) [[ -f $root/deploy/sqlite/Dockerfile ]] || { echo 'Use a native SQL starter or the hosted migration command.' >&2; exit 2; } ;;
         pg-tunnel) [[ -f $root/host/pg-tunnel.sh ]] || { echo 'The PostgreSQL tunnel is included in native SQL starters.' >&2; exit 2; } ;;
         *) echo 'Native project: use dev, watch, build, check, test, fmt, doctor, serve, native, routes, openapi, pack or release. Hosted commands are not available.' >&2; exit 2 ;;
@@ -25,6 +25,10 @@ if [[ ${1:-} = generate && -f $root/host/generate-native.sh ]]; then
     for option in "${@:2}"; do
         if [[ $option = --native ]]; then exec bash "$root/host/generate-native.sh" "${@:2}"; fi
     done
+fi
+if [[ ${1:-} = account ]]; then
+    shift
+    exec bash "$root/host/accounts.sh" "$@"
 fi
 if [[ ${1:-} = key ]]; then
     shift
@@ -50,15 +54,16 @@ default=app
 if [[ -f host/new.mjs ]]; then default=examples/desk; fi
 usage() {
     echo 'Usage: ./hum {dev|watch|serve|native} [package] [port] | ./hum {build|check|pack|routes|openapi} [package] | ./hum worker [package] [args...] | ./hum test | ./hum release [--native] [package] [image:tag]' >&2
+    echo 'Manage native accounts: ./hum account {add|rotate|roles|remove} USER FILE [--roles LIST] | ./hum account list FILE' >&2
     if [[ $native_project = true ]]; then exit 2; fi
     echo 'Hosted export: ./hum export [package]' >&2
     if [[ -f host/new.mjs ]]; then
         echo 'Choose a starter: ./hum new --list | ./hum new [--server|--api|--sql|--jobs|--fieldnotes|--relay|--triage|--oncall] [--postgres] [--ci] [--dry-run] <destination>' >&2
-        echo 'Without Node: ./hum new --native [--server|--api|--sql|--triage|--relay] [--ci] [--dry-run] <destination>' >&2
+        echo 'Without Node: ./hum new --native [--server|--api|--sql|--jobs|--triage|--relay] [--ci] [--dry-run] <destination>' >&2
         echo 'Generate a resource API: ./hum generate resource <name> <field>:<text|integer|bool>... [--native] [--ci] [--dry-run]' >&2
-        echo 'Generate related APIs: ./hum generate models <name> <schema.json> [--admin] [--ci] [--dry-run]' >&2
-        echo 'Plan model changes: ./hum generate models <name> <schema.json> --update [--previous old.json] [--check] [--plan-json]' >&2
-        echo 'Apply model changes: ./hum generate models <name> <schema.json> --update [--previous old.json] --apply' >&2
+        echo 'Generate related APIs: ./hum generate models <name> <schema.json> [--native] [--admin] [--ci] [--dry-run]' >&2
+        echo 'Plan model changes: ./hum generate models <name> <schema.json> --update [--native | --previous old.json] [--check] [--plan-json]' >&2
+        echo 'Apply model changes: ./hum generate models <name> <schema.json> --update [--native | --previous old.json] --apply' >&2
     fi
     echo 'Check an app: ./hum fmt [package] [--check] | ./hum check [package] | ./hum openapi [package] | ./hum routes [package] [--json]' >&2
     echo 'Manage an app: ./hum doctor | ./hum add {postgres|identity|websocket|redis|s3} ... | ./hum migrate [package] [--status|--check|--manifest]' >&2
@@ -92,7 +97,7 @@ build() (
     if [[ -n ${HUM_WATCH_DIR:-} ]]; then
         if [[ $native_project = true ]]; then
             local probe=router
-            if [[ -n ${HUM_NATIVE_KEYS+x}${HUM_NATIVE_STORE+x}${HUM_NATIVE_PG_SOCKET+x}${HUM_NATIVE_PG_TCP_CONTAINER+x}${HUM_NATIVE_PG_TUNNEL+x}${HUM_NATIVE_SQLITE+x} ]]; then
+            if [[ -n ${HUM_NATIVE_KEYS+x}${HUM_NATIVE_STORE+x}${HUM_NATIVE_PG_SOCKET+x}${HUM_NATIVE_PG_TCP_CONTAINER+x}${HUM_NATIVE_PG_TUNNEL+x}${HUM_NATIVE_PG_PORT+x}${HUM_NATIVE_SQLITE+x} ]]; then
                 probe=auth
             fi
             probe_native "$stage/$package/${package##*/}" "$probe"
@@ -211,7 +216,7 @@ native_migration=false
 if [[ $command = migrate ]]; then
     if [[ ${2:-} = --native ]]; then native_migration=true; set -- migrate "${@:3}"
     elif [[ $native_project = true ]]; then native_migration=true
-    elif [[ -n ${HUM_NATIVE_SQLITE+x}${HUM_NATIVE_PG_SOCKET+x}${HUM_NATIVE_PG_TUNNEL+x}${HUM_NATIVE_PG_TCP_CONTAINER+x} ]]; then
+    elif [[ -n ${HUM_NATIVE_SQLITE+x}${HUM_NATIVE_PG_SOCKET+x}${HUM_NATIVE_PG_TUNNEL+x}${HUM_NATIVE_PG_TCP_CONTAINER+x}${HUM_NATIVE_PG_PORT+x} ]]; then
         echo 'Use ./hum migrate --native for native storage. Refusing to migrate a hosted database instead.' >&2; exit 2
     fi
 fi
@@ -245,7 +250,7 @@ if [[ -n ${HUM_VISITS+x} ]]; then
             fi ;;
     esac
 fi
-if [[ -n ${HUM_NATIVE_KEYS+x}${HUM_NATIVE_SESSION_TTL+x}${HUM_NATIVE_RATE_LIMIT+x}${HUM_NATIVE_TIMING+x}${HUM_NATIVE_PG_BURST+x}${HUM_NATIVE_LOGIN+x}${HUM_NATIVE_SQLITE+x} && ( $command = dev || $command = watch || $command = serve ) ]]; then
+if [[ -n ${HUM_NATIVE_KEYS+x}${HUM_NATIVE_SESSION_TTL+x}${HUM_NATIVE_RATE_LIMIT+x}${HUM_NATIVE_TIMING+x}${HUM_NATIVE_PG_BURST+x}${HUM_NATIVE_LOGIN+x}${HUM_NATIVE_SQLITE+x}${HUM_NATIVE_SESSION_DIR+x}${HUM_NATIVE_UPLOAD_DIR+x}${HUM_NATIVE_PG_PORT+x} && ( $command = dev || $command = watch || $command = serve ) ]]; then
     echo 'Native settings require ./hum native. Use HUM_KEYS for hosted access keys.' >&2
     exit 1
 fi
@@ -331,7 +336,7 @@ case "$command" in
             exit 0
         fi
         build test examples/desk examples/counter examples/server examples/api examples/ledger examples/gateway examples/native examples/dispatch examples/jobs examples/catalog examples/fieldnotes examples/relay examples/triage examples/oncall site bench/routes bench/service/app bench/service/codec bench/batch/app bench/reliability/app
-        exec node --test bench/batch/driver.test.mjs bench/service/{client,regression}.test.mjs tests/{auth,board,catalog,dispatch,fieldnotes,files,gateway,generate,generate-native,http,identity,jobs,ledger,live,native,native-live,native-login,native-sqlite,new,oncall,operations,package,pg-tunnel,policy,postgres,records,redis,relay,s3,security,service,sql,state,store,streams,tools,triage,watch}.test.mjs ;;
+        exec node --test bench/batch/driver.test.mjs bench/service/{client,regression}.test.mjs tests/{auth,board,catalog,dispatch,fieldnotes,files,gateway,generate,generate-native,http,identity,jobs,ledger,live,native,native-live,native-login,native-sqlite,native-objects,new,oncall,operations,package,pg-tunnel,policy,postgres,records,redis,relay,s3,security,service,sql,state,store,streams,tools,triage,watch}.test.mjs ;;
     watch)
         [[ $# -le 3 ]] || usage
         exec node host/watch.mjs "$package" "${@:3}" ;;
@@ -381,11 +386,11 @@ if [[ $command = migrate ]]; then
         exec "${container[@]}" --init --network none --read-only --pids-limit 32 --user 65534:65534 \
             -v "$binary:/app:ro" "$image" timeout -k 1 3 /app --hum-migrate manifest
     fi
-    if [[ -z ${HUM_NATIVE_SQLITE+x}${HUM_NATIVE_PG_SOCKET+x}${HUM_NATIVE_PG_TUNNEL+x}${HUM_NATIVE_PG_TCP_CONTAINER+x} ]]; then
+    if [[ -z ${HUM_NATIVE_SQLITE+x}${HUM_NATIVE_PG_SOCKET+x}${HUM_NATIVE_PG_TUNNEL+x}${HUM_NATIVE_PG_TCP_CONTAINER+x}${HUM_NATIVE_PG_PORT+x} ]]; then
         echo 'Choose HUM_NATIVE_SQLITE or a native PostgreSQL endpoint for migrations.' >&2; exit 2
     fi
     # No HTTP listener, issuer or connection pool participates in an offline migration.
-    unset HUM_NATIVE_KEYS HUM_NATIVE_LOGIN HUM_NATIVE_SESSION_TTL HUM_NATIVE_RATE_LIMIT HUM_NATIVE_WORKERS \
+    unset HUM_NATIVE_KEYS HUM_NATIVE_LOGIN HUM_NATIVE_SESSION_TTL HUM_NATIVE_SESSION_DIR HUM_NATIVE_UPLOAD_DIR HUM_NATIVE_RATE_LIMIT HUM_NATIVE_WORKERS \
           HUM_NATIVE_PG_POOL HUM_NATIVE_PG_READERS HUM_NATIVE_PG_BURST HUM_NATIVE_TIMING
 fi
 if [[ -n ${HUM_LOCAL_RATTLE+x} && $command = worker ]]; then exec "$binary" "${@:3}"; fi
@@ -412,6 +417,15 @@ if [[ $command = native || $native_migration = true ]]; then
         fi
         probe=auth
     fi
+    if [[ -n ${HUM_NATIVE_SESSION_DIR+x} && -z ${HUM_NATIVE_SESSION_TTL:-} ]] || [[ -n ${HUM_NATIVE_UPLOAD_DIR+x} && -z ${HUM_NATIVE_KEYS:-} ]]; then
+        echo 'HUM_NATIVE_SESSION_DIR requires native sessions; HUM_NATIVE_UPLOAD_DIR requires native keys.' >&2; exit 2
+    fi
+    if [[ -n ${HUM_NATIVE_PG_PORT+x} ]]; then
+        if [[ -z ${HUM_LOCAL_RATTLE+x} || ! $HUM_NATIVE_PG_PORT =~ ^[1-9][0-9]{0,4}$ || $HUM_NATIVE_PG_PORT -gt 65535 ||
+              -n ${HUM_NATIVE_PG_SOCKET+x}${HUM_NATIVE_PG_TCP_CONTAINER+x}${HUM_NATIVE_PG_TUNNEL+x}${HUM_NATIVE_SQLITE+x}${HUM_NATIVE_STORE+x}${HUM_NATIVE_SESSION_DIR+x}${HUM_NATIVE_UPLOAD_DIR+x} ]]; then
+            echo 'HUM_NATIVE_PG_PORT requires local Linux Rattle, one port from 1 to 65535 and no container mounts.' >&2; exit 2
+        fi
+    fi
     if [[ -n ${HUM_NATIVE_PG_TUNNEL+x} ]]; then
         if [[ -n ${HUM_NATIVE_PG_TCP_CONTAINER+x}${HUM_NATIVE_PG_SOCKET+x}${HUM_NATIVE_STORE+x} || ! $HUM_NATIVE_PG_TUNNEL =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,62}$ ]]; then
             echo 'HUM_NATIVE_PG_TUNNEL requires one connector name and no other storage setting.' >&2
@@ -419,11 +433,11 @@ if [[ $command = native || $native_migration = true ]]; then
         fi
         HUM_NATIVE_PG_SOCKET=$(bash host/pg-tunnel.sh socket "$HUM_NATIVE_PG_TUNNEL") || exit 2
     fi
-    if [[ -n ${HUM_NATIVE_TIMING+x} && ( $HUM_NATIVE_TIMING != 1 || -z ${HUM_NATIVE_PG_SOCKET:-}${HUM_NATIVE_PG_TCP_CONTAINER:-} ) ]]; then
+    if [[ -n ${HUM_NATIVE_TIMING+x} && ( $HUM_NATIVE_TIMING != 1 || -z ${HUM_NATIVE_PG_SOCKET:-}${HUM_NATIVE_PG_TCP_CONTAINER:-}${HUM_NATIVE_PG_PORT:-} ) ]]; then
         echo 'HUM_NATIVE_TIMING requires the value 1 and native PostgreSQL.' >&2
         exit 2
     fi
-    if [[ -n ${HUM_NATIVE_PG_POOL+x} ]] && [[ -z ${HUM_NATIVE_PG_SOCKET:-}${HUM_NATIVE_PG_TCP_CONTAINER:-} || ! $HUM_NATIVE_PG_POOL =~ ^[1-8]$ || $HUM_NATIVE_PG_POOL -gt $workers ]]; then
+    if [[ -n ${HUM_NATIVE_PG_POOL+x} ]] && [[ -z ${HUM_NATIVE_PG_SOCKET:-}${HUM_NATIVE_PG_TCP_CONTAINER:-}${HUM_NATIVE_PG_PORT:-} || ! $HUM_NATIVE_PG_POOL =~ ^[1-8]$ || $HUM_NATIVE_PG_POOL -gt $workers ]]; then
         echo 'HUM_NATIVE_PG_POOL requires PostgreSQL and a size from 1 to HUM_NATIVE_WORKERS.' >&2
         exit 2
     fi
@@ -435,10 +449,13 @@ if [[ $command = native || $native_migration = true ]]; then
         echo 'HUM_NATIVE_PG_BURST requires a positive count below HUM_NATIVE_PG_READERS.' >&2
         exit 2
     fi
-    if [[ -n ${HUM_LOCAL_RATTLE+x} && $native_migration = false && -z ${HUM_NATIVE_SQLITE+x}${HUM_NATIVE_STORE+x}${HUM_NATIVE_KEYS+x}${HUM_NATIVE_PG_TCP_CONTAINER+x}${HUM_NATIVE_PG_SOCKET+x} ]]; then
-        probe_native "$binary" local
-        echo "Experimental native HTTP on http://127.0.0.1:$port (anonymous, local Linux)" >&2
-        exec "$binary" --hum-local "$port" "$workers"
+    local_run=false
+    if [[ -n ${HUM_LOCAL_RATTLE+x} && -z ${HUM_NATIVE_SQLITE+x}${HUM_NATIVE_STORE+x}${HUM_NATIVE_SESSION_DIR+x}${HUM_NATIVE_UPLOAD_DIR+x}${HUM_NATIVE_PG_TCP_CONTAINER+x}${HUM_NATIVE_PG_SOCKET+x} ]]; then
+        local_run=true
+        if [[ $native_migration = false ]]; then
+            probe_native "$binary" local
+            native=(--hum-local "$port" "$workers")
+        fi
     fi
     user=65534:65534
     access='anonymous'
@@ -461,9 +478,28 @@ if [[ $command = native || $native_migration = true ]]; then
         [[ $meta =~ ^$UID:1:(400|600):([0-9]+)$ ]] && (( BASH_REMATCH[2] >= 1 && BASH_REMATCH[2] <= 16384 )) || reject_keys
         probe_native "$binary" "$probe"
         listen=4318
-        runtime+=(--mount "type=bind,src=$keys,dst=/run/secrets/hum_native_keys,readonly")
-        native+=(--keys)
+        if [[ $local_run = true ]]; then native+=(--keys-file "$keys")
+        else
+            runtime+=(--mount "type=bind,src=$keys,dst=/run/secrets/hum_native_keys,readonly")
+            native+=(--keys)
+        fi
         access='bearer keys required'
+        # Resolve privately owned service roots before Docker normalizes paths.
+        private_mount() {
+            local path=$1 target=$2 dir meta
+            while [[ $path != / && $path = */ ]]; do path=${path%/}; done
+            [[ $path = /* && ! -L $path && -w $path && -x $path ]] || return 1
+            dir=$(cd -P -- "$path" && printf '%s.' "$PWD") || return 1
+            dir=${dir%.}
+            [[ $dir != / && $dir != *[,:\"]* && $dir != *$'\n'* && $dir != *$'\r'* && $keys != "$dir/"* ]] || return 1
+            if [[ $OSTYPE = darwin* ]]; then
+                meta=$(stat -f '%u:%Lp' "$dir") || return 1
+                [[ $(LC_ALL=C /bin/ls -ldne "$dir") != *$'\n'* ]] || return 1
+            else meta=$(stat -c '%u:%a' -- "$dir") || return 1; fi
+            [[ $meta = "$UID:700" && ! $dir -ef ${HUM_NATIVE_STORE:-/} && ! $dir -ef ${HUM_NATIVE_SQLITE:-/} ]] || return 1
+            if [[ $target = objects && $dir -ef ${HUM_NATIVE_SESSION_DIR:-/} ]]; then return 1; fi
+            runtime+=(--mount "type=bind,src=$dir,dst=/$target")
+        }
         if [[ -n ${HUM_NATIVE_SESSION_TTL+x} ]]; then
             native+=(--sessions "$HUM_NATIVE_SESSION_TTL")
             access='bearer keys or sessions required'
@@ -471,11 +507,21 @@ if [[ $command = native || $native_migration = true ]]; then
                 native+=(--login)
                 access='keys or sessions required; sign in at /_hum/native/login'
             fi
+            if [[ -n ${HUM_NATIVE_SESSION_DIR+x} ]]; then
+                private_mount "$HUM_NATIVE_SESSION_DIR" sessions || { echo 'HUM_NATIVE_SESSION_DIR requires its own private 0700 directory.' >&2; exit 2; }
+                native+=(--persist-sessions)
+            fi
         fi
         if [[ -n ${HUM_NATIVE_RATE_LIMIT+x} ]]; then native+=(--rate-limit "$HUM_NATIVE_RATE_LIMIT"); fi
+        if [[ -n ${HUM_NATIVE_UPLOAD_DIR+x} ]]; then
+            private_mount "$HUM_NATIVE_UPLOAD_DIR" objects || { echo 'HUM_NATIVE_UPLOAD_DIR requires its own private 0700 directory.' >&2; exit 2; }
+            native+=(--objects)
+        fi
     fi
     if [[ -n ${HUM_NATIVE_TIMING+x} ]]; then native+=(--timing); fi
-    if [[ -n ${HUM_NATIVE_PG_TCP_CONTAINER+x} ]]; then
+    if [[ -n ${HUM_NATIVE_PG_PORT+x} ]]; then
+        native+=(--postgres-tcp "127.0.0.1:$HUM_NATIVE_PG_PORT")
+    elif [[ -n ${HUM_NATIVE_PG_TCP_CONTAINER+x} ]]; then
         if [[ -n ${HUM_NATIVE_PG_SOCKET+x}${HUM_NATIVE_STORE+x} || ! $HUM_NATIVE_PG_TCP_CONTAINER =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]]; then
             echo 'HUM_NATIVE_PG_TCP_CONTAINER requires one private database container, without socket or snapshot storage.' >&2
             exit 2
@@ -524,6 +570,10 @@ if [[ $command = native || $native_migration = true ]]; then
     if [[ -n ${HUM_NATIVE_PG_POOL+x} ]]; then native+=("$HUM_NATIVE_PG_POOL"); fi
     if [[ -n ${HUM_NATIVE_PG_READERS+x} ]]; then native+=(--readers "$HUM_NATIVE_PG_READERS"); fi
     if [[ -n ${HUM_NATIVE_PG_BURST+x} ]]; then native+=(--burst "$HUM_NATIVE_PG_BURST"); fi
+    if [[ $local_run = true ]]; then
+        if [[ $native_migration = false ]]; then echo "Experimental native HTTP on http://127.0.0.1:$port ($access, local Linux)" >&2; fi
+        exec "$binary" "${native[@]}"
+    fi
     if [[ -z ${HUM_NATIVE_PG_TCP_CONTAINER+x} ]]; then
         if [[ $native_migration = true ]]; then runtime+=(--network none)
         else runtime+=(--publish "127.0.0.1:$port:$listen"); fi

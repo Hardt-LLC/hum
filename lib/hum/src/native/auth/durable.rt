@@ -1,0 +1,148 @@
+//! A private, single-owner snapshot. A checksum detects damaged records, not rollback by the directory owner.
+use super::{Entry, Lease, Session, State, MAX_SESSIONS, PER_KEY, same_key};
+use super::digest::sha256;
+use std::fmt::Write as FmtWrite;
+use std::fs::{self, File, OpenOptions, TryLockError};
+use std::io::{self, Read, Write};
+use std::os::linux;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::time::{Duration, Instant, UNIX_EPOCH};
+
+const DIR: &str = "/sessions";
+const PATH: &str = "/sessions/sessions.v1";
+const TMP: &str = "/sessions/sessions.tmp";
+const MAGIC: &str = "hum-sessions-v1 ";
+const LIMIT: u64 = 32768;
+const NOFOLLOW: i32 = 0o400000;
+const NONBLOCK: i32 = 0o4000;
+const DIRECTORY: i32 = 0o200000;
+
+fn invalid() -> io::Error { io::Error::new(io::ErrorKind::InvalidData, "Invalid native session store") }
+
+#[unconfined]
+pub(super) fn wall_ms() -> io::Result<u64> {
+    let time = UNIX_EPOCH.try_elapsed()?;
+    time.as_secs().checked_mul(1000).and_then(|v| v.checked_add(time.subsec_millis() as u64)).ok_or_else(invalid)
+}
+
+#[unconfined]
+fn private(meta: &fs::Metadata) -> bool {
+    meta.is_file() && meta.mode() & 0o7777 == 0o600 && meta.nlink() == 1 && meta.uid() as isize == linux::geteuid()
+}
+
+fn hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn timestamp(s: &str) -> io::Result<u64> {
+    if s.starts_with('0') || !s.bytes().all(|b| b.is_ascii_digit()) { return Err(invalid()); }
+    s.parse::<u64>().map_err(|_| invalid())
+}
+
+pub(super) struct Disk { directory: File, principals: Vec<[u8; 64]> }
+
+impl Disk {
+    #[unconfined]
+    pub(super) fn open(entries: &[Entry], state: &mut State, ttl: u64, login: bool) -> io::Result<Self> {
+        let directory = OpenOptions::new().read(true).custom_flags(DIRECTORY | NOFOLLOW).open(DIR)?;
+        let meta = directory.metadata()?;
+        if meta.mode() & 0o7777 != 0o700 || meta.uid() as isize != linux::geteuid() { return Err(invalid()); }
+        match directory.try_lock() {
+            Ok(()) => {},
+            Err(TryLockError::WouldBlock) => return Err(io::Error::new(io::ErrorKind::WouldBlock, "Native session store is already in use")),
+            Err(TryLockError::Error(error)) => return Err(error),
+        }
+        // Fields admitted by the key parser cannot contain spaces. A reorder keeps the
+        // fingerprint, but changing any authority field or key creates a new principal.
+        let mut principals = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let mapping = format!("{} {} {}", entry.user, entry.roles, std::str::from_utf8(&entry.key).unwrap());
+            let id = sha256(mapping.as_bytes());
+            if principals.contains(&id) { return Err(invalid()); }
+            principals.push(id);
+        }
+        let disk = Self { directory, principals };
+        let mut present = false;
+        let mut staged = false;
+        for item in fs::read_dir(DIR)? {
+            let name = item?.file_name();
+            if name.as_os_str().as_bytes() == b"sessions.v1" { present = true; }
+            else if name.as_os_str().as_bytes() == b"sessions.tmp" { staged = true; }
+            else { return Err(invalid()); }
+        }
+        if present {
+            if !private(&fs::symlink_metadata(PATH)?) { return Err(invalid()); }
+            let file = OpenOptions::new().read(true).custom_flags(NOFOLLOW | NONBLOCK).open(PATH)?;
+            let meta = file.metadata()?;
+            if !private(&meta) || meta.len() == 0 || meta.len() > LIMIT { return Err(invalid()); }
+            let mut bytes = Vec::with_capacity(meta.len() as usize);
+            file.take(LIMIT + 1).read_to_end(&mut bytes)?;
+            if bytes.len() as u64 != meta.len() { return Err(invalid()); }
+            disk.restore(std::str::from_utf8(&bytes).map_err(|_| invalid())?, state, ttl, login)?;
+        }
+        if staged {
+            if !private(&fs::symlink_metadata(TMP)?) { return Err(invalid()); }
+            fs::remove_file(TMP)?;
+        }
+        // Invalidated mappings/disabled login/expired sessions cannot reappear if
+        // the old configuration is later restored. This also checks writability.
+        disk.save(&state.sessions)?;
+        Ok(disk)
+    }
+
+    #[unconfined]
+    fn restore(&self, text: &str, state: &mut State, ttl: u64, login: bool) -> io::Result<()> {
+        let (header, body) = text.split_once('\n').ok_or_else(invalid)?;
+        let checksum = header.strip_prefix(MAGIC).ok_or_else(invalid)?;
+        if !hex(checksum) || !same_key(&sha256(body.as_bytes()), checksum.as_bytes()) { return Err(invalid()); }
+        if body.is_empty() { return Ok(()); }
+        let now = Instant::now();
+        let wall = wall_ms()?;
+        let mut seen: Vec<&str> = Vec::new();
+        for row in body.strip_suffix('\n').ok_or_else(invalid)?.split('\n') {
+            let mut fields = row.split(' ');
+            let owner = fields.next().ok_or_else(invalid)?;
+            let hash = fields.next().ok_or_else(invalid)?;
+            let issued = timestamp(fields.next().ok_or_else(invalid)?)?;
+            let expires = timestamp(fields.next().ok_or_else(invalid)?)?;
+            let authority = fields.next().ok_or_else(invalid)?;
+            if fields.next().is_some() || !hex(owner) || !hex(hash) || expires <= issued || expires - issued > 3600000 ||
+                (authority != "-" && !super::super::loopback(authority)) || seen.len() == MAX_SESSIONS || seen.contains(&hash) { return Err(invalid()); }
+            seen.push(hash);
+            let Some(key) = self.principals.iter().position(|p| same_key(p, owner.as_bytes())) else { continue; };
+            let expires = expires.min(issued.checked_add(ttl * 1000).ok_or_else(invalid)?);
+            let browser = authority != "-";
+            if issued > wall || expires <= wall || (browser && !login) { continue; }
+            if state.sessions.iter().filter(|s| s.lease.key == key).count() >= PER_KEY { return Err(invalid()); }
+            let mut handle = [0u8; 64];
+            handle.copy_from_slice(hash.as_bytes());
+            state.serial += 1;
+            let lease = Lease { key, serial:state.serial, browser };
+            let deadline = now.checked_add(Duration::from_millis(expires - wall)).ok_or_else(invalid)?;
+            state.sessions.push(Session { handle, lease, deadline, issued, expires, host:if browser { authority } else { "" }.to_string() });
+        }
+        Ok(())
+    }
+
+    #[unconfined]
+    pub(super) fn save(&self, sessions: &[Session]) -> io::Result<()> {
+        let mut body = String::new();
+        for s in sessions {
+            let owner = std::str::from_utf8(&self.principals[s.lease.key]).unwrap();
+            let handle = std::str::from_utf8(&s.handle).unwrap();
+            let authority = if s.lease.browser { s.host.as_str() } else { "-" };
+            writeln!(body, "{} {} {} {} {}", owner, handle, s.issued, s.expires, authority).unwrap();
+        }
+        let checksum = sha256(body.as_bytes());
+        let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(TMP)?;
+        if !private(&file.metadata()?) { return Err(invalid()); }
+        file.write_all(MAGIC.as_bytes())?;
+        file.write_all(&checksum)?;
+        file.write_all(b"\n")?;
+        file.write_all(body.as_bytes())?;
+        file.sync_all()?;
+        file.close()?;
+        fs::rename(TMP, PATH)?;
+        self.directory.sync_all()
+    }
+}

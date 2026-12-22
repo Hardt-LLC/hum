@@ -1,0 +1,144 @@
+
+use crate::desk;
+use hum::{Attr, Request, Tag};
+const ADMIN: &str = "/admin/@RESOURCE@";
+
+fn browse(db: &Database, req: &Request) -> HttpResult {
+    use Tag::{A, Div, H2, Nav, P, Tbody, Td, Th, Thead, Tr};
+    let page = req.bind_query::<Page>()?;
+    let (rows, next) = records(db, &page)?;
+    let first = format!("{}?size={}", ADMIN, page.size);
+@filtered     let mut first = first;
+@ref     if let Some(id) = page.@FIELD@ { first.push_str(&format!("&@FIELD@={}", id)); }
+    Ok(desk::page(req, 200, "@RESOURCE@", |ui| {
+        ui.el(Nav).class("trail").label("Breadcrumb").with(|ui| { ui.el(A).href("/").text("Directory"); });
+        desk::heading(ui, "Collection", "@RESOURCE@", "Open a record by ID to edit it or review its revision.");
+        ui.el(Div).class("toolbar").with(|ui| {
+            ui.el(H2).text("Records");
+            ui.el(A).class("action").href("/admin/@RESOURCE@/new").text("Create record");
+        });
+@ref         if let Some(id) = page.@FIELD@ { ui.el(P).class("filter").text(&format!("@FIELD@: #{}", id)); }
+        if rows.is_empty() {
+            ui.el(Div).class("empty").with(|ui| { ui.el(H2).text("No records on this page"); ui.el(P).text("Create a record or return to the first page."); });
+        } else {
+            ui.el(Div).class("table-scroll").attr(Attr::Role, "region").label("Scrollable record list").attr(Attr::TabIndex, "0").with(|ui| {
+                ui.el(Tag::Table).label("@RESOURCE@").with(|ui| {
+                    ui.el(Thead).with(|ui| { ui.el(Tr).with(|ui| {
+                        ui.el(Th).text("Record");
+@each                         ui.el(Th).text("@FIELD@");
+                        ui.el(Th).text("Revision");
+                    }); });
+                    ui.el(Tbody).with(|ui| {
+                        for row in &rows { ui.el(Tr).with(|ui| {
+                            ui.el(Th).with(|ui| { ui.el(A).href(&format!("{}/{}", ADMIN, row.id)).text(&format!("#{}", row.id)); });
+@each                             ui.el(Td).with(|ui| { @DISPLAY@ });
+                            ui.el(Td).class("number").text(&row.revision.to_string());
+                        }); }
+                    });
+                });
+            });
+        }
+        ui.el(Nav).class("pager").label("Record list navigation").with(|ui| {
+            if page.after.is_some() { ui.el(A).href(&first).text("First page"); }
+@filtered             ui.el(A).href(ADMIN).text("All records");
+            if let Some(id) = next { ui.el(A).href(&format!("{}&after={}", first, id)).text("Next page"); }
+            ui.el(P).text(&format!("{} on this page", rows.len()));
+        });
+    }))
+}
+
+fn editor(req: &Request, id: Option<i64>, row: Option<&Record>, error: Option<&Response>) -> Response {
+    use Tag::{A, Button, Details, Div, H2, Nav, P, Strong, Summary};
+    let title = if let Some(key) = id { format!("@RESOURCE@ #{}", key) } else { "Create record".to_string() };
+    let action = if let Some(key) = id { format!("{}/{}", ADMIN, key) } else { ADMIN.to_string() };
+    let status = error.map_or(200, Response::status);
+    let info = error.and_then(|e| Json::parse(e.body()));
+    let bad = info.as_ref().and_then(|j| j.get("field")).and_then(Json::as_str).unwrap_or("");
+    desk::page(req, status, &title, |ui| {
+        ui.el(Nav).class("trail").label("Breadcrumb").with(|ui| { ui.el(A).href("/").text("Directory"); ui.el(A).href(ADMIN).text("@RESOURCE@"); });
+        desk::heading(ui, "@RESOURCE@", &title, "All fields are required.");
+        if error.is_some() {
+            ui.el(Div).class("notice").attr(Attr::Role, "alert").with(|ui| {
+                ui.el(Strong).text("Changes were not saved");
+                if status == 409 {
+                    ui.el(P).text("Keep a copy of your changes, then review the latest revision.");
+                    ui.el(A).href(&action).text("Reload record");
+                } else if status == 422 {
+                    ui.el(P).text(info.as_ref().and_then(|j| j.get("error")).and_then(Json::as_str).unwrap_or("Check the form."));
+                    if !bad.is_empty() && bad != "revision" { ui.el(A).href(&format!("#field-{}", bad)).text(&format!("Go to {}", bad)); }
+                } else { ui.el(P).text("Return to the collection and check the current record."); }
+            });
+        }
+        ui.post(&action).class("editor").with(|ui| {
+            if let Some(r) = row { ui.el(H2).class("section-label").text(&format!("Revision {}", r.revision)); desk::revision(ui, &r.revision.to_string()); }
+            else {
+                ui.el(H2).class("section-label").text("Record fields");
+                if id.is_some() { desk::revision(ui, req.form().and_then(|data| data.single("revision")).unwrap_or("")); }
+            }
+            if let Some(row) = row {
+@each                 desk::input(ui, req, "@FIELD@", "json.@FIELD@", "@KIND@", "@PARENT@", Some(@WIRE@), bad == "@FIELD@");
+            } else {
+@each                 desk::input(ui, req, "@FIELD@", "json.@FIELD@", "@KIND@", "@PARENT@", None, bad == "@FIELD@");
+            }
+            ui.el(Div).class("form-actions").with(|ui| {
+                ui.el(Button).class("action").text(if id.is_some() { "Save changes" } else { "Create record" });
+                ui.el(A).href(ADMIN).text("Cancel");
+            });
+        });
+        if let Some(r) = row { ui.el(Details).class("removal").with(|ui| {
+            ui.el(Summary).text("Delete record");
+            ui.el(P).text("This cannot be undone. Linked records can prevent deletion.");
+            ui.post(&format!("{}/delete", action)).with(|ui| {
+                desk::revision(ui, &r.revision.to_string()); ui.el(Button).class("danger").text("Confirm deletion");
+            });
+        }); }
+    })
+}
+
+struct Submission { draft: Draft, revision: Option<u32> }
+impl<'a> Bind<'a> for Submission {
+    fn bind(f: Fields<'a>) -> Result<Self, Invalid> {
+        f.only(&[@NAMES@@ENCODED@, "revision"])?;
+        let revision = if f.has("revision") { Some(f.u32("revision", 1, MAX)?) } else { None };
+        Ok(Self { draft: Draft {
+@each             @FIELD@: @FORMREAD@,
+        }, revision })
+    }
+}
+
+fn find(db: &Database, id: i64) -> Result<Record, Response> {
+    db.select(Record::select().filter(ID.eq(id)))?.pop().ok_or_else(missing)
+}
+
+fn submit(db: &mut Database, req: &Request) -> Response {
+    let key = if req.params().get("id").is_some() {
+        match req.bind_params::<Key>() { Ok(k) => Some(k.0), Err(e) => return e }
+    } else { None };
+    let result = req.bind_form::<Submission>().and_then(|form| {
+        match (key, form.revision) {
+            (None, None) => create(db, form.draft),
+            (Some(id), Some(revision)) => replace(db, Key(id), Edit { draft: form.draft, revision }),
+            _ => Err(Response::error(422, "Expected a revision only when editing")),
+        }
+    });
+    match result {
+        Ok(_) => desk::conflict(req, Response::redirect(ADMIN), ADMIN),
+        Err(e) => editor(req, key, None, Some(&e)),
+    }
+}
+
+fn dashboard(app: &mut Router<Database>) {
+    app.try_read(ADMIN, browse);
+    app.read("/admin/@RESOURCE@/new", |_, req| editor(req, None, None, None));
+    app.try_read("/admin/@RESOURCE@/:id", |db, req| {
+        let id = req.bind_params::<Key>()?.0;
+        let row = find(db, id)?;
+        Ok(editor(req, Some(id), Some(&row), None))
+    });
+    app.post(ADMIN, submit);
+    app.post("/admin/@RESOURCE@/:id", submit);
+    app.try_post("/admin/@RESOURCE@/:id/delete", |db, req| {
+        remove(db, req.bind_params::<Key>()?, req.bind_form::<Version>()?)?;
+        Ok(desk::conflict(req, Response::redirect(ADMIN), ADMIN))
+    });
+}
