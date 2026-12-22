@@ -1,0 +1,128 @@
+//! Shared server-rendered screens. The browser needs only links and standard forms.
+use hum::{Attr, Fields, Invalid, Json, Page, Request, Response, Tag::*};
+
+fn shell(ui: &mut Page, req: &Request, content: impl FnOnce(&mut Page)) {
+    ui.el(A).class("skip").href("#main").text("Skip to content");
+    ui.el(Header).class("mast").with(|ui| {
+        ui.el(Div).class("mast-inner").with(|ui| {
+            ui.el(A).class("brand").href("/").with(|ui| {
+                ui.el(Span).class("brand-mark").attr(Attr::AriaHidden, "true").text("H");
+                ui.el(Span).text("@PROJECT@");
+            });
+            ui.el(Span).class("mast-label").text("Administration");
+            if req.has_native_browser_session() {
+                ui.post("/_hum/native/logout").class("account").with(|ui| { ui.el(Button).text("Sign out"); });
+            }
+        });
+    });
+    ui.el(Main).attr(Attr::Id, "main").attr(Attr::TabIndex, "-1").with(content);
+    ui.el(Footer).class("foot").with(|ui| {
+        ui.el(A).href("/").text("Model directory");
+        ui.el(A).href("/docs").text("API reference");
+    });
+}
+
+pub(super) fn page(req: &Request, status: u16, title: &str, content: impl FnOnce(&mut Page)) -> Response {
+    Response::html(status, &format!("{} · @PROJECT@", title), |ui| shell(ui, req, content))
+}
+
+pub(super) fn heading(ui: &mut Page, label: &str, title: &str, description: &str) {
+    ui.el(Header).class("page-heading").with(|ui| {
+        ui.el(P).class("eyebrow").text(label);
+        ui.el(H1).text(title);
+        ui.el(P).class("lede").text(description);
+    });
+}
+
+pub(super) fn directory(req: &Request, collections: &[(&str, &str)]) -> Response {
+    page(req, 200, "Model directory", |ui| {
+        heading(ui, "Administration", "Model directory", "Open a collection to browse, create or edit records.");
+        ui.el(Section).class("panel").with(|ui| {
+            ui.el(H2).class("section-label").text("Collections");
+            ui.el(Ul).class("directory").with(|ui| {
+                for &(name, fields) in collections {
+                    ui.el(Li).with(|ui| { ui.el(A).class("directory-link").href(&format!("/admin/{}", name)).with(|ui| {
+                        ui.el(Div).with(|ui| { ui.el(H3).text(name); ui.el(P).class("field-names").text(fields); });
+                        ui.el(Small).text("View records");
+                        ui.el(Span).class("arrow").attr(Attr::AriaHidden, "true").text("→");
+                    }); });
+                }
+            });
+        });
+    })
+}
+
+pub(super) fn conflict(req: &Request, response: Response, base: &str) -> Response {
+    if !matches!(response.status(), 303 | 500) { return response; }
+    response.on_conflict(|ui| shell(ui, req, |ui| {
+        heading(ui, "Write conflict", "Changes were not saved", "Check the linked records and review any concurrent changes before trying again.");
+        ui.el(A).class("action").href(base).text("Review collection");
+    }))
+}
+
+// Browser forms encode every line break as CRLF. Count displayed characters.
+fn normalize(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut cr = false;
+    for c in value.chars() {
+        if !cr || c != '\n' { out.push(if c == '\r' { '\n' } else { c }); }
+        cr = c == '\r';
+    }
+    out
+}
+
+pub(super) fn text(fields: &Fields<'_>, key: &'static str, encoded: &'static str) -> Result<String, Invalid> {
+    let value = if fields.has(encoded) {
+        if fields.has(key) { return Err(Invalid::new(key, "Expected one value")); }
+        let Some(Json::String(value)) = Json::parse(fields.string(encoded)?) else {
+            return Err(Invalid::new(key, "Enter a quoted JSON string"));
+        };
+        if value.is_empty() || value.trim() != value || value.contains('\0') { return Err(Invalid::new(key, "Enter nonempty text without surrounding whitespace")); }
+        value
+    } else { normalize(fields.text(key, 400)?) };
+    if value.chars().nth(200).is_some() { return Err(Invalid::new(key, "Enter at most 200 characters")); }
+    Ok(value)
+}
+
+pub(super) fn revision(ui: &mut Page, value: &str) {
+    ui.el(Input).attr(Attr::Type, "hidden").attr(Attr::Name, "revision").attr(Attr::Value, value).empty();
+}
+
+pub(super) fn input(ui: &mut Page, req: &Request, key: &str, encoded: &str, kind: &str, parent: &str, stored: Option<&str>, bad: bool) {
+    // Browsers normalize CR and the form decoder rejects other controls.
+    // Only these fields need a quoted representation, including after a 422.
+    let quoted = stored.filter(|s| kind == "text" && s.chars().any(|c| c.is_control() && !matches!(c, '\n' | '\t')))
+        .map(|s| Response::json_for_form(200, Json::string(s)));
+    let json = quoted.is_some() || (stored.is_none() && kind == "text" && req.form().is_some_and(|d| d.get(encoded).is_some()));
+    let name = if json { encoded } else { key };
+    let value = quoted.as_ref().map(Response::body).or(stored).or_else(|| req.form().and_then(|d| d.single(name))).unwrap_or("");
+    let id = format!("field-{}", key);
+    let hint = format!("hint-{}", key);
+    ui.el(Div).class("field").with(|ui| {
+        ui.el(Label).attr(Attr::For, &id).text(key);
+        let tag = match kind { "text" => Textarea, "bool" => Select, _ => Input };
+        let field = ui.el(tag).attr(Attr::Id, &id).attr(Attr::Name, name).attr(Attr::Required, "").attr(Attr::AriaDescribedBy, &hint);
+        let field = if bad { field.attr(Attr::AriaInvalid, "true") } else { field };
+        match kind {
+            "text" => field.attr(Attr::Rows, "2").attr(Attr::MaxLength, if json { "1202" } else { "400" }).text(value),
+            "bool" => field.with(|ui| {
+                for (v, label) in [("", "Choose a value"), ("true", "Yes"), ("false", "No")] {
+                    let option = ui.el(Choice).attr(Attr::Value, v);
+                    if v == value { option.attr(Attr::Selected, "").text(label); } else { option.text(label); }
+                }
+            }),
+            _ => field.attr(Attr::Type, "number").attr(Attr::Step, "1").attr(Attr::Value, value)
+                .attr(Attr::Min, if kind == "ref" { "1" } else { "-2147483648" }).attr(Attr::Max, "2147483647").empty(),
+        }
+        ui.el(P).class("hint").attr(Attr::Id, &hint).with(|ui| {
+            if bad { ui.el(Strong).text("Check this field. "); }
+            match kind {
+                "ref" => { ui.text("Enter an existing record ID. "); ui.el(A).href(&format!("/admin/{}", parent)).text(&format!("Browse {}", parent)); }
+                "bool" => ui.text("Choose Yes or No."),
+                "text" if json => ui.text("Keep the quotes and escapes. Enter a JSON string of 1 to 200 characters."),
+                "text" => ui.text("Enter 1 to 200 characters."),
+                _ => ui.text("Enter a whole number from −2,147,483,648 to 2,147,483,647."),
+            }
+        });
+    });
+}

@@ -86,15 +86,17 @@ fn schedule_due(db: &mut Database, now: u32) -> Result<(), Response> {
     Ok(())
 }
 
+pub(crate) type JobHandler = fn(&mut Database, &Job) -> Result<(), Response>;
+
 pub(crate) struct Dispatcher {
-    handler: fn(&mut Database, &Job) -> Result<(), Response>,
+    handler: JobHandler,
     // Only a hint to run on the next transaction. On a lost acknowledgment,
     // restart, or refused commit, the authoritative state is in the database.
     claimed: Option<(String, u32)>,
 }
 
 impl Dispatcher {
-    pub(crate) fn new(handler: fn(&mut Database, &Job) -> Result<(), Response>) -> Self {
+    pub(crate) fn new(handler: JobHandler) -> Self {
         Self { handler, claimed: None }
     }
 
@@ -133,32 +135,54 @@ impl Dispatcher {
         Ok(Some((id.to_string(), attempt + 1)))
     }
 
-    // Local ticks carry one claim in memory. With distributed dispatch, the
-    // host publishes a ticket only after this request's SQL transaction commits.
-    pub(crate) fn command(&mut self, db: &mut Database, op: &str, args: &str) -> Option<Response> {
-        let result = if op == "PERFORM" {
-            let (id, attempt) = args.split_once('\t')?;
-            let attempt = attempt.parse::<u32>().ok()?;
-            if id.is_empty() || id.len() > 75 || !(1..=10).contains(&attempt) { return None; }
-            self.execute(db, id.to_string(), attempt)
-        } else {
-            if !args.bytes().all(|b| b.is_ascii_digit()) { return None; }
-            let now = args.parse::<u32>().ok()?;
-            if let Some((id, attempt)) = self.claimed.take() {
-                self.execute(db, id, attempt)
-            } else {
-                match Self::reserve(db, now) {
-                    Ok(Some((id, attempt))) if op == "RESERVE" => return Some(Response::json(200,
-                        Json::Array(vec![Json::String(id), Json::u32(attempt)]))),
-                    Ok(ticket) => { self.claimed = ticket; Ok(()) },
-                    Err(response) => Err(response),
-                }
-            }
-        };
-        Some(match result {
+    fn outcome(result: Result<(), Response>) -> Response {
+        match result {
             Ok(()) => Response::empty(204),
             Err(response) if response.status() >= 400 => response,
             Err(_) => Response::error(500, "Job handler failed"),
-        })
+        }
+    }
+
+    pub(crate) fn tick(&mut self, db: &mut Database, now: u32) -> Response {
+        let result = if let Some((id, attempt)) = self.claimed.take() {
+            self.execute(db, id, attempt)
+        } else { Self::reserve(db, now).map(|ticket| { self.claimed = ticket; }) };
+        Self::outcome(result)
+    }
+
+    // One native timer wake can reserve and perform one job. Each call opens
+    // and finalizes its own transaction; a lost reserve acknowledgment must
+    // never authorize work. A lost perform acknowledgment is never replayed:
+    // the SQL effects and the 'done' marker commit together, or neither does.
+    pub(crate) fn poll(&mut self, mut transaction: impl FnMut(&mut Self) -> Response) {
+        if transaction(self).status() == 204 && self.claimed.is_some() { transaction(self); }
+        self.claimed = None;
+    }
+
+    // Sample time after acquiring the SQL lane, never before a contended wait.
+    pub(crate) fn native_tick(&mut self, db: &mut Database) -> Response {
+        if let Some((id, attempt)) = self.claimed.take() { return Self::outcome(self.execute(db, id, attempt)); }
+        let Ok(elapsed) = std::time::UNIX_EPOCH.try_elapsed() else { return Response::error(503, "Clock unavailable"); };
+        let Ok(now) = u32::try_from(elapsed.as_secs()) else { return Response::error(503, "Clock out of range"); };
+        self.tick(db, now)
+    }
+
+    // Hosted distributed dispatch publishes a ticket after the host confirms
+    // commit. Local hosted ticks keep the ticket for the next transaction.
+    pub(crate) fn command(&mut self, db: &mut Database, op: &str, args: &str) -> Option<Response> {
+        if op == "PERFORM" {
+            let (id, attempt) = args.split_once('\t')?;
+            let attempt = attempt.parse::<u32>().ok()?;
+            if id.is_empty() || id.len() > 75 || !(1..=10).contains(&attempt) { return None; }
+            return Some(Self::outcome(self.execute(db, id.to_string(), attempt)));
+        }
+        if !args.bytes().all(|b| b.is_ascii_digit()) { return None; }
+        let response = self.tick(db, args.parse::<u32>().ok()?);
+        if op == "RESERVE" {
+            if let Some((id, attempt)) = self.claimed.take() {
+                return Some(Response::json(200, Json::Array(vec![Json::String(id), Json::u32(attempt)])));
+            }
+        }
+        Some(response)
     }
 }

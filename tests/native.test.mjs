@@ -583,11 +583,21 @@ test('native PostgreSQL requires an explicit loopback binding and reconnects ove
     const labels = `SELECT application_name,host(client_addr),count(*) ${activity} GROUP BY 1,2 ORDER BY 1`;
     const expected = 'hum-native-reader|127.0.0.1|2\nhum-native-writer|127.0.0.1|1';
     assert.equal(await db(labels), expected);
-    const body = JSON.stringify({body:'Saved over TCP'});
-    const write = key => exchange(port, 'POST', `Content-Type: application/json\r\nContent-Length: ${body.length}\r\n`, body, '/records/' + key);
+    const write = (key, text = 'Saved over TCP') => {
+      const body = JSON.stringify({body:text});
+      return exchange(port, 'POST', `Content-Type: application/json\r\nContent-Length: ${Buffer.byteLength(body)}\r\n`, body, '/records/' + key);
+    };
     const writes = await Promise.all(Array.from({length:16}, (_, i) => write('note' + i)));
     assert.ok(writes.every(reply => reply.status === 201));
     assert.ok(writes.every(reply => !reply.headers.has('server-timing')), 'timing requires explicit opt-in');
+    // The same writer reuses a Parse/Bind layout, never the previous
+    // parameter bytes or length. Check both sides of a rejected transaction.
+    const wide = '雪?'.repeat(32);
+    assert.equal((await write('wide', wide)).status, 201);
+    assert.equal((await write('wide', 'do not overwrite')).status, 409);
+    assert.equal((await write('x', 'é')).status, 201);
+    assert.equal(JSON.parse((await exchange(port, 'GET', '', '', '/records/wide')).body).body, wide);
+    assert.equal(JSON.parse((await exchange(port, 'GET', '', '', '/records/x')).body).body, 'é');
     assert.equal(await db(`SELECT pg_terminate_backend(pid,2000) ${activity} AND application_name='hum-native-writer'`), 't');
     assert.equal((await write('unknown')).status, 503);
     assert.equal((await write('later')).status, 201);
@@ -768,6 +778,13 @@ test('native PostgreSQL binds text, rolls back refused moves and checks history 
       assert.match(item, /^[a-z]+;dur=\d+\.\d{3}$/);
       return Number(item.split('=')[1]);
     };
+    const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('HUM_')));
+    env.HUM_NATIVE_PG_SOCKET = socket;
+    const check = () => docker('./hum', ['migrate', '--native', 'examples/dispatch', '--check'], {env});
+    assert.match((await check()).stdout, /0 pending/);
+    await db("UPDATE hum_migrations SET sql = sql || ' ' WHERE step = (SELECT MAX(step) FROM hum_migrations)");
+    try { await assert.rejects(check(), /migration history/i); }
+    finally { await db('UPDATE hum_migrations SET sql = left(sql, -1) WHERE step = (SELECT MAX(step) FROM hum_migrations)'); }
     assert.equal((await exchange(port, 'GET', '', '', '/app.css')).body, await readFile('examples/dispatch/app.css', 'utf8'));
     const note = 'body=Check+%3Cgate%3E';
     const fields = `Content-Type: application/x-www-form-urlencoded\r\nContent-Length: ${note.length}\r\n`;
@@ -861,8 +878,10 @@ test('native PostgreSQL binds text, rolls back refused moves and checks history 
     }
     await db(`CREATE TABLE permitted(id integer PRIMARY KEY); INSERT INTO permitted SELECT id FROM notes;
       ALTER TABLE notes ADD FOREIGN KEY(id) REFERENCES permitted(id) DEFERRABLE INITIALLY DEFERRED`);
-    // A rejection at COMMIT leaves an idle, reusable session and no new note.
-    assert.equal((await exchange(port, 'POST', fields, note, '/notes')).status, 500);
+    // A deferred foreign-key conflict leaves an idle, reusable session and no new note.
+    const conflict = await exchange(port, 'POST', fields, note, '/notes');
+    assert.equal(conflict.status, 409);
+    metric(conflict, 'commit');
     assert.equal(await db(session), original);
     assert.equal(await db('SELECT next_id FROM note_sequence'), '5');
     await db(`SELECT pg_terminate_backend(${original}, 2000)`);

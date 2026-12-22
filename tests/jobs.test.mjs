@@ -1,4 +1,9 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { createServer } from 'node:net';
+import { DatabaseSync } from 'node:sqlite';
+import { setTimeout as delay } from 'node:timers/promises';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -160,4 +165,64 @@ test('serving the example drives report generation without an HTTP tick endpoint
     await new Promise(resolve => setTimeout(resolve, 100));
   } while (Date.now() < deadline);
   assert.fail('The host timer did not dispatch the queued report');
+});
+
+test('native SQLite runs due reports without HTTP ticks and rolls failed work back', async t => {
+  const reserve = createServer().listen(0, '127.0.0.1');
+  await once(reserve, 'listening');
+  const {port} = reserve.address();
+  await new Promise(resolve => reserve.close(resolve));
+  const dir = mkdtempSync(join(tmpdir(), 'hum-native-jobs-'));
+  const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith('HUM_')));
+  const child = spawn('./hum', ['native', 'examples/jobs', String(port)], {
+    env:{...env, HUM_NATIVE_SQLITE:dir, HUM_NATIVE_WORKERS:'2'}, stdio:['ignore','ignore','pipe'],
+  });
+  let log = '';
+  child.stderr.setEncoding('utf8').on('data', chunk => { log = (log + chunk).slice(-4096); });
+  const done = once(child, 'close');
+  t.after(async () => { child.kill(); await done; rmSync(dir, {recursive:true, force:true}); });
+  const base = `http://127.0.0.1:${port}`;
+  const deadline = Date.now() + 30000;
+  for (;;) {
+    try { assert.equal((await fetch(base + '/')).status, 200); break; }
+    catch (error) {
+      if (!(error instanceof TypeError)) throw error;
+      if (child.exitCode !== null || child.signalCode !== null || Date.now() >= deadline) assert.fail('Native jobs listener did not start: ' + log);
+      await delay(50);
+    }
+  }
+  const post = (path, data) => fetch(base + path, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(data)});
+  assert.equal((await post('/tick', {})).status, 404);
+  assert.equal((await post('/reports', {id:'orphan', source:'missing'})).status, 422);
+  assert.equal((await fetch(base + '/jobs/orphan')).status, 404);
+  assert.equal((await post('/reports', {id:'unpublished', source:'forecast'})).status, 202);
+  assert.equal((await post('/reports', {id:'today', source:'sales'})).status, 202);
+  assert.equal((await post('/reports', {id:'today', source:'forecast'})).status, 409);
+  assert.equal((await post('/reports', {id:'future', source:'sales', at:4294967295})).status, 202);
+  assert.equal((await post('/schedules', {id:'scheduled', source:'sales', at:1, every:4294967295})).status, 201);
+
+  const status = async id => (await fetch(base + '/jobs/' + id)).json();
+  const until = Date.now() + 25000; // Three leases expire after 2 + 4 + 8 seconds.
+  let failed;
+  do {
+    failed = await status('unpublished');
+    if (failed.state === 'failed') break;
+    await delay(250);
+  } while (Date.now() < until);
+  assert.equal(failed.state, 'failed', 'Unpublished report never exhausted its attempts: ' + log);
+  assert.equal(failed.attempt, 3);
+  assert.equal((await status('future')).attempt, 0);
+  assert.equal((await status('today')).state, 'done');
+  assert.deepEqual(await (await fetch(base + '/reports')).json(), [{id:'scheduled:1', source:'sales'}, {id:'today', source:'sales'}]);
+
+  // The companion owns an exclusive connection. Inspect its committed counters
+  // only after shutdown, including the absence of effects from failed attempts.
+  child.kill();
+  await done;
+  const db = new DatabaseSync(join(dir, 'app.sqlite'), {readOnly:true});
+  try {
+    assert.deepEqual(db.prepare('SELECT name,requests,completed FROM report_sources ORDER BY name').all().map(row => ({...row})), [
+      {name:'forecast', requests:1, completed:0}, {name:'sales', requests:3, completed:2},
+    ]);
+  } finally { db.close(); }
 });

@@ -1,6 +1,7 @@
 //! One private connection to the SQLite companion. No DSNs or paths on the wire.
 use super::{Handler, Head, Launch, MigrationMode, Native, checked, postgres};
 use crate::http::Routes;
+use crate::jobs::{Dispatcher, Job, JobHandler};
 use crate::sql::Backend;
 use crate::{Database, Json, Response, Router, dispatch};
 use std::cell::Cell;
@@ -65,8 +66,9 @@ impl Lease {
 
 struct Lane { routes: Routes<Database>, idle: Mutex<Option<Connection>> }
 
-impl Handler for &Lane {
-    fn response(&mut self, head: &Head<'_>, body: &str, _: &mut Option<postgres::Timing>, hub: &super::live::Hub) -> Response {
+impl Lane {
+    fn transaction(&self, head: Option<&Head<'_>>, hub: &super::live::Hub, run: impl FnOnce(&mut Database) -> Response) -> Response {
+        let read_only = head.is_some_and(|h| matches!(h.method, "GET" | "HEAD" | "OPTIONS"));
         // Serialize the entire dispatch, not individual SQL calls. Take the
         // connection back even if the handler moved its Database elsewhere.
         let mut idle = self.idle.lock().unwrap();
@@ -74,9 +76,8 @@ impl Handler for &Lane {
         let Some(conn) = idle.take() else { return unavailable(); };
         let lease = Rc::new(Lease(Cell::new(Some(conn))));
         let guard = Rc::new(Cell::new(false));
-        let read_only = matches!(head.method, "GET" | "HEAD" | "OPTIONS");
         let mut db = Database { blocked: guard.clone(), read_only, calls: Cell::new(0), backend: Backend::Sqlite(lease.clone()) };
-        let response = checked(head, self.routes.handle_local(&mut db, head.method, head.target, head.media, body, head.user, head.roles, head.session()));
+        let response = run(&mut db);
         let failed = guard.get() || db.blocked.get();
         guard.set(true);
         let Some(mut conn) = lease.0.take() else { return unavailable(); };
@@ -92,7 +93,12 @@ impl Handler for &Lane {
                     *idle = Some(conn);
                     return super::sql_conflict(response, read_only);
                 },
-                _ => return unavailable(),
+                _ => {
+                    if commit {
+                        if let Some(transfer) = head.and_then(|h| h.objects.as_ref()) { transfer.lost_commit(); }
+                    }
+                    return unavailable();
+                }
             }
         }
         *idle = Some(conn);
@@ -101,12 +107,29 @@ impl Handler for &Lane {
     }
 }
 
+impl Handler for &Lane {
+    fn response(&mut self, head: &Head<'_>, body: &str, _: &mut Option<postgres::Timing>, hub: &super::live::Hub) -> Response {
+        self.transaction(Some(head), hub, |db| {
+            checked(head, self.routes.handle_local(db, head.method, head.target, head.media, body, head.user, head.roles, head.session()))
+        })
+    }
+}
+
 impl Native {
     /// Use the explicitly selected local SQLite companion or PostgreSQL endpoint.
-    pub fn serve_sql(self, mut app: Router<Database>, user: &'static str, database: &'static str, steps: &'static [(&'static str, &'static str)]) -> io::Result<()> {
-        if !self.sqlite { return self.serve_postgres(app, user, database, steps); }
+    pub fn serve_sql(self, app: Router<Database>, user: &'static str, database: &'static str, steps: &'static [(&'static str, &'static str)]) -> io::Result<()> {
+        self.sql_service(app, user, database, steps, None)
+    }
+
+    /// Serve SQL requests and dispatch due jobs internally. Include JOB_MIGRATIONS in steps.
+    pub fn serve_sql_jobs(self, app: Router<Database>, user: &'static str, database: &'static str, steps: &'static [(&'static str, &'static str)], handler: fn(&mut Database, &Job) -> Result<(), Response>) -> io::Result<()> {
+        self.sql_service(app, user, database, steps, Some(handler))
+    }
+
+    fn sql_service(self, mut app: Router<Database>, user: &'static str, database: &'static str, steps: &'static [(&'static str, &'static str)], jobs: Option<JobHandler>) -> io::Result<()> {
+        if !self.sqlite { return self.postgres_service(app, user, database, steps, jobs); }
         if !app.reads_only() { return Err(io::Error::new(io::ErrorKind::InvalidInput, "Native SQL requires read-only GET handlers")); }
-        let manifest = crate::sql::migration_steps(&[crate::query::Migration::History(steps)], false)?;
+        let manifest = crate::sql::migration_steps(&[crate::query::Migration::History(steps)], jobs.is_some())?;
         let invalid = || io::Error::new(io::ErrorKind::InvalidData, "Could not open or migrate SQLite database");
         if let Launch::Migrate(mode) = self.launch {
             let action = if matches!(mode, MigrationMode::Apply) { "migrate" } else { "status" };
@@ -119,6 +142,12 @@ impl Native {
         conn.socket.get_mut().set_read_timeout(Some(Duration::from_secs(10)))?;
         let (_, routes) = app.into_parts();
         let lane = Lane { routes, idle: Mutex::new(Some(conn)) };
-        self.workers(vec![&lane; self.workers])
+        let lanes = vec![&lane; self.workers];
+        if let Some(handler) = jobs {
+            let mut dispatcher = Dispatcher::new(handler);
+            self.workers_scheduled(lanes, |hub| {
+                dispatcher.poll(|jobs| lane.transaction(None, hub, |db| jobs.native_tick(db)));
+            })
+        } else { self.workers(lanes) }
     }
 }

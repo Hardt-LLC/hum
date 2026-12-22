@@ -1,4 +1,6 @@
-//! A private machine-key snapshot and optional process-local session and quota state.
+//! Private machine-key authentication, optionally durable sessions, and process-local quotas.
+mod digest;
+mod durable;
 use crate::Response;
 use crate::http::SessionKind;
 use std::fs::{self, OpenOptions};
@@ -7,9 +9,8 @@ use std::io::{self, Read};
 use std::os::linux;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::sync::Mutex;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-const PATH: &str = "/run/secrets/hum_native_keys";
 const LIMIT: u64 = 16384;
 const KEY_BYTES: usize = 64; // 32 random bytes in lowercase hex, compared as issued.
 const MAX_KEYS: usize = 64;
@@ -48,11 +49,12 @@ impl Lease {
         else { Some(SessionKind::Native) }
     }
 }
-struct Session { handle: [u8; KEY_BYTES], lease: Lease, issued: Instant, host: String }
+struct Session { handle: [u8; KEY_BYTES], lease: Lease, deadline: Instant, issued: u64, expires: u64, host: String }
 struct State {
     sessions: Vec<Session>, serial: u64, windows: Vec<(u64, usize)>, start: Instant, failures: (u64, usize),
+    disk: Option<durable::Disk>, failed: bool,
 }
-struct Policy { ttl: u64, rate: usize, login: bool, state: Mutex<State> }
+struct Policy { ttl: u64, rate: usize, login: bool, persistent: bool, state: Mutex<State> }
 
 pub(super) enum Admission<'a> { Principal(&'a str, &'a str, Lease), Control(Response, Option<String>), Pending }
 
@@ -91,9 +93,41 @@ fn not_allowed(allow: &str) -> Admission<'static> {
 }
 
 impl State {
+    // Called under the same mutex as admission, before publishing any successful
+    // issue/revoke. Even an ambiguous rename or sync failure disables the store
+    // until restart: never fall back to memory or acknowledge an uncertain commit.
+    #[unconfined]
+    fn flush(&mut self) -> Result<(), u16> {
+        if let Some(disk) = &self.disk {
+            if disk.save(&self.sessions).is_err() {
+                self.failed = true;
+                self.sessions.clear();
+                return Err(503);
+            }
+        }
+        Ok(())
+    }
+
+    #[unconfined]
+    fn prepare(&mut self) -> Result<Instant, u16> {
+        if self.failed { return Err(503); }
+        let mut now = Instant::now();
+        while self.disk.is_some() && !self.sessions.is_empty() {
+            let wall = durable::wall_ms().map_err(|_| 503u16)?;
+            let count = self.sessions.len();
+            self.sessions.retain(|s| now < s.deadline && s.issued <= wall && wall < s.expires);
+            if count == self.sessions.len() { break; }
+            self.flush()?;
+            // A durable prune can span another expiry. Never authorize a
+            // request or start a new session using the pre-sync clock.
+            now = Instant::now();
+        }
+        Ok(now)
+    }
+
     #[unconfined]
     fn issue(&mut self, key: usize, now: Instant, ttl: u64, host: Option<&str>) -> Result<Admission<'static>, u16> {
-        self.sessions.retain(|s| now.duration_since(s.issued).as_secs() < ttl);
+        if self.disk.is_none() { self.sessions.retain(|s| now < s.deadline); }
         if self.sessions.iter().filter(|s| s.lease.key == key).count() >= PER_KEY { return Err(429); }
         if self.sessions.len() == MAX_SESSIONS { return Err(503); }
         // Linux getrandom(GRND_NONBLOCK) never uses uninitialized entropy. Refuse
@@ -106,7 +140,13 @@ impl State {
             handle[i * 2] = hex[(byte >> 4) as usize];
             handle[i * 2 + 1] = hex[(byte & 15) as usize];
         }
-        if self.sessions.iter().any(|s| same_key(&s.handle, &handle)) { return Err(503); }
+        let stored = if self.disk.is_some() { digest::sha256(&handle) } else { handle };
+        if self.sessions.iter().any(|s| same_key(&s.handle, &stored)) { return Err(503); }
+        let deadline = now.checked_add(Duration::from_secs(ttl)).ok_or(503u16)?;
+        let (issued, expires) = if self.disk.is_some() {
+            let wall = durable::wall_ms().map_err(|_| 503u16)?;
+            (wall, wall.checked_add(ttl * 1000).ok_or(503u16)?)
+        } else { (0, 0) };
         self.serial = self.serial.checked_add(1).ok_or(503u16)?;
         let lease = Lease { key, serial: self.serial, browser: host.is_some() };
         let text = std::str::from_utf8(&handle).unwrap();
@@ -117,17 +157,19 @@ impl State {
             let body = format!("{{\"token\":\"hs1_{}\",\"expires_in\":{}}}", text, ttl);
             Admission::Control(Response::new(201, "json", body), None)
         };
-        self.sessions.push(Session { handle, lease, issued: now, host: host.unwrap_or("").to_string() });
+        self.sessions.push(Session { handle: stored, lease, deadline, issued, expires, host: host.unwrap_or("").to_string() });
+        self.flush()?;
         Ok(reply)
     }
 
-    fn session(&self, raw: &str, browser: bool, now: Instant, ttl: u64) -> Option<usize> {
+    fn session(&self, raw: &str, browser: bool, now: Instant) -> Option<usize> {
         let bytes = raw.strip_prefix(if browser { "hb1_" } else { "hs1_" })?.as_bytes();
         if bytes.len() != KEY_BYTES { return None; }
+        let hash = self.disk.as_ref().map(|_| digest::sha256(bytes));
+        let needle = match &hash { Some(h) => &h[..], None => bytes };
         let mut found = None;
         for (i, s) in self.sessions.iter().enumerate() {
-            if same_key(&s.handle, bytes) && s.lease.browser == browser &&
-                now.duration_since(s.issued).as_secs() < ttl { found = Some(i); }
+            if same_key(&s.handle, needle) && s.lease.browser == browser && now < s.deadline { found = Some(i); }
         }
         found
     }
@@ -156,13 +198,13 @@ fn same_key(stored: &[u8; KEY_BYTES], supplied: &[u8]) -> bool {
 
 impl Keys {
     #[unconfined]
-    pub(super) fn load(ttl: usize, rate: usize, login: bool) -> io::Result<Self> {
-        if login && ttl == 0 { return Err(invalid()); }
-        if !fs::symlink_metadata(PATH).map_err(|_| invalid())?.is_file() { return Err(invalid()); }
+    pub(super) fn load(ttl: usize, rate: usize, login: bool, persistent: bool, path: &str) -> io::Result<Self> {
+        if ((login || persistent) && ttl == 0) || ttl > 3600 { return Err(invalid()); }
+        if !fs::symlink_metadata(path).map_err(|_| invalid())?.is_file() { return Err(invalid()); }
         // O_NOFOLLOW | O_NONBLOCK: do not follow a replacement symlink or block on a FIFO.
-        let file = OpenOptions::new().read(true).custom_flags(0o400000 | 0o4000).open(PATH).map_err(|_| invalid())?;
+        let file = OpenOptions::new().read(true).custom_flags(0o400000 | 0o4000).open(path).map_err(|_| invalid())?;
         let meta = file.metadata().map_err(|_| invalid())?;
-        if !meta.is_file() || meta.uid() as isize != linux::geteuid() || !matches!(meta.mode() & 0o7777, 0o400 | 0o600) ||
+        if !meta.is_file() || meta.nlink() != 1 || meta.uid() as isize != linux::geteuid() || !matches!(meta.mode() & 0o7777, 0o400 | 0o600) ||
             meta.len() == 0 || meta.len() > LIMIT { return Err(invalid()); }
         let mut bytes = Vec::with_capacity(meta.len() as usize);
         file.take(LIMIT + 1).read_to_end(&mut bytes).map_err(|_| invalid())?;
@@ -170,8 +212,9 @@ impl Keys {
         let mut keys = Self::parse(std::str::from_utf8(&bytes).map_err(|_| invalid())?).ok_or_else(invalid)?;
         if ttl != 0 || rate != 0 {
             let windows = if rate != 0 { vec![(0, 0); keys.entries.len()] } else { Vec::new() };
-            keys.policy = Some(Policy { ttl: ttl as u64, rate, login,
-                state: Mutex::new(State { sessions: Vec::new(), serial: 0, windows, start: Instant::now(), failures: (0, 0) }) });
+            let mut state = State { sessions: Vec::new(), serial: 0, windows, start: Instant::now(), failures: (0, 0), disk: None, failed: false };
+            if persistent { state.disk = Some(durable::Disk::open(&keys.entries, &mut state, ttl as u64, login)?); }
+            keys.policy = Some(Policy { ttl: ttl as u64, rate, login, persistent, state: Mutex::new(state) });
         }
         Ok(keys)
     }
@@ -230,11 +273,11 @@ impl Keys {
     #[unconfined]
     pub(super) fn revalidate(&self, lease: &Lease, charge: bool) -> Result<(&str, &str), u16> {
         if let Some(policy) = &self.policy {
-            if lease.serial != 0 || (charge && policy.rate != 0) {
+            if lease.serial != 0 || policy.persistent || (charge && policy.rate != 0) {
                 let mut state = policy.state.lock().unwrap();
-                let now = Instant::now();
+                let now = state.prepare()?;
                 if lease.serial != 0 && !state.sessions.iter().any(|s| s.lease.serial == lease.serial &&
-                    s.lease.key == lease.key && s.lease.browser == lease.browser && now.duration_since(s.issued).as_secs() < policy.ttl) {
+                    s.lease.key == lease.key && s.lease.browser == lease.browser && now < s.deadline) {
                     return Err(401);
                 }
                 if charge { state.charge(lease.key, now, policy.rate)?; }
@@ -250,8 +293,9 @@ impl Keys {
         if matches!(head.method, "GET" | "HEAD") {
             if head.length != 0 { return Err(400); }
             let signed_in = if let Some(raw) = cookie {
-                let state = policy.state.lock().unwrap();
-                state.session(raw, true, Instant::now(), policy.ttl).is_some_and(|i| state.sessions[i].host.as_str() == head.host)
+                let mut state = policy.state.lock().unwrap();
+                let now = state.prepare()?;
+                state.session(raw, true, now).is_some_and(|i| state.sessions[i].host.as_str() == head.host)
             } else { false };
             let mut response = Response::new(200, "native-login", if signed_in { LOGOUT_FORM } else { LOGIN_FORM });
             response.title = if signed_in { "Signed in · Hum" } else { "Sign in · Hum" }.to_string();
@@ -267,13 +311,13 @@ impl Keys {
         if !body.starts_with(b"key=") { return Err(400); }
         let raw = &body[4..];
         let mut state = policy.state.lock().unwrap();
-        let now = Instant::now();
+        let now = state.prepare()?;
         // Browsers retain cookies after bulk revocation/server restart. An invalid
         // cookie cannot grant identity here; a valid login must not silently switch accounts.
         if let Some(raw) = cookie {
             let suffix = raw.strip_prefix("hb1_").ok_or(401u16)?;
             if suffix.len() != KEY_BYTES || !suffix.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) { return Err(401); }
-            if state.session(raw, true, now, policy.ttl).is_some() { return Err(409); }
+            if state.session(raw, true, now).is_some() { return Err(409); }
         }
         let window = now.duration_since(state.start).as_secs() / 60;
         if state.failures.0 != window { state.failures = (window, 0); }
@@ -333,9 +377,9 @@ impl Keys {
         // No lock or clock read on the original machine-key path.
         let Some(policy) = &self.policy else { return Ok(self.principal(machine_lease(machine.ok_or(401u16)?))); };
         let mut state = policy.state.lock().unwrap();
-        let now = Instant::now();
+        let now = state.prepare()?;
         let index = if let Some(raw) = handle {
-            let i = state.session(raw, cookie.is_some(), now, policy.ttl).ok_or(401u16)?;
+            let i = state.session(raw, cookie.is_some(), now).ok_or(401u16)?;
             if cookie.is_some() && state.sessions[i].host.as_str() != head.host { return Err(401); }
             Some(i)
         } else { None };
@@ -345,6 +389,7 @@ impl Keys {
         if body.is_none() { return Ok(Admission::Pending); }
         if logout {
             state.sessions.swap_remove(index.unwrap());
+            state.flush()?;
             return Ok(Admission::Control(Response::redirect(LOGIN), Some(clear_cookie(head.host))));
         }
         // Only authenticated, exact revocations bypass a spent quota.
@@ -352,11 +397,14 @@ impl Keys {
             if let Some(i) = index {
                 if target == SESSION_PATH {
                     state.sessions.swap_remove(i);
+                    state.flush()?;
                     let clear = if lease.browser { Some(clear_cookie(head.host)) } else { None };
                     return Ok(Admission::Control(Response::empty(204), clear));
                 }
             } else if target == SESSIONS_PATH {
+                let count = state.sessions.len();
                 state.sessions.retain(|s| s.lease.key != lease.key);
+                if count != state.sessions.len() { state.flush()?; }
                 return Ok(Admission::Control(Response::empty(204), None));
             }
         }

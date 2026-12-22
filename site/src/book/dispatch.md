@@ -31,6 +31,8 @@ Hum starts a rank at one in the [HTTP router](http.html#routes), then appends a 
 
 If no handler wins, `method_miss` decides whether to advertise the methods collected for that path. An empty set gives `404` without `Allow`, even for `OPTIONS`. A nonempty set gives `204` for `OPTIONS` and `405` for anything else, both with `Allow`. For example, with a literal `POST /teams/new` and a captured `GET /teams/:id`, `OPTIONS /teams/new` advertises `GET, HEAD, POST, OPTIONS`. These contracts check decisions over the supplied method set and ranks; they do not prove path matching, header formatting or guard behavior.
 
+There is also a stepwise ordering proof. If one valid prefix already outranks another, appending a capture to the leader and a literal to the other cannot reverse their order. That is why a later literal cannot compensate for an earlier capture. The proof covers a single rank extension, not the entire router traversal.
+
 ## Stored state changes {#commit}
 
 The stored worker decides whether to serialize a [replacement snapshot](state.html#commit) **after** middleware returns. `snapshot_stage` admits a candidate exactly when the literal method was classified as a write, the original response encoded without being replaced by a size error, its status is 200–399, and its frame is smaller than 2 MiB. The strict limit reserves one byte for the tab, even on a read. A `GET` or `HEAD` can therefore return `200` without serializing or publishing a replacement. A handler that edits state and returns `201` does not publish that edit if middleware changes the final status to `400`.
@@ -40,6 +42,10 @@ Before publication, Hum parses the candidate snapshot and checks that restoring 
 The proofs cover the decisions on the supplied flags and lengths, not the correctness of the encoder, application snapshot, rollback implementation or disk commit. Those boundaries also need integration tests.
 
 ## Identity, roles and SQL decisions {#access}
+
+When a protected route checks a policy, `policy_denial` distinguishes an absent principal (`401`) from an authenticated principal missing the required grant (`403`). A satisfied requirement has no denial. This decision does not authenticate the principal itself.
+
+`Database::expect_one` uses `affected_row_error`: exactly one changed row succeeds on a clean handle. A different count is a conflict (`409`); a previously failed handle returns `500` for any count. `transaction_veto` combines the original guard, the current handle and the callback result. A callback cannot turn a failed transaction into a success by replacing its handle and returning `Ok`.
 
 These total functions check decisions at the boundary between an HTTP worker and the host:
 

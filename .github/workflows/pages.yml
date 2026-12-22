@@ -126,6 +126,7 @@ jobs:
           npm run test:export
       - name: Build without Node and run the unpacked Rattle server directly on Linux
         run: |
+          bash tests/native-models.sh
           bash tests/native-cli.sh "$RUNNER_TEMP/board-release"
           cd "$RUNNER_TEMP/board-release"
           sha256sum hum-board-linux-amd64.tar.gz

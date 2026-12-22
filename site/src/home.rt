@@ -100,7 +100,7 @@ const EXAMPLES: &[Example] = &[
         guide: "http.html#start", command: "hum new --server board", archive: Some("server"), demo: false },
     Example { app: "jobs", name: "Report queue", topic: "Jobs · Scheduling",
         task: "Submit a report, follow its job status and fetch the result. Schedule the next run instead of keeping a request open.",
-        guide: "jobs.html#reports", command: "hum new --jobs reports", archive: Some("jobs"), demo: false },
+        guide: "jobs.html#native", command: "hum new --native --jobs reports", archive: Some("native-jobs"), demo: false },
     Example { app: "counter", name: "Counter", topic: "UI · First app",
         task: "Count clicks and reset to zero. Follow one button press from a message to a model change and back to HTML.",
         guide: "first-app.html", command: "hum new score", archive: Some("starter"), demo: true },

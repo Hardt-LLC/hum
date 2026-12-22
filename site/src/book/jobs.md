@@ -23,6 +23,21 @@ Add `"at":1893456000` to a new submission to defer it until 2030-01-01 00:00 UTC
 
 Try `"source":"missing"` with a new ID: the service enqueues, cannot find the source, and returns `422`. Looking up that ID gives `404` because the request rolled back. A duplicate committed ID returns `409` without replacing its original job. These routes are a local demonstration: for deployment authorize submission, status, publication and cancellation in the ordinary route guards and limit who can add work.
 
+## Run reports without Node {#native}
+
+Create a native project with `hum new --native --jobs reports` or unpack the [reports starter](../hum-native-jobs.tar.gz). From its directory:
+
+```sh
+export HUM_NATIVE_SQLITE="$(mktemp -d)"
+./hum build
+./hum migrate
+./hum serve
+```
+
+Use the [same report requests](#reports) above. You can instead select [native PostgreSQL](native.html#postgres). The app calls `Native::serve_sql_jobs` with its SQL routes, database identity, migrations including `JOB_MIGRATIONS`, and the handler. Offline migration and inspection commands do not run jobs.
+
+A timer inside the listener checks for one due attempt, then waits 250 ms before checking again. A successful reservation commits before the handler runs. SQLite serializes each transaction with HTTP. PostgreSQL keeps one writer permit through the two transactions, without adding a database connection. A missed reservation does not authorize execution. Job SQL effects commit with the completion marker; network requests and other external side effects still need their own idempotency keys. Use the hosted queue for Redis dispatch across hosts.
+
 ## Register the queue {#register}
 
 Use `Router<Database>` and register reads with `read`, as for [SQL handlers](sql.html#transactions). Include `JOB_MIGRATIONS` once as a contiguous group in your migration array. For an existing app, place that group **after all previously applied steps**. Keep its position when you add later application migrations; the entire ordered history is checked on restart. The tables `hum_jobs` and `hum_schedules` and their due-time indexes belong to the queue.

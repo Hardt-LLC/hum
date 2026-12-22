@@ -3,11 +3,11 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 image=hum-service-bench:alpha19
 postgres=postgres:17.12-alpine@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325
-usage() { echo 'Usage: bench/service/bench.sh {build|run|smoke|clean}' >&2; exit 2; }
+usage() { echo 'Usage: bench/service/bench.sh {build|run|smoke|wire|clean}' >&2; exit 2; }
 [[ $# == 1 ]] || usage
 case $1 in
   clean) exec docker image rm "$image" ;;
-  build|run|smoke) ;;
+  build|run|smoke|wire) ;;
   *) usage ;;
 esac
 arch=$(docker version --format '{{.Server.Os}}/{{.Server.Arch}}')
@@ -36,6 +36,9 @@ fi
 id=$(docker image inspect --format '{{.Id}}' "$image")
 rounds=4 clients=8 warm=256 units=2048
 if [[ $1 == smoke ]]; then rounds=1 clients=2 warm=2 units=4; fi
+# One disposable direct-TCP cluster, with the normal eight competing clients.
+# Keep the timed server separate from the untimed throughput run as usual.
+if [[ $1 == wire ]]; then rounds=1 clients=8 warm=32 units=128; fi
 # DB and driver share CPU 1 so this also works on two-vCPU Linux runners.
 common=(--platform linux/amd64 --init --read-only --cap-drop ALL --security-opt no-new-privileges --memory 1g --memory-swap 1g)
 dsn=postgresql://bench:bench@127.0.0.1:5432/service?sslmode=disable
@@ -67,13 +70,15 @@ console.log(JSON.stringify({type:'environment', utc:new Date().toISOString(), im
   sha256:Object.fromEntries(['app','gin','axum'].map(f => [f,execFileSync('sha256sum',[f],{encoding:'utf8'}).split(' ')[0]])),
   client_sha256:createHash('sha256').update(readFileSync('client.mjs')).digest('hex')}));
 NODE
-if [[ -n $baseline ]]; then
+if [[ -n $baseline && $1 != wire ]]; then
   # Check both locks in the actual runtime, then compare the row adapters.
   docker run --rm --network none "${common[@]}" --cpuset-cpus 0 \
     -v "$baseline/host:/bench/prior/host:ro" -v "$baseline/package-lock.json:/bench/prior/package-lock.json:ro" \
     "$id" node rows.mjs prior
 fi
 names=(hum gin axum hum-tcp)
+series_names=(trial authenticated)
+if [[ $1 == wire ]]; then names=(hum-tcp); series_names=(trial); fi
 run_round() {
   local series=$1 r=$2
   for ((p=0; p<${#names[@]}; p++)); do
@@ -229,7 +234,7 @@ run_round() {
     docker rm -fv "$pg" >/dev/null; pg=''
   done
 }
-for series in trial authenticated; do
+for series in "${series_names[@]}"; do
   if [[ $series == authenticated ]]; then init_auth_material; fi
   for ((r=0; r<rounds; r++)); do run_round "$series" "$r"; done
 done

@@ -31,6 +31,12 @@ fn main() -> io::Result<()> {
     routes!(app;
         "/" => { read: home },
         "/api/count" => { read: count, post: increment },
+        "/api/files" [require(Policy::AllRoles(&["operator"]))] => {
+            post: |_, req| if req.upload().is_some() { Response::save_upload() } else { Response::error(415, "Expected a binary upload") },
+        },
+        "/api/files/:id" [require(Policy::AllRoles(&["operator"]))] => {
+            read: |_, req| Response::download(req.params().single("id").unwrap()),
+        },
         // The key and its session share roles, but only a session passes this policy.
         "/api/session" [require(Policy::Session)] => {
             read: |_, req| Response::json(200, Json::string(req.user().unwrap())),

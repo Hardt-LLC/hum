@@ -6,6 +6,10 @@ abbrev pub Current : ℕ → ℕ → ℕ → ℕ → Type 0
 Current revision seen slot count =
   (seen ≡ revision) × (revision < 4294967295) × (slot < count)
 
+-- Even a literal appended to a less specific prefix loses to this child.
+abbrev pub OutranksChildren : ℕ → ℕ → Type 0
+OutranksChildren parent child = (lower : ℕ) → lower < parent → lower + lower + 1 < child
+
 -- A quota partitions one fixed capacity; neither account can be negative.
 abbrev pub QuotaSize : ℕ → ℕ → ℕ → Type 0
 QuotaSize used room limit = used + room ≡ limit

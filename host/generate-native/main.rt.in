@@ -1,32 +1,32 @@
 //! Revision-checked @RESOURCE@ API. Successful writes commit one database transaction.
-#![dialect(Rust)]
+@single #![dialect(Rust)]
 
 use hum::{ApiMethod, ApiOperation, ApiSchema, Bind, Database, Fields, HttpResult, Invalid, Json, Native, Response, Router, typed};
 use hum::query::{Integer, Keyset, Model, Order, Table@TEXT_IMPORT@};
 
-mod custom_api;
+@single mod custom_api;
 
 const MAX: u32 = 2147483647;
 const MAX_PAGE: u32 = @PAGE@;
-const MIGRATIONS: &'static [(&'static str, &'static str)] = &[
-    ("create-resource", include_str!("schema.sql")),
-    ("create-sequence", "CREATE TABLE sequence_@RESOURCE@(slot INTEGER PRIMARY KEY CHECK(slot = 1), last_id INTEGER NOT NULL CHECK(last_id BETWEEN 0 AND 2147483647))"),
-    ("seed-sequence", "INSERT INTO sequence_@RESOURCE@(slot,last_id) VALUES (1,0)"),
-];
+@single const MIGRATIONS: &'static [(&'static str, &'static str)] = &[
+@single     ("create-resource", include_str!("schema.sql")),
+@single     ("create-sequence", "CREATE TABLE sequence_@RESOURCE@(slot INTEGER PRIMARY KEY CHECK(slot = 1), last_id INTEGER NOT NULL CHECK(last_id BETWEEN 0 AND 2147483647))"),
+@single     ("seed-sequence", "INSERT INTO sequence_@RESOURCE@(slot,last_id) VALUES (1,0)"),
+@single ];
 
-const ROWS: Table = Table::new("resource_@RESOURCE@");
-const ID: Integer = ROWS.integer("id");
+@VIS@const ROWS: Table = Table::new("resource_@RESOURCE@");
+@VIS@const ID: Integer = ROWS.integer("id");
 const REVISION: Integer = ROWS.integer("revision");
 @each const @COL@: @COLTYPE@ = ROWS.@COLFN@("field_@FIELD@");
 
-hum::model! { struct Record(ROWS) {
+hum::model! { @VIS@struct Record(ROWS) {
     id: i64 => ID,
     revision: i64 => REVISION,
 @each     @FIELD@: @ROWTYPE@ => @COL@,
 } }
 
 impl Record {
-    fn json(self) -> Json {
+    @VIS@fn json(self) -> Json {
         Json::object(vec![
             ("id", Json::i64(self.id)), ("revision", Json::i64(self.revision)),
 @each             ("@FIELD@", @JSON@),
@@ -74,26 +74,59 @@ struct Key(i64);
 impl<'a> Bind<'a> for Key {
     fn bind(f: Fields<'a>) -> Result<Self, Invalid> { Ok(Self(i64::from(f.u32("id", 1, MAX)?))) }
 }
-struct Page { after: Option<i64>, size: u32 }
+struct Page {
+    after: Option<i64>, size: u32,
+@ref     @FIELD@: Option<i64>,
+}
 impl<'a> Bind<'a> for Page {
     fn bind(f: Fields<'a>) -> Result<Self, Invalid> {
-        f.only(&["after", "size"])?;
+        f.only(&["after", "size"@FILTERS@])?;
         Ok(Self {
             after: if f.has("after") { Some(i64::from(f.u32("after", 1, MAX)?)) } else { None },
+@ref             @FIELD@: if f.has("@FIELD@") { Some(f.i64("@FIELD@", 1, 2147483647)?) } else { None },
             size: if f.has("size") { f.u32("size", 1, MAX_PAGE)? } else { MAX_PAGE.min(20) },
         })
     }
 }
 
-fn list(db: &Database, page: Page) -> HttpResult {
-    let mut rows = db.select(Record::select().page(Keyset::Id(ID, page.after), Order::Asc, page.size + 1))?;
+fn slice<T>(db: &Database, page: &Page, select: hum::query::Select<'_, T>) -> Result<Vec<T>, Response> {
+@ref     let select = if let Some(id) = page.@FIELD@ { select.filter(@COL@.eq(id)) } else { select };
+    db.select(select.page(Keyset::Id(ID, page.after), Order::Asc, page.size + 1))
+}
+
+fn records(db: &Database, page: &Page) -> Result<(Vec<Record>, Option<i64>), Response> {
+    let mut rows = slice(db, page, Record::select())?;
     let next = if rows.len() > page.size as usize {
         rows.pop();
-        Json::i64(rows[page.size as usize - 1].id)
-    } else { Json::Null };
-    let items = rows.into_iter().map(Record::json).collect();
-    Ok(Response::json(200, Json::object(vec![("items", Json::Array(items)), ("next_after", next)])))
+        Some(rows[page.size as usize - 1].id)
+    } else { None };
+    Ok((rows, next))
 }
+
+fn collection(items: Vec<Json>, next: Option<i64>) -> Response {
+    Response::json(200, Json::object(vec![("items", Json::Array(items)), ("next_after", next.map_or(Json::Null, Json::i64))]))
+}
+
+fn list(db: &Database, page: Page) -> HttpResult {
+    let (rows, next) = records(db, &page)?;
+    Ok(collection(rows.into_iter().map(Record::json).collect(), next))
+}
+
+@filtered fn joined(db: &Database, req: &hum::Request) -> HttpResult {
+@filtered     let page = req.bind_query::<Page>()?;
+@filtered     let (items, next) = match req.params().get("field") {
+@ref         Some("@FIELD@") => pairs(db, &page, ROWS.inner_join(super::model_@PARENT@::ROWS, @COL@.matches(super::model_@PARENT@::ID)).models::<Record, super::model_@PARENT@::Record>(), super::model_@PARENT@::Record::json)?,
+@filtered         _ => return Err(Response::error(404, "Unknown reference")),
+@filtered     };
+@filtered     Ok(collection(items, next))
+@filtered }
+@filtered fn pairs<T>(db: &Database, page: &Page, select: hum::query::Select<'_, (Record, Option<T>)>, encode: fn(T) -> Json) -> Result<(Vec<Json>, Option<i64>), Response> {
+@filtered     let mut rows = slice(db, page, select)?;
+@filtered     let next = if rows.len() > page.size as usize {
+@filtered         rows.pop(); Some(rows[page.size as usize - 1].0.id)
+@filtered     } else { None };
+@filtered     Ok((rows.into_iter().map(|(item, parent)| Json::object(vec![("item", item.json()), ("parent", parent.map_or(Json::Null, encode))])).collect(), next))
+@filtered }
 
 fn missing() -> Response { Response::error(404, "Record not found") }
 
@@ -138,7 +171,8 @@ fn remove(db: &mut Database, key: Key, version: Version) -> HttpResult {
     Ok(Response::empty(204))
 }
 
-fn register(app: &mut Router<Database>, ops: &mut Vec<ApiOperation>) {
+@VIS@fn register(app: &mut Router<Database>, ops: &mut Vec<ApiOperation>) {
+@admin     dashboard(app);
     app.read("/@RESOURCE@", typed!(list; query));
     app.post("/@RESOURCE@", typed!(create; json));
     app.read("/@RESOURCE@/:id", typed!(read; path));
@@ -146,6 +180,13 @@ fn register(app: &mut Router<Database>, ops: &mut Vec<ApiOperation>) {
     app.delete("/@RESOURCE@/:id", typed!(remove; path, json));
     use ApiMethod::*;
     let positive = ApiSchema::Integer(1, 2147483647);
+@filtered     app.try_read("/@RESOURCE@/_join/:field", joined);
+@filtered     ops.push(ApiOperation::new(Get, "/@RESOURCE@/_join/:field", "Join each item to one referenced parent")
+@filtered         .path("field", ApiSchema::String, "Reference field on this collection")
+@filtered         .query("size", ApiSchema::Integer(1, @PAGE@), false, "Page size")
+@filtered         .query("after", positive.clone(), false, "Resume after this ID")
+@ref         .query("@FIELD@", positive.clone(), false, "Filter by /@PARENT@ ID.")
+@filtered         .response(200, "Items with nested item and parent, and a nullable next_after cursor").response(400, "Invalid page").response(404, "Unknown reference"));
     let item = |method, summary| ApiOperation::new(method, "/@RESOURCE@/:id", summary)
         .path("id", positive.clone(), "Positive decimal ID, without leading zeros.");
     let draft = vec![
@@ -162,10 +203,11 @@ fn register(app: &mut Router<Database>, ops: &mut Vec<ApiOperation>) {
         ApiOperation::new(Get, "/@RESOURCE@", "List records by ascending ID")
             .query("size", ApiSchema::Integer(1, @PAGE@), false, "Page size: 1 to @PAGE@.")
             .query("after", positive.clone(), false, "Resume after the previous page's next_after ID.")
+@ref             .query("@FIELD@", positive.clone(), false, "Filter by /@PARENT@ ID.")
             .json_response(200, page, "Items and a nullable next_after cursor").response(400, "Invalid page"),
         ApiOperation::new(Post, "/@RESOURCE@", "Create a record")
             .json_body(ApiSchema::object(draft), "All fields are required.@TEXT_RULE@")
-            .json_response(201, record.clone(), "Created record with ID and revision").response(409, "No IDs remain").response(415, "Expected JSON").response(422, "Invalid fields"),
+            .json_response(201, record.clone(), "Created record with ID and revision").response(409, "No IDs remain or a constraint prevented creation").response(415, "Expected JSON").response(422, "Invalid fields"),
         item(Get, "Read one record").json_response(200, record.clone(), "Current record").response(404, "Not found"),
         item(Put, "Replace all fields; include the current revision in the JSON object")
             .json_body(ApiSchema::object(edit), "Send all fields and the revision you read.")
