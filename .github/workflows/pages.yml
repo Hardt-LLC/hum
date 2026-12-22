@@ -20,7 +20,7 @@ jobs:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-24.04
     # The final legacy starter rebuilds proofs after the current starters.
-    timeout-minutes: 45
+    timeout-minutes: 60
     services:
       redis:
         image: redis:7.4-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
@@ -113,7 +113,10 @@ jobs:
           test "$(curl -sS -o /dev/null -w '%{http_code}' -X POST -H 'Origin: https://example.org' "$base/api/count")" = 403
           test "$(curl -fsS "$base/api/count")" = 1
       - name: Render the guide and export the tested binaries
-        run: node site/build.mjs
+        run: |
+          GO111MODULE=off go test ./site/publisher
+          bash site/build.sh
+          node --test tests/site-downloads.test.mjs
       - name: Exercise the HTTP host, guide and static apps in Chrome
         env:
           HUM_BROWSER: chrome

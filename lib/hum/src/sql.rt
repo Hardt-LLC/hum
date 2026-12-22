@@ -11,17 +11,23 @@ const MAX_BYTES: usize = 65536;
 
 fn sql_error() -> Response { Response::error(500, "Database operation failed") }
 
+pub(crate) enum Backend {
+    Hosted,
+    Postgres(Rc<crate::native::postgres::Lease>),
+    Sqlite(Rc<crate::native::sqlite::Lease>),
+}
+
 /// A handle to this request's transaction, not a database connection.
 /// `query` takes a shared borrow; mutations require `&mut Database`.
 pub struct Database {
     pub(crate) blocked: Rc<Cell<bool>>,
-    pub(crate) postgres: Option<Rc<crate::native::postgres::Lease>>,
+    pub(crate) backend: Backend,
     pub(crate) read_only: bool,
     pub(crate) calls: Cell<u32>,
 }
 
 impl Database {
-    pub fn new() -> Self { Self { blocked: Rc::new(Cell::new(true)), postgres: None, read_only: true, calls: Cell::new(0) } }
+    pub fn new() -> Self { Self { blocked: Rc::new(Cell::new(true)), backend: Backend::Hosted, read_only: true, calls: Cell::new(0) } }
 
     fn call(&self, op: &str, sql: &str, params: Vec<Json>) -> Option<Json> {
         if self.blocked.get() { return None; }
@@ -29,7 +35,7 @@ impl Database {
         // reply, unsupported binding, I/O failure, or unexpected result type.
         self.blocked.set(true);
         self.calls.set(crate::dispatch::statement(self.calls.get(), self.read_only, op == "execute", sql.len(), params.len())?);
-        if let Some(lease) = &self.postgres { return lease.with(|conn| conn.request(self.read_only, op, sql, &params)); }
+        if let Backend::Postgres(lease) = &self.backend { return lease.with(|conn| conn.request(self.read_only, op, sql, &params)); }
         let mut payload = String::with_capacity(sql.len() + 24);
         payload.push_str("SQL\t[");
         crate::json::write_string(&mut payload, op);
@@ -38,11 +44,12 @@ impl Database {
         payload.push(',');
         Json::Array(params).write_to(&mut payload);
         payload.push_str("]\n");
-        Self::exchange(payload)
+        self.exchange(payload)
     }
 
-    fn exchange(mut payload: String) -> Option<Json> {
+    fn exchange(&self, mut payload: String) -> Option<Json> {
         if payload.len() > MAX_BYTES + 5 { return None; } // Prefix and newline are not JSON.
+        if let Backend::Sqlite(lease) = &self.backend { return lease.request(self.read_only, &payload[4..]); }
         {
             let mut out = io::stdout().lock();
             out.write_all(payload.as_bytes()).ok()?;
@@ -91,7 +98,7 @@ impl Database {
         for (sql, params) in writes {
             self.calls.set(crate::dispatch::statement(self.calls.get(), self.read_only, true, sql.len(), params.len())?);
         }
-        if let Some(lease) = &self.postgres { return lease.with(|conn| conn.batch(writes)); }
+        if let Backend::Postgres(lease) = &self.backend { return lease.with(|conn| conn.batch(writes)); }
         let mut payload = String::from("SQL\t[\"batch\",[");
         for (i, (sql, params)) in writes.iter().enumerate() {
             if i != 0 { payload.push(','); }
@@ -103,7 +110,7 @@ impl Database {
             if payload.len() > MAX_BYTES + 2 { return None; }
         }
         payload.push_str("]]\n");
-        let Json::Array(counts) = Self::exchange(payload)? else { return None; };
+        let Json::Array(counts) = self.exchange(payload)? else { return None; };
         if counts.len() != writes.len() { return None; }
         counts.iter().map(Json::as_u32).collect()
     }

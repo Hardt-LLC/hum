@@ -1,5 +1,6 @@
 //! A private machine-key snapshot and optional process-local session and quota state.
 use crate::Response;
+use crate::http::SessionKind;
 use std::fs::{self, OpenOptions};
 use std::hint::black_box;
 use std::io::{self, Read};
@@ -20,18 +21,80 @@ const MAX_SESSIONS: usize = 128;
 const PER_KEY: usize = 8;
 const SESSION_PATH: &str = "/_hum/native/session";
 const SESSIONS_PATH: &str = "/_hum/native/sessions";
+const LOGIN: &str = "/_hum/native/login";
+const LOGOUT: &str = "/_hum/native/logout";
+const COOKIE: &str = "hum_native_session_";
+const FAILED_PER_MINUTE: usize = 16;
+const STYLE: &str = "/_hum/native/login.css";
+const LOGIN_FORM: &str = r#"<main><header>Hum</header><h1>Sign in</h1>
+<p>Use the key your administrator gave you for this local server.</p>
+<form method="post" action="/_hum/native/login">
+<label for="key">Native key</label>
+<input id="key" type="password" name="key" minlength="64" maxlength="64" required autocomplete="current-password" spellcheck="false" aria-describedby="hint">
+<small id="hint">64 lowercase hexadecimal characters</small>
+<button>Sign in</button></form></main>"#;
+const LOGOUT_FORM: &str = r#"<main><header>Hum</header><h1>Signed in</h1>
+<p><a href="/">Return to the app</a> or sign out before using a different key.</p>
+<form method="post" action="/_hum/native/logout"><button>Sign out</button></form></main>"#;
 
-struct Session { handle: [u8; KEY_BYTES], key: usize, issued: Instant }
-struct State { sessions: Vec<Session>, windows: Vec<(u64, usize)>, start: Instant }
-struct Policy { ttl: u64, rate: usize, state: Mutex<State> }
+// A lease identifies the admitted principal inside this process. It is not a wire
+// credential. Serial numbers are never reused, even when a session slot is recycled.
+#[derive(Clone, Copy)]
+pub(super) struct Lease { key: usize, serial: u64, browser: bool }
+impl Lease {
+    pub(super) fn session(self) -> Option<SessionKind> {
+        if self.serial == 0 { None }
+        else if self.browser { Some(SessionKind::NativeBrowser) }
+        else { Some(SessionKind::Native) }
+    }
+}
+struct Session { handle: [u8; KEY_BYTES], lease: Lease, issued: Instant, host: String }
+struct State {
+    sessions: Vec<Session>, serial: u64, windows: Vec<(u64, usize)>, start: Instant, failures: (u64, usize),
+}
+struct Policy { ttl: u64, rate: usize, login: bool, state: Mutex<State> }
 
-pub(super) enum Admission<'a> { Principal(&'a str, &'a str, bool), Control(Response) }
+pub(super) enum Admission<'a> { Principal(&'a str, &'a str, Lease), Control(Response, Option<String>), Pending }
+
+// Cookies are scoped to hosts, not ports. Use the validated HTTP authority,
+// not the container's listener port, and still check the complete issuing host.
+fn cookie_port(host: &str) -> &str {
+    if host.ends_with(']') { "80" } else { host.rsplit_once(':').map_or("80", |(_, port)| port) }
+}
+
+fn clear_cookie(host: &str) -> String {
+    format!("{}{}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0", COOKIE, cookie_port(host))
+}
+
+fn cookie_value<'a>(header: Option<&'a str>, host: &str) -> Result<Option<&'a str>, u16> {
+    let mut value = None;
+    if let Some(header) = header {
+        for pair in header.split(';') {
+            let pair = pair.trim();
+            let (name, raw) = pair.split_once('=').unwrap_or((pair, ""));
+            if name.trim().strip_prefix(COOKIE) != Some(cookie_port(host)) { continue; }
+            if name != name.trim() || value.is_some() { return Err(401); }
+            value = Some(raw);
+        }
+    }
+    Ok(value)
+}
+
+fn same_origin(head: &super::Head<'_>) -> bool {
+    head.origin.and_then(|s| s.strip_prefix("http://")) == Some(head.host)
+}
+
+fn not_allowed(allow: &str) -> Admission<'static> {
+    let mut response = Response::error(405, super::reason(405));
+    response.allow = allow.to_string();
+    Admission::Control(response, None)
+}
 
 impl State {
     #[unconfined]
-    fn issue(&mut self, key: usize, now: Instant, ttl: u64) -> Result<Response, u16> {
+    fn issue(&mut self, key: usize, now: Instant, ttl: u64, host: Option<&str>) -> Result<Admission<'static>, u16> {
         self.sessions.retain(|s| now.duration_since(s.issued).as_secs() < ttl);
-        if self.sessions.iter().filter(|s| s.key == key).count() >= PER_KEY { return Err(429); }
+        if self.sessions.iter().filter(|s| s.lease.key == key).count() >= PER_KEY { return Err(429); }
         if self.sessions.len() == MAX_SESSIONS { return Err(503); }
         // Linux getrandom(GRND_NONBLOCK) never uses uninitialized entropy. Refuse
         // a short read, EINTR, EAGAIN or denied syscall; there is no fallback.
@@ -44,9 +107,40 @@ impl State {
             handle[i * 2 + 1] = hex[(byte & 15) as usize];
         }
         if self.sessions.iter().any(|s| same_key(&s.handle, &handle)) { return Err(503); }
-        let body = format!("{{\"token\":\"hs1_{}\",\"expires_in\":{}}}", std::str::from_utf8(&handle).unwrap(), ttl);
-        self.sessions.push(Session { handle, key, issued: now });
-        Ok(Response::new(201, "json", body))
+        self.serial = self.serial.checked_add(1).ok_or(503u16)?;
+        let lease = Lease { key, serial: self.serial, browser: host.is_some() };
+        let text = std::str::from_utf8(&handle).unwrap();
+        let reply = if let Some(authority) = host {
+            let cookie = format!("{}{}=hb1_{}; Path=/; HttpOnly; SameSite=Strict; Max-Age={}", COOKIE, cookie_port(authority), text, ttl);
+            Admission::Control(Response::redirect("/"), Some(cookie))
+        } else {
+            let body = format!("{{\"token\":\"hs1_{}\",\"expires_in\":{}}}", text, ttl);
+            Admission::Control(Response::new(201, "json", body), None)
+        };
+        self.sessions.push(Session { handle, lease, issued: now, host: host.unwrap_or("").to_string() });
+        Ok(reply)
+    }
+
+    fn session(&self, raw: &str, browser: bool, now: Instant, ttl: u64) -> Option<usize> {
+        let bytes = raw.strip_prefix(if browser { "hb1_" } else { "hs1_" })?.as_bytes();
+        if bytes.len() != KEY_BYTES { return None; }
+        let mut found = None;
+        for (i, s) in self.sessions.iter().enumerate() {
+            if same_key(&s.handle, bytes) && s.lease.browser == browser &&
+                now.duration_since(s.issued).as_secs() < ttl { found = Some(i); }
+        }
+        found
+    }
+
+    fn charge(&mut self, key: usize, now: Instant, rate: usize) -> Result<(), u16> {
+        if rate != 0 {
+            let window = now.duration_since(self.start).as_secs() / 60;
+            let entry = &mut self.windows[key];
+            if entry.0 != window { *entry = (window, 0); }
+            if entry.1 >= rate { return Err(429); }
+            entry.1 += 1;
+        }
+        Ok(())
     }
 }
 
@@ -62,7 +156,8 @@ fn same_key(stored: &[u8; KEY_BYTES], supplied: &[u8]) -> bool {
 
 impl Keys {
     #[unconfined]
-    pub(super) fn load(ttl: usize, rate: usize) -> io::Result<Self> {
+    pub(super) fn load(ttl: usize, rate: usize, login: bool) -> io::Result<Self> {
+        if login && ttl == 0 { return Err(invalid()); }
         if !fs::symlink_metadata(PATH).map_err(|_| invalid())?.is_file() { return Err(invalid()); }
         // O_NOFOLLOW | O_NONBLOCK: do not follow a replacement symlink or block on a FIFO.
         let file = OpenOptions::new().read(true).custom_flags(0o400000 | 0o4000).open(PATH).map_err(|_| invalid())?;
@@ -75,8 +170,8 @@ impl Keys {
         let mut keys = Self::parse(std::str::from_utf8(&bytes).map_err(|_| invalid())?).ok_or_else(invalid)?;
         if ttl != 0 || rate != 0 {
             let windows = if rate != 0 { vec![(0, 0); keys.entries.len()] } else { Vec::new() };
-            keys.policy = Some(Policy { ttl: ttl as u64, rate,
-                state: Mutex::new(State { sessions: Vec::new(), windows, start: Instant::now() }) });
+            keys.policy = Some(Policy { ttl: ttl as u64, rate, login,
+                state: Mutex::new(State { sessions: Vec::new(), serial: 0, windows, start: Instant::now(), failures: (0, 0) }) });
         }
         Ok(keys)
     }
@@ -114,85 +209,174 @@ impl Keys {
         Some(Self { entries, policy: None })
     }
 
-    fn principal(&self, key: usize, session: bool) -> Admission<'_> {
-        let entry = &self.entries[key];
-        Admission::Principal(&entry.user, &entry.roles, session)
+    pub(super) fn login_enabled(&self) -> bool {
+        self.policy.as_ref().map_or(false, |p| p.login)
+    }
+
+    fn machine(&self, raw: &[u8]) -> Option<usize> {
+        if raw.len() != KEY_BYTES { return None; }
+        let mut found = None;
+        for (i, entry) in self.entries.iter().enumerate() {
+            if same_key(&entry.key, raw) { found = Some(i); }
+        }
+        found
+    }
+
+    fn principal(&self, lease: Lease) -> Admission<'_> {
+        let e = &self.entries[lease.key];
+        Admission::Principal(&e.user, &e.roles, lease)
     }
 
     #[unconfined]
-    pub(super) fn admit(&self, authorization: &str, method: &str, target: &str, length: usize, complete: bool) -> Result<Admission<'_>, u16> {
-        let (scheme, value) = authorization.split_once(' ').ok_or(401u16)?;
-        if !scheme.eq_ignore_ascii_case("Bearer") { return Err(401); }
-        let value = value.trim_start_matches(' ');
-        let mut machine = None;
-        let handle = if let Some(handle) = value.strip_prefix("hs1_") {
-            if handle.len() != KEY_BYTES { return Err(401); }
-            Some(handle.as_bytes())
-        } else {
-            if value.len() != KEY_BYTES { return Err(401); }
-            for (i, entry) in self.entries.iter().enumerate() {
-                if same_key(&entry.key, value.as_bytes()) { machine = Some(i); }
+    pub(super) fn revalidate(&self, lease: &Lease, charge: bool) -> Result<(&str, &str), u16> {
+        if let Some(policy) = &self.policy {
+            if lease.serial != 0 || (charge && policy.rate != 0) {
+                let mut state = policy.state.lock().unwrap();
+                let now = Instant::now();
+                if lease.serial != 0 && !state.sessions.iter().any(|s| s.lease.serial == lease.serial &&
+                    s.lease.key == lease.key && s.lease.browser == lease.browser && now.duration_since(s.issued).as_secs() < policy.ttl) {
+                    return Err(401);
+                }
+                if charge { state.charge(lease.key, now, policy.rate)?; }
             }
-            if machine.is_none() { return Err(401); }
-            None
-        };
-        // No lock or clock read on the original machine-key path.
-        let Some(policy) = &self.policy else { return Ok(self.principal(machine.ok_or(401u16)?, false)); };
+        }
+        let e = &self.entries[lease.key];
+        Ok((&e.user, &e.roles))
+    }
+
+    #[unconfined]
+    fn login(&self, policy: &Policy, head: &super::Head<'_>, body: Option<&[u8]>, cookie: Option<&str>) -> Result<Admission<'_>, u16> {
+        if head.authorization.is_some() { return Err(401); }
+        if matches!(head.method, "GET" | "HEAD") {
+            if head.length != 0 { return Err(400); }
+            let signed_in = if let Some(raw) = cookie {
+                let state = policy.state.lock().unwrap();
+                state.session(raw, true, Instant::now(), policy.ttl).is_some_and(|i| state.sessions[i].host.as_str() == head.host)
+            } else { false };
+            let mut response = Response::new(200, "native-login", if signed_in { LOGOUT_FORM } else { LOGIN_FORM });
+            response.title = if signed_in { "Signed in · Hum" } else { "Sign in · Hum" }.to_string();
+            return Ok(Admission::Control(response, None));
+        }
+        if head.method != "POST" { return Ok(not_allowed("GET, HEAD, POST")); }
+        if !same_origin(head) { return Err(403); }
+        if head.media != "application/x-www-form-urlencoded" { return Err(415); }
+        // An unmodified browser form submits exactly one literal ASCII hex key. No
+        // redirects, role claims, duplicate fields, escapes or larger bodies needed.
+        if head.length != 4 + KEY_BYTES { return Err(400); }
+        let Some(body) = body else { return Ok(Admission::Pending); };
+        if !body.starts_with(b"key=") { return Err(400); }
+        let raw = &body[4..];
         let mut state = policy.state.lock().unwrap();
         let now = Instant::now();
-        let session = if let Some(handle) = handle {
-            if policy.ttl == 0 { return Err(401); }
-            let mut found = None;
-            for (i, s) in state.sessions.iter().enumerate() {
-                if same_key(&s.handle, handle) && now.duration_since(s.issued).as_secs() < policy.ttl { found = Some(i); }
+        // Browsers retain cookies after bulk revocation/server restart. An invalid
+        // cookie cannot grant identity here; a valid login must not silently switch accounts.
+        if let Some(raw) = cookie {
+            let suffix = raw.strip_prefix("hb1_").ok_or(401u16)?;
+            if suffix.len() != KEY_BYTES || !suffix.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) { return Err(401); }
+            if state.session(raw, true, now, policy.ttl).is_some() { return Err(409); }
+        }
+        let window = now.duration_since(state.start).as_secs() / 60;
+        if state.failures.0 != window { state.failures = (window, 0); }
+        if state.failures.1 >= FAILED_PER_MINUTE { return Err(429); }
+        let Some(key) = self.machine(raw) else { state.failures.1 += 1; return Err(401); };
+        state.charge(key, now, policy.rate)?;
+        state.issue(key, now, policy.ttl, Some(head.host))
+    }
+
+    #[unconfined]
+    pub(super) fn admit(&self, head: &super::Head<'_>, body: Option<&[u8]>) -> Result<Admission<'_>, u16> {
+        let method = head.method;
+        let target = head.target;
+        let length = head.length;
+        let path = target.split_once('?').map_or(target, |(p, _)| p);
+        let cookie = if self.login_enabled() { cookie_value(head.cookie, head.host)? } else { None };
+        let mut logout = false;
+        if let Some(policy) = &self.policy {
+            if policy.login {
+                // The application router decodes path escapes. Never let a percent-
+                // encoded spelling reach an application route shadowing our controls.
+                if path.contains('%') {
+                    if let Some(route) = crate::Route::parse(path) {
+                        if route.path() == LOGIN || route.path() == LOGOUT || route.path() == STYLE { return Err(400); }
+                    }
+                }
+                if path == STYLE {
+                    if target != STYLE || length != 0 { return Err(400); }
+                    if !matches!(method, "GET" | "HEAD") { return Ok(not_allowed("GET, HEAD")); }
+                    return Ok(Admission::Control(Response::new(200, "native-css", super::LOGIN_STYLE), None));
+                }
+                if path == LOGIN {
+                    if target != LOGIN { return Err(400); }
+                    return self.login(policy, head, body, cookie);
+                }
+                if path == LOGOUT {
+                    if target != LOGOUT || length != 0 { return Err(400); }
+                    if method != "POST" { return Ok(not_allowed("POST")); }
+                    if !same_origin(head) { return Err(403); }
+                    if cookie.is_none() { return Err(401); }
+                    logout = true;
+                }
             }
-            Some(found.ok_or(401u16)?)
+        }
+        let (machine, handle) = if let Some(raw) = cookie {
+            if head.authorization.is_some() { return Err(401); }
+            if !matches!(method, "GET" | "HEAD" | "OPTIONS") && !same_origin(head) { return Err(403); }
+            (None, Some(raw))
+        } else {
+            let (scheme, value) = head.authorization.ok_or(401u16)?.split_once(' ').ok_or(401u16)?;
+            if !scheme.eq_ignore_ascii_case("Bearer") { return Err(401); }
+            let value = value.trim_start_matches(' ');
+            if value.starts_with("hs1_") { (None, Some(value)) }
+            else { (Some(self.machine(value.as_bytes()).ok_or(401u16)?), None) }
+        };
+        let machine_lease = |key| Lease { key, serial: 0, browser: false };
+        // No lock or clock read on the original machine-key path.
+        let Some(policy) = &self.policy else { return Ok(self.principal(machine_lease(machine.ok_or(401u16)?))); };
+        let mut state = policy.state.lock().unwrap();
+        let now = Instant::now();
+        let index = if let Some(raw) = handle {
+            let i = state.session(raw, cookie.is_some(), now, policy.ttl).ok_or(401u16)?;
+            if cookie.is_some() && state.sessions[i].host.as_str() != head.host { return Err(401); }
+            Some(i)
         } else { None };
-        let key = match session { Some(i) => state.sessions[i].key, None => machine.unwrap() };
-        // Authenticate fragmented frames immediately, rechecking on completion.
-        // Only whole requests spend quota, mint a credential or remove one.
-        if !complete { return Ok(self.principal(key, session.is_some())); }
-        // A leaked handle must not be able to exhaust the issuer's quota and
-        // prevent revocation. Key identity is the file entry, not the user ID.
+        let lease = match index { Some(i) => state.sessions[i].lease, None => machine_lease(machine.unwrap()) };
+        // Authenticate fragmented frames immediately and again when complete. Never
+        // spend a partial frame's quota or persist its authorization between reads.
+        if body.is_none() { return Ok(Admission::Pending); }
+        if logout {
+            state.sessions.swap_remove(index.unwrap());
+            return Ok(Admission::Control(Response::redirect(LOGIN), Some(clear_cookie(head.host))));
+        }
+        // Only authenticated, exact revocations bypass a spent quota.
         if policy.ttl != 0 && method == "DELETE" && length == 0 {
-            if let Some(i) = session {
+            if let Some(i) = index {
                 if target == SESSION_PATH {
                     state.sessions.swap_remove(i);
-                    return Ok(Admission::Control(Response::empty(204)));
+                    let clear = if lease.browser { Some(clear_cookie(head.host)) } else { None };
+                    return Ok(Admission::Control(Response::empty(204), clear));
                 }
             } else if target == SESSIONS_PATH {
-                state.sessions.retain(|s| s.key != key);
-                return Ok(Admission::Control(Response::empty(204)));
+                state.sessions.retain(|s| s.lease.key != lease.key);
+                return Ok(Admission::Control(Response::empty(204), None));
             }
         }
-        if policy.rate != 0 {
-            let window = now.duration_since(state.start).as_secs() / 60;
-            let entry = &mut state.windows[key];
-            if entry.0 != window { *entry = (window, 0); }
-            // This frame is fully consumed. A pipelined self-revocation may still proceed.
-            if entry.1 >= policy.rate { return Ok(Admission::Control(Response::error(429, super::reason(429)))); }
-            entry.1 += 1;
+        if let Err(status) = state.charge(lease.key, now, policy.rate) {
+            // A subsequent pipelined self-revocation may still proceed.
+            return Ok(Admission::Control(Response::error(status, super::reason(status)), None));
         }
-        if policy.ttl != 0 && target.split('?').next() == Some(SESSIONS_PATH) {
+        if policy.ttl != 0 && path == SESSIONS_PATH {
             if target != SESSIONS_PATH || length != 0 { return Err(400); }
             if method == "DELETE" { return Err(403); }
-            let mut response = Response::error(405, "Use DELETE to revoke issued sessions");
-            response.allow = "DELETE".to_string();
-            return Ok(Admission::Control(response));
+            return Ok(not_allowed("DELETE"));
         }
-        if policy.ttl != 0 && target.split('?').next() == Some(SESSION_PATH) {
+        if policy.ttl != 0 && path == SESSION_PATH {
             if target != SESSION_PATH || length != 0 { return Err(400); }
             if method == "DELETE" { return Err(403); }
-            if method != "POST" {
-                let mut response = Response::error(405, "Use POST or DELETE for a native session");
-                response.allow = "POST, DELETE".to_string();
-                return Ok(Admission::Control(response));
-            }
-            if session.is_some() { return Err(403); }
-            let reply = state.issue(key, now, policy.ttl).unwrap_or_else(|status| Response::error(status, super::reason(status)));
-            return Ok(Admission::Control(reply));
+            if method != "POST" { return Ok(not_allowed("POST, DELETE")); }
+            if index.is_some() { return Err(403); }
+            return Ok(state.issue(lease.key, now, policy.ttl, None).unwrap_or_else(|status| Admission::Control(Response::error(status, super::reason(status)), None)));
         }
-        Ok(self.principal(key, session.is_some()))
+        Ok(self.principal(lease))
     }
 }
 

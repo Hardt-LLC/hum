@@ -1,7 +1,7 @@
-//! A shared, unsigned team wire. The host commits accepted updates before broadcasting them.
+//! A shared, unsigned team wire. Accepted updates commit before they are broadcast.
 #![dialect(Rust)]
 
-use hum::{Attr, Json, Page, Request, Response, Router, Snapshot, Tag::*};
+use hum::{Attr, Json, Native, Page, Request, Response, Router, Snapshot, Tag::*};
 use std::collections::VecDeque;
 
 const RETAIN: usize = 24;
@@ -45,12 +45,19 @@ impl Snapshot for Room {
 }
 
 fn main() -> std::io::Result<()> {
+    let native = Native::from_args()?;
     let mut app = Router::new(Room { entries: VecDeque::new() });
     app.read("/", home);
     app.read("/history", |room, _| Response::json(200, room.snapshot()));
     app.read("/socket", |_, _| Response::websocket(CHANNEL));
     app.try_post("/socket", submit);
-    app.run_stored()
+    match native {
+        Some(native) => {
+            app.read("/events", |_, _| Response::events(CHANNEL));
+            native.script(include_str!("app.js")).stylesheet(include_str!("app.css")).serve_stored(app)
+        },
+        None => app.run_stored(),
+    }
 }
 
 fn submit(room: &mut Room, req: &Request) -> Result<Response, Response> {
@@ -83,11 +90,14 @@ fn row(ui: &mut Page, entry: &Entry) {
     });
 }
 
-fn home(room: &Room, _: &Request) -> Response {
+fn home(room: &Room, req: &Request) -> Response {
     Response::html(200, "Relay · Team wire", |ui| {
         ui.el(Header).class("mast").with(|ui| {
             ui.el(Strong).class("wordmark").text("Relay");
             ui.el(Span).attr(Attr::Id, "status").attr(Attr::Role, "status").text("Snapshot");
+            if req.has_native_browser_session() {
+                ui.post("/_hum/native/logout").with(|ui| { ui.el(Button).text("Sign out"); });
+            }
         });
         ui.el(Main).with(|ui| {
             ui.el(Div).class("intro").with(|ui| {

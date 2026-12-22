@@ -19,7 +19,9 @@ h1, h2, .wordmark { line-height: 1.12; letter-spacing: -.045em; }
 h1 { font-size: clamp(2.8rem, 7.5vw, 6rem); font-weight: 630; }
 h2 { font-size: clamp(1.45rem, 3vw, 2rem); font-weight: 640; }
 .mast, footer, .feed-head, .entry-line { display: flex; align-items: center; justify-content: space-between; gap: .75rem; }
-.mast { min-height: 4.5rem; border-bottom: 2px solid var(--ink); }
+.mast { min-height: 4.5rem; flex-wrap: wrap; border-bottom: 2px solid var(--ink); }
+.mast form { margin: 0; }
+.mast button { border: 0; background: none; color: var(--forest); text-decoration: underline; text-underline-offset: .2em; }
 .wordmark { display: inline-flex; gap: .65rem; align-items: center; font-size: 1.55rem; }
 .wordmark::before {
   content: ''; width: 1.35rem; height: 1.25rem; transform: skew(-16deg);

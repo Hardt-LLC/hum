@@ -6,7 +6,7 @@ mkdir -p "$root/.hum"
 work=$(mktemp -d "$root/.hum/native-cli.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 mkdir "$work/bin" "$work/release"
-for tool in bash dirname cat mkdir rm rmdir ln sed chmod tar gzip cp mv mktemp docker head; do
+for tool in bash dirname cat mkdir rm rmdir ln sed chmod tar gzip cp mv mktemp docker head awk stat id curl jq; do
     ln -s "$(type -P "$tool")" "$work/bin/$tool"
 done
 (
@@ -49,6 +49,50 @@ RT
     test -x ../candidate/app
     ./hum routes --json > ../direct.json
     ./hum openapi > ../direct-api.json
+
+    cd "$work"
+    "$root/hum" generate resource tickets title:text priority:integer active:bool --native --ci
+    cd tickets
+    test -s .github/workflows/hum.yml
+    ./hum routes --json | jq -e 'any(.[]; .method == "DELETE" and .path == "/tickets/:id")'
+    ./hum openapi | jq -e '(.paths["/tickets"].post.requestBody.content["application/json"].schema.properties |
+        map_values(.type) == {title:"string", priority:"integer", active:"boolean"}) and
+        (.paths["/tickets/{id}"].put.responses | has("409"))'
+    ./hum migrate --manifest | jq -e 'map(.id) == ["create-resource", "create-sequence", "seed-sequence"]'
+    export HUM_NATIVE_SQLITE="$work/ticket-state"
+    mkdir -m 700 "$HUM_NATIVE_SQLITE"
+    status=$(./hum migrate --status)
+    [[ $status == *'0 applied, 3 pending.' ]]
+    ./hum migrate
+    ./hum migrate --check
+
+    ./hum serve app 14318 &
+    pid=$!
+    trap 'kill "$pid" 2>/dev/null || :; wait "$pid" || :' EXIT
+    base=http://127.0.0.1:14318
+    http=(curl --noproxy '*' --max-time 5 -sS)
+    "${http[@]}" -f --retry 20 --retry-delay 1 --retry-all-errors "$base/_custom/count" | jq -e '.count == 0'
+    request() {
+        local want=$1 path=$2 code
+        shift 2
+        code=$("${http[@]}" -o "$work/response.json" -w '%{http_code}' "$base$path" "$@")
+        if [[ $code != "$want" ]]; then
+            printf '%s: expected HTTP %s, got %s\n' "$path" "$want" "$code" >&2
+            cat "$work/response.json" >&2
+            return 1
+        fi
+    }
+    request 201 /tickets --json '{"title":"First","priority":-3,"active":false}'
+    jq -e '. == {id:1, revision:1, title:"First", priority:-3, active:false}' "$work/response.json"
+    request 200 /tickets
+    jq -e '.items | map(.id) == [1]' "$work/response.json"
+    request 200 /tickets/1 -X PUT --json '{"title":"Updated","priority":5,"active":true,"revision":1}'
+    request 409 /tickets/1 -X PUT --json '{"title":"Stale","priority":0,"active":false,"revision":1}'
+    request 409 /tickets/1 -X DELETE --json '{"revision":1}'
+    request 200 /tickets/1
+    jq -e '. == {id:1, revision:2, title:"Updated", priority:5, active:true}' "$work/response.json"
+    request 204 /tickets/1 -X DELETE --json '{"revision":2}'
+    request 404 /tickets/1
 )
 cd "$work"
 jq -e 'any(.[]; .method=="GET" and .path=="/direct")' direct.json

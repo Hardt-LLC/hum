@@ -1,0 +1,24 @@
+{
+  "cli": [
+    "host/new.mjs", "host/generate.mjs", "host/generate-admin.mjs", "host/generate-desk.mjs",
+    "host/admin.css", "host/generate-query.mjs", "host/ci.yml", "package-lock.json",
+    "host/generate-native.sh", "host/generate-native/render.awk", "host/generate-native/main.rt.in",
+    "host/generate-native/custom_api.rt.in", "host/generate-native/schema.sql.in",
+    "deploy/sqlite/.dockerignore", "deploy/sqlite/Dockerfile", "deploy/sqlite/go.mod", "deploy/sqlite/main.go",
+    "deploy/sqlite/protocol.go", "deploy/sqlite/storage.go", "deploy/sqlite/driver.go", "deploy/sqlite/driver.c",
+    "deploy/sqlite/driver.h", "deploy/sqlite/driver_test.go",
+    "host/native.files", "host/hosted.files", "host/starters.json", "host/new-native.sh", "host/native.sh", "host/native-ci.yml"
+  ],
+  "apps": {
+    "counter": {"archive":"starter", "files":["app.css"]},
+    "server": {"archive":"server", "files":["app.css"], "embed":["app.css"], "tests":["board.test.mjs"], "native":true},
+    "api": {"archive":"api", "tests":["records.test.mjs"], "native":true},
+    "dispatch": {"archive":"sql", "files":["app.css"], "embed":["app.css"], "native":true},
+    "jobs": {"archive":"jobs"},
+    "fieldnotes": {"archive":"fieldnotes", "files":["app.css"]},
+    "relay": {"archive":"relay", "files":["app.css","app.js"], "embed":["app.css","app.js"], "tests":["relay.test.mjs"], "native":true},
+    "triage": {"archive":"triage", "files":["app.css","src/pages.rt","src/billing.rt"], "embed":["app.css"], "tests":["triage.test.mjs"], "native":true},
+    "oncall": {"archive":"oncall", "files":["app.css"], "tests":["oncall.test.mjs"]},
+    "native": {"native":true}
+  }
+}

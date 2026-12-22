@@ -72,7 +72,7 @@ fn main() -> std::io::Result<()> {
     app.post("/workspaces/:team/issues/:issue/edit", update);
     app.patch("/api/workspaces/:team/issues/:issue", update);
     match transport {
-        Some(native) => native.require_keys().stylesheet(include_str!("app.css")).serve_postgres(app, "hum", "hum", MIGRATIONS),
+        Some(native) => native.require_keys().stylesheet(include_str!("app.css")).serve_sql(app, "hum", "hum", MIGRATIONS),
         None => app.run_sql(MIGRATIONS),
     }
 }

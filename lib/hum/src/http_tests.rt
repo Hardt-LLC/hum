@@ -203,9 +203,9 @@ fn grouped_faults_skip_unentered_layers_and_cannot_turn_a_failed_write_into_succ
     app.try_read("/private", |_, _| Err(Response::text(403, "private")));
     assert!(app.reads_only());
     let (mut state, routes) = app.into_parts();
-    exercise(|method, path, body, user, roles| routes.handle_local(&mut state, method, path, "application/json", body, user, roles, false));
+    exercise(|method, path, body, user, roles| routes.handle_local(&mut state, method, path, "application/json", body, user, roles, None));
     let shared = std::sync::RwLock::new(0u32);
-    exercise(|method, path, body, user, roles| routes.handle_native(&shared, method, path, "application/json", body, user, roles, false));
+    exercise(|method, path, body, user, roles| routes.handle_native(&shared, method, path, "application/json", body, user, roles, None, |r| r));
 }
 
 fn save_form(total: &mut u32, slot: Slot, report: Report<'_>) -> Response {

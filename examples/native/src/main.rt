@@ -5,12 +5,15 @@ use hum::{Json, Native, Policy, Request, Response, Router, Tag, routes};
 use hum::middleware::RateLimit;
 use std::io;
 
-fn home(count: &u32, _: &Request) -> Response {
+fn home(count: &u32, req: &Request) -> Response {
     Response::html(200, "Native counter", |ui| {
         ui.el(Tag::H1).text("Native counter");
         ui.el(Tag::P).text(&format!("Count: {}", count));
         ui.el(Tag::A).href("/api/count").text("Read count as JSON");
         ui.post("/api/count").with(|ui| { ui.el(Tag::Button).text("Increment and show JSON"); });
+        if req.has_native_browser_session() {
+            ui.post("/_hum/native/logout").with(|ui| { ui.el(Tag::Button).text("Sign out"); });
+        }
     })
 }
 

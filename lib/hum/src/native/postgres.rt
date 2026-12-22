@@ -2,7 +2,7 @@
 //! The application and database are trusted. Bind runtime data, not SQL text.
 mod wire;
 
-use super::{Handler, Head, Native, checked};
+use super::{Handler, Head, Launch, MigrationMode, Native, checked};
 use crate::{Database, Json, Response, Router, dispatch};
 use crate::http::Routes;
 use crate::query::Migration;
@@ -146,14 +146,7 @@ impl Connection {
         }
         if self.conflict {
             self.conflict = false;
-            if !read {
-                if let Some(html) = response.conflict {
-                    let mut page = Response::new(409, "html", html);
-                    page.title = "Transaction conflict".to_string();
-                    return checked(page);
-                }
-            }
-            return Response::error(409, "Transaction conflict. Reload and try again.");
+            return super::sql_conflict(response, read);
         }
         if dispatch::sql_status(response.status(), failed) != response.status() {
             return Response::error(500, "Database operation failed");
@@ -164,8 +157,9 @@ impl Connection {
 
 // Use the hosted adapter's advisory lock and append-only history. Never adopt
 // an unrelated database, even if it happens to contain a table of that name.
-fn migrate(conn: &mut Connection, steps: &[(&str, &str)]) -> Option<()> {
-    conn.control("BEGIN ISOLATION LEVEL READ COMMITTED", Command::Begin, b'T')?;
+fn migrate(conn: &mut Connection, steps: &[(&str, &str)], apply: bool) -> Option<usize> {
+    let begin = if apply { "BEGIN ISOLATION LEVEL READ COMMITTED" } else { "BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY" };
+    conn.control(begin, Command::Begin, b'T')?;
     conn.exchange("SELECT 1 AS locked FROM pg_advisory_xact_lock(1215655219, 1)", &[])?;
     let catalog = conn.exchange("SELECT 1 AS valid FROM pg_class WHERE relnamespace='public'::regnamespace AND relname='hum_migrations'
         AND relkind='r' AND relpersistence='p' AND NOT (relispartition OR relhassubclass OR relhasrules OR relhastriggers OR relrowsecurity)
@@ -175,6 +169,10 @@ fn migrate(conn: &mut Connection, steps: &[(&str, &str)]) -> Option<()> {
             WHERE refclassid='pg_namespace'::regclass AND refobjid='public'::regnamespace)
             OR EXISTS (SELECT FROM pg_namespace WHERE nspname NOT IN ('public','information_schema') AND left(nspname,3)<>'pg_')", &[])?;
         if !occupied.rows.is_empty() { return None; }
+        if !apply {
+            conn.control("COMMIT", Command::Commit, b'I')?;
+            return Some(0);
+        }
         conn.exchange("CREATE TABLE public.hum_migrations (step integer PRIMARY KEY, id text UNIQUE NOT NULL, sql text NOT NULL)", &[])?;
         conn.exchange("COMMENT ON TABLE public.hum_migrations IS 'Hum SQL migration ledger v1'", &[])?;
     } else {
@@ -193,12 +191,13 @@ fn migrate(conn: &mut Connection, steps: &[(&str, &str)]) -> Option<()> {
         let values = [Json::u32((i + 1) as u32), Json::string(id), Json::string(sql)];
         if i < history.rows.len() {
             if conn.exchange("SELECT step FROM ONLY public.hum_migrations WHERE step=$1 AND id COLLATE \"C\"=$2 AND sql COLLATE \"C\"=$3", &values)?.rows.len() != 1 { return None; }
-        } else {
+        } else if apply {
             conn.exchange(&statement("migrate", sql, 0)?, &[])?;
             conn.exchange("INSERT INTO public.hum_migrations(step,id,sql) VALUES ($1,$2,$3)", &values)?;
         }
     }
-    conn.control("COMMIT", Command::Commit, b'I')
+    conn.control("COMMIT", Command::Commit, b'I')?;
+    Some(if apply { steps.len() } else { history.rows.len() })
 }
 
 #[derive(Clone, Copy)]
@@ -215,7 +214,7 @@ impl Config {
     // buffers, metadata and prepared statements stay on the same allocation.
     fn connect(&self) -> Option<Box<Connection>> {
         let mut conn = Connection::open(self.endpoint, self.user, self.database, self.application)?;
-        migrate(&mut conn, self.steps)?;
+        migrate(&mut conn, self.steps, true)?;
         Some(Box::new(conn))
     }
 
@@ -409,14 +408,14 @@ struct Lane<'a> {
 }
 
 impl Handler for Lane<'_> {
-    fn response(&mut self, head: &Head<'_>, body: &str, timing: &mut Option<Timing>) -> Response {
+    fn response(&mut self, head: &Head<'_>, body: &str, timing: &mut Option<Timing>, hub: &super::live::Hub) -> Response {
         // A new request may reconnect on its first SQL call. Static routes do
         // not depend on recovery and an ambiguous write is never replayed.
         let read = matches!(head.method, "GET" | "HEAD" | "OPTIONS");
         let lease = Rc::new(Lease { session: Cell::new(Some(self.supply.session(read))), timed: self.timed, timing: Cell::new(None) });
         let guard = Rc::new(Cell::new(false));
-        let mut db = Database { blocked: guard.clone(), read_only: read, calls: Cell::new(0), postgres: Some(lease.clone()) };
-        let response = checked(self.routes.handle_local(&mut db, head.method, head.target, head.media, body, head.user, head.roles, head.session));
+        let mut db = Database { blocked: guard.clone(), read_only: read, calls: Cell::new(0), backend: crate::sql::Backend::Postgres(lease.clone()) };
+        let response = checked(head, self.routes.handle_local(&mut db, head.method, head.target, head.media, body, head.user, head.roles, head.session()));
         let failed = guard.get() || db.blocked.get();
         guard.set(true);
         *timing = lease.timing.get();
@@ -424,10 +423,14 @@ impl Handler for Lane<'_> {
             None => Response::error(503, "PostgreSQL unavailable"),
             Some(Session::Reconnect(_) | Session::Checkout(_, _, _)) => {
                 if dispatch::sql_status(response.status(), failed) != response.status() { Response::error(500, "Database operation failed") }
-                else { response }
+                else { hub.committed(response) }
             },
             Some(Session::Ready(group, mut connection)) => {
-                let reply = connection.finish(response, failed, read, timing);
+                // Only publishing transactions need a shared order across independent connections.
+                let reply = if response.kind() == "publish" {
+                    let _order = hub.publishing.lock().unwrap();
+                    hub.committed(connection.finish(response, failed, read, timing))
+                } else { connection.finish(response, failed, read, timing) };
                 self.supply.release(group, connection);
                 reply
             },
@@ -438,13 +441,23 @@ impl Handler for Lane<'_> {
 impl Native {
     /// Serve an existing SQL router over a private, local PostgreSQL socket.
     pub fn serve_postgres(self, mut app: Router<Database>, user: &'static str, database: &'static str, steps: &'static [(&'static str, &'static str)]) -> io::Result<()> {
+        let manifest = crate::sql::migration_steps(&[Migration::History(steps)], false)?;
+        if let Launch::Migrate(mode) = self.launch {
+            if matches!(mode, MigrationMode::Manifest) {
+                println!("{}", manifest);
+                return Ok(());
+            }
+            let invalid = || io::Error::new(io::ErrorKind::InvalidData, "Could not verify PostgreSQL migration history");
+            let mut conn = Connection::open(self.postgres.ok_or_else(invalid)?, user, database, "hum-native").ok_or_else(invalid)?;
+            let applied = migrate(&mut conn, steps, matches!(mode, MigrationMode::Apply)).ok_or_else(invalid)?;
+            return mode.report(steps, applied);
+        }
         self.mount(&mut app)?;
         let endpoint = self.postgres.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput,
-            "Native SQL requires HUM_NATIVE_PG_SOCKET or HUM_NATIVE_PG_TCP_CONTAINER"))?;
+            "Native SQL requires a PostgreSQL endpoint or the SQLite companion with Native::serve_sql"))?;
         if !app.reads_only() {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "Native SQL requires read-only GET handlers"));
         }
-        crate::sql::migration_steps(&[Migration::History(steps)], false)?;
         let (_, routes) = app.into_parts();
         let config = Config { endpoint, user, database, steps, application: if self.pg_readers == 0 { "hum-native" } else { "hum-native-writer" } };
         let mut lanes = Vec::with_capacity(self.workers);

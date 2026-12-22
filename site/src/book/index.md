@@ -13,7 +13,7 @@ cd board
 ./hum dev
 ```
 
-Open `http://127.0.0.1:4317/`, submit a task, then fetch `http://127.0.0.1:4317/api/tasks`. The board resets on restart unless you enable [snapshots](native.html#store). [Pack the Linux executable](native.html#pack) to run it without Docker. For SQLite, browser accounts or live updates, use the [hosted server starter](http.html#start) instead.
+Open `http://127.0.0.1:4317/`, submit a task, then fetch `http://127.0.0.1:4317/api/tasks`. The board resets on restart unless you enable [snapshots](native.html#store). [Pack the Linux executable](native.html#pack) to run it without Docker. For other native examples, try [Dispatch on SQLite](native.html#sqlite), [key-based browser login](native.html#login) or [Relay with WebSocket and SSE](streams.html#native-relay). Choose the [hosted board](http.html#start) for account registration and live visits.
 
 Coming from Go? [Port a Gin handler](gin.html#binding) or run the [On-call incident desk](gin.html#start). Open a report in the browser, change it over HTTP and check what happens when a second operator submits an older revision.
 
@@ -96,7 +96,7 @@ Open `http://127.0.0.1:4321/` and choose **Update** in the counter example. The 
 
 `site/src/docs.rt` renders the chapters in `site/src/book/`. The Rattle compiler includes the Markdown and the actual counter source in the binary. Use `./hum watch site` instead of `./hum dev site` to rebuild and restart the guide when either changes.
 
-For static hosting, run `npm ci --ignore-scripts` and `npm run docs:build`, then publish the contents of `.hum/site/`. The same views render at build time. A small script switches the pre-rendered panels and filters the embedded index. Only the three example pages load the emulator.
+For static hosting, run `./hum export site` from a checkout with Go 1.20+ and the [Rattle build tools](native.html#project), then publish the contents of `.hum/site/`. No Node or npm installation is needed. Rattle renders the same views at build time. The publisher downloads the pinned emulator and browser SQLite files over HTTPS on first use and verifies cached copies. A small script switches the pre-rendered panels and filters the embedded index. Only the three example pages load the emulator.
 
 ## Next steps {#next}
 

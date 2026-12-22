@@ -1,0 +1,193 @@
+//! Revision-checked @RESOURCE@ API. Successful writes commit one database transaction.
+#![dialect(Rust)]
+
+use hum::{ApiMethod, ApiOperation, ApiSchema, Bind, Database, Fields, HttpResult, Invalid, Json, Native, Response, Router, typed};
+use hum::query::{Integer, Keyset, Model, Order, Table@TEXT_IMPORT@};
+
+mod custom_api;
+
+const MAX: u32 = 2147483647;
+const MAX_PAGE: u32 = @PAGE@;
+const MIGRATIONS: &'static [(&'static str, &'static str)] = &[
+    ("create-resource", include_str!("schema.sql")),
+    ("create-sequence", "CREATE TABLE sequence_@RESOURCE@(slot INTEGER PRIMARY KEY CHECK(slot = 1), last_id INTEGER NOT NULL CHECK(last_id BETWEEN 0 AND 2147483647))"),
+    ("seed-sequence", "INSERT INTO sequence_@RESOURCE@(slot,last_id) VALUES (1,0)"),
+];
+
+const ROWS: Table = Table::new("resource_@RESOURCE@");
+const ID: Integer = ROWS.integer("id");
+const REVISION: Integer = ROWS.integer("revision");
+@each const @COL@: @COLTYPE@ = ROWS.@COLFN@("field_@FIELD@");
+
+hum::model! { struct Record(ROWS) {
+    id: i64 => ID,
+    revision: i64 => REVISION,
+@each     @FIELD@: @ROWTYPE@ => @COL@,
+} }
+
+impl Record {
+    fn json(self) -> Json {
+        Json::object(vec![
+            ("id", Json::i64(self.id)), ("revision", Json::i64(self.revision)),
+@each             ("@FIELD@", @JSON@),
+        ])
+    }
+}
+
+struct Draft {
+@each     @FIELD@: @DRAFTTYPE@,
+}
+impl Draft {
+    fn read(f: &Fields<'_>) -> Result<Self, Invalid> {
+        Ok(Self {
+@each             @FIELD@: @READ@,
+        })
+    }
+
+    fn record(self, id: i64, revision: i64) -> Record {
+        Record { id, revision,
+@each             @FIELD@: @TODB@,
+        }
+    }
+}
+impl<'a> Bind<'a> for Draft {
+    fn bind(f: Fields<'a>) -> Result<Self, Invalid> {
+        f.only(&[@NAMES@])?;
+        Draft::read(&f)
+    }
+}
+struct Edit { draft: Draft, revision: u32 }
+impl<'a> Bind<'a> for Edit {
+    fn bind(f: Fields<'a>) -> Result<Self, Invalid> {
+        f.only(&[@NAMES@, "revision"])?;
+        Ok(Self { draft: Draft::read(&f)?, revision: f.u32("revision", 1, MAX)? })
+    }
+}
+struct Version(u32);
+impl<'a> Bind<'a> for Version {
+    fn bind(f: Fields<'a>) -> Result<Self, Invalid> {
+        f.only(&["revision"])?;
+        Ok(Self(f.u32("revision", 1, MAX)?))
+    }
+}
+struct Key(i64);
+impl<'a> Bind<'a> for Key {
+    fn bind(f: Fields<'a>) -> Result<Self, Invalid> { Ok(Self(i64::from(f.u32("id", 1, MAX)?))) }
+}
+struct Page { after: Option<i64>, size: u32 }
+impl<'a> Bind<'a> for Page {
+    fn bind(f: Fields<'a>) -> Result<Self, Invalid> {
+        f.only(&["after", "size"])?;
+        Ok(Self {
+            after: if f.has("after") { Some(i64::from(f.u32("after", 1, MAX)?)) } else { None },
+            size: if f.has("size") { f.u32("size", 1, MAX_PAGE)? } else { MAX_PAGE.min(20) },
+        })
+    }
+}
+
+fn list(db: &Database, page: Page) -> HttpResult {
+    let mut rows = db.select(Record::select().page(Keyset::Id(ID, page.after), Order::Asc, page.size + 1))?;
+    let next = if rows.len() > page.size as usize {
+        rows.pop();
+        Json::i64(rows[page.size as usize - 1].id)
+    } else { Json::Null };
+    let items = rows.into_iter().map(Record::json).collect();
+    Ok(Response::json(200, Json::object(vec![("items", Json::Array(items)), ("next_after", next)])))
+}
+
+fn missing() -> Response { Response::error(404, "Record not found") }
+
+fn read(db: &Database, key: Key) -> HttpResult {
+    let row = db.select(Record::select().filter(ID.eq(key.0)))?.pop().ok_or_else(missing)?;
+    Ok(Response::json(200, row.json()))
+}
+
+fn create(db: &mut Database, draft: Draft) -> HttpResult {
+    // Allocation and insertion run in one transaction. A deletion never recycles an ID.
+    if db.execute("UPDATE sequence_@RESOURCE@ SET last_id = last_id + 1 WHERE slot = 1 AND last_id < 2147483647", vec![])? != 1 {
+        return Err(Response::error(409, "No IDs remain"));
+    }
+    let allocated = db.query("SELECT last_id FROM sequence_@RESOURCE@ WHERE slot = 1", vec![])?;
+    let id = allocated.first().and_then(|r| r.get("last_id")).and_then(Json::as_i64)
+        .ok_or_else(|| Response::error(500, "Invalid ID sequence"))?;
+    let row = draft.record(id, 1);
+    db.insert_model(&row)?;
+    Ok(Response::json(201, row.json()))
+}
+
+fn precondition_failed(db: &Database, id: i64) -> HttpResult {
+    if db.select(ROWS.select(&[ID.column()]).filter(ID.eq(id)).limit(1))?.is_empty() { Err(missing()) }
+    else { Err(Response::error(409, "Revision has changed or is exhausted")) }
+}
+
+fn replace(db: &mut Database, key: Key, edit: Edit) -> HttpResult {
+    if edit.revision == MAX { return precondition_failed(db, key.0); }
+    let expected = i64::from(edit.revision);
+    let row = edit.draft.record(key.0, expected + 1);
+    let count = db.update(ROWS, vec![
+        REVISION.set(row.revision),
+@each         @COL@.set(@VALUE@),
+    ], vec![ID.eq(key.0), REVISION.eq(expected)])?;
+    if count != 1 { return precondition_failed(db, key.0); }
+    Ok(Response::json(200, row.json()))
+}
+
+fn remove(db: &mut Database, key: Key, version: Version) -> HttpResult {
+    let count = db.delete(ROWS, vec![ID.eq(key.0), REVISION.eq(i64::from(version.0))])?;
+    if count != 1 { return precondition_failed(db, key.0); }
+    Ok(Response::empty(204))
+}
+
+fn register(app: &mut Router<Database>, ops: &mut Vec<ApiOperation>) {
+    app.read("/@RESOURCE@", typed!(list; query));
+    app.post("/@RESOURCE@", typed!(create; json));
+    app.read("/@RESOURCE@/:id", typed!(read; path));
+    app.put("/@RESOURCE@/:id", typed!(replace; path, json));
+    app.delete("/@RESOURCE@/:id", typed!(remove; path, json));
+    use ApiMethod::*;
+    let positive = ApiSchema::Integer(1, 2147483647);
+    let item = |method, summary| ApiOperation::new(method, "/@RESOURCE@/:id", summary)
+        .path("id", positive.clone(), "Positive decimal ID, without leading zeros.");
+    let draft = vec![
+@each         ("@FIELD@", ApiSchema::@SCHEMA@, true),
+    ];
+    let mut edit = draft.clone();
+    edit.push(("revision", positive.clone(), true));
+    let mut record = edit.clone();
+    record.push(("id", positive.clone(), true));
+    let record = ApiSchema::object(record);
+    let page = ApiSchema::object(vec![("items", ApiSchema::array(record.clone()), true),
+        ("next_after", ApiSchema::nullable(positive.clone()), true)]);
+    ops.extend(vec![
+        ApiOperation::new(Get, "/@RESOURCE@", "List records by ascending ID")
+            .query("size", ApiSchema::Integer(1, @PAGE@), false, "Page size: 1 to @PAGE@.")
+            .query("after", positive.clone(), false, "Resume after the previous page's next_after ID.")
+            .json_response(200, page, "Items and a nullable next_after cursor").response(400, "Invalid page"),
+        ApiOperation::new(Post, "/@RESOURCE@", "Create a record")
+            .json_body(ApiSchema::object(draft), "All fields are required.@TEXT_RULE@")
+            .json_response(201, record.clone(), "Created record with ID and revision").response(409, "No IDs remain").response(415, "Expected JSON").response(422, "Invalid fields"),
+        item(Get, "Read one record").json_response(200, record.clone(), "Current record").response(404, "Not found"),
+        item(Put, "Replace all fields; include the current revision in the JSON object")
+            .json_body(ApiSchema::object(edit), "Send all fields and the revision you read.")
+            .json_response(200, record, "Updated record").response(404, "Not found").response(409, "Revision conflict").response(422, "Invalid fields"),
+        item(Delete, "Delete at the current revision")
+            .json_body(ApiSchema::object(vec![("revision", positive.clone(), true)]), "Current revision of this record.")
+            .response(204, "Deleted").response(404, "Not found").response(409, "Revision conflict"),
+    ]);
+}
+
+fn main() -> std::io::Result<()> {
+    let mut app = Router::new(Database::new());
+    app.read("/", |_, _| Response::text(200, "Collections: /@RESOURCE@. See /docs for the API reference.\n"));
+    let mut ops = vec![ApiOperation::new(ApiMethod::Get, "/", "Service overview").response(200, "Collection URLs in plain text")];
+    register(&mut app, &mut ops);
+    app.scope(|app| custom_api::register(app, &mut ops));
+    app.openapi("@RESOURCE@ API", "1.0", ops);
+    match Native::from_args()? {
+        Some(native) => {
+            let native = native.stylesheet(include_str!("app.css"));
+            native.serve_sql(app, "hum", "hum", MIGRATIONS)
+        }
+        None => app.run_sql(MIGRATIONS),
+    }
+}

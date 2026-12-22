@@ -43,9 +43,13 @@ cd board
 ./hum dev
 ```
 
-Use the [installed generator](https://hardt-llc.github.io/hum/docs/deployment.html#install) with `hum new --native --server board` for the same project. `--native` alone creates a counter. Pair it with `--api` for versioned records, `--sql` for Dispatch or `--triage` for a [private team inbox](https://hardt-llc.github.io/hum/docs/triage.html#native). These three use PostgreSQL; Triage requires machine keys. Add `--ci` to include GitHub Actions checks. Run `./hum watch` to rebuild on save.
+Use the [installed generator](https://hardt-llc.github.io/hum/docs/deployment.html#install) with `hum new --native --server board` for the same project. `--native` alone creates a counter. Add `--ci` for GitHub Actions checks. Run `./hum watch` to rebuild on save. A trusted [local Rattle toolchain](https://hardt-llc.github.io/hum/docs/native.html#local-rattle) on x86-64 Linux can build the server without Docker.
 
-**Hosted alternative:** omit `--native` for SQLite, browser accounts, live visits, WebSockets, background jobs and the hosted package manager. Use Node 24.16+ LTS or 26.1+ for these projects, schema generation, browser export and the full framework test suite. Existing hosted apps keep their current behavior.
+- **SQL:** add `--api` for versioned records, `--sql` for Dispatch or `--triage` for a [private team inbox](https://hardt-llc.github.io/hum/docs/triage.html#native). Choose [SQLite](https://hardt-llc.github.io/hum/docs/native.html#sqlite) via a separate compiled companion or PostgreSQL directly from Rattle. Triage requires machine keys.
+- **Generate your own API:** `hum generate resource tickets title:text priority:integer active:bool --native` creates a [typed model, migrations, CRUD routes and OpenAPI](https://hardt-llc.github.io/hum/docs/native.html#resource). Inspect pending steps with `./hum migrate --status` after building and selecting a database.
+- **Live updates:** use `hum new --native --relay room` for [WebSocket and server-sent events](https://hardt-llc.github.io/hum/docs/streams.html#native-relay). The room includes its own browser client.
+
+**Hosted alternative:** omit `--native` for account signup, live visits, background jobs and the hosted package manager. Use Node 24.16+ LTS or 26.1+ for these projects, related-model and admin generation, individual browser exports and the full framework test suite.
 
 For a [shared incident desk](https://hardt-llc.github.io/hum/docs/gin.html#start), run `hum new --oncall incidents` or [download the starter](https://hardt-llc.github.io/hum/hum-oncall.tar.gz). The browser and API share a transaction that changes the report and appends a timeline entry. Try acknowledging the same revision in two tabs. A stale action gets `409`. Both this example and the [task server](https://hardt-llc.github.io/hum/hum-server.tar.gz) support optional [region visits](https://hardt-llc.github.io/hum/docs/views.html#visits) with `HUM_VISITS=1 ./hum dev`. A live region can [preserve selected unsent fields](https://hardt-llc.github.io/hum/docs/views.html#live-drafts) while the server updates the surrounding rows.
 
@@ -81,7 +85,7 @@ Use `hum new --list` to see every starter. Preview a project with `hum new --nat
 - **Validation.** Implement `Bind` once and call `req.bind_json::<NewTask>()` or `req.bind_form::<NewTask>()`. [Validate one source at a time](https://hardt-llc.github.io/hum/docs/http.html#binding), including parameters and query fields. A title can borrow from the request until you decide to store it.
 - **Permissions.** An authenticated account is not an authorization policy. The example shares all tasks. Use [groups, guards and middleware](https://hardt-llc.github.io/hum/docs/http.html#guards) to enforce access before a handler runs.
 
-For the native board, use [machine keys](https://hardt-llc.github.io/hum/docs/native.html#keys). To require browser sign-in on the **hosted** board, stop the starter, issue a key outside the project and restart:
+For the native board, use [machine keys](https://hardt-llc.github.io/hum/docs/native.html#keys) or enable [script-free browser login](https://hardt-llc.github.io/hum/docs/native.html#login) with those keys on a trusted host. To require browser sign-in on the **hosted** board, stop the starter, issue a key outside the project and restart:
 
 ```sh
 keys=$(mktemp -d)/accounts
@@ -174,9 +178,9 @@ The first edit advances the revision. The second returns `409` without replacing
 
 The records API registers `app.put("/:key", typed!(replace; path, json))`. The handler gets a validated key and edit, not a request to parse. Missing fields and unknown keys fail before any database call. Use [scoped middleware](https://hardt-llc.github.io/hum/docs/http.html#context) to validate once and share values through `req.context()` without changing the authenticated identity.
 
-Run `./hum package search` in any starter to find the bundled records, CSV and pagination libraries. [Install an exact version](https://hardt-llc.github.io/hum/docs/packages.html) with `./hum package install hum_csv 0.1.0` or pin a GitHub commit or local snapshot. Builds check the installed sources against `hum-packages.lock` offline.
+Run `./hum package search` in a hosted starter to find the bundled records, CSV and pagination libraries. [Install an exact version](https://hardt-llc.github.io/hum/docs/packages.html) with `./hum package install hum_csv 0.1.0` or pin a GitHub commit or local snapshot. Builds check the installed sources against `hum-packages.lock` offline.
 
-Records, Dispatch and generated APIs can [serve PostgreSQL directly from Rattle](https://hardt-llc.github.io/hum/docs/native.html#postgres). Use a private Unix socket or [loopback TCP in a disposable database container](https://hardt-llc.github.io/hum/docs/native.html#postgres-tcp). Each worker has its own session by default. Set `HUM_NATIVE_WORKERS=8 HUM_NATIVE_PG_POOL=3 HUM_NATIVE_PG_READERS=2` to [reserve two sessions for reads and one for writes](https://hardt-llc.github.io/hum/docs/native.html#readers). Add `HUM_NATIVE_PG_BURST=1` to let a second writer use [one of those read sessions](https://hardt-llc.github.io/hum/docs/native.html#burst) without changing the total. Compare [throughput and latency](https://hardt-llc.github.io/hum/docs/benchmark.html#native-sql) with the same database connection budget as Gin and Axum. For remote databases, the optional [TLS connector](https://hardt-llc.github.io/hum/docs/postgres.html#native-tls) uses verified TLS and channel-bound SCRAM outside the Rattle process. This does not add HTTP authentication. Choose the Node host for sign-in, uploads and jobs.
+Records, Dispatch and generated APIs can [serve PostgreSQL directly from Rattle](https://hardt-llc.github.io/hum/docs/native.html#postgres). Use a private Unix socket or [loopback TCP in a disposable database container](https://hardt-llc.github.io/hum/docs/native.html#postgres-tcp). Each worker has its own session by default. Set `HUM_NATIVE_WORKERS=8 HUM_NATIVE_PG_POOL=3 HUM_NATIVE_PG_READERS=2` to [reserve two sessions for reads and one for writes](https://hardt-llc.github.io/hum/docs/native.html#readers). Add `HUM_NATIVE_PG_BURST=1` to let a second writer use [one of those read sessions](https://hardt-llc.github.io/hum/docs/native.html#burst) without changing the total. Compare [throughput and latency](https://hardt-llc.github.io/hum/docs/benchmark.html#native-sql) with the same database connection budget as Gin and Axum. For remote databases, the optional [TLS connector](https://hardt-llc.github.io/hum/docs/postgres.html#native-tls) uses verified TLS and channel-bound SCRAM outside the Rattle process. This does not add HTTP authentication. Choose the Node host for account registration, uploads and jobs.
 
 [Route middleware](https://hardt-llc.github.io/hum/docs/http.html#service-layers) can combine a role policy, per-user limits and a redacted audit callback. Only opt public, path-only representations into `cached_read`. Authorization and quotas still run on hits. Native threads share a limiter; separate hosted workers and replicas do not.
 
@@ -318,7 +322,7 @@ To run the live app at [127.0.0.1:4321](http://127.0.0.1:4321/), use `./hum dev 
 
 Try the **Update** tab or press `/` in the guide and search for `reset_on_submit`. The browser sends a Hum event, and Rattle updates the model and renders the next frame. The [guide component](site/src/docs.rt) reads [Markdown chapters](site/src/book/) embedded at compile time. [The counter listing](site/src/counter.txt) links to the actual example source. Rebuild after editing either one.
 
-From the framework checkout, run `npm ci --ignore-scripts` and `npm run docs:build` to render the overview and guide, package the three interactive examples and build the source and starter downloads. Publish only `.hum/site/` on a static host with directory indexes enabled. A small script switches pre-rendered panels and filters the search index. Only the demos load the emulator. Review the file list in [the exporter](site/build.mjs) before publishing.
+From the checkout, run `./hum export site` with Go 1.20+ and the Rattle build tools. Rattle renders the pages. The [publisher](site/publisher) uses the Go standard library to package the guide, three demos, source and starter downloads without Node or npm. The first export fetches the pinned emulator and browser SQLite distribution over HTTPS. Publish only `.hum/site/` on a static host with directory indexes enabled. A small script switches pre-rendered panels and filters the search index. Only the demos load the emulator.
 
 For a private instance with live events, `./hum release site hum-site:local` packages the site worker, routes, assets and source archive. Set `HUM_IMAGE=hum-site:local` and follow [Run on a private network](#run-on-a-private-network). For a public site, use the static export instead.
 
@@ -350,7 +354,7 @@ The development server listens on loopback without authentication by default. Do
 ```sh
 npm ci --ignore-scripts           # Runtime adapters, sql.js and Playwright
 ./hum test                        # Build examples and site, then run Rattle, CLI and host tests
-node site/build.mjs               # Render the site and demos from those binaries
+bash site/build.sh                # Render the site and demos from those binaries (Go 1.20+)
 HUM_BROWSER=chrome npm run test:browser
 HUM_BROWSER=chrome npm run test:site
 HUM_BROWSER=chrome npm run test:export

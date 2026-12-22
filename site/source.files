@@ -1,0 +1,15 @@
+. README.md package.json install-hum.py
+examples/desk BUILD.bazel app.css src/main.rt src/screen.rt
+examples/gateway BUILD.bazel app.css src/main.rt
+examples/ledger BUILD.bazel src/main.rt
+examples/catalog BUILD.bazel src/main.rt
+bench/http Dockerfile .dockerignore bench.sh client/main.go client/main_test.go gin/go.mod gin/go.sum gin/main.go axum/Cargo.toml axum/Cargo.lock axum/src/main.rs
+bench/service Dockerfile baseline bench.sh client.mjs client.test.mjs regression.mjs regression.test.mjs rows.mjs app/BUILD.bazel app/src/main.rt authenticated.sh gin/go.mod gin/connector/main.go gin/connector/main_test.go gin/go.sum gin/main.go axum/Cargo.toml axum/Cargo.lock axum/src/main.rs codec/BUILD.bazel codec/src/main.rt
+bench/routes BUILD.bazel src/main.rt
+bench/batch Dockerfile bench.sh driver.mjs driver.test.mjs evidence.jq pg_hba.conf app/BUILD.bazel app/src/main.rt
+bench/reliability app/BUILD.bazel app/src/main.rt run.sh drill.mjs postgres.sh postgres.mjs failover.sh
+tests serve.mjs native-cli.sh auth.test.mjs browser.test.mjs catalog.test.mjs export.test.mjs fieldnotes.test.mjs files.test.mjs gateway.test.mjs generate.test.mjs http.test.mjs ledger.test.mjs live.test.mjs new.test.mjs operations.test.mjs policy.test.mjs release.test.mjs security.test.mjs tools.test.mjs service.test.mjs site.test.mjs site-downloads.test.mjs sql.test.mjs state.test.mjs store.test.mjs streams.test.mjs watch.test.mjs dispatch.test.mjs identity.test.mjs jobs.test.mjs native.test.mjs postgres.test.mjs redis.test.mjs package.test.mjs pg-tunnel.test.mjs relay-browser.test.mjs s3.test.mjs triage-browser.test.mjs visits.test.mjs oncall-browser.test.mjs generate-native.test.mjs native-live.test.mjs native-login.test.mjs native-sqlite.test.mjs
+site build.mjs build.sh dispatch.html dispatch.js dispatch-worker.js BUILD.bazel source.files assets.files
+site/publisher main.go archives.go demos.go main_test.go
+deploy/rattle notices.patch
+site/src main.rt home.rt docs.rt book.rt prose.rt listing.rt

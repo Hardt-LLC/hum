@@ -1,0 +1,22 @@
+--- a/rattle/bootstrap/notices.sh
++++ b/rattle/bootstrap/notices.sh
+@@ -35,7 +35,10 @@
+ 
+ # Makes a scratch package whose dependencies are the lines on the standard input.
+ depend_on() {
+-  rm -f "$work/fetch/Cargo.lock"
++  # Start each resolution from the original lock, not the subset left by
++  # the last scratch manifest. Cargo can then unpack locked versions even
++  # if the registry has since yanked them.
++  install -m 644 Cargo.lock "$work/fetch/Cargo.lock"
+   { printf '[package]\nname = "fetch"\nedition = "2024"\n[lib]\npath = "none.rs"\n[workspace]\n[dependencies]\n' && cat; } > "$scratch"
+ }
+ 
+@@ -43,7 +46,6 @@
+ locked_crates() {
+   sed -En '1,/^\[dependencies\]/d; /^\[/q; s|"[^"]*antt/crates|"'"$PWD"'/crates|; p' "$rattle/bootstrap/image/Cargo.toml" | depend_on
+   cargo fetch --quiet --locked
+-  install -m 644 Cargo.lock "$work/fetch"
+   cargo tree --quiet --offline --manifest-path "$scratch" --target $musl --edges normal,no-proc-macro --no-dedupe --prefix none |
+     sed -En 's/^(\S+) v(\S+)$/\1 \2/p' | grep .
+ }

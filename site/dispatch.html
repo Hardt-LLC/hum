@@ -1,0 +1,29 @@
+<aside class="preview">Private demo. Reloading clears your notes.</aside>
+    <details id="lesson" hidden>
+      <summary>Try the JSON API</summary>
+      <form>
+        <p id="step"></p>
+        <label>Example note<input name="example" value="Test the backup alarm." maxlength="361" autocomplete="off"></label>
+        <code id="request"></code>
+        <button></button>
+      </form>
+      <output aria-live="polite"></output>
+    </details>
+    <details id="workbench" hidden>
+      <summary>API console</summary>
+      <p>Run a request against this tab’s board. Use example data, not secrets.</p>
+      <form autocomplete="off">
+        <div class="request-line">
+          <label>Method<select name="verb"><option>GET</option><option>POST</option><option>PATCH</option><option>DELETE</option></select></label>
+          <label>Route<select name="resource"><option value="collection">/api/notes</option><option value="item">/api/notes/:id</option></select></label>
+          <label hidden>Note ID<input name="identifier" inputmode="numeric" value="2" maxlength="10"></label>
+        </div>
+        <p id="route-help"></p>
+        <label hidden>JSON body<textarea name="payload" rows="5" maxlength="4097" spellcheck="false" autocapitalize="off" aria-describedby="body-limit"></textarea></label>
+        <p id="body-limit" hidden>Up to 4 KiB of UTF-8 JSON. Edits stay in this tab until reload.</p>
+        <div class="request-buttons"><button type="submit">Run request</button><button type="button" hidden>Restore example</button></div>
+      </form>
+      <output aria-live="polite"></output><samp></samp>
+    </details>
+    <div id="app"><noscript>Enable JavaScript and WebAssembly to run the local router and SQLite database.
+      <a href="../../docs/dispatch-app.html">Read the Dispatch guide</a> for examples you can run from a terminal.</noscript></div>

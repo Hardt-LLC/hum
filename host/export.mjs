@@ -6,8 +6,7 @@ import { renderDocument } from './server.mjs';
 import { inspectApp } from './inspect.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
-const revision = '7bb28524d8a404fb3e511551e39e7a8d207f8e58';
-const digest = 'cc52c9ccbfdf47b8c335e43b8dbbb06b95923fdb5e10a946fd161285e2c44785';
+const {url, sha256: digest} = JSON.parse(readFileSync(join(root, 'web/emulator.json'), 'utf8'));
 
 // Fetch at build time only. Check cached bytes too: the export runs this code.
 export async function emulator() {
@@ -16,13 +15,12 @@ export async function emulator() {
   let bytes;
   if (cached) bytes = readFileSync(cache);
   else {
-    const url = `https://raw.githubusercontent.com/mikamika06/elf-in-browser/${revision}/docs/emu.wasm`;
     const response = await fetch(url, {signal: AbortSignal.timeout(30000), redirect: 'error'});
     if (!response.ok) throw new Error(`Could not download elf-in-browser: HTTP ${response.status}`);
     bytes = new Uint8Array(await response.arrayBuffer());
   }
   if (createHash('sha256').update(bytes).digest('hex') !== digest) {
-    throw new Error(`Unexpected elf-in-browser checksum. Check ${cached ? cache : revision} before exporting.`);
+    throw new Error(`Unexpected elf-in-browser checksum. Check ${cached ? cache : url} before exporting.`);
   }
   if (!cached) writeFileSync(cache, bytes);
   return bytes;

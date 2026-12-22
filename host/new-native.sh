@@ -2,7 +2,7 @@
 set -euo pipefail
 unset CDPATH
 root=$(cd -P -- "$(dirname "$0")/.." && pwd)
-usage() { echo 'Usage: hum new --native [--server|--api|--sql|--triage] [--ci] [--dry-run] <destination>' >&2; exit 2; }
+usage() { echo 'Usage: hum new --native [--server|--api|--sql|--triage|--relay] [--ci] [--dry-run] <destination>' >&2; exit 2; }
 fail() { echo "$1" >&2; exit 1; }
 if [[ $# = 1 && $1 = --list ]]; then
     cat <<'LIST'
@@ -15,7 +15,7 @@ default      Interactive counter
 --relay      WebSocket room
 --triage     Team inbox
 --oncall     Incident desk
---native     Rattle HTTP counter, or combine with --server, --api, --sql or --triage (no Node)
+--native     Rattle HTTP counter, or combine with --server, --api, --sql, --triage or --relay (no Node)
 LIST
     exit
 fi
@@ -25,7 +25,7 @@ while (( $# > 1 )); do
         --native) [[ $native = false ]] || usage; native=true ;;
         --ci) [[ $ci = false ]] || usage; ci=true ;;
         --dry-run) [[ $preview = false ]] || usage; preview=true ;;
-        --server|--api|--sql|--triage)
+        --server|--api|--sql|--triage|--relay)
             [[ $example = native ]] || usage
             example=${1#--}; if [[ $example = sql ]]; then example=dispatch; fi ;;
         *) usage ;;
@@ -79,10 +79,14 @@ copy host/native.sh host/native.sh
 copy "examples/$example/BUILD.bazel" app/BUILD.bazel
 copy "examples/$example/src/main.rt" app/src/main.rt
 case $example in
-    server|dispatch|triage)
+    server|dispatch|triage|relay)
         copy "examples/$example/app.css" app/app.css
         if [[ $preview = false ]]; then ln -s ../app.css "$dest/app/src/app.css"; fi ;;
 esac
+if [[ $example = relay ]]; then
+    copy examples/relay/app.js app/app.js
+    if [[ $preview = false ]]; then ln -s ../app.js "$dest/app/src/app.js"; fi
+fi
 if [[ $example = triage ]]; then
     for name in billing pages; do copy "examples/triage/src/$name.rt" "app/src/$name.rt"; done
 fi
@@ -92,6 +96,9 @@ fi
 if [[ $example = api || $example = dispatch || $example = triage ]]; then
     copy host/pg-tunnel.sh host/pg-tunnel.sh
     for file in Dockerfile main.go go.mod go.sum; do copy "deploy/pg-tunnel/$file" "deploy/pg-tunnel/$file"; done
+    for file in .dockerignore Dockerfile go.mod main.go protocol.go storage.go driver.go driver.c driver.h driver_test.go; do
+        copy "deploy/sqlite/$file" "deploy/sqlite/$file"
+    done
 fi
 if [[ $ci = true ]]; then copy host/native-ci.yml .github/workflows/hum.yml; fi
 if [[ $preview = true ]]; then
@@ -103,7 +110,7 @@ else
     echo "Created native Hum project at $1"
 fi
 case $example in
-    triage) echo 'Set HUM_NATIVE_KEYS and HUM_NATIVE_PG_SOCKET or HUM_NATIVE_PG_TUNNEL first. See https://hardt-llc.github.io/hum/docs/triage.html#native' ;;
-    api|dispatch) echo 'Set HUM_NATIVE_PG_SOCKET or HUM_NATIVE_PG_TUNNEL first. See https://hardt-llc.github.io/hum/docs/native.html#postgres' ;;
+    triage) echo 'Set HUM_NATIVE_KEYS and choose native SQLite or PostgreSQL. See https://hardt-llc.github.io/hum/docs/triage.html#native' ;;
+    api|dispatch) echo 'Set HUM_NATIVE_SQLITE to a private directory or configure native PostgreSQL. See https://hardt-llc.github.io/hum/docs/native.html#sqlite' ;;
 esac
 echo 'Inside that directory, run ./hum doctor, then ./hum dev. Edit app/src/main.rt and run ./hum watch to rebuild on save.'

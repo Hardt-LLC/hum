@@ -67,7 +67,7 @@ fn valid_role(role: &str) -> bool {
     !role.is_empty() && role.len() <= 48 && role.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
-pub(crate) enum SessionKind { Browser, Native }
+pub(crate) enum SessionKind { Browser, Native, NativeBrowser }
 
 pub struct Request {
     method: &'static str,
@@ -120,11 +120,14 @@ impl Request {
         dispatch::publish(self.can_manage(owner, elevated_role), published, revision, expected).is_some()
     }
 
-    /// True for a hosted browser session or native session handle, not a machine key or proxy alone.
+    /// True for a live session, not a machine key or proxy alone.
     pub fn has_session(&self) -> bool { self.session.is_some() }
 
     /// Only hosted browser sessions can use the /_hum/session sign-out form.
     pub fn has_browser_session(&self) -> bool { matches!(self.session, Some(SessionKind::Browser)) }
+
+    /// Only a native browser cookie can use the bodyless /_hum/native/logout form.
+    pub fn has_native_browser_session(&self) -> bool { matches!(self.session, Some(SessionKind::NativeBrowser)) }
 
     /// A host-generated correlation ID, absent for direct calls to `handle`.
     pub fn request_id(&self) -> Option<&str> {
@@ -659,24 +662,24 @@ impl<S> Routes<S> {
 impl<S> Router<S> {
     /// Dispatch without a socket. Supply the bare media type, not its charset parameters.
     pub fn handle(&mut self, method: &str, target: &str, content_type: &str, body: &str) -> Response {
-        self.routes.handle_local(&mut self.state, method, target, content_type, body, "", "", false)
+        self.routes.handle_local(&mut self.state, method, target, content_type, body, "", "", None)
     }
 
     pub(crate) fn dispatch(&mut self, method: &str, target: &str, user: &str, session: Option<SessionKind>, roles: &str, id: &str, content_type: &str, body: &str) -> Response {
-        self.routes.dispatch(State::Local(&mut self.state), method, target, user, session, roles, id, content_type, body)
+        self.routes.dispatch(State::Local(&mut self.state), method, target, user, session, roles, id, content_type, body, |r| r)
     }
 }
 
 impl<S> Routes<S> {
-    pub(crate) fn handle_local(&self, state: &mut S, method: &str, target: &str, content_type: &str, body: &str, user: &str, roles: &str, session: bool) -> Response {
-        self.dispatch(State::Local(state), method, target, user, session.then_some(SessionKind::Native), roles, "", content_type, body)
+    pub(crate) fn handle_local(&self, state: &mut S, method: &str, target: &str, content_type: &str, body: &str, user: &str, roles: &str, session: Option<SessionKind>) -> Response {
+        self.dispatch(State::Local(state), method, target, user, session, roles, "", content_type, body, |r| r)
     }
 
-    pub(crate) fn handle_native(&self, state: &RwLock<S>, method: &str, target: &str, content_type: &str, body: &str, user: &str, roles: &str, session: bool) -> Response {
-        self.dispatch(State::Shared(state), method, target, user, session.then_some(SessionKind::Native), roles, "", content_type, body)
+    pub(crate) fn handle_native(&self, state: &RwLock<S>, method: &str, target: &str, content_type: &str, body: &str, user: &str, roles: &str, session: Option<SessionKind>, on_write: impl FnOnce(Response) -> Response) -> Response {
+        self.dispatch(State::Shared(state), method, target, user, session, roles, "", content_type, body, on_write)
     }
 
-    fn dispatch(&self, state: State<'_, S>, method: &str, target: &str, user: &str, session: Option<SessionKind>, roles: &str, id: &str, content_type: &str, body: &str) -> Response {
+    fn dispatch(&self, state: State<'_, S>, method: &str, target: &str, user: &str, session: Option<SessionKind>, roles: &str, id: &str, content_type: &str, body: &str, on_write: impl FnOnce(Response) -> Response) -> Response {
         if target.len() > 4096 { return Response::error(414, "Target too long"); }
         let bodyless = matches!(method, "GET" | "HEAD" | "OPTIONS");
         if body.contains('\0') || (bodyless && !body.is_empty()) { return Response::error(400, "Unexpected body"); }
@@ -711,7 +714,11 @@ impl<S> Routes<S> {
             session, request_id: id.to_string(), body, context: Context { values: Vec::new() } };
         let (mut response, denied) = match &endpoint.action {
             Action::Read(action) => state.read(|s| endpoint.invoke(&self.global, Call::Read(s, action), &mut request)),
-            Action::Write(action) => state.write(|s| endpoint.invoke(&self.global, Call::Write(s, action), &mut request)),
+            Action::Write(action) => state.write(|s| {
+                let (response, denied) = endpoint.invoke(&self.global, Call::Write(s, action), &mut request);
+                // A second writer must not publish a newer value before this one.
+                (on_write(response), denied)
+            }),
         };
         // Observe the registered pattern, never the target. The router state borrow has ended.
         for observe in self.audits.iter().chain(endpoint.audits.iter()) {

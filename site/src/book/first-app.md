@@ -58,6 +58,8 @@ Run `./hum test` to build your app and check the library tests. Run `./hum expor
 
 ## Generate a SQL resource instead {#generate-resource}
 
+For a project without Node, follow [Generate a native resource API](native.html#resource). The steps below use the hosted generator.
+
 Use an installed `hum` or the full checkout’s `./hum` from the directory that should contain your new project. A preview shows the destination, routes and files without writing them:
 
 ```

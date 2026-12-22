@@ -24,7 +24,7 @@ fn main() -> std::io::Result<()> {
         notes.delete("/:id", remove);
     });
     match Native::from_args()? {
-        Some(native) => native.stylesheet(include_str!("app.css")).serve_postgres(app, "hum", "hum", MIGRATIONS),
+        Some(native) => native.stylesheet(include_str!("app.css")).serve_sql(app, "hum", "hum", MIGRATIONS),
         None => app.run_sql(MIGRATIONS),
     }
 }
@@ -172,6 +172,8 @@ impl Layout for Shell<'_> {
                     ui.post("/_hum/session").with(|ui| {
                         ui.el(Button).attr(Attr::Name, "logout").attr(Attr::Value, "1").text("Sign out");
                     });
+                } else if self.request.has_native_browser_session() {
+                    ui.post("/_hum/native/logout").with(|ui| { ui.el(Button).text("Sign out"); });
                 }
             });
         });

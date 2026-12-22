@@ -278,7 +278,16 @@ fn string(out: &mut Vec<u8>, text: &str) {
 // up to 64 names; further shapes use the unnamed statement as before.
 struct Plan { query: bool, source: String, types: Vec<u8>, name: String }
 // Retiring a plan must not recycle a name still reserved on the server.
-struct Plans { active: Vec<Plan>, next_name: usize }
+struct Plans { active: Vec<Plan>, next_name: usize, unnamed: Vec<ParseFrame> }
+
+// The statement name is empty: PostgreSQL still resolves every inferred OID
+// against the current schema. Only the validated frontend Parse bytes repeat.
+struct ParseFrame { query: bool, source: String, types: Vec<u8>, bytes: Vec<u8> }
+
+impl Plans {
+    fn new() -> Self { Self { active: Vec::new(), next_name: 0, unnamed: Vec::new() } }
+}
+
 enum Preparation { Unnamed, New(Plan), Reuse, Control }
 
 impl Preparation {
@@ -344,14 +353,23 @@ fn packet(out: &mut Vec<u8>, sql: &str, params: &[Json]) -> Option<()> {
     bind(out, "", params, true)
 }
 
-fn prepare(out: &mut Vec<u8>, plans: &Plans, earlier: &[Preparation], op: &str, sql: &str, params: &[Json]) -> Option<Preparation> {
+fn prepare(out: &mut Vec<u8>, plans: &mut Plans, earlier: &[Preparation], op: &str, sql: &str, params: &[Json]) -> Option<Preparation> {
     let query = match op { "query" => true, "execute" => false, _ => return None };
     let mut buffer = [0; 64];
     let types = signature(params, &mut buffer)?;
     // OID zero is inferred at Parse. Reusing it after DDL can silently bind
     // "007" as integer 7 even when the destination is now text.
     let mut name = String::new();
-    if !types.contains(&0) {
+    let inferred = types.contains(&0);
+    if inferred {
+        for frame in &plans.unnamed {
+            if query == frame.query && frame.source == sql && frame.types.as_slice() == types {
+                out.extend_from_slice(&frame.bytes);
+                bind(out, "", params, query)?;
+                return Some(Preparation::Unnamed);
+            }
+        }
+    } else {
         // An earlier Parse in this group dominates its later Binds: PostgreSQL
         // either installs the name first or skips those Binds through Sync.
         let pending = earlier.iter().filter_map(|p| match p { Preparation::New(plan) => Some(plan), _ => None });
@@ -366,7 +384,12 @@ fn prepare(out: &mut Vec<u8>, plans: &Plans, earlier: &[Preparation], op: &str, 
         if next < 64 && !sql.contains('\'') { name = next.to_string(); }
     }
     let program = super::statement(op, sql, params.len())?;
+    let start = out.len();
     parse(out, &name, &program, types)?;
+    // Never retain Bind data. Bound both the lookup and per-session storage.
+    if inferred && plans.unnamed.len() < 16 && sql.len() <= 1024 {
+        plans.unnamed.push(ParseFrame { query, source: sql.to_string(), types: types.to_vec(), bytes: out[start..].to_vec() });
+    }
     // The SQL allowlist rejects RETURNING. A mutation needs only its command
     // tag; a SELECT must still describe every portal, including cached plans.
     bind(out, &name, params, query)?;
@@ -380,7 +403,7 @@ impl Connection {
             if name.is_empty() || name.len() > 63 || name.contains('\0') { return None; }
         }
         let socket = Socket::connect(endpoint).ok()?;
-        let plans = Plans { active: Vec::new(), next_name: 0 };
+        let plans = Plans::new();
         let input = Input { socket: BufReader::new(socket), fragment: Vec::new(), consumed: 0 };
         let mut conn = Self { input, output: Vec::new(), plans, exchanges: Vec::new(), starts: [false; 2], metadata: None, state: 0, conflict: false };
         let out = &mut conn.output;
@@ -412,7 +435,7 @@ impl Connection {
     }
 
     fn append_statement(&mut self, op: &str, sql: &str, params: &[Json]) -> Option<()> {
-        let exchange = prepare(&mut self.output, &self.plans, &self.exchanges, op, sql, params)?;
+        let exchange = prepare(&mut self.output, &mut self.plans, &self.exchanges, op, sql, params)?;
         self.exchanges.push(exchange);
         Some(())
     }
@@ -657,7 +680,7 @@ fn batch_session() -> (Connection, UnixStream) {
     let (client, backend) = UnixStream::pair().unwrap();
     client.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
     let input = Input { socket: BufReader::new(Socket::Unix(client)), fragment: Vec::new(), consumed: 0 };
-    (Connection { input, output: Vec::new(), plans: Plans { active: Vec::new(), next_name: 0 },
+    (Connection { input, output: Vec::new(), plans: Plans::new(),
         exchanges: Vec::new(), starts: [false; 2], metadata: None, state: b'I', conflict: false }, backend)
 }
 
@@ -770,31 +793,53 @@ fn reused_batch_exchange_rejects_an_unexpected_parse_complete() {
 
 #[cfg(test)]
 #[test]
+fn cached_parse_bytes_still_reinfer_after_ddl_and_bind_each_new_value() {
+    let mut plans = Plans::new();
+    let mut out = Vec::new();
+    let sql = "UPDATE notes SET body = ? WHERE id = ?";
+    for (text, id, oid) in [("first", 1, 23u8), ("007", 2, 23), ("large", 2147483648, 20), ("008", 3, 23)] {
+        out.clear();
+        let params = [Json::string(text), Json::i64(id)];
+        prepare(&mut out, &mut plans, &[], "execute", sql, &params).unwrap();
+        assert_eq!(frontend_exchanges(&out), vec![(b'P', ""), (b'B', ""), (b'E', "")]);
+        let mut expected = Vec::new();
+        parse(&mut expected, "", "UPDATE notes SET body = $1 WHERE id = $2", &[0, oid]).unwrap();
+        assert!(out.starts_with(&expected));
+        assert!(out.windows(text.len()).any(|s| s == text.as_bytes()));
+        assert!(!out[expected.len()..].windows(5).any(|s| s == b"first") || id == 1);
+    }
+    assert!(prepare(&mut out, &mut plans, &[], "query", sql, &[Json::Null, Json::u32(1)]).is_none());
+    assert!(prepare(&mut out, &mut plans, &[], "execute", sql, &[Json::Null]).is_none());
+    assert!(prepare(&mut out, &mut plans, &[], "execute", sql, &[Json::string("x\0"), Json::u32(1)]).is_none());
+}
+
+#[cfg(test)]
+#[test]
 fn prepared_names_never_cross_parameter_types_or_bypass_checks() {
     let sql = "SELECT ? AS n";
     let mut out = Vec::new();
-    let mut plans = Plans { active: Vec::new(), next_name: 0 };
-    let Preparation::New(plan) = prepare(&mut out, &plans, &[], "query", sql, &[Json::u32(7)]).unwrap() else { panic!("missing plan"); };
+    let mut plans = Plans::new();
+    let Preparation::New(plan) = prepare(&mut out, &mut plans, &[], "query", sql, &[Json::u32(7)]).unwrap() else { panic!("missing plan"); };
     plans.active.push(plan);
     plans.next_name = 1;
     out.clear();
-    assert!(matches!(prepare(&mut out, &plans, &[], "query", sql, &[Json::i64(-23)]), Some(Preparation::Reuse)));
+    assert!(matches!(prepare(&mut out, &mut plans, &[], "query", sql, &[Json::i64(-23)]), Some(Preparation::Reuse)));
     assert_eq!(out[0], b'B');
     assert!(out.windows(3).any(|s| s == b"-23"));
-    assert!(matches!(prepare(&mut out, &plans, &[], "query", sql, &[Json::i64(2147483648)]), Some(Preparation::New(_))));
+    assert!(matches!(prepare(&mut out, &mut plans, &[], "query", sql, &[Json::i64(2147483648)]), Some(Preparation::New(_))));
     for other in [Json::Null, Json::string("007")] {
-        assert!(matches!(prepare(&mut out, &plans, &[], "query", sql, &[other]), Some(Preparation::Unnamed)));
+        assert!(matches!(prepare(&mut out, &mut plans, &[], "query", sql, &[other]), Some(Preparation::Unnamed)));
     }
     for bad in [Json::i64(9007199254740992), Json::Bool(true), Json::string("bad\0text")] {
-        assert!(prepare(&mut out, &plans, &[], "query", sql, &[bad]).is_none());
+        assert!(prepare(&mut out, &mut plans, &[], "query", sql, &[bad]).is_none());
     }
-    assert!(prepare(&mut out, &plans, &[], "query", sql, &[]).is_none());
-    assert!(prepare(&mut out, &plans, &[], "execute", sql, &[Json::u32(7)]).is_none());
+    assert!(prepare(&mut out, &mut plans, &[], "query", sql, &[]).is_none());
+    assert!(prepare(&mut out, &mut plans, &[], "execute", sql, &[Json::u32(7)]).is_none());
     let audit = "INSERT INTO audit(created_at) VALUES ('now')";
-    assert!(matches!(prepare(&mut out, &plans, &[], "execute", audit, &[]), Some(Preparation::Unnamed)));
+    assert!(matches!(prepare(&mut out, &mut plans, &[], "execute", audit, &[]), Some(Preparation::Unnamed)));
     plans.active.clear();
     plans.next_name = 64;
-    assert!(matches!(prepare(&mut out, &plans, &[], "query", sql, &[Json::u32(7)]), Some(Preparation::Unnamed)));
+    assert!(matches!(prepare(&mut out, &mut plans, &[], "query", sql, &[Json::u32(7)]), Some(Preparation::Unnamed)));
 }
 
 #[cfg(test)]
