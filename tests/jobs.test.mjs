@@ -1,13 +1,14 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { createServer } from 'node:net';
 import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as delay } from 'node:timers/promises';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { test } from 'node:test';
+import { promisify } from 'node:util';
 import { Worker } from '../host/worker.mjs';
 import { openSql } from '../host/sql.mjs';
 import { serve } from './serve.mjs';
@@ -168,19 +169,24 @@ test('serving the example drives report generation without an HTTP tick endpoint
 });
 
 test('native SQLite runs due reports without HTTP ticks and rolls failed work back', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'hum-native-jobs-'));
+  const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith('HUM_')));
+  Object.assign(env, {HUM_NATIVE_SQLITE:dir, HUM_NATIVE_WORKERS:'2'});
+  let child, done;
+  t.after(async () => { child?.kill(); await done; rmSync(dir, {recursive:true, force:true}); });
+  // A cold companion build can take minutes. Inspect the queue before reserving
+  // a port or timing HTTP readiness; startup must still create the database.
+  const plan = await promisify(execFile)('./hum', ['migrate', '--native', 'examples/jobs', '--status'], {env});
+  assert.match(plan.stdout, /pending\thum-schedules-v1/);
+  assert.deepEqual(readdirSync(dir), []);
   const reserve = createServer().listen(0, '127.0.0.1');
   await once(reserve, 'listening');
   const {port} = reserve.address();
   await new Promise(resolve => reserve.close(resolve));
-  const dir = mkdtempSync(join(tmpdir(), 'hum-native-jobs-'));
-  const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith('HUM_')));
-  const child = spawn('./hum', ['native', 'examples/jobs', String(port)], {
-    env:{...env, HUM_NATIVE_SQLITE:dir, HUM_NATIVE_WORKERS:'2'}, stdio:['ignore','ignore','pipe'],
-  });
+  child = spawn('./hum', ['native', 'examples/jobs', String(port)], {env, stdio:['ignore','ignore','pipe']});
   let log = '';
   child.stderr.setEncoding('utf8').on('data', chunk => { log = (log + chunk).slice(-4096); });
-  const done = once(child, 'close');
-  t.after(async () => { child.kill(); await done; rmSync(dir, {recursive:true, force:true}); });
+  done = once(child, 'close');
   const base = `http://127.0.0.1:${port}`;
   const deadline = Date.now() + 30000;
   for (;;) {
