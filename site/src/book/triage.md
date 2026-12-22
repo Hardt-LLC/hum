@@ -1,8 +1,98 @@
 # Triage
 
-Triage is a team SaaS starter with password signup, private workspaces and a shared issue inbox. Each workspace has its own owner, subscription, monthly issue allowance, payment ledger and access log. HTML forms and JSON clients use the same permissions and transactions. Signup, issue handoff and billing all work with JavaScript disabled.
+Triage is a team SaaS starter with private workspaces and a shared issue inbox. Each workspace has its own owner, subscription, monthly issue allowance, payment ledger and access log. Use **native PostgreSQL and machine keys** for a private service API, or the [hosted server with browser accounts](#start) for interactive signup and login. Both run the same workspace permissions, transactions and migrations. Hosted forms work with JavaScript disabled.
 
-## Open your first workspace {#start}
+## Deploy the private native API {#native}
+
+This walkthrough runs the Rattle executable and PostgreSQL on one trusted Docker host. The API requires a bearer credential on **every** request, including the directory and `/app.css`. Triage refuses unkeyed native startup **before connecting to or migrating PostgreSQL**. It has no anonymous mode, browser login, cookie authentication or incoming TLS. Do not publish the port beyond loopback, paste keys into URLs, or put them in browser storage.
+
+**Build.** Use the [native build prerequisites](native.html) and run this from the Hum checkout (or use an installed `hum` for the first command). The release image contains the application and its stylesheet, not the compiler, key file, database or Node host. Transfer the image to the trusted target host if it is not the build machine.
+
+```sh
+./hum new --native --triage ../team-inbox
+cd ../team-inbox
+./hum release app hum-triage:native
+```
+
+**Provision credentials and PostgreSQL.** On the target host, create the following files outside the project. `operator` and `responder` are two distinct key labels; `-` grants no transport roles. Never share the mapping: in real use each client receives only its own key. Keep the directory private and retain its path across restarts.
+
+```sh
+private=$(mktemp -d "$HOME/triage-private.XXXXXXXX")
+keys="$private/native.keys"
+(umask 077; for user in operator responder; do
+  printf '%s - ' "$user"; openssl rand -hex 32
+done > "$keys" && openssl rand -hex 32 > "$private/postgres-password")
+
+socket=$(docker volume create)
+data=$(docker volume create)
+pg=$(docker run -d --network none \
+  -v "$data:/var/lib/postgresql/data" -v "$socket:/var/run/postgresql" \
+  --mount "type=bind,src=$private/postgres-password,dst=/run/secrets/pg-password,readonly" \
+  -e POSTGRES_PASSWORD_FILE=/run/secrets/pg-password -e POSTGRES_INITDB_ARGS=--auth-local=peer \
+  postgres:17-alpine -c listen_addresses=)
+docker exec "$pg" timeout 60 sh -ec 'until [ "$(cat /proc/1/comm)" = postgres ] && pg_isready -q; do sleep 1; done'
+docker exec -u postgres "$pg" psql -v ON_ERROR_STOP=1 -d postgres \
+  -c 'CREATE ROLE hum LOGIN' -c 'CREATE DATABASE hum OWNER hum' \
+  -c "ALTER DATABASE hum SET timezone TO 'UTC'" -c "ALTER DATABASE hum SET datestyle TO 'ISO, YMD'"
+docker exec -u postgres "$pg" sh -ec 'printf "%s\n" "local all postgres peer" "local hum hum trust" > "$PGDATA/pg_hba.conf"; pg_ctl reload -D "$PGDATA"'
+```
+
+The database has no network interface exposed to clients. Native Triage logs in as role `hum` to database `hum` through the socket; possession of that volume grants application database access. Mount it **only** into PostgreSQL and the Triage process. The administrative role uses local peer authentication inside the database container. For a remote PostgreSQL server use the [TLS connector](postgres.html#native-tls), not a public trust-authenticated socket or port.
+
+**Launch.** Use a dedicated Docker bridge, the private key file and a read-only socket mount. The image arguments select two workers, bearer authentication and socket PostgreSQL. The container listens on the keyed port `4318`; only `127.0.0.1:4317` is published. Use Docker Engine 28 or newer and do not attach untrusted workloads to the bridge.
+
+```sh
+network=$(docker network create triage-private)
+uid="$(id -u):$(id -g)"
+if docker info --format '{{json .SecurityOptions}}' | grep -q name=rootless; then uid=0:0; fi
+docker run -d --name triage-api --init --read-only --cap-drop ALL --security-opt no-new-privileges \
+  --platform linux/amd64 --user "$uid" --network "$network" -p 127.0.0.1:4317:4318 \
+  --mount "type=bind,src=$keys,dst=/run/secrets/hum_native_keys,readonly" \
+  --mount "type=volume,src=$socket,dst=/pg,readonly" \
+  hum-triage:native 2 --keys --postgres
+```
+
+For local development **instead of** the release container, use `HUM_NATIVE_KEYS="$keys" HUM_NATIVE_PG_SOCKET="$socket" ./hum dev` from the generated native project on the same Docker host. From a full framework checkout, build `./hum build examples/triage`, then run `HUM_NATIVE_KEYS="$keys" HUM_NATIVE_PG_SOCKET="$socket" ./hum native examples/triage 4317`. Do not start both listeners on the same port. Socket and key settings are launcher inputs; for a standalone image use the mounts and arguments above. Neither `HUM_ACCOUNTS` nor hosted `HUM_KEYS` substitutes for the native key file.
+
+**Try two workspaces.** The examples below use Bash, curl with `--json`, and `jq`. Run them in the provisioning shell. The helper passes the selected header on standard input, not in a command argument. The first unauthenticated call must return `401`. If the server is not ready, inspect `docker logs triage-api`; do not bypass the key requirement.
+
+```bash
+base=http://127.0.0.1:4317/api/workspaces
+as_user() {
+  local user=$1; shift
+  awk -v u="$user" '$1 == u {print "Authorization: Bearer " $3; exit}' "$keys" |
+    curl -sS -H @- "$@"
+}
+curl -sS -o /dev/null -w '%{http_code}\n' "$base"                # 401
+as_user responder "$base"                                       # account: native:responder
+support=$(as_user operator --json '{"name":"Support"}' "$base" | jq -er .id)
+ops=$(as_user responder --json '{"name":"Operations"}' "$base" | jq -er .id)
+issue=$(as_user operator --json '{"title":"Receipt missing","details":"Check the export."}' \
+  "$base/$support/issues" | jq -er .id)
+as_user responder -o /dev/null -w '%{http_code}\n' "$base/$support/issues/$issue"  # 404
+as_user operator --json '{"account":"native:responder"}' "$base/$support/invites"
+as_user responder --json '{}' "$base/$support/accept"
+as_user operator -X PATCH --json '{"title":"Receipt missing","details":"Check the export.","status":"active","assignee":"native:responder","revision":1}' "$base/$support/issues/$issue"
+as_user responder "$base/$support/issues?scope=mine"              # assigned issue in Support
+as_user responder -o /dev/null -w '%{http_code}\n' "$base/$support/billing"  # 403: member, not owner/admin
+as_user operator -o /dev/null -w '%{http_code}\n' "$base/$ops/issues"         # 404: Operations is still private
+as_user operator "$base/$support/billing"                        # Starter, one issue used
+```
+
+`GET /api/workspaces` returns the complete invitation and assignment ID. Triage prefixes the verified native `USER` with `native:`; it never derives identity from a request field. A key labeled `alice` is `native:alice`, **not** a hosted account or hosted API key named `alice`. Even a key labeled with a full `local.…` account ID cannot claim that account's workspaces. Reusing a label gives its new key the **same** identity; use a different label for a different principal. Credentials grant admission, not seats or Triage roles. Even a key with a transport role called `admin` cannot read another workspace. When intentionally sharing a Triage PostgreSQL database across transports, an existing workspace manager must invite the exact new identity and its holder must accept; changing transports does not transfer ownership.
+
+To exercise billing in this **disposable Support workspace**, record a sample authorization and Team activation as its owner. Issue creation did not advance billing revision 1. Each POST below should return `204`; the final history should show revision 3, plan `team`, 2,500 cents captured and one issue used. No money moves. In a real workspace record only operations already completed by your payment provider.
+
+```bash
+billing="$base/$support/billing"
+as_user operator -o /dev/null -w '%{http_code}\n' --json '{"revision":1,"reference":"auth-demo","cents":2500}' "$billing/authorize"
+as_user operator -o /dev/null -w '%{http_code}\n' --json '{"revision":2,"payment":"auth-demo","reference":"capture-demo"}' "$billing/activate"
+as_user operator "$billing?payment=auth-demo"
+```
+
+**Operate.** Native keys are loaded at startup; restart the app after replacing the private mapping (recreate the container's bind mount if the file was replaced by rename). Persist and back up the PostgreSQL data separately from secrets. Restore the same key labels only for the same principals. If a write's reply is lost, inspect the affected issue or billing history before retrying. This API does not process payments. Starter permits 20 new issues per database calendar month, Team 200, and each workspace has 24 seats including pending invitations. See [key-file limits and optional rate limits](native.html#keys), [SQL transaction limits](sql.html#transactions) and the [protected API reference](#api). For interactive access, use hosted accounts rather than distributing machine credentials to browsers.
+
+## Open your first hosted workspace {#start}
 
 With the [prerequisites](index.html#prerequisites) installed, run these commands from the Hum checkout. For an installed CLI, use `hum` instead of `./hum` on the first line.
 
@@ -98,7 +188,7 @@ If simultaneous posts conflict, choose **Review latest with draft**. This shows 
 
 ## Call the protected JSON API {#api}
 
-Use a signed-in client, the [release proxy](deployment.html#release), or configure [bearer access keys](state.html#keys) **instead of** local accounts for a separate API installation. To try keys, stop the server first, run `./hum key operator .hum/data/triage.keys` and save the printed key privately. Start with `HUM_KEYS=.hum/data/triage.keys HUM_DATABASE=.hum/data/key-inbox.sqlite ./hum serve`. In Bash:
+Use the [native machine-key walkthrough](#native) for a native deployment. On the hosted server, use a signed-in client, the [release proxy](deployment.html#release), or configure [bearer access keys](state.html#keys) **instead of** local accounts for a separate API installation. To try keys, stop the server first, run `./hum key operator .hum/data/triage.keys` and save the printed key privately. Start with `HUM_KEYS=.hum/data/triage.keys HUM_DATABASE=.hum/data/key-inbox.sqlite ./hum serve`. In Bash:
 
 ```bash
 read -rs -p 'Access key: ' key
@@ -169,7 +259,9 @@ The client cannot choose a reporter or audit actor, or submit a role when accept
 
 ## Persistence and tests {#persistence}
 
-The starter uses `.hum/data/app.sqlite` by default. To run the example directly from the checkout, use `HUM_DATABASE=.hum/data/triage.sqlite HUM_ACCOUNTS=.hum/data/triage-accounts.sqlite ./hum dev examples/triage`. Use an empty application database, not a database from another example. For [PostgreSQL](postgres.html), set `HUM_DATABASE` to the application database URL. Accounts still use their own SQLite file. Keep both stores when backing up or restoring. Re-registering the same username in a new account store does not recover membership. Restarting requires signing in again, but does not clear invitations, issues or history.
+The **hosted** starter uses `.hum/data/app.sqlite` by default. To run the example directly from the checkout, use `HUM_DATABASE=.hum/data/triage.sqlite HUM_ACCOUNTS=.hum/data/triage-accounts.sqlite ./hum dev examples/triage`. Use an empty application database, not a database from another example. For [PostgreSQL](postgres.html), set `HUM_DATABASE` to the application database URL. Accounts still use their own SQLite file. Keep both stores when backing up or restoring. Re-registering the same username in a new account store does not recover membership. Restarting requires signing in again, but does not clear invitations, issues or history.
+
+**From alpha.21 to alpha.22.** Native Triage uses the existing schema; it does not rename accounts or grant machine keys access to older workspaces. Back up your stores, retain the hosted login for existing members and follow the [native invitation flow](#native) for any machine that should join them. Do not point Triage at an application database belonging to a different starter.
 
 **From alpha.20 to alpha.21.** The title filter needs no new table or migration. Back up both stores, build the new inbox and run `./hum migrate --check` against the existing application database. Expect zero pending steps for an unmodified alpha.20 inbox. After switching hosts, sign in as a member, filter a known issue by title and assignment, then open its discussion. You can switch back to alpha.20 on the same schema without losing comments added in alpha.21. Clear the title filter first: alpha.20 does not accept `q` in an inbox URL.
 
@@ -181,4 +273,4 @@ The starter uses `.hum/data/app.sqlite` by default. To run the example directly 
 
 To return to the old binary after migrating, restore a compatible backup first. Restoring the pre-upgrade backup discards later writes. Do not remove entries from the migration ledger.
 
-The Rattle package comprises `src/main.rt` (routes, authorization and schema), `src/billing.rt` (subscriptions, issue metering and payment transactions), `src/pages.rt` (HTML) and `app.css`. From a generated project, run `./hum build` followed by `node --test tests/triage.test.mjs` for isolation, discussion paging, delegation, subscription limits, replay protection, additive upgrades, rollback and restart coverage. Set `HUM_TEST_TRIAGE` only to a **separate empty disposable PostgreSQL database** for the optional concurrent-writer test. From the framework checkout, build with `./hum build examples/triage`. With Chromium installed for Playwright, run `node --test tests/triage-browser.test.mjs` for two-account signup, admin handoff, issue discussion, cancellation, paid Team activation and payment reconciliation with JavaScript disabled.
+The Rattle package comprises `src/main.rt` (routes, authorization and schema), `src/billing.rt` (subscriptions, issue metering and payment transactions), `src/pages.rt` (HTML) and `app.css`. From a generated **hosted** Triage project, run `./hum build` followed by `node --test tests/triage.test.mjs` for isolation, discussion paging, delegation, subscription limits, replay protection, additive upgrades, rollback and restart coverage. Set `HUM_TEST_TRIAGE` only to a **separate empty disposable PostgreSQL database** for the optional concurrent-writer test. From the framework checkout, build with `./hum build examples/triage`. With Chromium installed for Playwright, run `node --test tests/triage-browser.test.mjs` for two-account signup, admin handoff, issue discussion, cancellation, paid Team activation and payment reconciliation with JavaScript disabled.

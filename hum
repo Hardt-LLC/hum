@@ -1,6 +1,25 @@
 #!/usr/bin/env bash
 set -euo pipefail
 # Resolve output paths relative to the caller, not the template.
+root=$(dirname "$0")
+native_project=false
+if [[ -f $root/host/native.sh && ! -f $root/host/new.mjs ]]; then
+    native_project=true
+    case ${1:-dev} in
+        dev|watch|serve|native|build|check|test|doctor|fmt|pack|release|routes|openapi|worker) ;;
+        pg-tunnel) [[ -f $root/host/pg-tunnel.sh ]] || { echo 'The PostgreSQL tunnel is included in native SQL starters.' >&2; exit 2; } ;;
+        *) echo 'Native project: use dev, watch, build, check, test, fmt, doctor, serve, native, routes, openapi, pack or release. Hosted commands are not available.' >&2; exit 2 ;;
+    esac
+    if [[ -e $root/hum-packages.lock || -L $root/hum-packages.lock || -e $root/hum_packages || -L $root/hum_packages ]]; then
+        echo 'Locked package verification requires the hosted package manager. Native projects use local libraries under lib/.' >&2
+        exit 2
+    fi
+fi
+if [[ ${1:-} = new && -f $root/host/new-native.sh ]]; then
+    for option in "${@:2}"; do
+        if [[ $option = --native || $option = --list ]]; then exec bash "$root/host/new-native.sh" "${@:2}"; fi
+    done
+fi
 if [[ ${1:-} = key ]]; then
     shift
     exec node "$(dirname "$0")/host/auth.mjs" "$@"
@@ -24,9 +43,12 @@ container=(docker run --rm --platform linux/amd64 --cap-drop ALL --security-opt 
 default=app
 if [[ -f host/new.mjs ]]; then default=examples/desk; fi
 usage() {
-    echo 'Usage: ./hum {dev|watch|serve|native} [package] [port] | ./hum {build|export} [package] | ./hum worker [package] [args...] | ./hum test | ./hum release [--native] [package] [image:tag]' >&2
+    echo 'Usage: ./hum {dev|watch|serve|native} [package] [port] | ./hum {build|check|pack|routes|openapi} [package] | ./hum worker [package] [args...] | ./hum test | ./hum release [--native] [package] [image:tag]' >&2
+    if [[ $native_project = true ]]; then exit 2; fi
+    echo 'Hosted export: ./hum export [package]' >&2
     if [[ -f host/new.mjs ]]; then
-        echo 'Choose a starter: ./hum new --list | ./hum new [--server|--api|--sql|--jobs|--fieldnotes|--relay|--triage|--oncall|--native] [--postgres] [--ci] [--dry-run] <destination>' >&2
+        echo 'Choose a starter: ./hum new --list | ./hum new [--server|--api|--sql|--jobs|--fieldnotes|--relay|--triage|--oncall] [--postgres] [--ci] [--dry-run] <destination>' >&2
+        echo 'Without Node: ./hum new --native [--server|--api|--sql|--triage] [--ci] [--dry-run] <destination>' >&2
         echo 'Generate a resource API: ./hum generate resource <name> <field>:<text|integer|bool>... [--ci] [--dry-run]' >&2
         echo 'Generate related APIs: ./hum generate models <name> <schema.json> [--admin] [--ci] [--dry-run]' >&2
         echo 'Plan model changes: ./hum generate models <name> <schema.json> --update [--previous old.json] [--check] [--plan-json]' >&2
@@ -44,18 +66,19 @@ usage() {
 
 build() (
     local stage package=$2 name
+    local -a builder=("${container[@]}")
     if [[ -e hum-packages.lock || -L hum-packages.lock || -e hum_packages || -L hum_packages ]]; then
         node host/package.mjs verify >&2
     fi
     if [[ -n ${HUM_WATCH_DIR:-} ]]; then
-        container+=(--init --cidfile "$HUM_WATCH_DIR/build.cid")
+        builder+=(--init --cidfile "$HUM_WATCH_DIR/build.cid")
     fi
     mkdir -p "$out"
     stage=$(mktemp -d "$out/.build.XXXXXXXX")
     trap 'rm -rf -- "$stage"' EXIT
     # Keep the workspace read-only. On Linux, a container with no capabilities
     # cannot write into a runner-owned directory. Extract as the invoking user.
-    "${container[@]}" -v "$PWD:/workspace:ro" \
+    "${builder[@]}" -v "$PWD:/workspace:ro" \
         -v "$cache:/root/.cache/bazel" -w /workspace \
         "$image" bash -euc '
         operation=$1; shift
@@ -79,7 +102,9 @@ build() (
     # The guide needs a matching route manifest. Render it with the candidate
     # executable before publishing either half of a watched build.
     if [[ -n ${HUM_WATCH_DIR:-} ]]; then
-        if [[ $package = site && -f host/new.mjs ]]; then
+        if [[ $native_project = true ]]; then
+            probe_native "$stage/$package/${package##*/}" auth
+        elif [[ $package = site && -f host/new.mjs ]]; then
             HUM_CANDIDATE="$stage/site/site" node site/build.mjs --bundle "$HUM_WATCH_DIR"
         else
             node host/inspect.mjs "$package" "$stage/$package/${package##*/}" > "$HUM_WATCH_DIR/mode"
@@ -98,20 +123,41 @@ build() (
     done
 )
 
-native_release() (
-    # Test the compiled entry point, not its source. Reject hosted workers
-    # before tagging anything; this probe has no network, keys or data mounts.
-    local stage capability
+# Probe the compiled entry point without keys, storage or a published port.
+probe_native() {
+    local capability
     if ! capability=$("${container[@]}" --init --network none --read-only --pids-limit 32 --user 65534:65534 \
-            -v "$binary:/app:ro" "$image" timeout -k 1 3 /app --hum-probe-native-auth | head -c 64) ||
-            [[ $capability != hum-native-auth-v1 ]]; then
-        echo 'Native images require a Native::from_args() entry point.' >&2
+            -v "$1:/app:ro" "$image" timeout -k 1 3 /app "--hum-probe-native-$2" | head -c 64) ||
+            [[ $capability != "hum-native-$2-v1" ]]; then
+        echo 'Native access probe failed. Rebuild with the current Hum library and use Native::from_args().' >&2
         exit 2
     fi
-    stage=$(mktemp -d)
+}
+
+native_release() (
+    local stage archive
+    if [[ $command = pack ]]; then
+        probe_native "$binary" local
+        mkdir -p .hum/dist
+        archive=".hum/dist/${package##*/}-linux-amd64.tar.gz"
+        stage=$(mktemp -d .hum/dist/.pack.XXXXXXXX)
+    else
+        probe_native "$binary" auth
+        stage=$(mktemp -d)
+    fi
     trap 'rm -rf -- "$stage"' EXIT
     cp "$binary" "$stage/app"
     cp "$out/rattle-licenses.tar.gz" LICENSE "$stage/"
+    if [[ $command = pack ]]; then
+        COPYFILE_DISABLE=1 tar -czf "$stage/package.tar.gz" -C "$stage" app LICENSE rattle-licenses.tar.gz
+        if [[ -d $archive || -L $archive ]]; then
+            echo "Expected a regular archive destination: $archive" >&2
+            exit 2
+        fi
+        mv -f "$stage/package.tar.gz" "$archive"
+        echo "$archive"
+        exit
+    fi
     # Missing keys must stop the default invocation, never start an open port.
     docker build --platform linux/amd64 --tag "$1" --file - "$stage" <<'DOCKER'
 FROM scratch
@@ -154,6 +200,14 @@ release() (
 
 command=${1:-dev}
 native_image=false
+native_start=''
+if [[ $native_project = true ]]; then
+    case $command in
+        dev|watch|serve) native_start=$command; command=native ;;
+        release) native_image=true ;;
+    esac
+fi
+if [[ $command = pack ]]; then native_image=true; fi
 if [[ $command = release && ${2:-} = --native ]]; then
     native_image=true
     set -- release "${@:3}"
@@ -162,7 +216,7 @@ fi
 # Let watch snapshot it once and hand serve the checked copy, not the live file.
 if [[ -n ${HUM_VISITS+x} ]]; then
     case "$command" in
-        dev|watch|serve|release|native)
+        dev|watch|serve|release|native|pack)
             if [[ $native_image = true || $command = native ]]; then
                 echo 'HUM_VISITS requires a hosted HTTP router.' >&2; exit 2
             fi
@@ -180,7 +234,12 @@ if [[ -n ${HUM_NATIVE_KEYS+x}${HUM_NATIVE_SESSION_TTL+x}${HUM_NATIVE_RATE_LIMIT+
     exit 1
 fi
 case "$command" in
-    doctor) [[ $# = 1 ]] || usage; exec node host/doctor.mjs "$image" ;;
+    doctor)
+        if [[ $native_project = true || ${2:-} = --native ]]; then
+            [[ $# = 1 || ( $# = 2 && $2 = --native ) ]] && [[ -f host/native.sh ]] || usage
+            exec bash host/native.sh doctor "$image"
+        fi
+        [[ $# = 1 ]] || usage; exec node host/doctor.mjs "$image" ;;
     add) exec node host/adapters.mjs "$@" ;;
     package) shift; exec node host/package.mjs "$@" ;;
     pg-tunnel) shift; exec bash host/pg-tunnel.sh "$@" ;;
@@ -221,16 +280,29 @@ case "$command" in
             -v "$cache:/root/.cache/bazel" -w /workspace "$image" ;;
     check)
         [[ $# -le 2 ]] || usage
+        if [[ $native_project = true ]]; then build test "$package"; exit; fi
         build test "$package" 2>&1 | node host/diagnostics.mjs "$package" >&2
         exit ;;
     openapi|routes)
         [[ $# -le 2 || ( $command = routes && $# = 3 && $3 = --json ) ]] || usage
         build build "$package" >&2
+        if [[ $native_project = true ]]; then
+            flag=--hum-$command
+            if [[ ${3:-} = --json ]]; then flag=--hum-routes-json; fi
+            exec ./hum worker "$package" "$flag"
+        fi
         if [[ $command = routes ]]; then exec node host/openapi.mjs "$package" --routes "${@:3}"; fi
         exec node host/openapi.mjs "$package" ;;
     test)
+        [[ $# = 1 ]] || usage
         if [[ $default = app ]]; then
             build test app
+            if [[ $native_project = true ]]; then
+                probe_native "$binary" local
+                shopt -s nullglob
+                for script in tests/*.test.sh; do bash "$script"; done
+                exit
+            fi
             shopt -s nullglob
             tests=(tests/*.test.mjs)
             if (( ${#tests[@]} )); then exec node --test "${tests[@]}"; fi
@@ -249,8 +321,8 @@ case "$command" in
         fi
         build build "$package"
         exec node host/export.mjs "$package" ;;
-    release)
-        [[ $# -le 3 ]] || usage
+    release|pack)
+        [[ $# -le 2 || ( $command = release && $# = 3 ) ]] || usage
         build test "$package"
         if [[ $native_image = true ]]; then native_release "${3:-hum-${package##*/}:native}"
         else release "${3:-hum-${package##*/}:local}"; fi
@@ -266,7 +338,9 @@ case "$command" in
               -n ${HUM_MIGRATIONS_COMPAT+x}${HUM_INSTANCE_ID+x} ]]; then
             echo 'The experimental native listener does not provide host services or host authentication. Use HUM_NATIVE_KEYS for native bearer access.' >&2
             exit 2
-        fi ;;
+        fi
+        if [[ $native_start = watch ]]; then exec bash host/native.sh watch "$package" "$port"; fi
+        if [[ $native_start = dev ]]; then build build "$package"; fi ;;
     migrate|serve|worker) ;;
     *) usage ;;
 esac
@@ -330,13 +404,7 @@ if [[ $command = native ]]; then
             [[ $listing != *$'\n'* ]] || reject_keys
         else meta=$(stat -c '%u:%h:%a:%s' -- "$keys") || reject_keys; fi
         [[ $meta =~ ^$UID:1:(400|600):([0-9]+)$ ]] && (( BASH_REMATCH[2] >= 1 && BASH_REMATCH[2] <= 16384 )) || reject_keys
-        # Probe the actual entry point without credentials, storage or a published
-        # port. A legacy run_native() may ignore arguments and listen indefinitely.
-        if ! capability=$("${runtime[@]}" --network none --user 65534:65534 "$image" \
-                timeout -k 1 3 /app "--hum-probe-native-$probe" | head -c 64) || [[ $capability != "hum-native-$probe-v1" ]]; then
-            echo 'Native access probe failed. Rebuild with the current Hum library and use Native::from_args().' >&2
-            exit 2
-        fi
+        probe_native "$binary" "$probe"
         listen=4318
         runtime+=(--mount "type=bind,src=$keys,dst=/run/secrets/hum_native_keys,readonly")
         native+=(--keys)

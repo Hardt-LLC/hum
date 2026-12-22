@@ -29,7 +29,7 @@ if [[ -n $baseline ]]; then
   prior=$baseline/.hum/bin/bench/service/app/app
   [[ $baseline = /* && -x $prior && -f $baseline/host/server.mjs ]]
   revision=$(git -C "$baseline" rev-parse HEAD)
-  [[ $revision == b0d69abfa9e2c08688d9e60d2eeec8081fbb248a ]] || { echo 'Expected the pinned alpha.20 checkout.' >&2; exit 1; }
+  [[ $revision == 0fd06e5c3d406b62bfe93894d0aac5301c8ff0d0 ]] || { echo 'Expected the pinned alpha.21 checkout.' >&2; exit 1; }
   cmp bench/service/app/src/main.rt "$baseline/bench/service/app/src/main.rt"
   printf '{"type":"baseline","revision":"%s","app_sha256":"%s"}\n' "$revision" "$(sha256sum "$prior" | cut -d' ' -f1)"
 fi

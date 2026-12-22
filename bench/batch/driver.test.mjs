@@ -1,24 +1,39 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {checkFixture, checkLocks, checkSessions, schedule} from './driver.mjs';
+import {checkFixture, checkLocks, checkSessions, checkSnapshot, schedule} from './driver.mjs';
 
-test('each measured case occupies each position and follows every other case once', () => {
-  const positions = new Map(), pairs = new Set();
-  const trials = schedule('run');
-  for (let i = 0; i < trials.length; i++) {
-    const {round, position, method, pool} = trials[i];
-    const key = `${pool}/${method}`;
-    assert.equal(round, 1 + Math.floor(i / 6));
-    assert.equal(position, 1 + i % 6);
-    if (!positions.has(key)) positions.set(key, new Set());
-    positions.get(key).add(position);
-    if (position > 1) pairs.add(`${trials[i-1].pool}/${trials[i-1].method} -> ${key}`);
+for (const workload of ['four-counter-updates', 'mixed-read-write']) {
+  test(`${workload}: balanced positions and predecessors across rounds`, () => {
+    const positions = new Map(), pairs = new Set();
+    const trials = schedule('run').filter(t => t.workload === workload);
+    for (let i = 0; i < trials.length; i++) {
+      const {round, position, method, pool} = trials[i];
+      const key = `${pool}/${method}`;
+      assert.equal(round, 1 + Math.floor(i / 6));
+      assert.equal(position, 1 + i % 6);
+      if (!positions.has(key)) positions.set(key, new Set());
+      positions.get(key).add(position);
+      if (position > 1) pairs.add(`${trials[i-1].pool}/${trials[i-1].method} -> ${key}`);
+    }
+    assert.equal(trials.length, 36);
+    assert.equal(positions.size, 6);
+    for (const p of positions.values()) assert.equal(p.size, 6);
+    assert.equal(pairs.size, 30);
+    assert.deepEqual(new Set(schedule('smoke').filter(t => t.workload === workload).map(x => `${x.pool}/${x.method}`)), new Set(positions.keys()));
+  });
+}
+
+test('a concurrent read may see either complete transaction, never torn, stale or premature rows', () => {
+  const before = [0,0,0,0].map((value,i) => ({id:9+i, value}));
+  const after = before.map(({id},i) => ({id, value:i+1}));
+  assert.equal(checkSnapshot(before, 9, false, true), false);
+  assert.equal(checkSnapshot(after, 9, false, true), true);
+  assert.throws(() => checkSnapshot(before, 9, true, true)); // Already acknowledged before GET.
+  assert.throws(() => checkSnapshot(after, 9, false, false)); // Not even issued when GET returned.
+  for (const bad of [[...before.slice(0,2), ...after.slice(2)], after.slice(0,-1), after.toReversed(),
+    [...after, ...before], [{id:8,value:1}, ...after.slice(1)], [{id:9,value:2}, ...after.slice(1)]]) {
+    assert.throws(() => checkSnapshot(bad, 9, false, true));
   }
-  assert.equal(trials.length, 36);
-  assert.equal(positions.size, 6);
-  for (const p of positions.values()) assert.equal(p.size, 6);
-  assert.equal(pairs.size, 30);
-  assert.deepEqual(new Set(schedule('smoke').map(x => `${x.pool}/${x.method}`)), new Set(positions.keys()));
 });
 
 test('audit checks individual increments, unused keys, lane boundaries and complete row set', () => {

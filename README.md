@@ -18,7 +18,7 @@ app.group("/api/tasks", |tasks| {
     tasks.patch("/:id", update);
     tasks.delete("/:id", remove);
 });
-app.openapi("Release tasks", "1.0", operations());
+app.openapi("Release tasks", "1.0", operations(native.is_none()));
 match native {
     Some(native) => native.stylesheet(include_str!("app.css")).serve_stored(app),
     None => app.run_stored(),
@@ -31,16 +31,19 @@ In the [task server](examples/server/src/main.rt), the HTML form and JSON API sh
 
 ## Serve a website and API
 
-You'll need Bash, `tar`, Node.js with `node:sqlite`, and Docker with `linux/amd64`, AVX2 and at least 8 GiB of memory. Use Node 24.16+ LTS or 26.1+ for the full checkout. The counter and snapshot server starters also work with Node 22.13+. The first build downloads the pinned toolchain and Bazel dependencies. None of the starters needs an npm install to run with its default settings.
+**No Node.js or npm required.** Use Bash, `tar` and Docker Engine 28+ with `linux/amd64`, AVX2 and at least 8 GiB of memory on your build machine. The first build downloads the pinned toolchain and Bazel dependencies. Or [download the native board](https://hardt-llc.github.io/hum/hum-native-server.tar.gz) and start at `./hum doctor` in the unpacked directory.
 
 ```sh
 git clone https://github.com/Hardt-LLC/hum.git
-./hum/hum new --server board
+./hum/hum new --native --server board
 cd board
+./hum doctor
 ./hum dev
 ```
 
-Prefer not to clone the repository? [Install the project generator](https://hardt-llc.github.io/hum/docs/deployment.html#install) and run `hum new --server board`. Use `--api` for versioned records, `--sql` for a SQL-backed team board, `--triage` for a private issue inbox, `--fieldnotes` for a community journal, `--jobs` for a report queue, `--relay` for WebSocket updates, or omit the flag for an interactive counter. Each project includes its own `./hum`. Add `--ci` before the destination to run the project’s checks in GitHub Actions on pushes to `main`.
+Use the [installed generator](https://hardt-llc.github.io/hum/docs/deployment.html#install) with `hum new --native --server board` for the same project. `--native` alone creates a counter. Pair it with `--api` for versioned records, `--sql` for Dispatch or `--triage` for a [private team inbox](https://hardt-llc.github.io/hum/docs/triage.html#native). These three use PostgreSQL; Triage requires machine keys. Add `--ci` to include GitHub Actions checks. Run `./hum watch` to rebuild on save.
+
+**Hosted alternative:** omit `--native` for SQLite, browser accounts, live visits, WebSockets, background jobs and the hosted package manager. Use Node 24.16+ LTS or 26.1+ for these projects, schema generation, browser export and the full framework test suite. Existing hosted apps keep their current behavior.
 
 For a [shared incident desk](https://hardt-llc.github.io/hum/docs/gin.html#start), run `hum new --oncall incidents` or [download the starter](https://hardt-llc.github.io/hum/hum-oncall.tar.gz). The browser and API share a transaction that changes the report and appends a timeline entry. Try acknowledging the same revision in two tabs. A stale action gets `409`. Both this example and the [task server](https://hardt-llc.github.io/hum/hum-server.tar.gz) support optional [region visits](https://hardt-llc.github.io/hum/docs/views.html#visits) with `HUM_VISITS=1 ./hum dev`. A live region can [preserve selected unsent fields](https://hardt-llc.github.io/hum/docs/views.html#live-drafts) while the server updates the surrounding rows.
 
@@ -55,9 +58,9 @@ curl -i -X PATCH --json '{"done":true}' "$base/api/tasks/3"
 curl -i "$base/api/tasks?state=done"
 ```
 
-Refresh the page, stop the server and run `./hum serve`. The edit survives. The starter saves a snapshot in `.hum/data/app.sqlite`. `./hum watch` reopens it on a successful rebuild. Use `HUM_DATABASE=:memory: ./hum dev` for a disposable board.
+Refresh the page to see the change. The native board resets on restart unless you opt into [a private snapshot](https://hardt-llc.github.io/hum/docs/native.html#store). Stop the server, run `./hum test`, then `./hum pack`. Transfer `.hum/dist/app-linux-amd64.tar.gz` to a trusted x86-64-v3 Linux machine, unpack it and run `./app --hum-local 4317 2`. This [loopback server](https://hardt-llc.github.io/hum/docs/native.html#pack) needs neither Docker nor the compiler at runtime. It is anonymous unless you configure [machine keys](https://hardt-llc.github.io/hum/docs/native.html#keys). It does not terminate TLS.
 
-Run `./hum test` in the starter to exercise the same form and API with an [isolated HTTP test client](https://hardt-llc.github.io/hum/docs/http.html#testing). Edit `tests/board.test.mjs` alongside the routes. To run the built board without Node, use `HUM_NATIVE_WORKERS=4 ./hum native app 4318` with Docker Engine 28+. Native mode is anonymous unless you set [`HUM_NATIVE_KEYS`](https://hardt-llc.github.io/hum/docs/native.html#keys). It does not terminate TLS. It resets on restart unless you create a private, empty directory and set `HUM_NATIVE_STORE` to its absolute path. Never point it at the hosted SQLite database.
+The **hosted** `--server` starter instead saves a snapshot in `.hum/data/app.sqlite`. Its `./hum test` exercises the form and API with an [isolated HTTP test client](https://hardt-llc.github.io/hum/docs/http.html#testing). Edit `tests/board.test.mjs` alongside the routes. Never point a native snapshot at that SQLite database.
 
 Open [the API reference](http://127.0.0.1:4317/docs) or fetch [the OpenAPI 3.1 document](http://127.0.0.1:4317/openapi.json). Hum takes paths and methods from the router. `#[derive(ApiInput)]` generates the request binder and schema; `#[derive(ApiObject)]` generates the JSON encoder and schema. [Operations](https://hardt-llc.github.io/hum/docs/openapi.html) associate those schemas with each route, status and media type.
 

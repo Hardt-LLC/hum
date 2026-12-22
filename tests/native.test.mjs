@@ -638,6 +638,24 @@ test('native PostgreSQL binds text, rolls back refused moves and checks history 
     assert.equal((await exchange(port, 'POST', fields, body, '/records/denied')).status, 429);
     assert.equal(await db("SELECT count(*) FROM hum_records WHERE record_key='denied'"), '0');
   });
+  await t.test('a pooled session re-infers text after an integer column becomes text', async t => {
+    const port = await startNative(t, 1, 'api', undefined, socket, 1);
+    const insert = key => exchange(port, 'POST', 'Content-Type: application/json\r\nContent-Length: 14\r\n',
+      '{"body":"007"}', '/records/' + key);
+    const session = "SELECT pid FROM pg_stat_activity WHERE application_name='hum-native'";
+    const pid = await db(session);
+    assert.match(pid, /^\d+$/);
+    try {
+      await db('ALTER TABLE hum_records ALTER COLUMN body TYPE integer USING body::integer');
+      assert.equal((await insert('before')).status, 201);
+      await db('ALTER TABLE hum_records ALTER COLUMN body TYPE text');
+      assert.equal((await insert('after')).status, 201);
+      assert.equal(await db('SELECT body FROM hum_records ORDER BY record_key'), '007\n7');
+      assert.equal(await db(session), pid);
+    } finally {
+      await db('DELETE FROM hum_records; ALTER TABLE hum_records ALTER COLUMN body TYPE text');
+    }
+  });
   await t.test('pool sizes are bounded by the HTTP worker count and require PostgreSQL', async t => {
     await assert.rejects(startNative(t, 2, 'api', undefined, socket, 3), /pool/i);
     await assert.rejects(startNative(t, 2, 'native', undefined, undefined, 1), /pool/i);
@@ -897,6 +915,46 @@ test('native PostgreSQL binds text, rolls back refused moves and checks history 
     assert.equal(await db('SELECT count(*) FROM notes WHERE id=1'), '1');
     assert.equal((await remove(bearer(keys.bot))).status, 204);
     assert.equal(await db('SELECT count(*) FROM notes WHERE id=1'), '0');
+  });
+  await sql('-c', 'ALTER DATABASE hum RENAME TO dispatch', '-c', 'CREATE DATABASE hum OWNER hum');
+  await t.test('Triage rejects unkeyed startup before migration and isolates machine identities and billing', async t => {
+    await assert.rejects(startNative(t, 2, 'triage', undefined, socket), /requires native bearer keys/i);
+    assert.equal(await db("SELECT to_regclass('public.hum_migrations')"), '');
+    const {path, alice, bot} = await nativeKeys(t);
+    const port = await startNative(t, 2, 'triage', undefined, socket, 2, path, 1);
+    assert.equal((await exchange(port, 'GET', '', '', '/app.css')).status, 401);
+    assert.equal((await exchange(port, 'GET', bearer(alice), '', '/app.css')).body, await readFile('examples/triage/app.css','utf8'));
+    const api = async (key, suffix, status, data, method = data ? 'POST' : 'GET') => {
+      const body = data ? JSON.stringify(data) : '';
+      const fields = bearer(key) + (data ? `Content-Type: application/json\r\nContent-Length: ${Buffer.byteLength(body)}\r\n` : '');
+      const response = await exchange(port, method, fields, body, '/api/workspaces' + suffix);
+      assert.equal(response.status, status, `${method} ${suffix}: ${response.body}`);
+      if (status < 300 && response.body) return JSON.parse(response.body);
+    };
+    assert.equal((await api(alice, '', 200)).account, 'native:alice');
+    const team = '/' + (await api(alice, '', 201, {name:'Support'})).id;
+    const other = '/' + (await api(bot, '', 201, {name:'Operations'})).id;
+    const create = {title:'Receipt missing', details:'Check the export.'};
+    const issue = team + '/issues/' + (await api(alice, team + '/issues', 201, create)).id;
+    await api(bot, issue, 404);
+    await api(alice, other + '/issues', 404);
+    // A hosted principal with the same label does not authorize the machine.
+    await api(alice, team + '/invites', 201, {account:'robot'});
+    await api(bot, team + '/accept', 404, {});
+    await api(alice, team + '/invites', 201, {account:'native:robot'});
+    await api(bot, team + '/accept', 204, {});
+    await api(alice, issue, 200, {...create, status:'active', assignee:'native:robot', revision:1}, 'PATCH');
+    assert.deepEqual((await api(bot, team + '/issues?scope=mine', 200)).issues.map(row => row.assignee), ['native:robot']);
+    assert.equal((await api(bot, issue + '/comments', 201, {body:'Fixed'})).author, 'native:robot');
+    const billing = team + '/billing';
+    await api(bot, billing, 403);
+    await api(alice, billing + '/authorize', 204, {revision:1,reference:'order',cents:2500});
+    const capture = {revision:2,payment:'order',reference:'paid'};
+    await api(bot, billing + '/activate', 403, capture);
+    await api(alice, billing + '/activate', 204, capture);
+    const paid = await api(alice, billing + '?payment=order', 200);
+    assert.deepEqual([paid.plan,paid.revision,paid.issues_used,paid.activity[0].captured,paid.activity[0].actor],
+      ['team',3,1,2500,'native:alice']);
   });
 });
 async function crashNative(port) {

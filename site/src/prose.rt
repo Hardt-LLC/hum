@@ -54,7 +54,7 @@ fn inline(ui: &mut Ui, mut rest: &str) {
             rest = next;
         } else if let Some(tail) = token.strip_prefix("**") {
             let (value, next) = tail.split_once("**").unwrap();
-            ui.el(Strong).text(value);
+            ui.el(Strong).with(|ui| inline(ui, value));
             rest = next;
         } else if let Some(tail) = token.strip_prefix('[') {
             let (label, target) = tail.split_once("](").unwrap();

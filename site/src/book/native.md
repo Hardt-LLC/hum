@@ -2,9 +2,45 @@
 
 Run a website and JSON API directly over TCP. The compiled Rattle process accepts a connection, dispatches a Hum route, and writes the response. No Node process sits between the browser and the application. Choose the counter for a minimal example, the [task board](#board) for forms and an API reference, or [PostgreSQL](#postgres) for a database-backed application.
 
+## Build a site without Node.js {#project}
+
+Use Bash, `tar`, standard Unix utilities and [Docker Engine 28+](index.html#prerequisites) on the build machine. The first build fetches the pinned `linux/amd64` Rattle toolchain and Bazel dependencies. Start from a Hum checkout:
+
+```sh
+./hum new --native --server ../board
+cd ../board
+./hum doctor
+./hum dev
+```
+
+With the [installed generator](deployment.html#install), use `hum new` instead of `./hum new`. Or unpack the [native board](../hum-native-server.tar.gz) and start at `./hum doctor`. No package installation, JavaScript runtime or database is needed. Open `http://127.0.0.1:4317/`, add a task and read it at `/api/tasks/3`. Follow **API reference** for the interactive contract. The default board resets on restart. Enable a [snapshot](#store) before starting to keep your edits.
+
+Stop with Ctrl-C. Run `./hum watch` to check changes under `app` and `lib`, then restart on a successful build. A compile error leaves the previous executable serving. `./hum build` compiles without starting HTTP; `./hum serve` runs the last build. Both `dev` and `serve` accept a package and port, for example `./hum serve app 4319`. Keep this experimental service private. Anonymous access is the default unless the app requires [machine keys](#keys).
+
+```sh
+./hum check
+./hum test
+./hum routes --json
+./hum openapi > board.json
+./hum pack
+```
+
+`check` builds the app and runs the library tests. `test` also probes for native support and runs any `tests/*.test.sh` scripts with Bash. `fmt` and `fmt --check` use Rattle’s formatter. Add `--ci` when creating the project to check it on pushes to `main`.
+
+`routes` lists actual registrations, including `/app.css` and routes without API annotations. JSON rows have `method` and `path`, with captures such as `:id`. `openapi` exports the compiled contract with paths such as `/api/tasks/{id}`. It requires `app.openapi(...)`. Neither command opens a listener, loads keys, invokes request handlers or migrates the database. Put side effects after `Native::from_args()` and keep route registration free of I/O.
+
+**Choose a starter.** Start with `hum new --native NAME` for the [counter](../hum-native.tar.gz) or add one option before `NAME`:
+
+- `--server` — [task board](../hum-native-server.tar.gz), HTML, forms and OpenAPI.
+- `--api` — [versioned records](../hum-native-api.tar.gz) on [PostgreSQL](#postgres).
+- `--sql` — [Dispatch](../hum-native-sql.tar.gz), a team board on PostgreSQL.
+- `--triage` — [private inbox](../hum-native-triage.tar.gz) with PostgreSQL, [required keys and workspace isolation](triage.html#native).
+
+For SQL, set `HUM_NATIVE_PG_SOCKET` or `HUM_NATIVE_PG_TUNNEL` before `dev` or `serve`. Do not add `--postgres`: that installs a hosted adapter. Native projects use local Rattle libraries, not the hosted package manager. SQLite, browser accounts, live visits, WebSockets, the schema generator and browser export still use the hosted toolchain. A native project does not silently switch to it.
+
 ## Start the counter {#start}
 
-With the [installed generator](deployment.html#install), run `hum new --native listener`, then `cd listener && ./hum build && ./hum native`. Or unpack the [native starter](../hum-native.tar.gz) into an empty directory and run `./hum build && ./hum native` there. In a starter, use `app` in place of `examples/native` in the commands below. Node is needed for the generator, not for serving the native counter.
+With the installed generator, run `hum new --native listener`, then `cd listener && ./hum dev`. Or unpack the [native starter](../hum-native.tar.gz) into an empty directory and run `./hum dev` there. In a starter, use `app` in place of `examples/native` in the commands below.
 
 Use a full Hum checkout, Bash, tar, and Docker Engine 28 or newer with a working `linux/amd64` environment, AVX2 support and at least 8 GiB of memory available for the build. Older engines can expose a [loopback-published port](https://docs.docker.com/engine/network/port-publishing/) to other machines on the local network. The first build needs network access to the pinned toolchain image and Bazel dependencies. The container must be allowed to create TCP sockets. The native listener does not run in the browser emulator or inside the usual network-disabled worker container.
 
@@ -23,6 +59,18 @@ curl "$base/api/count"
 ```
 
 On a fresh process the response bodies are `0`, `1`, and `1`: JSON numbers, not strings or objects. All clients share the same in-memory counter. Stop the listener with Ctrl-C; restarting resets it. To use a different host port, change the last argument to `./hum native` and use that port in the URL.
+
+## Run a single executable on Linux {#pack}
+
+In the native board project, `./hum pack` tests the library, checks the verdict and probes the executable. Transfer `.hum/dist/app-linux-amd64.tar.gz` to a trusted **x86-64-v3 Linux** machine. Extract it in a fresh directory as an unprivileged user and keep the notices with the binary:
+
+```sh
+tar -xzf app-linux-amd64.tar.gz
+./app --hum-routes
+./app --hum-local 4317 2
+```
+
+`--hum-local PORT [WORKERS]` binds **only `127.0.0.1`**. Choose a port from 1 to 65535 and one to eight workers (default one). The example needs no Docker daemon, Node, shell wrapper or compiler to serve requests. The process reads arguments, not `HUM_NATIVE_*` variables. For example, `./app --hum-local 4317 2 --keys` requires `/run/secrets/hum_native_keys`; `--store` uses `/state` for snapshot-capable apps. Provision private directories and permissions yourself. Never substitute `--hum-native` for `--hum-local` on a host: that container entry point binds every interface. This is a Linux binary, not a macOS, Windows or Arm build.
 
 ## Package the listener without a host runtime {#image}
 
@@ -196,7 +244,9 @@ A checked response below `400` can commit only if the transaction is active and 
 
 Hum sends `BEGIN` and the first bound statement together, followed by one `Sync`. A failed `BEGIN` skips that statement. Each session prepares the two transaction starts separately from application SQL. Mutations without a result set skip `Describe`; queries still describe their portal on every execution. Only fixed, standalone transaction commands such as `COMMIT` use PostgreSQL’s simple query protocol. Hum still waits for the command result and `ReadyForQuery` before releasing a session.
 
-Each PostgreSQL session keeps up to 64 named application statements. A plan belongs to one operation, SQL text and parameter type sequence: a 32-bit integer, a larger integer and inferred text do not share a slot. Every execution validates and binds fresh values. Extra shapes and SQL with quoted literals use unnamed statements, so a timestamp literal such as `'now'` is parsed afresh. If PostgreSQL rejects a cached result type after a schema change, that request fails without replay. A later request can prepare the statement again. Reconnecting starts with an empty cache. The cache never stores rows or changes transaction boundaries.
+Each PostgreSQL session keeps up to 64 named application statements. A plan belongs to one operation, SQL text and parameter type sequence: a 32-bit integer and a larger integer do not share a slot. Every execution validates and binds fresh values. Statements with text or null bindings are parsed afresh so PostgreSQL infers parameter types from the current schema. Extra shapes and SQL with quoted literals such as `'now'` also use unnamed statements. If PostgreSQL rejects a cached result type after a schema change, that request fails without replay. A later request can prepare the statement again. Reconnecting starts with an empty cache. The cache never stores rows or changes transaction boundaries.
+
+`execute` and `execute_batch` share this cache. A repeated write can reuse a statement even within its first batch. Only PostgreSQL’s acknowledgement adds a plan to the session cache. When a statement fails in the middle of a batch, statements skipped by PostgreSQL are not treated as prepared.
 
 ## Use loopback TCP instead {#postgres-tcp}
 
@@ -311,7 +361,7 @@ An idle connection does not hold the state lock. A long handler still delays oth
 
 ## Know the boundary {#boundary}
 
-The listener binds `0.0.0.0` **inside** the container so Docker can forward a port. It uses port `4317` for anonymous access and `4318` only after loading a valid key file. A keyed launch never forwards to the anonymous port, even with an older cached executable. The CLI publishes that port only on `127.0.0.1`. Never launch the native binary directly on a shared host, publish on all interfaces, or attach untrusted peers to its Docker network. A loopback Host header is not authentication: any local program or reachable container can supply it. Use trusted applications, build caches and clients. This prototype is not a public-facing server.
+In container mode, `--hum-native` binds `0.0.0.0` **inside** the container so Docker can forward a port. It uses port `4317` for anonymous access and `4318` only after loading a valid key file. A keyed launch never forwards to the anonymous port, even with an older cached executable. The CLI publishes that port only on `127.0.0.1`. Outside Docker, use [loopback mode](#pack) on a trusted host. Never publish on all interfaces or attach untrusted peers to the Docker network. A loopback Host header is not authentication: any local program or reachable container can supply it. This prototype is not a public-facing server.
 
 The listener accepts a local path and optional query, one `Host` (`127.0.0.1`, `localhost` or `[::1]`, optionally with a decimal port), and at most one `Origin`, which must exactly equal `http://` plus that Host. Cross-site and same-site-but-different-origin Fetch Metadata requests are denied. Command-line requests may omit Origin. [Machine keys](#keys) do not relax these checks. There is no CORS mode, trusted proxy identity, cookie session or incoming TLS.
 

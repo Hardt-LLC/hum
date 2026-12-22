@@ -1,5 +1,5 @@
-//! One router and one state per process. The host owns sockets, deadlines and
-//! authentication. Rattle owns the route table, decoded inputs and responses.
+//! One router and one state per process. Both transports share the route table,
+//! checked input, policy layers and response construction.
 use crate::{Data, Json, Route, View, dispatch, json, route, view, wire};
 use crate::middleware::{AuditEvent, RateLimit, ReadCache};
 use std::borrow::CowStr;
@@ -391,6 +391,20 @@ impl<S> State<'_, S> {
     }
 }
 
+/// Group ordinary handlers by path. Each entry owns a separate middleware
+/// scope; enclosing prefixes, global guards and method borrow rules still apply.
+#[macro_export]
+macro_rules! routes {
+    ($app:ident; $($path:literal $([$($layer:ident($($arg:expr),*)),+ $(,)?])? => {
+        $($method:ident: $handler:expr),+ $(,)?
+    }),+ $(,)?) => {{
+        $($app.scope(|route| {
+            $($(route.$layer($($arg),*);)+)?
+            $(route.$method($path, $handler);)+
+        });)+
+    }};
+}
+
 pub struct Router<S> {
     pub(crate) state: S,
     routes: Routes<S>,
@@ -584,6 +598,15 @@ impl<S> Router<S> {
     pub(crate) fn document(&mut self, path: &str, response: Response) {
         assert!(self.prefix.is_empty(), "register documents at the root");
         self.add(0, path, Action::Read(ReadAction::Document(Box::new(response))));
+    }
+
+    // Offline inspection never invokes a handler or opens a database. Only
+    // `openapi` registers a compiled JSON document at this reserved location.
+    pub(crate) fn openapi_document(&self) -> Option<&str> {
+        self.routes.fixed.get("/openapi.json")?.iter().find_map(|route| match &route.action {
+            Action::Read(ReadAction::Document(doc)) if doc.kind() == "json" => Some(doc.body()),
+            _ => None,
+        })
     }
 
     pub(crate) fn explorer(&mut self, spec: Json) {

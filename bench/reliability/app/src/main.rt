@@ -2,7 +2,7 @@
 //! replaying a successful increment would be visible in the final database.
 #![dialect(Rust)]
 
-use hum::{Database, Json, Request, Response, Router};
+use hum::{Database, Json, Native, Request, Response, Router};
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::time::Duration;
@@ -76,15 +76,22 @@ fn main() -> std::io::Result<()> {
     let mut app = Router::new(Database::new());
     let mut args = std::env::args();
     let _program = args.next_bytes();
-    if args.next_bytes() == Some(b"--postgres".as_slice()) {
+    let hosted_pg = args.next_bytes() == Some(b"--postgres".as_slice());
+    let native = if hosted_pg { None } else { Native::from_args()? };
+    if hosted_pg || native.is_some() {
         app.try_post("/receipt/:slot/:seq", receipt);
-        app.try_post("/interrupt/:slot/:seq", interrupt_receipt);
-        app.try_post("/drain/:slot/:seq", drain_receipt);
+        if hosted_pg {
+            app.try_post("/interrupt/:slot/:seq", interrupt_receipt);
+            app.try_post("/drain/:slot/:seq", drain_receipt);
+        }
         app.try_read("/receipt/:slot/:seq", |db, req| {
             let rows = db.query("SELECT slot,seq FROM receipts WHERE slot = ? AND seq = ?", receipt_key(req)?)?;
             Ok(Response::json(200, Json::Array(rows)))
         });
-        return app.run_sql(PG_SCHEMA);
+        return match native {
+            Some(listener) => listener.serve_postgres(app, "drill", "drill", PG_SCHEMA),
+            None => app.run_sql(PG_SCHEMA),
+        };
     }
     app.try_post("/count/:slot", increment);
     app.try_post("/interrupt/:slot", interrupt);

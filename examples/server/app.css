@@ -88,6 +88,8 @@ button:hover, li button:focus-visible, .task-entry [role=alert] { color: var(--c
 .filters a { display: inline-flex; align-items: center; min-height: 2.75rem; }
 .filters a[aria-current=page] { color: inherit; font-weight: 650; text-decoration-thickness: 2px; }
 .filters + ul { margin-top: .5rem; }
+[data-hum-region="tasks"] > details { margin: -1rem 0 2rem; }
+[data-hum-region="tasks"] > details summary { width: fit-content; padding: .65rem 0; color: var(--copper); cursor: pointer; font-weight: 550; }
 .empty-list { border-block: 1px solid var(--line); margin: .5rem 0 2rem; padding-block: 1rem; }
 [data-hum-visit-status]:not(:empty) { color: var(--muted); padding: 0 0 1.25rem; }
 ul { list-style: none; padding: 0; margin: 2rem 0; }

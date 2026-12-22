@@ -29,7 +29,7 @@ for (const driver of ['SQLite', 'PostgreSQL']) {
       let ours = false;
       t.after(async () => {
         try {
-          if (ours) await admin.query('DROP TABLE IF EXISTS public.catalog_features, public.catalog_items, public.catalog_brands, public.hum_migrations');
+          if (ours) await admin.query('DROP TABLE IF EXISTS public.catalog_feature_notes, public.catalog_features, public.catalog_items, public.catalog_brands, public.hum_migrations');
         } finally { await admin.end(); }
       });
       const existing = await admin.query("SELECT 1 FROM pg_class WHERE relnamespace = 'public'::regnamespace LIMIT 1");
@@ -48,6 +48,7 @@ for (const driver of ['SQLite', 'PostgreSQL']) {
       ['brand-rank-index', 'CREATE INDEX catalog_brand_rank ON catalog_items(brand_id,display_rank)'],
       ['brand-item-index', 'CREATE INDEX catalog_brand_item ON catalog_items(brand_id,id)'],
       ['featured-items', 'CREATE TABLE catalog_features(brand_id BIGINT NOT NULL REFERENCES catalog_brands(id),item_id BIGINT NOT NULL REFERENCES catalog_items(id),PRIMARY KEY (brand_id,item_id))'],
+      ['published-name-index', 'CREATE INDEX catalog_published_name ON catalog_items(brand_id,name) WHERE brand_id IS NOT NULL'],
     ].map(([id, sql]) => ({id, sql}))]);
     await prior.close();
     await t.test('import, join, and seek', async t => {
@@ -124,6 +125,24 @@ for (const driver of ['SQLite', 'PostgreSQL']) {
       assert.equal((await feature(1, 2)).status, 201);
       assert.equal((await feature(1, 4)).status, 201);
       assert.equal((await feature(7, 2)).status, 201); // An item can appear under multiple brands.
+      const annotate = (brand_id, item_id, note) => fetch(base + '/brands/feature-notes', {method:'POST',
+        headers:{'Content-Type':'application/json'}, body:JSON.stringify({brand_id, item_id, note})});
+      const notes = '/brands/feature-notes?brand_id=';
+      const featureNote = (brand_id, item_id, note) => ({brand_id, item_id, note});
+      assert.equal((await annotate(7, 2, 'Archive only')).status, 201);
+      assert.deepEqual(await list(notes + '1'), [featureNote(1, 2, null), featureNote(1, 4, null)],
+        'an item annotated by another brand is still an unmatched left join');
+      const text = "Field's ?; 雪";
+      assert.equal((await annotate(1, 2, text)).status, 201);
+      assert.equal((await annotate(1, 2, 'overwrite')).status, 409, 'each brand can annotate its feature only once');
+      assert.equal((await annotate(7, 4, 'not featured here')).status, 409);
+      assert.deepEqual(await list(notes + '1&size=1'), [featureNote(1, 2, text)]);
+      assert.deepEqual(await list(notes + '1&after_id=2'), [featureNote(1, 4, null)]);
+      assert.deepEqual(await list(notes + '7'), [featureNote(7, 2, 'Archive only')]);
+      assert.deepEqual(await list(notes + '8'), []);
+      for (const args of ['', '?brand_id=0', '?brand_id=1&brand_id=7', '?brand_id=1&scope=all']) {
+        assert.equal((await fetch(base + '/brands/feature-notes' + args)).status, 400);
+      }
       const board = (brand_id, brand, item_id, name, rank) => ({brand_id, brand, item_id, name, rank});
       const one = board(1, 'Field Press', 2, 'Almanac', 2);
       const two = board(7, 'Archive', 2, 'Almanac', 2);
@@ -159,6 +178,10 @@ for (const driver of ['SQLite', 'PostgreSQL']) {
       assert.deepEqual(await list('/brands/featured?size=1'), [{brand:first, items:[a, c]}]);
       assert.equal((await feature(7, 17, 4)).status, 409); // New link was inserted before checking the old one.
       assert.deepEqual(await list('/brands/featured?after_id=1&size=1'), [{brand:archive, items:[c]}]);
+      assert.equal((await feature(7, 17, 2)).status, 201);
+      assert.equal((await feature(7, 2, 17)).status, 201);
+      assert.deepEqual(await list(notes + '7'), [featureNote(7, 2, null)], 're-featuring an item does not revive its old note');
+      assert.deepEqual(await list(notes + '1&size=1'), [featureNote(1, 2, text)], 'removing a feature did not delete another brand’s note');
       assert.equal((await feature(7, 17, 2)).status, 201);
       assert.deepEqual(await list('/brands/feature-board?match=' + encodeURIComponent(b.name)),
         [board(7, 'Archive', b.id, b.name, b.rank)]);

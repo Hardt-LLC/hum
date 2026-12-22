@@ -894,6 +894,30 @@ fn a_full_context_remains_readable_but_a_nested_provider_cannot_overfill_it() {
 }
 
 #[test]
+fn route_sets_share_one_guard_without_leaking_to_a_sibling_or_a_second_method() {
+    let mut app = Router::new(0u32);
+    app.group("/v1", |api| {
+        api.middleware(ok, outer);
+        crate::routes!(api;
+            "/:team" [guard(guard), middleware(ok, inner)] => {
+                read: |_, req| Response::text(200, req.params().single("team").unwrap()),
+                post: bump,
+            },
+            "/:team" => { delete: bump },
+            "/" => { read: count },
+        );
+    });
+    assert_eq!(app.handle("HEAD", "/v1/ops", "", "").status(), 403);
+    assert_eq!(app.handle("POST", "/v1/ops", "", "").status(), 403);
+    assert_eq!(app.handle("GET", "/v1/ops?mode=write", "", "").body(), "outer(inner(ops))");
+    assert_eq!(app.handle("GET", "/v1", "", "").body(), "outer(0)");
+    assert_eq!(app.handle("DELETE", "/v1/ops", "", "").status(), 201);
+    assert_eq!(app.handle("OPTIONS", "/v1/ops", "", "").allow(), "GET, HEAD, POST, DELETE, OPTIONS");
+    assert_eq!(app.handle("GET", "/v1", "", "").body(), "outer(1)");
+    assert!(app.reads_only());
+}
+
+#[test]
 fn scoped_denials_and_fallible_handlers_unwind_only_entered_layers() {
     let mut app = Router::new(0u32);
     app.middleware(ok, outer);

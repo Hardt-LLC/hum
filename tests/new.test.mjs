@@ -11,7 +11,7 @@ import { cliFiles, createProject } from '../host/new.mjs';
 const generator = fileURLToPath(new URL('../host/new.mjs', import.meta.url));
 const installer = fileURLToPath(new URL('../install-hum.py', import.meta.url));
 const root = fileURLToPath(new URL('../', import.meta.url));
-const version = 'v0.1.0-alpha.21';
+const version = 'v0.1.0-alpha.22';
 
 function archive(dir, base, files) {
   const file = join(dir, 'hum-cli.tar.gz');
@@ -53,7 +53,7 @@ test('installed starter previews refuse occupied paths and pin only requested da
   install(home, archive(home, root, cliFiles));
   const run = (...args) => execFileSync(join(home, '.local/bin/hum'), ['new', ...args], {cwd:home, encoding:'utf8', stdio:'pipe'});
   assert.match(run('--list'), /--native/);
-  assert.match(run('--native', '--dry-run', 'listener'), /\.\/hum native/);
+  assert.match(run('--native', '--dry-run', 'listener'), /\.\/hum dev/);
   assert.equal(existsSync(join(home, 'listener')), false);
   run('--native', 'listener');
   assert.throws(() => run('--native', '--dry-run', 'listener'), /already exists/i);
@@ -68,6 +68,67 @@ test('installed starter previews refuse occupied paths and pin only requested da
   const pinned = JSON.parse(readFileSync(join(root, 'package-lock.json'))).packages['node_modules/pg'];
   assert.deepEqual(lock.packages[''].dependencies, {pg:pinned.version});
   assert.equal(lock.packages['node_modules/pg'].integrity, pinned.integrity);
+});
+
+test('native projects work outside the installation without a JavaScript runtime or hosted credentials', t => {
+  const home = workspace(t);
+  install(home, archive(home, root, cliFiles));
+  const bin = join(home, 'bin');
+  mkdirSync(bin);
+  // Deliberately omit node, npm, Python and Docker. Scaffolding is offline.
+  for (const name of ['bash','dirname','mkdir','rm','rmdir','chmod','cat','ln','sed','basename','cp']) {
+    symlinkSync(execFileSync('/bin/sh', ['-c', `command -v ${name}`], {encoding:'utf8'}).trim(), join(bin, name));
+  }
+  const env = {PATH:bin, HOME:home};
+  const run = (...args) => execFileSync(join(home, '.local/bin/hum'), ['new', ...args], {cwd:home, env, encoding:'utf8', stdio:'pipe'});
+  assert.match(run('--list'), /--native/);
+  for (const [flag, example] of [['', 'native'], ['--api','api'], ['--sql','dispatch'], ['--triage','triage'], ['--server','server']]) {
+    const dir = join(home, `my ${example}`);
+    run(...(flag ? [flag] : []), '--native', '--ci', dir);
+    accessSync(join(dir, 'hum'), constants.X_OK);
+    accessSync(join(dir, '.github/workflows/hum.yml'));
+    assert.equal(readFileSync(join(dir,'app/src/main.rt'),'utf8'), readFileSync(join(root, 'examples',example,'src/main.rt'),'utf8'));
+    if (example === 'api') accessSync(join(dir,'lib/hum_records/src/lib.rt'));
+    if (['server','dispatch','triage'].includes(example)) assert.equal(readlinkSync(join(dir,'app/src/app.css')), '../app.css');
+    if (example === 'triage') accessSync(join(dir,'app/src/billing.rt'));
+    assert.deepEqual(readdirSync(dir,{recursive:true}).filter(path => /\.[cm]?js$|package(-lock)?\.json$/.test(path)), []);
+  }
+  const dir = join(home, 'my server');
+  symlinkSync('not-created', join(home, 'dangling'));
+  for (const args of [['--jobs','bad'],['--server','--sql','bad'],['--native','bad'], ['--dry-run','dangling'], [dir]]) {
+    assert.throws(() => run('--native', ...args), /usage|already exists/i);
+  }
+  assert.equal(existsSync(join(home,'bad')), false);
+  rmSync(join(home, '.local'), {recursive:true});
+  for (const command of ['serve','dev','watch']) {
+    assert.throws(() => execFileSync('./hum',[command],{cwd:dir, env:{...env,HUM_KEYS:'private'},stdio:'pipe'}), /HUM_NATIVE_KEYS/);
+  }
+  assert.throws(() => execFileSync('./hum',['migrate'],{cwd:dir, env, stdio:'pipe'}), /hosted/i);
+});
+
+test('native generation refuses linked inputs and removes only the new project', t => {
+  const home = workspace(t);
+  install(home, archive(home, root, cliFiles));
+  // Switch a parent alias after the project has been claimed, then fail
+  // mid-copy. Cleanup must stay in the original directory.
+  for (const name of ['one','two/listener','bin']) mkdirSync(join(home,name), {recursive:true});
+  symlinkSync('one', join(home,'current'));
+  writeFileSync(join(home,'two/listener/hum'), 'existing project');
+  writeFileSync(join(home,'bin/cat'), `#!/bin/sh
+rm "$HOME/current" && ln -s two "$HOME/current"
+exit 23
+`, {mode:0o755});
+  assert.throws(() => execFileSync(join(home,'.local/bin/hum'), ['new','--native','current/listener'],
+    {cwd:home, env:{...process.env, HOME:home, PATH:join(home,'bin') + ':' + process.env.PATH}, stdio:'pipe'}), {status:23});
+  assert.equal(readlinkSync(join(home,'current')), 'two');
+  assert.equal(existsSync(join(home,'one/listener')), false);
+  assert.equal(readFileSync(join(home,'two/listener/hum'),'utf8'), 'existing project');
+  const source = join(home,'.local/share/hum',version,'examples/native/src/main.rt');
+  rmSync(source);
+  symlinkSync(join(root,'examples/native/src/main.rt'),source);
+  const cli = join(home,'.local/bin/hum');
+  assert.throws(() => execFileSync(cli,['new','--native','listener'],{cwd:home,stdio:'pipe'}), /regular file/i);
+  assert.equal(existsSync(join(home,'listener')), false);
 });
 
 test('installed resource generation keeps the caller directory and never runs its launcher', t => {
@@ -279,6 +340,7 @@ test('an incomplete template leaves no partial project', async t => {
   const script = join(host, 'new.mjs');
   copyFileSync(generator, script);
   copyFileSync(join(root, 'host/adapters.mjs'), join(host, 'adapters.mjs'));
+  copyFileSync(join(root, 'host/native.files'), join(host, 'native.files'));
   writeFileSync(join(cwd, '.bazelrc'), '');
   const template = await import(pathToFileURL(script).href);
   const destination = join(cwd, 'project');

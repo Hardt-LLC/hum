@@ -121,6 +121,8 @@ jobs:
           npm run test:browser
           npm run test:site
           npm run test:export
+      - name: Build without Node and run the unpacked Rattle server directly on Linux
+        run: bash tests/native-cli.sh
       - name: Build the starter as a standalone project
         run: |
           mkdir "$RUNNER_TEMP/starter"

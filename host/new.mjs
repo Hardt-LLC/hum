@@ -6,17 +6,10 @@ import { writeAdapterPins } from './adapters.mjs';
 const root = fileURLToPath(new URL('../', import.meta.url));
 // Source directory, regular files, and (only for the example) destination directory.
 export const template = [
-  ['.', ['.bazelrc', '.bazelversion', '.gitignore', 'MODULE.bazel', 'LICENSE', 'hum']],
-  ['lib/hum', ['BUILD.bazel']],
-  ['lib/hum/src', ['lib.rt', 'dispatch.rt', 'route.rt', 'wire.rt', 'view.rt', 'http.rt', 'bind.rt', 'json.rt', 'store.rt',
-    'sql.rt', 'query.rt', 'jobs.rt', 'openapi.rt', 'files.rt', 'streams.rt', 'native.rt', 'middleware.rt', 'verified.rt',
-    'http_tests.rt', 'tests.rt']],
-  ['lib/hum/src/openapi', ['typed.rt']],
-  ['lib/hum/src/native', ['auth.rt', 'persistence.rt', 'postgres.rt']],
-  ['lib/hum/src/native/postgres', ['wire.rt']],
-  ['lib/hum/src/query', ['model.rt']],
-  ['lib/hum/proofs', ['Lib.antt']],
-  ['lib/hum/specs', ['Lib.antt']],
+  ...readFileSync(join(root,'host/native.files'), 'utf8').trim().split('\n').map(row => {
+    const [dir, ...names] = row.split(' ');
+    return [dir, names];
+  }),
   ...['lib/hum_csv', 'lib/hum_pagination', 'lib/hum_records', 'lib/hum_records/releases/alpha_10'].flatMap(dir => [
     [dir, ['BUILD.bazel']], [`${dir}/src`, ['lib.rt']],
   ]),
@@ -24,12 +17,12 @@ export const template = [
   ['deploy/pg-tunnel', ['Dockerfile', 'main.go', 'go.mod', 'go.sum']],
   ['host', ['worker.mjs', 'policy.mjs', 'server.mjs', 'http.mjs', 'auth.mjs', 'engine.mjs', 'store.mjs', 'sql.mjs', 'sql-worker.mjs', 'sqlite-file.mjs',
     'identity.mjs', 'accounts.mjs', 'database.mjs', 'postgres.mjs', 'redis.mjs', 'adapters.mjs', 'doctor.mjs', 'migrate.mjs',
-    'format.sh', 'diagnostics.mjs', 'openapi.mjs', 'package.mjs', 'pg-tunnel.sh', 'deploy.sh',
+    'diagnostics.mjs', 'openapi.mjs', 'package.mjs', 'pg-tunnel.sh', 'deploy.sh',
     'security.mjs', 'files.mjs', 's3.mjs', 'streams.mjs', 'operations.mjs', 'inspect.mjs', 'export.mjs', 'watch.mjs', 'testing.mjs']],
   ['web', ['hum.js', 'visit.js', 'wire.mjs', 'local.js', 'machine.js', 'process.js', 'elf-license.txt']],
 ];
 
-const flags = new Map([['--server', 'server'], ['--api', 'api'], ['--sql', 'dispatch'], ['--jobs', 'jobs'], ['--fieldnotes', 'fieldnotes'], ['--relay', 'relay'], ['--triage', 'triage'], ['--oncall', 'oncall'], ['--native', 'native']]);
+const flags = new Map([['--server', 'server'], ['--api', 'api'], ['--sql', 'dispatch'], ['--jobs', 'jobs'], ['--fieldnotes', 'fieldnotes'], ['--relay', 'relay'], ['--triage', 'triage'], ['--oncall', 'oncall']]);
 const sqlApps = new Set(['api', 'dispatch', 'jobs', 'fieldnotes', 'triage', 'oncall']);
 const examples = new Set(['counter', ...flags.values()]);
 function appFiles(example) {
@@ -43,9 +36,10 @@ function appFiles(example) {
   ];
 }
 // The installed generator reads the same regular files as a checkout. Never package a whole directory.
-export const cliFiles = [...template, ...Array.from(examples).flatMap(appFiles)]
+export const cliFiles = [...template, ...Array.from(examples).flatMap(appFiles), ...appFiles('native')]
   .flatMap(([dir, files]) => files.map(file => join(dir, file))).concat('host/new.mjs', 'host/generate.mjs',
-    'host/generate-admin.mjs', 'host/generate-desk.mjs', 'host/admin.css', 'host/generate-query.mjs', 'host/ci.yml', 'package-lock.json');
+    'host/generate-admin.mjs', 'host/generate-desk.mjs', 'host/admin.css', 'host/generate-query.mjs', 'host/ci.yml', 'package-lock.json',
+    'host/native.files', 'host/new-native.sh', 'host/native.sh', 'host/native-ci.yml');
 
 export function createProject(destination, example = 'counter', ci = false, customize, postgres = false) {
   if (!examples.has(example)) throw new Error('Unknown starter.');
@@ -79,7 +73,7 @@ export function createProject(destination, example = 'counter', ci = false, cust
       }
     }
     // include_str! resolves inside src/. Keep one editable stylesheet for both transports.
-    if (example === 'server' || example === 'dispatch') symlinkSync('../app.css', join(project, 'app/src/app.css'));
+    if (['server', 'dispatch', 'triage'].includes(example)) symlinkSync('../app.css', join(project, 'app/src/app.css'));
     if (ci) {
       const workflow = join(project, '.github/workflows/hum.yml');
       mkdirSync(join(project, '.github/workflows'), {recursive: true});
@@ -104,10 +98,6 @@ export function createProject(destination, example = 'counter', ci = false, cust
 // Node resolves symlinks for import.meta.url, but not for argv[1].
 if (process.argv[1] && import.meta.url === import.meta.resolve(pathToFileURL(process.argv[1]).href)) {
   const args = process.argv.slice(2);
-  if (args.length === 1 && args[0] === '--list') {
-    console.log('default      Interactive counter\n--server     HTML and task API\n--api        Versioned records\n--sql        Dispatch handoff log\n--jobs       Report queue\n--fieldnotes Community journal\n--relay      WebSocket room\n--triage     Team inbox\n--oncall     Incident desk\n--native     Rattle HTTP counter');
-    process.exit(0);
-  }
   const destination = args.pop();
   const options = new Set(args);
   const starters = args.filter(arg => !['--ci', '--postgres', '--dry-run'].includes(arg));
@@ -125,8 +115,7 @@ if (process.argv[1] && import.meta.url === import.meta.resolve(pathToFileURL(pro
       } else console.log(`Created Hum project at ${createProject(destination, example, ci, undefined, postgres)}`);
       const start = ['fieldnotes', 'triage'].includes(example) ? 'HUM_ACCOUNTS=.hum/data/accounts.sqlite ./hum watch' :
         example === 'relay' ? './hum add websocket && HUM_PAGE_SCRIPT="$PWD/app/app.js" ./hum watch' :
-        example === 'oncall' ? 'HUM_VISITS=1 ./hum watch' :
-        example === 'native' ? './hum build && ./hum native' : './hum watch';
+        example === 'oncall' ? 'HUM_VISITS=1 ./hum watch' : './hum watch';
       if (postgres) console.log('Pinned PostgreSQL adapter: run npm ci --prefix host --ignore-scripts and set HUM_DATABASE to a PostgreSQL URL before starting.');
       console.log(`Inside that directory, run ./hum doctor, then ${start}. Edit app/src/main.rt to rebuild.`);
       if (sqlApps.has(example)) console.log('For SQLite, use Node 24.16+ LTS or 26.1+.');

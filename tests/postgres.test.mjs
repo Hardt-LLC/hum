@@ -68,7 +68,7 @@ test('PostgreSQL router on a dedicated disposable database', {skip:!target && 's
       assert.equal(await write(observer, 9, 'blocked'), null);
       assert.equal(await observer.finish(true), false);
       // A late encoding failure must invalidate the entire result and drain
-      // through ReadyForQuery. The prepared plan is usable on the next request.
+      // through ReadyForQuery. The session is usable on the next request.
       const varied = 'SELECT id, CASE WHEN id = 2 THEN repeat(?, ?) ELSE body END AS body FROM notes ORDER BY id';
       const prefix = '雪\n"';
       const width = Math.floor((65536 - Buffer.byteLength(JSON.stringify([{id:1,body:'first'}, {id:2,body:''}]))) / 7);
@@ -159,6 +159,18 @@ test('PostgreSQL router on a dedicated disposable database', {skip:!target && 's
       assert.deepEqual(await call(observer, 'query', byId, [2]), [{id:2,body:memo,extra:7}]);
       assert.equal(await observer.finish(true), true);
       await admin.query('ALTER TABLE notes DROP COLUMN extra');
+      // A named Parse would keep decoding text as an integer after the ALTER.
+      await admin.query('ALTER TABLE notes ADD COLUMN code INTEGER');
+      const setCode = 'UPDATE notes SET code = ? WHERE id = ?';
+      await db.begin(false);
+      assert.equal(await call(db, 'execute', setCode, [null, 1]), 1);
+      assert.equal(await db.finish(true), true);
+      await admin.query('ALTER TABLE notes ALTER COLUMN code TYPE text');
+      await db.begin(false);
+      assert.equal(await call(db, 'execute', setCode, ['007', 1]), 1);
+      assert.equal(await db.finish(true), true);
+      assert.deepEqual((await admin.query('SELECT code FROM notes WHERE id=1')).rows, [{code:'007'}]);
+      await admin.query('ALTER TABLE notes DROP COLUMN code');
       // Write skew is detected at COMMIT even though both UPDATEs succeeded.
       await db.begin(false);
       await observer.begin(false);

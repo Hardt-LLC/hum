@@ -40,6 +40,14 @@ const tags = new Set('main section article aside header footer nav div span h1 h
 const attrs = new Set('id class title role lang for form type name value placeholder maxlength min max step rows autocomplete disabled readonly checked selected multiple required hidden inert open tabindex width height download closedby accept method enctype alt target rel referrerpolicy ping accept-charset novalidate formmethod formenctype formtarget formnovalidate'.split(' '));
 const element = Element.prototype;
 const attr = (node, key) => node ? element.getAttribute.call(node, key) : null;
+// Remember the server default, not a copy of the user's content. A panel left
+// untouched follows the next server default, including on its first live read.
+const disclosureSelector = 'details[data-hum-disclosure]';
+const disclosureDefaults = new WeakMap();
+function rememberDisclosure(panel, page) {
+  disclosureDefaults.set(panel, {page, open:panel.open});
+}
+
 function prepare(root, base) {
   const walk = root.ownerDocument.createNodeIterator(root, NodeFilter.SHOW_ELEMENT);
   for (let node; (node = walk.nextNode());) {
@@ -63,6 +71,7 @@ function prepare(root, base) {
       } else if (attrs.has(key) || key.startsWith('aria-') || key.startsWith('data-hum-')) continue;
       element.removeAttribute.call(node, key);
     }
+    if (node.localName === 'details' && disclosureKey(node)) rememberDisclosure(node, base);
   }
   return true;
 }
@@ -365,6 +374,14 @@ function draftKey(field) {
   const key = attr(field, 'data-hum-draft');
   return key && namePattern.test(key) && ['input','textarea','select'].includes(field.localName) ? key : null;
 }
+function disclosureKey(panel) {
+  const key = attr(panel, 'data-hum-disclosure');
+  return key && namePattern.test(key) ? key : null;
+}
+function disclosureSummary(node) {
+  return node?.localName === 'summary' && node.matches('details[data-hum-disclosure] > summary:first-of-type') &&
+    disclosureKey(node.parentElement);
+}
 function regionFocus(node) {
   const name = attr(node, 'data-hum-region');
   return name && region(document, name) === node && !node.isContentEditable &&
@@ -378,7 +395,8 @@ function editing(node) {
     if (failed && (element.contains.call(node, failed) || element.contains.call(failed, node))) return true;
   }
   // Native select pickers have no portable open-state API. Wait for blur.
-  if (element.contains.call(node, active) && (active.localName === 'select' || composing.has(active) || (!draftKey(active) && !regionFocus(active)))) return true;
+  if (element.contains.call(node, active) && (active.localName === 'select' || composing.has(active) ||
+      (!draftKey(active) && !disclosureSummary(active) && !regionFocus(active)))) return true;
   if (touched.has(node)) {
     for (const field of element.querySelectorAll.call(node, controlsSelector)) if (edited.has(field) && !draftKey(field)) return true;
   }
@@ -420,13 +438,47 @@ function publicField(field) {
     !intentName.test(field.name) && /^(?:on|off)?$/i.test(attr(field, 'autocomplete') || '') &&
     !field.readOnly && !element.matches.call(field, ':disabled') && !field.closest('[hidden],[inert]');
 }
-function draftIndex(root) {
+function keyIndex(root, selector, keyOf) {
   const index = new Map();
-  for (const field of element.querySelectorAll.call(root, '[data-hum-draft]')) {
-    const key = draftKey(field);
-    if (key) index.set(key, index.has(key) ? null : field); // Ambiguous identities never match.
+  for (const node of element.querySelectorAll.call(root, selector)) {
+    const key = keyOf(node);
+    if (key) index.set(key, index.has(key) ? null : node); // Ambiguous identities never match.
   }
   return index;
+}
+const regionSelector = '[data-hum-region]';
+const parentRegion = node => element.closest.call(Reflect.get(Node.prototype, 'parentElement', node), regionSelector);
+function matchingRegion(owner, old, next, base) {
+  const peer = owner === old ? next : region(next.ownerDocument, attr(owner, 'data-hum-region'));
+  let a = owner, b = peer;
+  while (a !== old) {
+    const name = attr(a, 'data-hum-region'), events = attr(a, 'data-hum-events');
+    if (!b || b === next || region(document, name) !== a || region(next.ownerDocument, name) !== b ||
+        events !== attr(b, 'data-hum-events') || (events !== null && !publicDraftURL(events, base))) return null;
+    a = parentRegion(a); b = parentRegion(b);
+  }
+  return b === next ? peer : null;
+}
+function restoreDisclosures(old, next, base, active) {
+  const panels = element.querySelectorAll.call(old, disclosureSelector);
+  let scopes, focus;
+  const index = owner => keyIndex(owner, disclosureSelector, p => p.closest(regionSelector) === owner && disclosureKey(p));
+  for (const panel of panels) {
+    const previous = disclosureDefaults.get(panel), key = disclosureKey(panel);
+    if (!key || previous?.page !== base || (previous.open === panel.open && active?.parentElement !== panel)) continue;
+    const owner = panel.closest(regionSelector);
+    scopes ??= new Map();
+    if (!scopes.has(owner)) {
+      const target = matchingRegion(owner, old, next, base);
+      scopes.set(owner, target && [index(owner), index(target)]);
+    }
+    const pair = scopes.get(owner), peer = pair?.[1].get(key);
+    if (!peer || pair[0].get(key) !== panel || panel.hasAttribute('name') || peer.hasAttribute('name') ||
+        panel.closest('[hidden],[inert]') || peer.closest('[hidden],[inert]')) continue;
+    if (previous.open !== panel.open) peer.open = panel.open;
+    if (active?.parentElement === panel && disclosureSummary(active)) focus = peer.querySelector(':scope > summary');
+  }
+  return focus;
 }
 function copyEdit(from, to) {
   if (from.type === 'checkbox') {
@@ -475,6 +527,7 @@ function keepEditor(field, peer, old, next) {
   if (kept !== old || fresh !== next) return false;
   for (const [a, b] of branch) {
     const dest = at(a, 'parentNode'), source = at(b, 'parentNode');
+    if (disclosureDefaults.has(b)) disclosureDefaults.set(a, disclosureDefaults.get(b));
     let child;
     while ((child = at(dest, 'firstChild')) !== a) Node.prototype.removeChild.call(dest, child);
     while ((child = at(dest, 'lastChild')) !== a) Node.prototype.removeChild.call(dest, child);
@@ -490,9 +543,14 @@ function replaceLive(old, next, base) {
     const nested = regionFocus(active) && region(next.ownerDocument, attr(active, 'data-hum-region'));
     focus = nested && element.contains.call(next, nested) ? nested : next;
   }
-  if ((touched.has(old) || draftKey(active)) && publicDraftURL(base, base) && attr(old, 'data-hum-events') === attr(next, 'data-hum-events')) {
-    const incoming = draftIndex(next), forms = new WeakMap();
-    for (const [key, field] of draftIndex(old)) {
+  const events = attr(old, 'data-hum-events');
+  const sameContext = events === attr(next, 'data-hum-events') && publicDraftURL(base, base);
+  if (sameContext && publicDraftURL(events, base)) {
+    focus = restoreDisclosures(old, next, base, active) || focus;
+  }
+  if (sameContext && (touched.has(old) || draftKey(active))) {
+    const incoming = keyIndex(next, '[data-hum-draft]', draftKey), forms = new WeakMap();
+    for (const [key, field] of keyIndex(old, '[data-hum-draft]', draftKey)) {
       const peer = incoming.get(key);
       if (!field || (!edited.has(field) && field !== active) || !peer || field.type !== peer.type || field.localName !== peer.localName ||
           field.name !== peer.name || attr(field, 'form') !== attr(peer, 'form') || !publicField(field) || !publicField(peer)) continue;
@@ -537,7 +595,7 @@ async function flushRefresh() {
     const html = await response.text();
     if (controller.signal.aborted || location.href !== url.href) return;
     const doc = new DOMParser().parseFromString(html, 'text/html');
-    if (!samePageActor(doc) || !doc.getElementById('hum-root')?.hasAttribute('data-hum-get')) {
+    if (!samePageActor(document) || !samePageActor(doc) || !doc.getElementById('hum-root')?.hasAttribute('data-hum-get')) {
       disconnect();
       livePaused = true;
       return;
@@ -577,4 +635,7 @@ addEventListener('pageshow', event => {
   // never a disabled form or a stale success and never the original POST.
   if (interruptedWrite) location.reload(); else syncStreams();
 });
+if (actor && publicDraftURL(location.href, location.href)) {
+  for (const panel of document.querySelectorAll(disclosureSelector)) rememberDisclosure(panel, location.href);
+}
 syncStreams();

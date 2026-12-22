@@ -1,13 +1,16 @@
 //! Triage: private team inboxes with revisioned issues and an atomic activity log.
 #![dialect(Rust)]
 
-use hum::{Attr, Bind, Database, Fields, Invalid, Json, Layout, Page, Request, Response, Router, Tag::*};
+use hum::{Attr, Bind, ContextValue, Database, Fields, Invalid, Json, Layout, Native, Page, Request, Response, Router, Tag::*};
 use hum::verified::Quota;
 mod pages;
 mod billing;
 
 const MAX: u32 = 2147483647;
 const SEAT_LIMIT: u32 = 24;
+// Hosted principal IDs cannot contain a colon. Never use a raw native key label as an account.
+const NATIVE_PREFIX: &str = "native:";
+const MAX_ACCOUNT: usize = NATIVE_PREFIX.len() + 128;
 const MIGRATIONS: &[(&str, &str)] = &[
     ("sequence", "CREATE TABLE triage_sequence(next_id INTEGER NOT NULL)"),
     ("first-workspace", "INSERT INTO triage_sequence VALUES (1)"),
@@ -32,7 +35,14 @@ const MIGRATIONS: &[(&str, &str)] = &[
 ];
 
 fn main() -> std::io::Result<()> {
+    let transport = Native::from_args()?;
     let mut app = Router::new(Database::new());
+    if transport.is_some() {
+        app.provide("native_account", |_, req| {
+            let user = req.user().ok_or_else(|| Response::error(401, "Authentication required"))?;
+            Ok(ContextValue::Text(format!("{}{}", NATIVE_PREFIX, user)))
+        });
+    }
     app.try_read("/", home);
     app.try_read("/api/workspaces", home);
     for root in ["/workspaces", "/api/workspaces"] {
@@ -61,7 +71,10 @@ fn main() -> std::io::Result<()> {
     app.try_read("/api/workspaces/:team/issues", queue);
     app.post("/workspaces/:team/issues/:issue/edit", update);
     app.patch("/api/workspaces/:team/issues/:issue", update);
-    app.run_sql(MIGRATIONS)
+    match transport {
+        Some(native) => native.require_keys().stylesheet(include_str!("app.css")).serve_postgres(app, "hum", "hum", MIGRATIONS),
+        None => app.run_sql(MIGRATIONS),
+    }
 }
 
 type Reply = Result<Response, Response>;
@@ -69,8 +82,11 @@ fn api(req: &Request) -> bool { req.path().starts_with("/api/") }
 fn err(req: &Request, code: u16, message: &str) -> Response {
     if api(req) { Response::error(code, message) } else { pages::notice(req, code, message, matches!(code, 401 | 403 | 404)) }
 }
+fn account_id(req: &Request) -> Option<&str> {
+    req.context().text("native_account").or_else(|| req.user())
+}
 fn account(req: &Request) -> Result<&str, Response> {
-    req.user().ok_or_else(|| err(req, 401, "Sign in to use a workspace."))
+    account_id(req).ok_or_else(|| err(req, 401, "Sign in to use a workspace."))
 }
 fn id(req: &Request, name: &str) -> Result<u32, Response> {
     req.params().u32(name).filter(|n| *n > 0 && *n < MAX).ok_or_else(|| err(req, 400, "Invalid workspace or issue number."))
@@ -119,12 +135,16 @@ struct Space<'a> { name: &'a str }
 impl<'a> Bind<'a> for Space<'a> {
     fn bind(f: Fields<'a>) -> Result<Self, Invalid> { f.only(&["name"])?; Ok(Self { name: line(&f, "name", 64)? }) }
 }
+fn valid_account(account: &str) -> bool {
+    let label = account.strip_prefix(NATIVE_PREFIX).unwrap_or(account);
+    !label.is_empty() && label.len() <= 128 && label.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.@+-".contains(&b))
+}
 struct Recipient<'a> { account: &'a str }
 impl<'a> Bind<'a> for Recipient<'a> {
     fn bind(f: Fields<'a>) -> Result<Self, Invalid> {
         f.only(&["account"])?;
-        let account = f.text("account", 128)?;
-        if !account.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'@' | b'+')) {
+        let account = f.text("account", MAX_ACCOUNT)?;
+        if !valid_account(account) {
             return Err(Invalid::new("account", "Expected a complete account ID"));
         }
         Ok(Self { account })
@@ -187,7 +207,7 @@ impl<'a> Bind<'a> for Edit<'a> {
         let status = f.string("status")?;
         if !matches!(status, "open" | "active" | "closed") { return Err(Invalid::new("status", "Unknown issue status")); }
         let assignee = f.string("assignee")?;
-        if assignee.len() > 128 || assignee.contains('\0') { return Err(Invalid::new("assignee", "Expected a workspace member or an empty string")); }
+        if !assignee.is_empty() && !valid_account(assignee) { return Err(Invalid::new("assignee", "Expected a workspace member or an empty string")); }
         Ok(Self { draft: draft(&f)?, status, assignee, revision: f.u32("revision", 1, MAX - 1)? })
     }
 }
@@ -205,7 +225,7 @@ fn manager(db: &Database, req: &Request) -> Result<Json, Response> {
     Ok(space)
 }
 fn home(db: &Database, req: &Request) -> Reply {
-    if req.user().is_none() && !api(req) { return Ok(pages::welcome(req)); }
+    if account_id(req).is_none() && !api(req) { return Ok(pages::welcome(req)); }
     let user = account(req)?;
     let cursor = before(req, &["before"])?;
     let mut rows = db.query("SELECT w.id,w.name,CASE WHEN m.delegated = 1 THEN 'admin' ELSE m.role END AS role FROM triage_members m JOIN triage_workspaces w ON w.id = m.team_id WHERE m.account = ? AND m.team_id < ? ORDER BY m.team_id DESC LIMIT 13", vec![Json::string(user), Json::u32(cursor)])?;

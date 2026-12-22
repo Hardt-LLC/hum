@@ -322,7 +322,9 @@ impl<M: Copy> Component<M> for TaskList<'_> {
             let add = ui.post(&format!("/tasks{}", query)).visit("board").attr(Attr::Id, "add-task");
             if self.live { add.publish_via(&format!("/board/tasks{}", query), "/").empty(); } else { add.empty(); }
             let open = self.board.tasks.iter().filter(|task| !task.done).count();
-            ui.el(P).text(&format!("{} open · {} complete", open, self.board.tasks.len() - open));
+            let total = self.board.tasks.len();
+            let complete = total - open;
+            ui.el(P).text(&format!("{} open · {} complete", open, complete));
             ui.el(Nav).class("filters").label("Filter tasks").with(|ui| {
                 for (state, label) in [(None, "All"), (Some(false), "Open"), (Some(true), "Done")] {
                     let link = ui.el(A).href(&format!("/{}", suffix(state))).visit("tasks");
@@ -352,6 +354,13 @@ impl<M: Copy> Component<M> for TaskList<'_> {
                     }
                 });
             }
+            ui.disclosure("Board progress", false, self.live.then_some("release-board-progress"), |ui| {
+                if total == 0 {
+                    ui.el(P).text("Add a task to start tracking release progress.");
+                } else {
+                    ui.el(P).text(&format!("{}% of all release tasks are complete.", complete * 100 / total));
+                }
+            });
         });
     }
 }

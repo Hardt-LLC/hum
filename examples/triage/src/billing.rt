@@ -1,4 +1,4 @@
-//! The host runs each write handler in a single SQL transaction. The meter,
+//! Both transports run each write handler in a single SQL transaction. The meter,
 //! issued ticket and ticket activity commit together; the billing revision and
 //! its immutable ledger entry do likewise. No operation moves money.
 use super::*;

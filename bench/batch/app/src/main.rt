@@ -6,9 +6,13 @@ use hum::{Database, Json, Native, Request, Response, Router};
 const STEPS: &[(&str, &str)] = &[("counters", "CREATE TABLE counters(id INTEGER PRIMARY KEY, value INTEGER NOT NULL)")];
 const UPDATE: &str = "UPDATE counters SET value = value + ? WHERE id = ?";
 
+fn first_key(req: &Request) -> Result<u32, Response> {
+    req.params().u32("first").filter(|id| *id > 0 && *id <= 2147483644)
+        .ok_or_else(|| Response::error(400, "Invalid first key"))
+}
+
 fn mutate(db: &mut Database, req: &Request, grouped: bool) -> Result<Response, Response> {
-    let first = req.params().u32("first").filter(|id| *id > 0 && *id <= 2147483644)
-        .ok_or_else(|| Response::error(400, "Invalid first key"))?;
+    let first = first_key(req)?;
     let writes: Vec<_> = (0..4).map(|i| (UPDATE, vec![Json::u32(i + 1), Json::u32(first + i)])).collect();
     let counts = if grouped { db.execute_batch(&writes)? } else {
         let mut counts = Vec::with_capacity(writes.len());
@@ -26,6 +30,12 @@ fn main() -> std::io::Result<()> {
     app.try_post("/execute_batch/:first", |db, req| mutate(db, req, true));
     app.read("/probe", |db, _| match db.query("SELECT id FROM counters WHERE id = 0", vec![]) {
         Ok(rows) => Response::json(200, Json::Array(rows)), Err(error) => error,
+    });
+    app.read("/counters/:first", |db, req| {
+        match first_key(req).and_then(|first| db.query("SELECT id,value FROM counters WHERE id BETWEEN ? AND ? ORDER BY id",
+                vec![Json::u32(first), Json::u32(first + 3)])) {
+            Ok(rows) => Response::json(200, Json::Array(rows)), Err(error) => error,
+        }
     });
     match Native::from_args()? {
         Some(native) => native.serve_postgres(app, "bench", "native", STEPS),

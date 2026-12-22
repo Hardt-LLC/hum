@@ -17,6 +17,10 @@ const IMPRINT: Text = BRANDS.text("imprint");
 const FEATURES: Table = Table::new("catalog_features");
 const FEATURE_BRAND: Integer = FEATURES.integer("brand_id");
 const FEATURE_ITEM: Integer = FEATURES.integer("item_id");
+const NOTES: Table = Table::new("catalog_feature_notes");
+const NOTE_BRAND: Integer = NOTES.integer("brand_id");
+const NOTE_ITEM: Integer = NOTES.integer("item_id");
+const NOTE_BODY: Text = NOTES.text("note");
 
 hum::model! { struct Item(ITEMS) { id: i64 => ID, name: String => NAME, rank: i64 => RANK, brand_id: Option<i64> => ITEM_BRAND } }
 hum::model! { struct Brand(BRANDS) { id: i64 => BRAND_ID, name: String => BRAND_NAME, imprint: String => IMPRINT } }
@@ -252,6 +256,42 @@ fn feature(db: &mut Database, req: &Request) -> Response {
     }))
 }
 
+struct NotePage { brand: i64, page: BrandPage }
+impl<'a> Bind<'a> for NotePage {
+    fn bind(f: Fields<'a>) -> Result<Self, Invalid> {
+        f.only(&["brand_id", "after_id", "size"])?;
+        Ok(Self { brand: i64::from(f.u32("brand_id", 1, u32::MAX)?), page: BrandPage::parse(&f)? })
+    }
+}
+
+fn feature_notes(db: &Database, req: &Request) -> Response {
+    let args = match req.bind_query::<NotePage>() { Ok(args) => args, Err(error) => return error };
+    let key = FEATURE_BRAND.matches(NOTE_BRAND).and(FEATURE_ITEM.matches(NOTE_ITEM));
+    let fields = [(FEATURE_BRAND.column(), "brand_id"), (FEATURE_ITEM.column(), "item_id"), (NOTE_BODY.column(), "note")];
+    let query = FEATURES.left_join(NOTES, key).select(&fields).filter(FEATURE_BRAND.eq(args.brand))
+        .page(Keyset::Id(FEATURE_ITEM, args.page.after), Order::Asc, args.page.size);
+    match db.select(query) { Ok(rows) => Response::json(200, Json::Array(rows)), Err(error) => error }
+}
+
+struct FeatureNote<'a> { brand: i64, item: i64, note: &'a str }
+impl<'a> Bind<'a> for FeatureNote<'a> {
+    fn bind(f: Fields<'a>) -> Result<Self, Invalid> {
+        f.only(&["brand_id", "item_id", "note"])?;
+        Ok(Self { brand: i64::from(f.u32("brand_id", 1, u32::MAX)?), item: i64::from(f.u32("item_id", 1, u32::MAX)?),
+            note: f.text("note", 120)? })
+    }
+}
+
+fn annotate_feature(db: &mut Database, req: &Request) -> Response {
+    let input = match req.bind_json::<FeatureNote>() { Ok(input) => input, Err(error) => return error };
+    Response::from(db.transaction(|tx| {
+        let inserted = tx.execute("INSERT INTO catalog_feature_notes(brand_id,item_id,note) SELECT brand_id,item_id,? FROM catalog_features WHERE brand_id = ? AND item_id = ? ON CONFLICT (brand_id,item_id) DO NOTHING",
+            vec![Json::string(input.note), Json::i64(input.brand), Json::i64(input.item)])?;
+        tx.expect_one(inserted, "Feature is missing or already annotated")?;
+        Ok(Response::empty(201))
+    }))
+}
+
 struct Board<'a> { term: Option<&'a str>, min: Option<i64>, size: u32 }
 impl<'a> Bind<'a> for Board<'a> {
     fn bind(f: Fields<'a>) -> Result<Self, Invalid> {
@@ -338,6 +378,8 @@ fn main() -> std::io::Result<()> {
     app.read("/brands/matching-items", matching_items);
     app.read("/brands/featured", featured_items);
     app.read("/brands/feature-board", feature_board);
+    app.read("/brands/feature-notes", feature_notes);
+    app.post("/brands/feature-notes", annotate_feature);
     app.read("/brands/feature-stats", stats);
     app.post("/brands", add_brand);
     app.post("/brands/featured", feature);
@@ -352,5 +394,7 @@ fn main() -> std::io::Result<()> {
         Migration::Index("brand-item-index", "catalog_brand_item", ITEMS, &[ITEM_BRAND.column(), ID.column()]),
         Migration::Sql("featured-items", "CREATE TABLE catalog_features(brand_id BIGINT NOT NULL REFERENCES catalog_brands(id),item_id BIGINT NOT NULL REFERENCES catalog_items(id),PRIMARY KEY (brand_id,item_id))"),
         Migration::IndexNotNull("published-name-index", "catalog_published_name", ITEMS, &[ITEM_BRAND.column(), NAME.column()], ITEM_BRAND.column()),
+        Migration::Sql("feature-notes", "CREATE TABLE catalog_feature_notes(brand_id BIGINT NOT NULL,item_id BIGINT NOT NULL,note TEXT NOT NULL,FOREIGN KEY (brand_id,item_id) REFERENCES catalog_features(brand_id,item_id) ON DELETE CASCADE)"),
+        Migration::UniqueIndex("feature-note-key", "catalog_feature_note_key", NOTES, &[NOTE_BRAND.column(), NOTE_ITEM.column()]),
     ])
 }

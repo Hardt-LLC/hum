@@ -9,7 +9,7 @@ impl Layout for Shell<'_> {
                 ui.el(A).class("wordmark").href("/").text("Triage");
                 ui.el(Span).class("product-label").text("Shared issue inbox");
                 ui.el(Nav).label("Account navigation").with(|ui| {
-                    if self.req.user().is_some() { ui.el(A).href("/").text("Workspaces"); }
+                    if account_id(self.req).is_some() { ui.el(A).href("/").text("Workspaces"); }
                     if self.req.has_browser_session() { ui.post("/_hum/session").with(|ui| {
                         ui.el(Button).class("bar-button").attr(Attr::Name, "logout").attr(Attr::Value, "1").text("Sign out");
                     }); }
@@ -19,7 +19,7 @@ impl Layout for Shell<'_> {
         ui.el(Main).attr(Attr::Id, "main").attr(Attr::TabIndex, "-1").with(content);
         ui.el(Footer).class("foot").with(|ui| {
             ui.el(Span).text("Triage / Team operations");
-            if let Some(who) = self.req.user() { ui.el(Span).text(&format!("Signed in as {}", display(who))); }
+            if let Some(who) = account_id(self.req) { ui.el(Span).text(&format!("Signed in as {}", display(who))); }
         });
     }
 }
@@ -101,7 +101,7 @@ fn recovery(ui: &mut Page, req: &Request) {
                     }
                 }
                 for (key, label) in [("status", "Status"), ("assignee", "Assignment")] {
-                    if let Some(s) = form.single(key).filter(|v| v.len() <= 128) {
+                    if let Some(s) = form.single(key).filter(|v| v.len() <= MAX_ACCOUNT) {
                         ui.el(P).class("meta").text(&format!("{}: {}", label, if key == "status" { status_name(s) } else { display(s) }));
                     }
                 }
@@ -270,7 +270,7 @@ pub(super) fn dashboard(req: &Request, space: &Json, people: &[Json], log: &[Jso
                     if used < SEAT_LIMIT {
                         ui.el(P).text("Ask for the account ID on their Workspaces page. The invitation appears there; no email is sent.");
                         ui.post(&format!("{}/invites", path)).class("fields").with(|ui| {
-                            input(ui, "account", "Account ID", "", "128"); ui.el(Button).text("Send invitation");
+                            input(ui, "account", "Account ID", "", "135"); ui.el(Button).text("Send invitation");
                         });
                     } else { ui.el(P).text("All seats are reserved. Cancel an unused invitation or remove an unassigned member before inviting someone new."); }
                 });
@@ -497,7 +497,7 @@ fn comment_form(ui: &mut Page, path: &str, who: &str, body: &str, invalid: bool)
 }
 fn failed_comment(ui: &mut Page, req: &Request, message: &str, invalid: bool) {
     ui.el(H1).text("Comment not posted");
-    let who = match req.user() {
+    let who = match account_id(req) {
         Some(who) if req.form().and_then(|f| f.single("form_account")) == Some(who) => who,
         _ => { ui.el(P).class("lede").attr(Attr::Role, "alert").text(ACCOUNT_CHANGED); back(ui, req); return; }
     };
@@ -539,7 +539,7 @@ pub(super) fn discussion(req: &Request, space: &Json, issue: &Json, rows: &[Json
             ui.el(Section).class("station").attr(Attr::Id, "new-comment").with(|ui| {
                 kicker(ui, "Workspace only"); ui.el(H2).text("Add a comment");
                 ui.el(P).text("Comments cannot be edited or removed. Posting does not change the issue status or revision.");
-                comment_form(ui, &thread, req.user().unwrap(), draft.unwrap_or(""), false);
+                comment_form(ui, &thread, account_id(req).unwrap(), draft.unwrap_or(""), false);
             });
         });
     })

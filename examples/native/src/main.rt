@@ -1,7 +1,7 @@
 //! The same route table can run as a host worker or as a native TCP server.
 #![dialect(Rust)]
 
-use hum::{Json, Native, Policy, Request, Response, Router, Tag};
+use hum::{Json, Native, Policy, Request, Response, Router, Tag, routes};
 use hum::middleware::RateLimit;
 use std::io;
 
@@ -25,20 +25,20 @@ fn increment(value: &mut u32, req: &Request) -> Response {
 fn main() -> io::Result<()> {
     let native = Native::from_args()?;
     let mut app = Router::new(0u32);
-    app.read("/", home);
-    app.read("/api/count", count);
-    app.post("/api/count", increment);
+    routes!(app;
+        "/" => { read: home },
+        "/api/count" => { read: count, post: increment },
+        // The key and its session share roles, but only a session passes this policy.
+        "/api/session" [require(Policy::Session)] => {
+            read: |_, req| Response::json(200, Json::string(req.user().unwrap())),
+        },
+    );
     app.guarded_group("/api/access/:owner", |_, req| {
         let owner = req.params().single("owner").unwrap();
         if req.can_manage(owner, "operator") { None } else { Some(Response::error(403, "Owner or operator required")) }
     }, |access| access.read("/", |_, req| Response::json(200, Json::object(vec![
         ("user", Json::string(req.user().unwrap())), ("session", Json::Bool(req.has_session())),
     ]))));
-    // A native handle carries the key's roles, but only a session passes this policy.
-    app.group("/api/session", |account| {
-        account.require(Policy::Session);
-        account.read("/", |_, req| Response::json(200, Json::string(req.user().unwrap())));
-    });
     // Only the numeric bounds are constant. Never cache the current count or identity.
     app.group("/api/limits", |limits| {
         limits.require(Policy::AllRoles(&["operator"]));
