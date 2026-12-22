@@ -13,7 +13,7 @@ function statement(db, mode, sql, count) {
   let {source} = staticStatement(mode, sql, count);
   // SQLite INTEGER already stores signed 64-bit values. STRICT tables reject
   // BIGINT. Translate only the additive declaration, never the ledger text.
-  if (mode === 'migrate') source = source.replace(/^(ALTER TABLE [a-z_][a-z_0-9]* ADD COLUMN [a-z_][a-z_0-9]* )BIGINT(?= NOT NULL DEFAULT -?\d+$|$)/i, '$1INTEGER');
+  if (mode === 'migrate') source = source.replace(/^(ALTER\s+TABLE\s+[a-z_]\w*\s+ADD\s+COLUMN\s+[a-z_]\w*\s+)BIGINT(?=\s|;|$)/i, '$1INTEGER');
   const stmt = db.prepare(source);
   if (stmt.sourceSQL.trim() !== source) throw invalid();
   return stmt;
@@ -28,17 +28,20 @@ function authorize(action, first, second) {
   return constants.SQLITE_OK;
 }
 
-function history(db, steps) {
+function history(db, steps, reviewed) {
   if (db.prepare('PRAGMA application_id').get().application_id !== appId ||
       db.prepare("SELECT sql FROM sqlite_schema WHERE name='hum_migrations'").get()?.sql !== ledger ||
       db.prepare('PRAGMA journal_mode').get().journal_mode !== 'delete') throw invalid();
-  return appliedPrefix(db.prepare('SELECT step,id,sql FROM hum_migrations ORDER BY step').iterate(), steps);
+  return appliedPrefix(db.prepare('SELECT step,id,sql FROM hum_migrations ORDER BY step').iterate(), steps, reviewed);
 }
 
-export function appliedMigrations(path, steps) {
+export function appliedMigrations(path, steps, reviewed) {
   if (!path || path === ':memory:' || path.includes('\0')) throw invalid();
   path = resolve(path);
-  if (!existingFile(path)) return 0;
+  if (!existingFile(path)) {
+    if (reviewed !== undefined) throw invalid();
+    return 0;
+  }
   // Even a read-only SQLite handle can create -wal and -shm on first read.
   // Header offsets 18 and 19 are the write and read format versions.
   const fd = openSync(path, 'r');
@@ -49,11 +52,12 @@ export function appliedMigrations(path, steps) {
   const db = new DatabaseSync(path, {readOnly:true});
   try {
     db.exec('PRAGMA trusted_schema=OFF; BEGIN');
-    return history(db, steps);
+    return history(db, steps, reviewed);
   } finally { db.close(); }
 }
 
-function configure(db, fresh, steps) {
+function configure(db, fresh, steps, reviewed) {
+  if (fresh && reviewed !== undefined) throw invalid();
   // Older node:sqlite releases silently stop at the first NUL in TEXT.
   if (!db.setAuthorizer || db.prepare('SELECT char(65,0,66) AS sample').get().sample !== 'A\0B') {
     throw new Error('SQL routers require Node 24.16+ LTS or 26.1+.', {cause: 'unsupported'});
@@ -71,7 +75,7 @@ function configure(db, fresh, steps) {
   });
   db.exec('PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL; PRAGMA fullfsync=ON; PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE');
   if (fresh) db.exec(`PRAGMA application_id=${appId}; ${ledger}`);
-  let next = fresh ? 0 : history(db, steps);
+  let next = fresh ? 0 : history(db, steps, reviewed);
   const record = db.prepare('INSERT INTO hum_migrations(step,id,sql) VALUES (?,?,?)');
   while (next < steps.length) {
     const {id, sql} = steps[next++];
@@ -92,11 +96,11 @@ function query(stmt, fields, params) {
   return rows.result();
 }
 
-export function openSql(path, migrations, expectedFile) {
+export function openSql(path, migrations, expectedFile, reviewed) {
   let db, file;
   try {
-    migrationsValid(migrations);
-    ({db, file} = openSqliteFile(path, expectedFile, (conn, fresh) => configure(conn, fresh, migrations)));
+    migrationsValid(migrations, reviewed);
+    ({db, file} = openSqliteFile(path, expectedFile, (conn, fresh) => configure(conn, fresh, migrations, reviewed)));
   } catch (err) {
     if (err.cause === 'unsupported') throw err;
     throw new Error('Could not open or migrate SQL database');

@@ -224,81 +224,117 @@ impl Config {
     }
 }
 
-// A reconnect still owns one permit while the handshake and migration run.
-enum Slot { Idle(Box<Connection>), Vacant }
+// A permit keeps its original class across handoff, failed COMMIT and reconnect.
+// Primary serves both methods in an unsplit pool, only writes in a split pool.
+#[derive(Clone, Copy, PartialEq)]
+enum Group { Primary, Reader, Flex }
 
+impl Group {
+    fn config(self, base: Config) -> Config {
+        match self {
+            Self::Primary => base,
+            Self::Reader => Config { application: "hum-native-reader", ..base },
+            Self::Flex => Config { application: "hum-native-flex", ..base },
+        }
+    }
+}
+
+type Slot = Option<Box<Connection>>;
 struct Available {
-    slots: VecDeque<Slot>,
-    waiters: Vec<usize>, // FIFO worker IDs; at most one pending request per worker
-    grants: Vec<Option<Slot>>,
+    slots: [VecDeque<Box<Connection>>; 3],
+    vacant: [usize; 3],
+    waiters: Vec<(usize, Group)>,
+    grants: Vec<Option<(Group, Slot)>>,
 }
 
 impl Available {
-    // Assign the permit before waking the worker. Two returns can now wake
-    // two readers even if the first has not yet been scheduled.
-    fn give(&mut self, slot: Slot) -> Option<usize> {
-        if self.waiters.is_empty() {
-            self.slots.push_back(slot);
-            None
-        } else {
-            let worker = self.waiters.remove(0);
-            self.grants[worker] = Some(slot);
+    fn new(sizes: [usize; 3], workers: usize) -> Self {
+        Self { slots: sizes.map(VecDeque::with_capacity), vacant: [0; 3], waiters: Vec::with_capacity(workers),
+            grants: (0..workers).map(|_| None).collect() }
+    }
+
+    fn take(&mut self, group: Group) -> Option<(Group, Slot)> {
+        // Do not strand a live session when PostgreSQL refuses new logins.
+        for eligible in [group, Group::Flex] {
+            if let Some(conn) = self.slots[eligible as usize].pop_front() { return Some((eligible, Some(conn))); }
+        }
+        for eligible in [group, Group::Flex] {
+            let vacant = &mut self.vacant[eligible as usize];
+            if *vacant != 0 { *vacant -= 1; return Some((eligible, None)); }
+        }
+        None
+    }
+
+    // Passing an ineligible waiter must not change its place for a future
+    // flexible grant. Assign before waking; never race a fresh checkout.
+    fn give(&mut self, group: Group, slot: Slot) -> Option<usize> {
+        if let Some(i) = self.waiters.iter().position(|(_, wanted)| group == Group::Flex || group == *wanted) {
+            let (worker, _) = self.waiters.remove(i);
+            self.grants[worker] = Some((group, slot));
             Some(worker)
+        } else {
+            if let Some(conn) = slot { self.slots[group as usize].push_back(conn); }
+            else { self.vacant[group as usize] += 1; }
+            None
         }
     }
 }
 
 struct Pool {
     config: Config,
+    split: bool,
     available: Mutex<Available>,
-    // A worker can have at most one outstanding checkout. Wake only the
-    // FIFO head, rather than making every waiter contend on each return.
     changed: Vec<Condvar>,
 }
 
 impl Pool {
-    fn open(config: Config, size: usize, workers: usize) -> io::Result<Arc<Self>> {
-        let mut slots = VecDeque::with_capacity(size);
-        for _ in 0..size { slots.push_back(Slot::Idle(config.startup()?)); }
-        let changed = (0..workers).map(|_| Condvar::new()).collect();
-        let grants = (0..workers).map(|_| None).collect();
-        Ok(Arc::new(Self { config, changed,
-            available: Mutex::new(Available { slots, grants, waiters: Vec::with_capacity(workers) }) }))
+    fn open(config: Config, size: usize, native: &Native) -> io::Result<Arc<Self>> {
+        let sizes = [size - native.pg_readers, native.pg_readers - native.pg_burst, native.pg_burst];
+        let mut state = Available::new(sizes, native.workers);
+        for group in [Group::Primary, Group::Reader, Group::Flex] {
+            let index = group as usize;
+            for _ in 0..sizes[index] { state.slots[index].push_back(group.config(config).startup()?); }
+        }
+        let changed = (0..native.workers).map(|_| Condvar::new()).collect();
+        Ok(Arc::new(Self { config, split: native.pg_readers != 0, changed, available: Mutex::new(state) }))
     }
 
-    fn take(&self, worker: usize, wait: Duration) -> Option<Slot> {
+    fn take(&self, worker: usize, group: Group) -> Option<(Group, Slot)> {
         let mut state = self.available.lock().unwrap();
-        if let Some(slot) = state.slots.pop_front() { return Some(slot); }
-        state.waiters.push(worker);
-        let (mut state, _) = self.changed[worker].wait_timeout_while(state, wait, |s| s.grants[worker].is_none()).unwrap();
-        // The lock decides a timeout racing a return. Never abandon a grant.
+        if let Some(slot) = state.take(group) { return Some(slot); }
+        state.waiters.push((worker, group));
+        let (mut state, _) = self.changed[worker].wait_timeout_while(state, Duration::from_secs(2), |s| s.grants[worker].is_none()).unwrap();
+        // A worker has only one outstanding checkout. A concurrent grant wins.
         if let Some(slot) = state.grants[worker].take() { return Some(slot); }
-        let index = state.waiters.iter().position(|id| *id == worker).unwrap();
+        let index = state.waiters.iter().position(|(id, _)| *id == worker).unwrap();
         state.waiters.remove(index);
         None
     }
 
-    fn release(&self, slot: Slot) {
-        let wake = self.available.lock().unwrap().give(slot);
+    fn release(&self, group: Group, slot: Slot) {
+        let wake = self.available.lock().unwrap().give(group, slot);
         if let Some(worker) = wake { self.changed[worker].notify_one(); }
     }
 
-    fn checkout(&self, worker: usize) -> Option<Box<Connection>> {
-        if let Slot::Idle(conn) = self.take(worker, Duration::from_secs(2))? { return Some(conn); }
-        let fresh = self.config.connect(); // No pool lock across any socket operation.
-        if fresh.is_none() { self.release(Slot::Vacant); }
-        fresh
+    fn checkout(&self, worker: usize, read: bool) -> Option<(Group, Box<Connection>)> {
+        let wanted = if read && self.split { Group::Reader } else { Group::Primary };
+        let (group, slot) = self.take(worker, wanted)?;
+        if let Some(conn) = slot { return Some((group, conn)); }
+        // Reopening owns the same permit, without holding the queue lock.
+        let fresh = group.config(self.config).connect();
+        if fresh.is_none() { self.release(group, None); }
+        fresh.map(|conn| (group, conn))
     }
 }
 
-enum Session { Ready(Box<Connection>), Reconnect(Config), Checkout(Arc<Pool>, usize) }
+enum Session { Ready(Group, Box<Connection>), Reconnect(Config), Checkout(Arc<Pool>, usize, bool) }
 
 impl Session {
-    fn connection(self) -> Option<Box<Connection>> {
+    fn connection(self) -> Option<(Group, Box<Connection>)> {
         match self {
-            Self::Ready(conn) => Some(conn),
-            Self::Reconnect(config) => config.connect(),
-            Self::Checkout(pool, worker) => pool.checkout(worker),
+            Self::Ready(group, conn) => Some((group, conn)),
+            Self::Reconnect(config) => config.connect().map(|conn| (Group::Primary, conn)),
+            Self::Checkout(pool, worker, read) => pool.checkout(worker, read),
         }
     }
 }
@@ -330,19 +366,19 @@ pub(crate) struct Lease {
 impl Lease {
     pub(crate) fn with<T>(&self, run: impl FnOnce(&mut Connection) -> Option<T>) -> Option<T> {
         let session = self.session.take()?;
-        let start = if self.timed && !matches!(session, Session::Ready(_)) { Some(Instant::now()) } else { None };
+        let start = if self.timed && !matches!(session, Session::Ready(_, _)) { Some(Instant::now()) } else { None };
         let connection = session.connection();
         if self.timed && self.timing.get().is_none() {
             self.timing.set(Some(Timing { pool: start.map(micros).unwrap_or(0), sql: 0, end: None }));
         }
-        let mut connection = connection?;
+        let (group, mut connection) = connection?;
         let start = if self.timed { Some(Instant::now()) } else { None };
         let result = run(&mut connection);
         if let (Some(at), Some(mut t)) = (start, self.timing.get()) {
             t.sql += micros(at);
             self.timing.set(Some(t));
         }
-        self.session.set(Some(Session::Ready(connection)));
+        self.session.set(Some(Session::Ready(group, connection)));
         result
     }
 }
@@ -350,18 +386,18 @@ impl Lease {
 enum Supply { Dedicated(Config, Option<Box<Connection>>), Shared(Arc<Pool>, usize) }
 
 impl Supply {
-    fn session(&mut self) -> Session {
+    fn session(&mut self, read: bool) -> Session {
         match self {
-            Self::Dedicated(config, idle) => idle.take().map(Session::Ready).unwrap_or(Session::Reconnect(*config)),
-            Self::Shared(pool, worker) => Session::Checkout(pool.clone(), *worker),
+            Self::Dedicated(config, idle) => idle.take().map(|conn| Session::Ready(Group::Primary, conn)).unwrap_or(Session::Reconnect(*config)),
+            Self::Shared(pool, worker) => Session::Checkout(pool.clone(), *worker, read),
         }
     }
 
-    fn release(&mut self, conn: Box<Connection>) {
+    fn release(&mut self, group: Group, conn: Box<Connection>) {
         let idle = if conn.state == b'I' { Some(conn) } else { drop(conn); None };
         match self {
             Self::Dedicated(_, slot) => *slot = idle,
-            Self::Shared(pool, _) => pool.release(idle.map(Slot::Idle).unwrap_or(Slot::Vacant)),
+            Self::Shared(pool, _) => pool.release(group, idle),
         }
     }
 }
@@ -369,7 +405,6 @@ impl Supply {
 struct Lane<'a> {
     routes: &'a Routes<Database>,
     supply: Supply,
-    readers: Option<Supply>,
     timed: bool,
 }
 
@@ -378,9 +413,7 @@ impl Handler for Lane<'_> {
         // A new request may reconnect on its first SQL call. Static routes do
         // not depend on recovery and an ambiguous write is never replayed.
         let read = matches!(head.method, "GET" | "HEAD" | "OPTIONS");
-        // Select once: a lease must go back to its own queue, even after a failed commit.
-        let supply = if read { self.readers.as_mut().unwrap_or(&mut self.supply) } else { &mut self.supply };
-        let lease = Rc::new(Lease { session: Cell::new(Some(supply.session())), timed: self.timed, timing: Cell::new(None) });
+        let lease = Rc::new(Lease { session: Cell::new(Some(self.supply.session(read))), timed: self.timed, timing: Cell::new(None) });
         let guard = Rc::new(Cell::new(false));
         let mut db = Database { blocked: guard.clone(), read_only: read, calls: Cell::new(0), postgres: Some(lease.clone()) };
         let response = checked(self.routes.handle_local(&mut db, head.method, head.target, head.media, body, head.user, head.roles, head.session));
@@ -389,13 +422,13 @@ impl Handler for Lane<'_> {
         *timing = lease.timing.get();
         match lease.session.take() {
             None => Response::error(503, "PostgreSQL unavailable"),
-            Some(Session::Reconnect(_) | Session::Checkout(_, _)) => {
+            Some(Session::Reconnect(_) | Session::Checkout(_, _, _)) => {
                 if dispatch::sql_status(response.status(), failed) != response.status() { Response::error(500, "Database operation failed") }
                 else { response }
             },
-            Some(Session::Ready(mut connection)) => {
+            Some(Session::Ready(group, mut connection)) => {
                 let reply = connection.finish(response, failed, read, timing);
-                supply.release(connection);
+                self.supply.release(group, connection);
                 reply
             },
         }
@@ -416,16 +449,12 @@ impl Native {
         let config = Config { endpoint, user, database, steps, application: if self.pg_readers == 0 { "hum-native" } else { "hum-native-writer" } };
         let mut lanes = Vec::with_capacity(self.workers);
         if let Some(size) = self.pg_pool {
-            let pool = Pool::open(config, size - self.pg_readers, self.workers)?;
-            let reserved = if self.pg_readers == 0 { None } else {
-                Some(Pool::open(Config { application: "hum-native-reader", ..config }, self.pg_readers, self.workers)?)
-            };
+            let pool = Pool::open(config, size, &self)?;
             for worker in 0..self.workers {
-                lanes.push(Lane { routes: &routes, timed: self.timing, supply: Supply::Shared(pool.clone(), worker),
-                    readers: reserved.as_ref().map(|pool| Supply::Shared(pool.clone(), worker)) });
+                lanes.push(Lane { routes: &routes, timed: self.timing, supply: Supply::Shared(pool.clone(), worker) });
             }
         } else {
-            for _ in 0..self.workers { lanes.push(Lane { routes: &routes, timed: self.timing, supply: Supply::Dedicated(config, Some(config.startup()?)), readers: None }); }
+            for _ in 0..self.workers { lanes.push(Lane { routes: &routes, timed: self.timing, supply: Supply::Dedicated(config, Some(config.startup()?)) }); }
         }
         self.workers(lanes)
     }
@@ -433,18 +462,25 @@ impl Native {
 
 #[cfg(test)]
 #[test]
-fn two_returns_grant_two_fifo_waiters_before_either_resumes() {
-    let mut state = Available { slots: VecDeque::new(), waiters: vec![2, 0, 1], grants: vec![None, None, None] };
-    assert_eq!(state.give(Slot::Vacant), Some(2));
-    assert_eq!(state.give(Slot::Vacant), Some(0));
-    assert!(state.slots.is_empty());
-    assert!(state.grants[1].is_none());
-    assert!(matches!(state.grants[0].take(), Some(Slot::Vacant)));
-    assert_eq!(state.give(Slot::Vacant), Some(1));
-    assert!(matches!(state.grants[2].take(), Some(Slot::Vacant)));
-    assert!(matches!(state.grants[1].take(), Some(Slot::Vacant)));
-    assert_eq!(state.give(Slot::Vacant), None);
-    assert!(matches!(state.slots.pop_front(), Some(Slot::Vacant)));
+fn permits_wake_the_oldest_eligible_worker_before_any_resume() {
+    use Group::{Flex, Primary, Reader};
+    let mut state = Available::new([1, 1, 1], 4);
+    state.waiters.extend([(2, Primary), (0, Reader), (1, Primary)]);
+    assert_eq!(state.give(Reader, None), Some(0));
+    assert_eq!(state.give(Flex, None), Some(2));
+    assert!(state.take(Primary).is_none());
+    assert_eq!(state.give(Primary, None), Some(1));
+    assert!(matches!(state.grants[0].take(), Some((Reader, None))));
+    assert!(matches!(state.grants[2].take(), Some((Flex, None))));
+    assert!(matches!(state.grants[1].take(), Some((Primary, None))));
+    state.waiters.extend([(3, Reader), (2, Primary)]);
+    assert_eq!(state.give(Flex, None), Some(3));
+    assert_eq!(state.give(Reader, None), None);
+    assert!(state.take(Primary).is_none());
+    assert_eq!(state.give(Primary, None), Some(2));
+    assert_eq!(state.give(Flex, None), None);
+    assert!(matches!(state.take(Reader), Some((Reader, None))));
+    assert!(matches!(state.take(Primary), Some((Flex, None))));
 }
 #[cfg(test)]
 #[test]

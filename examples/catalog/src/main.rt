@@ -20,6 +20,7 @@ const FEATURE_ITEM: Integer = FEATURES.integer("item_id");
 
 hum::model! { struct Item(ITEMS) { id: i64 => ID, name: String => NAME, rank: i64 => RANK, brand_id: Option<i64> => ITEM_BRAND } }
 hum::model! { struct Brand(BRANDS) { id: i64 => BRAND_ID, name: String => BRAND_NAME, imprint: String => IMPRINT } }
+hum::model! { struct FeatureLink(FEATURES) { brand: i64 => FEATURE_BRAND, item: i64 => FEATURE_ITEM } }
 
 impl Brand {
     fn json(self) -> Json {
@@ -34,6 +35,13 @@ fn number(n: Option<i64>) -> Json { n.map_or(Json::Null, Json::i64) }
 fn cursor(f: &Fields<'_>, name: &'static str) -> Result<i64, Invalid> {
     f.i64(name, -9007199254740991, 9007199254740991)
 }
+fn item_order(f: &Fields<'_>, default: Order) -> Result<Order, Invalid> {
+    if !f.has("order") { return Ok(default); }
+    match f.text("order", 4)? {
+        "asc" => Ok(Order::Asc), "desc" => Ok(Order::Desc), _ => Err(Invalid::new("order", "Use asc or desc")),
+    }
+}
+
 struct Browse { after: Option<(i64, i64)>, order: Order, size: u32 }
 
 impl<'a> Bind<'a> for Browse {
@@ -42,11 +50,7 @@ impl<'a> Bind<'a> for Browse {
         let after = if f.has("after_rank") || f.has("after_id") {
             Some((cursor(&f, "after_rank")?, cursor(&f, "after_id")?))
         } else { None };
-        let order = if f.has("order") {
-            match f.text("order", 4)? {
-                "asc" => Order::Asc, "desc" => Order::Desc, _ => return Err(Invalid::new("order", "Use asc or desc")),
-            }
-        } else { Order::Asc };
+        let order = item_order(&f, Order::Asc)?;
         Ok(Self { after, order, size: if f.has("size") { f.u32("size", 1, 256)? } else { 32 } })
     }
 }
@@ -186,10 +190,23 @@ fn brand_page(db: &Database, select: Select<'_, Brand>, args: BrandPage) -> Resp
     }
 }
 
+struct FeaturedPage<'a> { min_item_id: Option<i64>, order: Order, items: ItemPage<'a> }
+impl<'a> Bind<'a> for FeaturedPage<'a> {
+    fn bind(f: Fields<'a>) -> Result<Self, Invalid> {
+        f.only(&["min_item_id", "publisher_id", "name", "min_rank", "order", "after_id", "size"])?;
+        let mut items = ItemPage::parse(&f)?;
+        if f.has("publisher_id") { items.filters.push(ITEM_BRAND.eq(cursor(&f, "publisher_id")?)); }
+        Ok(Self { min_item_id: if f.has("min_item_id") { Some(cursor(&f, "min_item_id")?) } else { None },
+            order: item_order(&f, Order::Desc)?, items })
+    }
+}
+
 fn featured_items(db: &Database, req: &Request) -> Response {
-    let args = match req.bind_query::<BrandPage>() { Ok(v) => v, Err(e) => return e };
+    let args = match req.bind_query::<FeaturedPage>() { Ok(v) => v, Err(e) => return e };
+    let link = args.min_item_id.map(|n| FEATURE_ITEM.ge(n));
     brand_groups(db, BRANDS.left_join(FEATURES, BRAND_ID.matches(FEATURE_BRAND))
-        .through::<Brand, Item>(FEATURE_ITEM, ID, Order::Desc, args.after, args.size))
+        .through_where::<Brand, FeatureLink, Item>(FEATURE_ITEM, ID, args.order, link.as_slice(), &args.items.filters,
+            args.items.page.after, args.items.page.size))
 }
 
 fn brand_items(db: &Database, req: &Request) -> Response {

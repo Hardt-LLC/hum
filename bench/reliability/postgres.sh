@@ -42,7 +42,9 @@ for ((i=0; i<60; i++)); do
 done
 [[ $i -lt 60 ]] || { echo 'Private PostgreSQL did not start.' >&2; exit 1; }
 docker exec "$pg" psql -Xq -v ON_ERROR_STOP=1 -U postgres \
-    -c "CREATE ROLE drill LOGIN PASSWORD 'disposable'" -c 'CREATE DATABASE drill OWNER drill' >&2
+    -c "CREATE ROLE drill LOGIN PASSWORD 'disposable'" \
+    -c "CREATE ROLE drill_replacement LOGIN PASSWORD 'disposable' IN ROLE drill" \
+    -c 'CREATE DATABASE drill OWNER drill' >&2
 # The driver reports the precise mutation/recovery boundaries. Only these two
 # fixed records can request a container action; the child cannot run Docker.
 docker exec "$runner" timeout --kill-after=5s "$((seconds + 150))s" node /opt/hum/host/drill-postgres.mjs "$seconds" "$clients" "$image" "$postgres" |

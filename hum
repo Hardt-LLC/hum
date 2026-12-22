@@ -33,7 +33,7 @@ usage() {
         echo 'Apply model changes: ./hum generate models <name> <schema.json> --update [--previous old.json] --apply' >&2
     fi
     echo 'Check an app: ./hum fmt [package] [--check] | ./hum check [package] | ./hum openapi [package] | ./hum routes [package] [--json]' >&2
-    echo 'Manage an app: ./hum doctor | ./hum add {postgres|identity|websocket|redis|s3} ... | ./hum migrate [package] [--status|--check]' >&2
+    echo 'Manage an app: ./hum doctor | ./hum add {postgres|identity|websocket|redis|s3} ... | ./hum migrate [package] [--status|--check|--manifest]' >&2
     echo 'Dependencies: ./hum package {search|versions|install|update|list|status|verify|restore} ... | ./hum pg-tunnel {up|socket|down} NAME' >&2
     echo 'Issue an HTTP access key: ./hum key USER KEY_FILE [--roles ROLE[,ROLE...]]' >&2
     echo 'Deploy a private release: ./hum deploy IMAGE [--keys|--identity] [--rollback-from CURRENT_IMAGE_ID] [--apply]' >&2
@@ -175,8 +175,8 @@ if [[ -n ${HUM_VISITS+x} ]]; then
             fi ;;
     esac
 fi
-if [[ -n ${HUM_NATIVE_KEYS+x}${HUM_NATIVE_SESSION_TTL+x}${HUM_NATIVE_RATE_LIMIT+x}${HUM_NATIVE_TIMING+x} && ( $command = dev || $command = watch || $command = serve ) ]]; then
-    echo 'HUM_NATIVE_KEYS, HUM_NATIVE_SESSION_TTL, HUM_NATIVE_RATE_LIMIT and HUM_NATIVE_TIMING require ./hum native. Use HUM_KEYS for hosted access keys.' >&2
+if [[ -n ${HUM_NATIVE_KEYS+x}${HUM_NATIVE_SESSION_TTL+x}${HUM_NATIVE_RATE_LIMIT+x}${HUM_NATIVE_TIMING+x}${HUM_NATIVE_PG_BURST+x} && ( $command = dev || $command = watch || $command = serve ) ]]; then
+    echo 'HUM_NATIVE_KEYS, HUM_NATIVE_SESSION_TTL, HUM_NATIVE_RATE_LIMIT, HUM_NATIVE_TIMING and HUM_NATIVE_PG_BURST require ./hum native. Use HUM_KEYS for hosted access keys.' >&2
     exit 1
 fi
 case "$command" in
@@ -198,12 +198,12 @@ if [[ $command = openapi || $command = routes ]]; then
     fi
 fi
 if [[ $command = migrate ]]; then
-    if [[ $package = --status || $package = --check ]]; then
+    if [[ $package = --status || $package = --check || $package = --manifest ]]; then
         [[ $# = 2 ]] || usage
         set -- migrate "$default" "$package"
         package=$default
     fi
-    [[ $# -le 2 || ( $# = 3 && ( $3 = --status || $3 = --check ) ) ]] || usage
+    [[ $# -le 2 || ( $# = 3 && ( $3 = --status || $3 = --check || $3 = --manifest ) ) ]] || usage
 fi
 if [[ $command = fmt ]]; then
     mode=write
@@ -236,8 +236,8 @@ case "$command" in
             if (( ${#tests[@]} )); then exec node --test "${tests[@]}"; fi
             exit 0
         fi
-        build test examples/desk examples/counter examples/server examples/api examples/ledger examples/gateway examples/native examples/dispatch examples/jobs examples/catalog examples/fieldnotes examples/relay examples/triage examples/oncall site bench/routes bench/service/app bench/service/codec bench/reliability/app
-        exec node --test bench/service/{client,regression}.test.mjs tests/{auth,board,catalog,dispatch,fieldnotes,files,gateway,generate,http,identity,jobs,ledger,live,native,new,oncall,operations,package,pg-tunnel,policy,postgres,records,redis,relay,s3,security,service,sql,state,store,streams,tools,triage,watch}.test.mjs ;;
+        build test examples/desk examples/counter examples/server examples/api examples/ledger examples/gateway examples/native examples/dispatch examples/jobs examples/catalog examples/fieldnotes examples/relay examples/triage examples/oncall site bench/routes bench/service/app bench/service/codec bench/batch/app bench/reliability/app
+        exec node --test bench/batch/driver.test.mjs bench/service/{client,regression}.test.mjs tests/{auth,board,catalog,dispatch,fieldnotes,files,gateway,generate,http,identity,jobs,ledger,live,native,new,oncall,operations,package,pg-tunnel,policy,postgres,records,redis,relay,s3,security,service,sql,state,store,streams,tools,triage,watch}.test.mjs ;;
     watch)
         [[ $# -le 3 ]] || usage
         exec node host/watch.mjs "$package" "${@:3}" ;;
@@ -262,7 +262,8 @@ case "$command" in
         [[ $# -le 3 && $port =~ ^[1-9][0-9]{0,4}$ && $port -le 65535 ]] || usage
         if [[ -n ${HUM_KEYS+x}${HUM_IDENTITY+x}${HUM_AUTH_MODE+x}${HUM_ACCOUNTS+x}${HUM_MAIL_DIR+x}${HUM_ORIGIN+x}${HUM_CORS_ORIGINS+x}${HUM_REQUESTS_PER_MINUTE+x}${HUM_SESSION_SECONDS+x} ||
               -n ${HUM_DATABASE+x}${HUM_READERS+x}${HUM_WRITERS+x}${HUM_UPLOAD_DIR+x}${HUM_S3+x}${HUM_STATIC_DIR+x}${HUM_LOG+x}${HUM_METRICS+x} ||
-              -n ${HUM_REDIS+x}${HUM_REDIS_NAMESPACE+x}${HUM_JOB_ROLE+x}${HUM_PAGE_SCRIPT+x}${HUM_TRUST_TRACEPARENT+x}${HUM_OTLP_TRACES_URL+x}${HUM_PRE_DRAIN_MS+x} ]]; then
+              -n ${HUM_REDIS+x}${HUM_REDIS_NAMESPACE+x}${HUM_JOB_ROLE+x}${HUM_PAGE_SCRIPT+x}${HUM_TRUST_TRACEPARENT+x}${HUM_OTLP_TRACES_URL+x}${HUM_PRE_DRAIN_MS+x} ||
+              -n ${HUM_MIGRATIONS_COMPAT+x}${HUM_INSTANCE_ID+x} ]]; then
             echo 'The experimental native listener does not provide host services or host authentication. Use HUM_NATIVE_KEYS for native bearer access.' >&2
             exit 2
         fi ;;
@@ -304,6 +305,10 @@ if [[ $command = native ]]; then
     fi
     if [[ -n ${HUM_NATIVE_PG_READERS+x} ]] && [[ ! $HUM_NATIVE_PG_READERS =~ ^[1-7]$ || $HUM_NATIVE_PG_READERS -ge ${HUM_NATIVE_PG_POOL:-0} ]]; then
         echo 'HUM_NATIVE_PG_READERS requires HUM_NATIVE_PG_POOL and must reserve at least one session for writes.' >&2
+        exit 2
+    fi
+    if [[ -n ${HUM_NATIVE_PG_BURST+x} ]] && [[ ! $HUM_NATIVE_PG_BURST =~ ^[1-6]$ || $HUM_NATIVE_PG_BURST -ge ${HUM_NATIVE_PG_READERS:-0} ]]; then
+        echo 'HUM_NATIVE_PG_BURST requires a positive count below HUM_NATIVE_PG_READERS.' >&2
         exit 2
     fi
     user=65534:65534
@@ -380,6 +385,7 @@ if [[ $command = native ]]; then
     fi
     if [[ -n ${HUM_NATIVE_PG_POOL+x} ]]; then native+=("$HUM_NATIVE_PG_POOL"); fi
     if [[ -n ${HUM_NATIVE_PG_READERS+x} ]]; then native+=(--readers "$HUM_NATIVE_PG_READERS"); fi
+    if [[ -n ${HUM_NATIVE_PG_BURST+x} ]]; then native+=(--burst "$HUM_NATIVE_PG_BURST"); fi
     if [[ -z ${HUM_NATIVE_PG_TCP_CONTAINER+x} ]]; then runtime+=(--publish "127.0.0.1:$port:$listen"); fi
     if [[ -n ${HUM_NATIVE_KEYS+x}${HUM_NATIVE_STORE+x} ]]; then
         security=$(docker info --format '{{json .SecurityOptions}}')

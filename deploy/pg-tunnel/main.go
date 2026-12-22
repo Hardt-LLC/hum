@@ -138,7 +138,7 @@ func startup(c net.Conn, cfg *pgconn.Config) string {
 		return ""
 	}
 	for k, v := range cfg.RuntimeParams {
-		if k == "application_name" && (p[k] == "hum-native-reader" || p[k] == "hum-native-writer") {
+		if k == "application_name" && (p[k] == "hum-native-reader" || p[k] == "hum-native-writer" || p[k] == "hum-native-flex") {
 			continue
 		}
 		if p[k] != v {

@@ -55,6 +55,30 @@ jq -r 'select(.type == "pool") | [.round,.writer_connections,.requests_per_secon
 
 Compare writer counts on the same machine. These are independent updates, not simultaneous edits to one row, six-request CRUD cycles or a comparison to a differently sized Gin or Axum pool.
 
+## Compare four mutations in one native request {#native-batch}
+
+Does grouping four known writes change throughput or latency when writers queue? This opt-in Hum-only benchmark compares four `db.execute` calls with one [four-statement `db.execute_batch`](sql.html#pipeline). Both routes bind the same parameters to the same SQL, increment the same four consecutive counters by 1, 2, 3 and 4, check every affected-row count and return an empty `204` after **one serializable commit**. These are not four HTTP requests or four commits.
+
+```sh
+./hum build bench/batch/app
+bash bench/batch/bench.sh smoke > .hum/batch-smoke.jsonl
+bash bench/batch/bench.sh run > .hum/batch-bench.jsonl
+```
+
+Use `smoke` to check correctness on a local Docker Engine (including macOS with Linux/amd64 support): one round, four closed-loop clients, four warm-up and 16 measured requests **per trial**. Only `run` is for measurements: native x86-64 Linux, local amd64 Docker, CPUs 0 and 1 available. It uses six rounds, eight clients, 64 warm-up and 1,024 measured requests per trial. No host PostgreSQL, Node install or port mapping is needed. HTTP stays on private loopback; PostgreSQL accepts only Unix sockets in a disposable Docker volume. The runner builds the locked client image on demand. Database data and trial containers are removed on exit.
+
+Each trial starts a fresh eight-worker listener with native timing and four database sessions. `strict` has one writer and three readers (`--postgres 4 --readers 3`). `elastic` adds `--burst 2`: one dedicated writer, one reserved reader and two reader sessions that can also write. `fixed` has three writers and one reader (`--postgres 4 --readers 1`). Before timing, the auditor checks session names and transport, then holds a table lock and observes which sessions actually wait on reads and writes. In elastic mode it also reverses which class arrives first, checking that both `hum-native-flex` sessions can serve either class and the reserved reader is never used for writes.
+
+A successful probe must update all four rows under serializable isolation. A second request misses its fourth key and must return `409` without changing the first three. The driver reseeds the table and gives each client a disjoint key range separated by untouched rows. After warm-up and again after measurement, an independent session checks every key and value and the driver rejects reconnects, conflicts or incomplete responses; it never retries a measured mutation. `run` places the listener on CPU 0 and the client and database on CPU 1. All six method/pool combinations occupy every position once; each follows every other combination once within rounds. Setup, audits and warm-up are not timed.
+
+Save stdout as JSONL. `environment` identifies the profile, images, executable hash, database settings, CPU placement and load. Each `trial` gives the round, position, method, pool, client and request counts, committed mutation count, observed sessions and blocked read/write counts. `requests_per_second` counts complete HTTP requests; `p95_us` is nearest-rank client latency including body validation, and `pool_wait_p95_us` is nearest-rank acquisition time from the native `Server-Timing` header. They are different distributions, not additive phases. Compare methods **within the same pool and round**; compare pool configurations with the method held fixed.
+
+```sh
+jq -r 'select(.type == "trial") | [.round,.method,.pool,.requests_per_second,.p95_us,.pool_wait_p95_us] | @tsv' .hum/batch-bench.jsonl
+```
+
+Publish only a successful native `run` with the raw JSONL, source revision and runner details. The final `pass` must account for all 36 trials, 36,864 measured requests and 147,456 measured mutations (`smoke`: six trials, 96 requests, 384 mutations). A missing `pass` or nonzero exit invalidates the file. These are independent, write-only updates over a local socket, not conflicting edits, mixed read/write throughput or a comparison with hosted Hum.
+
 ## Measure native SQL separately {#native-sql}
 
 After each Hum pool pair, the script creates another empty database and starts the **same Rattle executable** with `--hum-native 1 --postgres`. The client checks that the server owns exactly one local PostgreSQL session. The CRUD, list and HTML workloads, CPU placement, durability settings and response checks stay the same. The client still uses TCP to audit committed rows. The server uses a Unix socket, one shared connection and no Node host. It closes a persistent HTTP connection after 128 requests. These differences make this a separate deployment measurement, not part of the rotated TCP comparison.
@@ -85,7 +109,7 @@ When a baseline is supplied, both versions of the **single-session** Unix listen
 
 ## Compare two Hum revisions {#paired}
 
-The benchmark workflow checks out the shipped [alpha.19 revision](https://github.com/Hardt-LLC/hum/tree/0b86b27fc4a410e867cba98caea1d4d329d1ddcf) and builds the same SQL app and codec probe at both revisions. It measures both versions on the same machine and PostgreSQL cluster with fresh databases, switching which revision goes first by round. Each pair uses the same client, workload, installed dependencies, CPU placement and durability checks.
+The benchmark workflow checks out the shipped [alpha.20 revision](https://github.com/Hardt-LLC/hum/tree/b0d69abfa9e2c08688d9e60d2eeec8081fbb248a) and builds the same SQL app and codec probe at both revisions. It measures both versions on the same machine and PostgreSQL cluster with fresh databases, switching which revision goes first by round. Each pair uses the same client, workload, installed dependencies, CPU placement and durability checks.
 
 Compare like deployments: hosted, one-worker single-connection Unix (`hum-native`), eight-worker split Unix (`hum-split`) or eight-worker split TCP (`hum-tcp`). Each split revision starts on a fresh `native` database. The driver checks for exactly two named readers and one named writer on the expected transport. TCP trials also verify those roles under contention.
 
@@ -149,11 +173,12 @@ gh workflow run benchmark.yml --ref BRANCH -f profile=measure
 gh run list --workflow benchmark.yml --branch BRANCH
 gh run download RUN_ID -n service-benchmark -D results/service
 gh run download RUN_ID -n http-benchmark -D results/native
+gh run download RUN_ID -n batch-benchmark -D results/batch
 gh run download RUN_ID -n recovery-drill -D results/recovery
 gh run download RUN_ID -n postgres-recovery-drill -D results/recovery
 ```
 
-`results/service/` contains `service-bench.jsonl`, `codec.txt`, `runner.txt` (revision, run URL, kernel, CPU, memory and storage), `regression.md` (the job summary) and `regression.json` (verdict, revisions, policy, per-pair values and deltas, warnings or evidence errors). Only a successful measurement produces `completed.sha256`, the checksums of the three raw files. Attach the reports, checksums and raw evidence to a release. `results/native/` contains `http-bench.jsonl` and its own `runner.txt`. In `results/recovery/`, check that both `recovery.jsonl` and `postgres-recovery.jsonl` end with a `pass` record. The jobs may use different VMs.
+`results/service/` contains `service-bench.jsonl`, `codec.txt`, `runner.txt` (revision, run URL, kernel, CPU, memory and storage), `regression.md` (the job summary) and `regression.json` (verdict, revisions, policy, per-pair values and deltas, warnings or evidence errors). Only a successful measurement produces `completed.sha256`, the checksums of the three raw files. Attach the reports, checksums and raw evidence to a release. `results/native/` contains `http-bench.jsonl` and its own `runner.txt`. `results/batch/` contains `batch-bench.jsonl` and a separate `runner.txt` with the checked listener’s SHA-256. Compare it with `app_sha256` in the environment record. In `results/recovery/`, check that both `recovery.jsonl` and `postgres-recovery.jsonl` end with a `pass` record. The jobs may use different VMs.
 
 To re-evaluate a **completed** service artifact locally, run `node bench/service/regression.mjs measure results/service --enforce` (substitute `smoke` for a smoke artifact). This rewrites the two reports, not the raw evidence. Exit status is `0` for valid evidence with no enforced regression, `1` for an enforced regression and `2` for invalid evidence. When using release assets, copy `service-runner.txt` to `runner.txt` in the service directory first. A missing completion file or mismatched checksum invalidates the evidence even when every row parses. No service timings are claimed without a completed measurement and its raw artifact.
 

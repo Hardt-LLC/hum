@@ -95,7 +95,8 @@ jobs:
           HUM_VISITS=1 ./hum release examples/server hum-server:local
           bash bench/reliability/run.sh smoke
           bash bench/reliability/postgres.sh smoke
-          node --test --test-name-pattern='guarded rollback' tests/release.test.mjs
+          bash bench/batch/bench.sh smoke
+          node --test --test-name-pattern='guarded rollback|preview protects' tests/release.test.mjs
       - name: Run the key-protected native image without Node or the toolchain
         run: |
           ./hum release --native examples/native hum-counter:native
@@ -140,6 +141,7 @@ jobs:
           node host/adapters.mjs release "$RUNNER_TEMP/release/host"
           (cd "$RUNNER_TEMP/stage/host" && node --input-type=module -e 'import "pg"; import "jose"; import "oauth4webapi"; import "ws"; import "ioredis"; import "aws4";')
           ./hum build
+          ./hum migrate --manifest | jq -e 'length > 0 and all(.[]; .id and .sql)'
           ./hum migrate --status | grep -q pending
           test ! -e .hum/data/app.sqlite
           code=0; ./hum migrate --check || code=$?
@@ -161,6 +163,27 @@ jobs:
           cd "$RUNNER_TEMP/reports"
           ./hum build
           ./hum migrate
+      - name: Run the HTTP guide in a fresh server starter
+        run: |
+          app="$RUNNER_TEMP/labels"
+          "$RUNNER_TEMP/installer/.local/bin/hum" new --server "$app"
+          awk '/^## .*\{#api-route\}$/{section=1} section && /^```rt app\/src\/main.rt$/{code=1;next} code && /^```$/{exit} code' site/src/book/http.md > "$app/app/src/main.rt"
+          cd "$app"
+          ./hum build
+          node --input-type=module <<'NODE'
+          import {test} from 'node:test';
+          import assert from 'node:assert/strict';
+          import {testClient} from './host/testing.mjs';
+          test('a typed conflict agrees with the advertised contract', async t => {
+            const {form, request} = await testClient(t);
+            const create = () => form('/labels', {name:' Review '});
+            assert.equal((await create()).status, 201);
+            const duplicate = await create();
+            assert.equal(duplicate.status, 409);
+            const {paths} = await (await request('/openapi.json')).json();
+            assert.deepEqual(await duplicate.json(), {error: paths['/labels'].post.responses['409'].description});
+          });
+          NODE
       - name: Generate and exercise an independent resource API
         run: |
           cd "$RUNNER_TEMP"
@@ -171,7 +194,7 @@ jobs:
           cd tickets
           ./hum test
           ./hum openapi > schema.json
-          jq -e '.paths["/tickets"].post and .paths["/tickets"].get' schema.json
+          jq -e '.paths["/tickets"].post and .paths["/tickets"].get and .paths["/_custom/count"].get.responses["200"]' schema.json
       - name: Generate and exercise a project with related models
         run: |
           cd "$RUNNER_TEMP"
@@ -188,17 +211,34 @@ jobs:
           docker exec ${{ job.services.postgres.id }} createdb -U postgres hum_models
           ./hum add postgres
           HUM_TEST_MODELS=postgres://postgres:hum-ci-only@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/hum_models ./hum test
-          ./hum openapi | jq -e '.paths["/projects"].post and .paths["/tasks/{id}"].put and any(.paths["/tasks"].get.parameters[]; .name == "project_id" and .in == "query")'
+          ./hum openapi | jq -e '.paths["/projects"].post and .paths["/tasks/{id}"].put and .paths["/_custom/count"].get.responses["200"] and any(.paths["/tasks"].get.parameters[]; .name == "project_id" and .in == "query")'
       - name: Exercise the role-protected HTML and query routes from the installed CLI
         run: |
           cd "$RUNNER_TEMP"
-          jq '.models[1] += {indexes:[["project_id","done"]],admin:{role:"stock-team",title:"Work queue",labels:{done:"Completed"},columns:["done","title"]}}' models.json > admin.json
+          jq '.models[0].admin = {role:"planning"} | .models[1] += {indexes:[["project_id","done"]],admin:{role:"stock-team",title:"Work queue",labels:{done:"Completed"},columns:["done","title"]}}' models.json > admin.json
           "$RUNNER_TEMP/installer/.local/bin/hum" generate models office admin.json --admin --ci
           cd office
           ./hum add postgres
           docker exec ${{ job.services.postgres.id }} createdb -U postgres hum_office
           HUM_TEST_MODELS=postgres://postgres:hum-ci-only@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/hum_office ./hum test
-          ./hum openapi | jq -e '.paths["/tasks/_query/rows"].get and .paths["/tasks/_query/summary"].get and .paths["/tasks/_query/related/{field}"].get and (.paths | has("/admin/tasks") | not)'
+          ./hum openapi | jq -e '.paths["/_custom/count"].get.responses["200"] and .paths["/tasks/_query/rows"].get and .paths["/tasks/_query/summary"].get and .paths["/tasks/_query/related/{field}"].get and (.paths | has("/admin/tasks") | not)'
+          node --input-type=module <<'NODE'
+          import assert from 'node:assert/strict';
+          import {execFileSync} from 'node:child_process';
+          import {test} from 'node:test';
+          import {testClient} from './host/testing.mjs';
+          test('the custom endpoint requires the first model role, not any signed-in role', async t => {
+            const keys = process.env.RUNNER_TEMP + '/office.keys';
+            const issue = role => ({headers:{Authorization:'Bearer ' + execFileSync('./hum', ['key','operator',keys,'--roles',role], {encoding:'utf8'}).trim()}});
+            const projects = issue('planning'), tasks = issue('stock-team'), admin = issue('admin');
+            const {request,json} = await testClient(t,{keys});
+            assert.equal((await request('/_custom/count')).status,401);
+            for (const key of [tasks,admin]) assert.equal((await request('/_custom/count',key)).status,403);
+            for (const title of ['First','Second']) assert.equal((await json('POST','/projects',{title},projects)).status,201);
+            assert.equal((await json('DELETE','/projects/1',{revision:1},projects)).status,204);
+            assert.deepEqual(await (await request('/_custom/count',projects)).json(),{count:1});
+          });
+          NODE
       - name: Evolve the generated API with existing SQLite and PostgreSQL data
         env:
           UPGRADE_DB: postgres://postgres:hum-ci-only@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/hum_upgrade
@@ -210,13 +250,15 @@ jobs:
           import assert from 'node:assert/strict';
           import {testClient} from './host/testing.mjs';
           for (const database of ['.hum/data/app.sqlite',process.env.UPGRADE_DB]) test('save a project before the change', async t => {
-            const {json} = await testClient(t,{database});
+            const {json,request} = await testClient(t,{database});
             const row = await json('POST','/projects',{title:'Original'});
             assert.equal(row.status,201);
             assert.deepEqual(await row.json(),{id:1,revision:1,title:'Original'});
             assert.equal((await json('POST','/projects',{title:'Different'})).status,201);
+            assert.deepEqual(await (await request('/_custom/count')).json(),{count:2});
           });
           NODE
+          sed -i 's|/_custom/count|/_custom/total|g' app/src/custom_api.rt
           cd ..
           cli="$RUNNER_TEMP/installer/.local/bin/hum"
           jq '.models[0] += {fields:["title:text","priority:integer","caption:text"],defaults:{priority:0,caption:"Untitled"},backfill:{caption:"title"}} | .models += [{name:"notes",fields:["task_id:ref:tasks","body:text"]}]' models.json > next.json
@@ -228,6 +270,7 @@ jobs:
           cd tracker
           ./hum test
           ./hum routes --json | jq -e 'any(.[]; .method=="POST" and .path=="/notes")'
+          ./hum openapi | jq -e '.paths["/_custom/total"].get.responses["200"] and (.paths | has("/_custom/count") | not)'
           for db in .hum/data/app.sqlite "$UPGRADE_DB"; do
             HUM_DATABASE="$db" ./hum migrate --status | grep '^pending'
             HUM_DATABASE="$db" ./hum migrate
@@ -239,6 +282,7 @@ jobs:
           import {testClient} from './host/testing.mjs';
           for (const database of ['.hum/data/app.sqlite',process.env.UPGRADE_DB]) test('preserve the row, backfill and use the new relationship', async t => {
             const {request,json} = await testClient(t,{database});
+            assert.deepEqual(await (await request('/_custom/total')).json(),{count:2});
             assert.deepEqual(await (await request('/projects/1')).json(),{id:1,revision:1,title:'Original',priority:0,caption:'Original'});
             assert.deepEqual(await (await request('/projects/2')).json(),{id:2,revision:1,title:'Different',priority:0,caption:'Different'});
             assert.equal((await json('PUT','/projects/1',{title:'Updated',priority:7,caption:'Original',revision:1})).status,200);

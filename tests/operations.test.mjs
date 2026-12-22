@@ -5,6 +5,7 @@ import { once } from 'node:events';
 import { createServer as httpServer, request } from 'node:http';
 import { createServer as httpsServer } from 'node:https';
 import { connect } from 'node:net';
+import { createInterface } from 'node:readline';
 import { promisify } from 'node:util';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -123,6 +124,7 @@ test('OTLP exports completed child and root spans without logging or request dat
     assert.ok(BigInt(span.startTimeUnixNano) > 0n && BigInt(span.endTimeUnixNano) >= BigInt(span.startTimeUnixNano));
   }
   assert.doesNotMatch(JSON.stringify(batches), /private-|cccccccccccccccc|denied/);
+  assert.ok(batches.every(b => b.resourceSpans.every(r => !r.resource.attributes.some(a => a.key === 'service.instance.id'))));
 });
 
 test('OTLP rejects remote plaintext and credentials without echoing the URL', () => {
@@ -163,19 +165,20 @@ const sqlRouter = `
   const [journal, gate] = process.argv.slice(1);
   if (gate && fs.existsSync(gate)) process.exit();
   console.log('http\\t3\\t' + JSON.stringify([{id:'notes', sql:'CREATE TABLE notes(value INTEGER NOT NULL)'}]));
-  let awaitingSql = false, held = false;
-  const reply = body => console.log(JSON.stringify({status:200, kind:'text', body, title:'', allow:'', location:''}));
+  let awaitingSql = false, held = false, rejected = false;
+  const reply = (body, status = 200) => console.log(JSON.stringify({status, kind:'text', body, title:'', allow:'', location:''}));
   require('node:readline').createInterface({input:process.stdin}).on('line', line => {
     if (awaitingSql) {
       awaitingSql = false;
-      if (!held) return reply(line);
+      if (!held) return reply(line, rejected ? 409 : 200);
       fs.writeFileSync(journal, 'uncommitted');
       const timer = setInterval(() => { if (fs.existsSync(gate)) { clearInterval(timer); reply(line); } }, 10);
       return;
     }
     const [method, path] = line.split('\\t');
     held = path === '/held';
-    if (held || path === '/stored') {
+    rejected = path === '/rejected';
+    if (held || rejected || path === '/stored') {
       awaitingSql = true;
       console.log('SQL\\t' + JSON.stringify(method === 'PUT' ? ['execute','INSERT INTO notes VALUES (?)',[71]] : ['query','SELECT value FROM notes',[]]));
       return;
@@ -188,11 +191,157 @@ const sqlRouter = `
     reply('ok');
   });`;
 
+const attribute = (attrs, key) => attrs.find(a => a.key === key)?.value;
+
+async function collectResources(t, resources) {
+  return collector(t, async (req, res) => {
+    let text = '';
+    for await (const chunk of req) text += chunk;
+    resources.push(...JSON.parse(text).resourceSpans);
+    res.writeHead(200, {'Content-Type':'application/json'}).end('{}');
+  });
+}
+
+test('invalid replica IDs fail at startup without echoing the value, even with no sinks', () => {
+  for (const instanceId of ['', 'x'.repeat(65), '.private', 'private/token', 'private@example', 'private\n',
+    ' private', 'réplica', null, 3, ['private']]) {
+    assert.throws(() => createServer({command:process.execPath, instanceId}), e =>
+      /HUM_INSTANCE_ID/.test(e.message) && !/private|réplica|x{65}/.test(e.message));
+  }
+});
+
+test('replicas identify the same request in logs and OTLP resources without multiplying metric series', async t => {
+  const resources = [], entries = [], otlpTracesUrl = await collectResources(t, resources);
+  const requestIds = new Map(), hosts = [];
+  for (const instanceId of ['Edge_1.A-' + 'x'.repeat(55), 'b', undefined]) {
+    const server = createServer({command:process.execPath, args:['-e',sqlRouter], database:':memory:',
+      metrics:true, otlpTracesUrl, instanceId, log:entry => entries.push(entry)});
+    const base = await listen(t, server);
+    await server.probe();
+    hosts.push({server, base, instanceId});
+  }
+  for (const {server, base, instanceId} of hosts) {
+    const response = await fetch(base + '/private-target?q=private-value', {headers:{'X-Hum-Instance-Id':'private-header'}});
+    assert.equal(await response.text(), 'ok');
+    assert.equal(response.headers.has('x-hum-instance-id'), false);
+    requestIds.set(instanceId, response.headers.get('x-request-id'));
+    const metrics = await (await fetch(base + endpoint)).text();
+    assert.deepEqual(metrics.match(/^hum_instance_info[^\n]*/gm) ?? [], instanceId ? [`hum_instance_info{instance_id="${instanceId}"} 1`] : []);
+    assert.doesNotMatch(metrics.replace(/^hum_instance_info[^\n]*/gm, ''), /instance_id|private-/);
+    await server.drain();
+    const drained = entries.at(-1);
+    assert.equal(drained.event, 'draining');
+    assert.equal(drained.instanceId, instanceId);
+  }
+  for (const [id, requestId] of requestIds) {
+    const entry = entries.find(e => e.requestId === requestId);
+    assert.equal(entry.instanceId, id);
+    const matches = resources.flatMap(r => r.scopeSpans.flatMap(scope => scope.spans
+      .filter(s => attribute(s.attributes, 'hum.request_id')?.stringValue === requestId).map(span => ({r, span}))));
+    assert.equal(matches.length, 1);
+    const {r, span} = matches[0];
+    assert.equal(attribute(r.resource.attributes, 'service.instance.id')?.stringValue, id);
+    assert.equal(attribute(r.resource.attributes, 'service.name').stringValue, 'hum');
+    assert.equal(span.spanId, entry.spanId);
+    assert.equal(attribute(span.attributes, 'hum.queue_ms').doubleValue, entry.queueMs);
+    assert.equal(attribute(span.attributes, 'hum.worker_ms').doubleValue, entry.workerMs);
+    assert.equal(attribute(span.attributes, 'hum.sql_ms'), undefined);
+    assert.equal(attribute(span.attributes, 'service.instance.id'), undefined);
+  }
+  assert.doesNotMatch(JSON.stringify([resources, entries]), /private-/);
+});
+
+test('the host environment tags startup, document sessions and shutdown with one replica ID',
+  {skip:process.platform === 'win32', timeout:5000}, async t => {
+    const document = `console.log('ok\\t0\\tHello'); require('node:readline').createInterface({input:process.stdin})
+      .on('line', () => console.log('stale\\t0\\tHello'));`;
+    const child = spawn(process.execPath, [resolve('host/server.mjs'), '--port','0','--',process.execPath,'-e',document],
+      {env:{HUM_LOG:'1', HUM_INSTANCE_ID:'doc-01'}, stdio:['ignore','pipe','inherit']});
+    const closed = once(child, 'close');
+    t.after(async () => { child.kill('SIGKILL'); await closed; });
+    const lines = createInterface({input:child.stdout})[Symbol.asyncIterator]();
+    const ready = JSON.parse((await lines.next()).value);
+    assert.equal(ready.event, 'ready');
+    assert.equal(ready.instanceId, 'doc-01');
+    const response = await fetch(`http://127.0.0.1:${ready.port}/`);
+    assert.equal(response.status, 200); await response.text();
+    child.kill('SIGTERM');
+    assert.deepEqual(await closed, [0, null]);
+    const events = [];
+    for await (const line of lines) {
+      const entry = JSON.parse(line);
+      assert.equal(entry.instanceId, 'doc-01');
+      events.push(entry.event);
+    }
+    assert.deepEqual(events.sort(), ['draining','request','session_closed']);
+  });
+
+test('OTLP alone reports the attempted SQL phase and preserves error and drain outcomes', async t => {
+  const resources = [], otlpTracesUrl = await collectResources(t, resources);
+  const server = createServer({command:process.execPath, args:['-e',sqlRouter], database:':memory:', otlpTracesUrl});
+  const base = await listen(t, server);
+  await server.probe();
+  const requests = [];
+  for (const [path, status] of [['/stored', 200], ['/rejected', 409], ['/app.css', 404]]) {
+    const response = await fetch(base + path, {method:'PUT'});
+    assert.equal(response.status, status);
+    await response.text();
+    requests.push(response.headers.get('x-request-id'));
+  }
+  await server.drain();
+  const spans = resources.flatMap(r => r.scopeSpans.flatMap(s => s.spans));
+  assert.equal(spans.length, requests.length);
+  for (const [i, id] of requests.entries()) {
+    const attrs = spans.find(s => attribute(s.attributes, 'hum.request_id').stringValue === id).attributes;
+    assert.equal(attribute(attrs, 'hum.outcome').stringValue, i ? 'client_error' : 'success');
+    const expected = i === 2 ? [] : ['queue', 'worker', 'sql', i ? 'rollback' : 'commit'];
+    for (const phase of ['queue','worker','sql','commit','rollback','queue_abandoned']) {
+      const value = attribute(attrs, `hum.${phase}_ms`);
+      if (expected.includes(phase)) assert.ok(Number.isFinite(value?.doubleValue) && value.doubleValue >= 0, phase);
+      else assert.equal(value, undefined);
+    }
+  }
+  assert.doesNotMatch(JSON.stringify(resources), /INSERT|SELECT|\/app.css|\/stored|\/rejected/);
+});
+
 async function until(fn, timeout = 5000) {
   const end = Date.now() + timeout;
   do { if (await fn()) return; await delay(20); } while (Date.now() < end);
   assert.fail('Timed out waiting for the dependency transition');
 }
+
+test('a queued disconnect reports observed wait without claiming worker time or dispatch', {timeout:6000}, async t => {
+  const resources = [], entries = [], otlpTracesUrl = await collectResources(t, resources);
+  const dir = mkdtempSync(join(tmpdir(), 'hum-queue-wait-'));
+  t.after(() => rmSync(dir, {recursive:true, force:true}));
+  const journal = join(dir, 'busy'), gate = join(dir, 'release');
+  const server = createServer({command:process.execPath, args:['-e',sqlRouter,journal,gate], database:':memory:',
+    otlpTracesUrl, metrics:true, log:entry => entries.push(entry)});
+  const base = await listen(t, server);
+  await server.probe();
+  const held = fetch(base + '/held', {method:'PUT'}).then(res => res.text());
+  try {
+    await until(() => existsSync(journal));
+    const req = request(base + '/private-target');
+    const aborted = once(req, 'error');
+    req.end();
+    await until(async () => /^hum_http_queued 1$/m.test(await (await fetch(base + endpoint)).text()));
+    req.destroy(); await aborted;
+    await until(() => entries.some(e => e.outcome === 'disconnected'));
+    const metrics = await (await fetch(base + endpoint)).text();
+    assert.match(metrics, /^hum_http_stage_duration_seconds_count\{stage="queue_abandoned"\} 1$/m);
+    assert.match(metrics, /^hum_http_stage_duration_seconds_count\{stage="queue"\} 0$/m);
+  } finally { writeFileSync(gate, 'release'); await held; }
+  await server.drain();
+  const entry = entries.find(e => e.outcome === 'disconnected');
+  assert.ok(entry.queueAbandonedMs > 0 && entry.queueAbandonedMs <= entry.ms);
+  assert.equal(entry.queueMs, undefined);
+  assert.equal(entry.workerMs, undefined);
+  const span = resources.flatMap(r => r.scopeSpans.flatMap(s => s.spans)).find(s => s.spanId === entry.spanId);
+  assert.equal(span.status.code, 2);
+  assert.equal(attribute(span.attributes, 'hum.queue_abandoned_ms').doubleValue, entry.queueAbandonedMs);
+  assert.equal(attribute(span.attributes, 'hum.worker_ms'), undefined);
+});
 
 test('OTLP rejects protocol switches and invalid acknowledgements, then exports the next batch', {timeout:5000}, async t => {
   const replies = [
@@ -550,9 +699,11 @@ test('metrics require the same credentials as application requests and expose bo
   t.after(() => rmSync(dir, {recursive: true, force: true}));
   const keys = join(dir, 'keys');
   const key = execFileSync('./hum', ['key', 'observer', keys], {encoding: 'utf8'}).trim();
-  const base = await serve(t, 'server', undefined, {metrics: true, keys});
+  const base = await serve(t, 'server', undefined, {metrics: true, keys, instanceId:'replica-west'});
   const headers = {Authorization: `Bearer ${key}`};
-  assert.equal((await fetch(base + endpoint)).status, 401);
+  const denied = await fetch(base + endpoint);
+  assert.equal(denied.status, 401);
+  assert.doesNotMatch(await denied.text(), /replica-west/);
   const read = await fetch(base + '/api/tasks/2', {headers});
   assert.equal((await read.json()).id, 2);
   assert.equal((await fetch(base + '/secret-item?customer=secret-value', {headers})).status, 404);
@@ -565,6 +716,7 @@ test('metrics require the same credentials as application requests and expose bo
   assert.match(metrics, /^hum_http_request_duration_seconds_count 2$/m);
   assert.match(metrics, /^hum_http_requests_in_flight 0$/m);
   assert.doesNotMatch(metrics, /observer|secret-|\/api\/tasks|customer/);
+  assert.match(metrics, /^hum_instance_info\{instance_id="replica-west"\} 1$/m);
   assert.ok(!metrics.includes(key));
   assert.equal(await (await fetch(base + endpoint, {method: 'HEAD', headers})).text(), '');
   assert.equal((await fetch(base + endpoint, {method: 'POST', headers})).status, 405);

@@ -6,6 +6,7 @@ import { copyFileSync, existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, w
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { openStore } from '../host/store.mjs';
+import { openDatabase } from '../host/database.mjs';
 import { randomBytes } from 'node:crypto';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -204,6 +205,70 @@ for (const [target, rotate] of [['snapshot', false], ['SQL', false], ['SQL', tru
     while ((await send('/readyz')).status === 503) await delay(10);
     assert.equal((await send('/readyz')).status, 200);
     await server.drain();
+  });
+}
+
+for (const pg of [false, true]) {
+  test(`reviewed ${pg ? 'PostgreSQL' : 'SQLite'} recovery refuses a partial expansion then serves the complete one`,
+    {timeout:12000, skip:pg && !process.env.HUM_TEST_RECOVERY_POSTGRES && 'requires a separate disposable PostgreSQL database'}, async t => {
+    const dir = mkdtempSync(join(tmpdir(), 'hum-rollout-'));
+    t.after(() => rmSync(dir, {recursive:true, force:true}));
+    const database = pg ? process.env.HUM_TEST_RECOVERY_POSTGRES : join(dir, 'app.sqlite');
+    if (pg) assert.match(database, /^postgres(?:ql)?:\/\//i);
+    const reviewed = [{id:'compat-notes', sql:'CREATE TABLE compat_notes(body TEXT)'},
+      {id:'compat-body', sql:'CREATE INDEX compat_body ON compat_notes(body)'}];
+    const path = join(dir, 'next.json');
+    writeFileSync(path, JSON.stringify(reviewed));
+    await (await openDatabase(database, [])).close(); // Dedicated fixture; never replace a nonempty history.
+    const gate = tcpServer();
+    gate.listen(0, '127.0.0.1');
+    await once(gate, 'listening');
+    t.after(() => gate.close());
+    const {server, send} = await service(t, {database, migrationsCompat:path, command:process.execPath, args:['-e', `
+      const gate = require('node:net').connect(${gate.address().port}, '127.0.0.1');
+      gate.on('data', () => console.log('http\\t3\\t[]')).on('end', () => process.exit());
+      process.stdin.on('end', () => gate.end()).resume();
+    `]});
+    const first = once(gate, 'connection');
+    const startup = server.probe();
+    const [original] = await first;
+    original.write('greet');
+    assert.equal(await startup, 'http');
+    assert.equal((await send('/readyz')).status, 200);
+    // Changing the mounted file must not increase or revoke permissions mid-process.
+    writeFileSync(path, '[]');
+    const partial = once(gate, 'connection');
+    original.end();
+    const [candidate] = await partial;
+    await (await openDatabase(database, reviewed.slice(0, 1))).close();
+    if (pg) t.after(async () => {
+      const {Client} = await import('pg');
+      const admin = new Client({connectionString:database});
+      await admin.connect();
+      try {
+        await admin.query('BEGIN');
+        await admin.query('DROP TABLE public.compat_notes');
+        for (const {id, sql} of reviewed) await admin.query('DELETE FROM public.hum_migrations WHERE id=$1 AND sql=$2', [id,sql]);
+        await admin.query('COMMIT');
+      } finally { await admin.end(); }
+    });
+    const retry = once(gate, 'connection');
+    candidate.write('greet');
+    const [replacement] = await retry; // A partial manifest never installed a healthy pool.
+    assert.equal((await send('/readyz')).status, 503);
+    await (await openDatabase(database, reviewed)).close();
+    replacement.write('greet');
+    while ((await send('/readyz')).status === 503) await delay(10);
+    assert.equal((await send('/readyz')).status, 200);
+    await server.drain();
+    if (pg) {
+      writeFileSync(path, JSON.stringify(reviewed));
+      const pool = await service(t, {database, migrationsCompat:path, writers:2, readers:1, command:process.execPath,
+        args:['-e', `console.log('http\\t3\\t[]'); process.stdin.resume()`]});
+      assert.equal(await pool.server.probe(), 'http');
+      assert.equal((await pool.send('/readyz')).status, 200);
+      await pool.server.drain();
+    }
   });
 }
 

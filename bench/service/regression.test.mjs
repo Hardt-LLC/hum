@@ -8,7 +8,7 @@ import {spawnSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
 
 const tool = fileURLToPath(new URL('./regression.mjs', import.meta.url));
-const sha = '0b86b27fc4a410e867cba98caea1d4d329d1ddcf';
+const sha = 'b0d69abfa9e2c08688d9e60d2eeec8081fbb248a';
 const digest = 'b'.repeat(64);
 const operations = {'postgres-crud': ['create', 'read-created', 'update', 'read-updated', 'delete', 'read-deleted'],
   'postgres-list': ['list'], 'postgres-ssr': ['render'], 'postgres-write': ['update']};

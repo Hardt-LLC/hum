@@ -4,7 +4,7 @@ Build an app, check its behavior, and run a single instance on a private network
 
 ## Install the project generator {#install}
 
-On macOS or Linux, use Python 3.8+ to install the generator under your home directory. Save `install-hum.py` and `hum-cli.tar.gz.sha256` from [v0.1.0-alpha.20](https://github.com/Hardt-LLC/hum/releases/tag/v0.1.0-alpha.20) in a new directory. Inspect the installer before running it. The checksum file must come from the trusted release, not from the copy of the archive you want to check.
+On macOS or Linux, use Python 3.8+ to install the generator under your home directory. Save `install-hum.py` and `hum-cli.tar.gz.sha256` from [v0.1.0-alpha.21](https://github.com/Hardt-LLC/hum/releases/tag/v0.1.0-alpha.21) in a new directory. Inspect the installer before running it. The checksum file must come from the trusted release, not from the copy of the archive you want to check.
 
 ```
 python3 install-hum.py --sha256 "$(awk '{print $1}' hum-cli.tar.gz.sha256)"
@@ -24,9 +24,9 @@ For an offline install, save the same release archive alongside its trusted chec
 node --test tests/new.test.mjs
 ```
 
-Use `--prefix "$HOME/tools"` to choose a different prefix, and put that prefix's `bin` on PATH. Install directories must belong to you and must not be symlinks or writable by group or others. The installer refuses to replace an existing `bin/hum` or version directory. To uninstall, check the target with `readlink "$HOME/.local/bin/hum"`. If it points to this installation, remove just that link and `~/.local/share/hum/v0.1.0-alpha.20`. Substitute your prefix if you used one.
+Use `--prefix "$HOME/tools"` to choose a different prefix, and put that prefix's `bin` on PATH. Install directories must belong to you and must not be symlinks or writable by group or others. The installer refuses to replace an existing `bin/hum` or version directory. To uninstall, check the target with `readlink "$HOME/.local/bin/hum"`. If it points to this installation, remove just that link and `~/.local/share/hum/v0.1.0-alpha.21`. Substitute your prefix if you used one.
 
-Installing a new generator does not upgrade existing projects. Each project owns its launcher, host and Rattle sources. Before using [batched writes](sql.html#pipeline), update the host and library together and rebuild the worker. Check [generic handler error types](http.html#api-route) when recompiling. For an existing Triage inbox, [review the new migration](triage.html#persistence) before starting the new build.
+Installing a new generator does not upgrade existing projects. Each project owns its launcher, host and Rattle sources. Before using [batched writes](sql.html#pipeline), update the host and library together and rebuild the worker. Check [generic handler error types](http.html#api-route) when recompiling. Triage uses the same schema in alpha.20 and alpha.21. If you are still on alpha.19, [review the comments migration](triage.html#persistence) before starting the new build.
 
 On Linux the build container mounts the project read-only without permission overrides. The generated files respect your shell’s `umask`. If you use a private mask such as `077`, create a private parent directory, then generate the project inside it with `(umask 022; hum new --server board)`. Only `board` is mounted. Keep credentials outside that directory.
 
@@ -66,9 +66,10 @@ Run these commands from the project root. The default package is `app` in a star
 : Inspect locked and installed packages [offline](packages.html#restore). Missing or altered files make the command fail. Restore missing pins with `./hum package restore`, then run `./hum package verify` before building. Review altered files separately; restore never overwrites them. `./hum doctor` also checks these inputs.
 `./hum package install NAME github OWNER/REPO COMMIT PACKAGE_PATH`
 : [Pin a Rattle dependency](packages.html#install) and generate its Bazel target. Use `./hum package list`, `./hum package verify` and `./hum package restore` to inspect the lock, check offline and restore missing sources. Every build verifies the installed set before running Docker.
-`./hum migrate [package] [--status|--check]`
+`./hum migrate [package] [--status|--check|--manifest]`
 : Check the last built SQL application’s migration history and apply pending steps, without binding a port or starting jobs. Run `./hum build [package]` first. Stop a SQLite server before this command. The database defaults to `.hum/data/<package>.sqlite`; set `HUM_DATABASE` to a persistent file or a [PostgreSQL URL](postgres.html#configure). The command rejects in-memory databases and non-SQL applications.
 : [Inspect without applying](sql.html#migrations) with `--status`. Add `--check` instead to exit 2 when migrations are pending. An incompatible history fails either command.
+: `--manifest` prints the complete migration list from the built worker without opening the database. For a [reviewed additive rollout](postgres.html#compatible-rollout), install the next build's approved manifest as `migrations.json` in the private secrets directory. Only for the old compatibility-aware release, set `HUM_MIGRATIONS_COMPAT="$HUM_SECRETS_DIR/migrations.json"` when running `./hum deploy`. The launcher adds `deploy/compat.yaml`, mounts it read-only at `/run/secrets/hum_migrations` and includes the file in rollback checks. Make the file readable to the container user. Unset the variable before deploying the new release. Do not use this to skip reviewing data and handler compatibility.
 `./hum export [package]`
 : Build an experimental [browser export](browser.html#export) for a static host. `./hum export site` builds the overview, guide, demos and downloads.
 

@@ -1,11 +1,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { fileURLToPath } from 'node:url';
 import { openSql } from '../host/sql.mjs';
-import { migrationStatus } from '../host/database.mjs';
+import { loadMigrationCompat, migrationStatus } from '../host/database.mjs';
 
 const schema = [{id: 'notes', sql: 'CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT UNIQUE) STRICT'}];
 const call = (db, op, sql, params = []) => JSON.parse(db.request(JSON.stringify([op, sql, params])));
@@ -25,12 +27,16 @@ test('64-bit additions upgrade STRICT tables and retain the original migration l
   assert.equal(db.finish(true), true);
   db.close();
   const upgraded = [...schema, {id:'rank', sql:'ALTER TABLE notes ADD COLUMN rank BIGINT NOT NULL DEFAULT -9007199254740991'},
-    {id:'parent', sql:'ALTER TABLE notes ADD COLUMN parent BIGINT'}];
+    {id:'parent', sql:'ALTER TABLE notes ADD COLUMN parent BIGINT;'},
+    {id:'revision', sql:'ALTER TABLE notes ADD COLUMN revision BIGINT DEFAULT 0'},
+    {id:'score', sql:"ALTER  TABLE notes ADD\nCOLUMN score bigint DEFAULT '12' CHECK (score >= 0);"}];
+  openSql(path, schema, undefined, upgraded).close();
   for (let i = 0; i < 2; i++) {
     const next = openSql(path, upgraded);
     try {
       next.begin(true);
-      assert.deepEqual(call(next, 'query', 'SELECT rank,parent FROM notes'), [{rank:-9007199254740991, parent:null}]);
+      assert.deepEqual(call(next, 'query', 'SELECT rank,parent,revision,score FROM notes'),
+        [{rank:-9007199254740991, parent:null, revision:0, score:12}]);
       assert.equal(next.finish(true), true);
     } finally { next.close(); }
   }
@@ -119,6 +125,97 @@ test('inspecting migrations never creates a database or applies a pending suffix
   finally { db.close(); }
   openSql(path, steps).close();
   assert.equal(await migrationStatus(path, steps), 2);
+});
+
+test('reviewed rollout opens only the two exact ledgers and never installs a future step', async t => {
+  const path = pathFor(t), file = join(dirname(dirname(path)), 'next.json');
+  const steps = [...schema, {id:'label', sql:"ALTER TABLE notes ADD COLUMN label TEXT NOT NULL DEFAULT 'a,b' CHECK (length(label) > 0)"},
+    {id:'by-label', sql:'CREATE INDEX by_label ON notes(label,id)'}];
+  writeFileSync(file, JSON.stringify(steps, null, 2));
+  const reviewed = loadMigrationCompat(file);
+  const openOld = () => openSql(path, schema, undefined, reviewed);
+  assert.throws(openOld);
+  assert.equal(existsSync(path), false);
+  await assert.rejects(migrationStatus(path, schema, reviewed));
+  openSql(path, []).close(); // A truncated embedded prefix is not one of the two endpoints.
+  assert.throws(openOld);
+  openSql(path, schema).close();
+  openOld().close();
+  assert.equal(await migrationStatus(path, schema, reviewed), 1);
+  openSql(path, steps.slice(0, 2)).close();
+  assert.throws(openOld);
+  await assert.rejects(migrationStatus(path, schema, reviewed));
+  openSql(path, steps).close();
+  assert.throws(() => openSql(path, schema));
+  await assert.rejects(migrationStatus(path, schema));
+  assert.equal(await migrationStatus(path, schema, reviewed), 3);
+  const db = openOld();
+  try {
+    db.begin(false); assert.equal(insert(db, 'old writer'), 1); assert.equal(db.finish(true), true);
+    db.begin(true); assert.deepEqual(call(db, 'query', 'SELECT body,label FROM notes'), [{body:'old writer', label:'a,b'}]);
+    assert.equal(db.finish(true), true);
+  } finally { db.close(); }
+  for (const other of [[...steps.slice(0, 2), {...steps[2], sql:steps[2].sql + ' '}],
+    [...steps.slice(0, 2), {...steps[2], id:'another-index'}], [schema[0], steps[2], steps[1]]]) {
+    assert.throws(() => openSql(path, schema, undefined, other));
+  }
+  openSql(path, [...steps, {id:'extra', sql:'CREATE TABLE extra(n INTEGER)'}]).close();
+  assert.throws(openOld);
+});
+
+test('compatibility rejects malformed files, edited prefixes and ineligible future SQL before rollout', async t => {
+  const path = pathFor(t), file = join(dirname(dirname(path)), 'reviewed.json');
+  const extra = {id:'label', sql:'ALTER TABLE notes ADD COLUMN label TEXT'};
+  for (const input of ['{}', '[]', '[]!', JSON.stringify([extra]) + ' '.repeat(131072),
+    '[{"id":"a","id":"b","sql":"CREATE TABLE x(n)"}]', JSON.stringify([extra, extra]),
+    JSON.stringify([{...extra, accepted:true}]), JSON.stringify(Array.from({length:129}, (_, i) => ({id:`a${i}`, sql:extra.sql}))),
+    JSON.stringify(Array.from({length:10}, (_, i) => ({id:`a${i}`, sql:extra.sql + ' '.repeat(7000)}))),
+    Buffer.concat([Buffer.from('[{"id":"a","sql":"CREATE TABLE x(n TEXT DEFAULT \''), Buffer.from([0xff]), Buffer.from('\')"}]')])]) {
+    writeFileSync(file, input);
+    assert.throws(() => loadMigrationCompat(file), /HUM_MIGRATIONS_COMPAT/);
+  }
+  for (const value of ['', null, './next.json', dirname(file), file + '.missing']) assert.throws(() => loadMigrationCompat(value));
+  openSql(path, schema).close();
+  for (const reviewed of [[], schema, [{...schema[0], sql:schema[0].sql + ' '}, extra],
+    ...['DROP TABLE notes', 'UPDATE notes SET body = NULL', 'CREATE UNIQUE INDEX names ON notes(body)',
+      'ALTER TABLE notes ADD COLUMN label TEXT NOT NULL', 'ALTER TABLE notes ADD COLUMN n INTEGER, DROP COLUMN body',
+      'ALTER TABLE notes ADD COLUMN n INTEGER CHECK (n > 0), DROP COLUMN body',
+      'ALTER TABLE notes ADD COLUMN n INTEGER; DROP TABLE notes', 'ALTER TABLE hum_migrations ADD COLUMN n INTEGER']
+      .map(sql => [...schema, {...extra, sql}])]) {
+    assert.throws(() => openSql(path, schema, undefined, reviewed));
+    await assert.rejects(migrationStatus(path, schema, reviewed));
+  }
+});
+
+test('migration CLI exports the compiled greeting offline and distinguishes future from pending', {skip:process.platform === 'win32'}, t => {
+  const database = pathFor(t), cwd = dirname(dirname(database)), file = join(cwd, 'next.json');
+  const next = [...schema, {id:'note-index', sql:'CREATE INDEX by_body ON notes(body)'}];
+  writeFileSync(join(cwd, 'hum'), `#!${process.execPath}\n` +
+    `console.log('http\\t3\\t' + (process.argv[3] === 'next' ? ${JSON.stringify(JSON.stringify(next))} : ${JSON.stringify(JSON.stringify(schema))})); process.stdin.resume();`, {mode:0o755});
+  const command = fileURLToPath(new URL('../host/migrate.mjs', import.meta.url));
+  const run = (pkg, flags, compat) => {
+    const env = {...process.env, HUM_DATABASE:database};
+    if (compat) env.HUM_MIGRATIONS_COMPAT = file; else delete env.HUM_MIGRATIONS_COMPAT;
+    return spawnSync(process.execPath, [command, pkg, ...flags], {cwd, env, encoding:'utf8', timeout:4000});
+  };
+  const manifest = run('next', ['--manifest']);
+  assert.equal(manifest.status, 0, manifest.stderr);
+  assert.deepEqual(JSON.parse(manifest.stdout), next);
+  assert.equal(existsSync(dirname(database)), false);
+  writeFileSync(file, manifest.stdout);
+  openSql(database, schema).close();
+  const before = run('old', ['--check'], true);
+  assert.equal(before.status, 0, before.stderr);
+  assert.match(before.stdout, /reviewed-only\tnote-index/);
+  const verify = run('old', [], true);
+  assert.equal(verify.status, 0, verify.stderr);
+  openSql(database, schema).close(); // The old CLI did not apply the reviewed future.
+  openSql(database, next).close();
+  const after = run('old', ['--status'], true);
+  assert.equal(after.status, 0, after.stderr);
+  assert.match(after.stdout, /reviewed-applied\tnote-index/);
+  assert.match(after.stdout, /1 applied, 0 pending/);
+  assert.equal(run('old', ['--check']).status, 1);
 });
 
 test('inspection refuses a cleanly closed WAL database without creating sidecars', async t => {

@@ -79,7 +79,7 @@ async function availablePort() {
   return port;
 }
 
-async function startNative(t, workers, example = 'native', store, postgres, pool, keys, readers, {ttl, rate, timing} = {}) {
+async function startNative(t, workers, example = 'native', store, postgres, pool, keys, readers, {ttl, rate, timing, burst} = {}) {
   const port = postgres?.port ?? await availablePort();
   // Host service settings must not change this native-only fixture. Preserve Docker's environment.
   const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith('HUM_')));
@@ -89,6 +89,7 @@ async function startNative(t, workers, example = 'native', store, postgres, pool
   else if (postgres !== undefined) env.HUM_NATIVE_PG_SOCKET = postgres;
   if (pool !== undefined) env.HUM_NATIVE_PG_POOL = String(pool);
   if (readers !== undefined) env.HUM_NATIVE_PG_READERS = String(readers);
+  if (burst !== undefined) env.HUM_NATIVE_PG_BURST = String(burst);
   if (keys !== undefined) env.HUM_NATIVE_KEYS = keys;
   if (ttl !== undefined) env.HUM_NATIVE_SESSION_TTL = String(ttl);
   if (rate !== undefined) env.HUM_NATIVE_RATE_LIMIT = String(rate);
@@ -600,6 +601,7 @@ test('the native launcher refuses ambiguous storage and hosted identity modes be
   const clean = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('HUM_')));
   for (const settings of [{HUM_AUTH_MODE:'local-oidc'}, {HUM_NATIVE_PG_TCP_CONTAINER:''}, {HUM_VISITS:'1'}, {HUM_PRE_DRAIN_MS:'5000'},
     {HUM_NATIVE_SESSION_TTL:'30'}, {HUM_NATIVE_RATE_LIMIT:'4'}, {HUM_NATIVE_TIMING:'1'},
+    {HUM_NATIVE_PG_BURST:'1'}, {HUM_INSTANCE_ID:'east-01'}, {HUM_MIGRATIONS_COMPAT:'/tmp/next.json'},
     {HUM_NATIVE_TIMING:'yes', HUM_NATIVE_PG_TCP_CONTAINER:'pg'},
     {HUM_NATIVE_PG_TCP_CONTAINER:'pg', HUM_NATIVE_PG_SOCKET:'other'}, {HUM_NATIVE_PG_TCP_CONTAINER:'pg', HUM_NATIVE_STORE:'/data'},
     {HUM_NATIVE_PG_TUNNEL:''}, {HUM_NATIVE_PG_TUNNEL:'one', HUM_NATIVE_PG_SOCKET:'other'},
@@ -642,6 +644,63 @@ test('native PostgreSQL binds text, rolls back refused moves and checks history 
     for (const [pool, readers] of [[undefined, 1], [2, 0], [2, 2], [2, 3], [2, '01']]) {
       await assert.rejects(startNative(t, 4, 'api', undefined, socket, pool, undefined, readers), /PG_READERS/);
     }
+    for (const burst of [0, 2, 3, '', '01', '-1']) {
+      await assert.rejects(startNative(t, 4, 'api', undefined, socket, 3, undefined, 2, {burst}), /PG_BURST/);
+    }
+  });
+  await t.test('a flexible session can commit a second write, reconnect and never consume the last reader', async t => {
+    const port = await startNative(t, 6, 'api', undefined, socket, 3, undefined, 2, {burst:1, timing:1});
+    const sessions = "FROM pg_stat_activity WHERE datname='hum' AND application_name LIKE 'hum-native-%'";
+    const roles = () => db(`SELECT application_name,count(*) ${sessions} GROUP BY 1 ORDER BY 1`);
+    const split = 'hum-native-flex|1\nhum-native-reader|1\nhum-native-writer|1';
+    assert.equal(await roles(), split);
+    const body = '{"body":"held"}';
+    const fields = `Content-Type: application/json\r\nContent-Length: ${body.length}\r\n`;
+    await db(`CREATE FUNCTION hold_insert() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN IF NEW.record_key LIKE 'hold%' THEN PERFORM pg_sleep(30); END IF; RETURN NEW; END; $$;
+      CREATE CONSTRAINT TRIGGER hold_insert AFTER INSERT ON hum_records DEFERRABLE INITIALLY DEFERRED
+      FOR EACH ROW EXECUTE FUNCTION hold_insert()`);
+    const hold = async (client, role) => {
+      client.socket.write(request('POST', fields + close, '/records/hold' + role) + body);
+      const until = Date.now() + 3000;
+      let pid;
+      while (!(pid = await db(`SELECT pid ${sessions} AND application_name='hum-native-${role}' AND wait_event='PgSleep' AND query='COMMIT'`)) && Date.now() < until) await delay(25);
+      assert.match(pid, /^\d+$/);
+      return pid;
+    };
+    const writer = await connect(port, 10000), flexible = await connect(port, 10000);
+    try {
+      const first = await hold(writer, 'writer');
+      const second = await hold(flexible, 'flex');
+      assert.equal((await exchange(port, 'GET', '', '', '/records/holdflex')).status, 404);
+      await db(`SELECT pg_terminate_backend(${second}, 2000)`);
+      assert.equal((await flexible.response('POST')).status, 503);
+      const next = await exchange(port, 'POST', fields, body, '/records/recovered');
+      assert.equal(next.status, 201);
+      assert.match(next.headers.get('server-timing'), /commit;dur=/);
+      assert.equal(await roles(), split);
+      assert.equal(await db(`SELECT count(*) ${sessions} AND pid=${first} AND wait_event='PgSleep'`), '1');
+      await db(`SELECT pg_cancel_backend(${first})`);
+      assert.equal((await writer.response('POST')).status, 500);
+      assert.equal(await db('SELECT record_key FROM hum_records'), 'recovered');
+    } finally {
+      writer.socket.destroy(); flexible.socket.destroy();
+      await db('DROP TRIGGER hold_insert ON hum_records; DROP FUNCTION hold_insert(); DELETE FROM hum_records');
+    }
+  });
+  await t.test('a vacant writer does not strand idle flex sessions when new logins fail', async t => {
+    const port = await startNative(t, 4, 'api', undefined, socket, 4, undefined, 3, {burst:2});
+    const activity = "FROM pg_stat_activity WHERE datname='hum' AND application_name LIKE 'hum-native-%'";
+    const body = '{"body":"stored once"}';
+    const write = key => exchange(port, 'POST', `Content-Type: application/json\r\nContent-Length: ${body.length}\r\n`, body, '/records/' + key);
+    try {
+      await db('ALTER ROLE hum NOLOGIN');
+      assert.equal(await db(`SELECT pg_terminate_backend(pid,2000) ${activity} AND application_name='hum-native-writer'`), 't');
+      assert.equal((await write('interrupted')).status, 503); // Never replay a lost request.
+      for (const key of ['first','second']) assert.equal((await write(key)).status, 201);
+      assert.equal(await db(`SELECT count(*) ${activity}`), '3');
+      assert.equal(await db('SELECT record_key FROM hum_records ORDER BY 1'), 'first\nsecond');
+    } finally { await db('ALTER ROLE hum LOGIN; DELETE FROM hum_records'); }
   });
   await t.test('concurrent updates, rollback and immutable history', async t => {
     const start = pool => startNative(t, 4, 'api', undefined, socket, pool);

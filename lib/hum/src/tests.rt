@@ -111,6 +111,17 @@ fn unsafe_stream_and_write_targets_do_not_enable_enhancement() {
 }
 
 #[test]
+fn draft_markers_require_a_named_field_identity_and_an_editable_tag() {
+    let mut ui = View::<u8>::new();
+    ui.el(Tag::Textarea).live_draft("review-7-note").empty();
+    ui.el(Tag::Select).live_draft("review-7-stage").empty();
+    ui.el(Tag::Input).live_draft("two names").empty();
+    ui.el(Tag::Form).live_draft("review-7").empty();
+    assert_eq!(ui.html(), concat!("<textarea data-hum-draft=\"review-7-note\"></textarea>",
+        "<select data-hum-draft=\"review-7-stage\"></select><input><form></form>"));
+}
+
+#[test]
 fn rejected_field_links_its_escaped_message_to_the_editable_value() {
     let mut ui = View::<u8>::new();
     ui.input_field("item", "Item & size", Some("Use <100 characters"), |input| {

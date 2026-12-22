@@ -20,7 +20,7 @@ export const template = [
   ...['lib/hum_csv', 'lib/hum_pagination', 'lib/hum_records', 'lib/hum_records/releases/alpha_10'].flatMap(dir => [
     [dir, ['BUILD.bazel']], [`${dir}/src`, ['lib.rt']],
   ]),
-  ['deploy', ['Caddyfile', 'compose.yaml', 'keys.yaml', 'identity.yaml', 'Dockerfile']],
+  ['deploy', ['Caddyfile', 'compose.yaml', 'keys.yaml', 'identity.yaml', 'compat.yaml', 'Dockerfile']],
   ['deploy/pg-tunnel', ['Dockerfile', 'main.go', 'go.mod', 'go.sum']],
   ['host', ['worker.mjs', 'policy.mjs', 'server.mjs', 'http.mjs', 'auth.mjs', 'engine.mjs', 'store.mjs', 'sql.mjs', 'sql-worker.mjs', 'sqlite-file.mjs',
     'identity.mjs', 'accounts.mjs', 'database.mjs', 'postgres.mjs', 'redis.mjs', 'adapters.mjs', 'doctor.mjs', 'migrate.mjs',

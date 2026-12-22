@@ -18,13 +18,14 @@ Create a new directory named <name> under the current directory. Supply 1–12
 required fields: text (1–200 trimmed characters), integer (signed 32-bit), or
 bool (true/false). Use lowercase ASCII identifiers, at most 40 characters.
 Hum supplies id and revision. --ci adds a test workflow; --dry-run writes nothing.
+Add custom routes and OpenAPI in app/src/custom_api.rt. Model updates never replace it.
 --admin creates a dashboard. Each model requires its configured admin.role (default: admin).
 Add model indexes as lists of 1–3 field names, e.g. "indexes":[["project_id","done"]].
 --update previews additive model changes. --apply edits generated files, never the database.
 --check exits 0 when current, 2 for valid pending file changes, or 1 on error or drift.
 --plan-json prints the validated plan as JSON. Neither preview flag can be used with --apply.
 New scalar fields on existing models need typed backfills, e.g. "defaults":{"priority":0}.
-To copy live values on alpha.18, add a literal default and "backfill":{"caption":"title"}.
+To copy live values on alpha.18 or later, add a literal default and "backfill":{"caption":"title"}.
 --previous identifies an unmodified alpha.14 project without a model manifest.`;
 
 // Table and column names are additionally namespaced in SQL. Input cannot become
@@ -194,7 +195,7 @@ function parse([command, name, ...args]) {
   if (!update && !flags.has('--admin') && models.some(m => m.admin)) throw new Error('Model admin settings require --admin.');
   // undefined = alpha.14/15; false/true = alpha.16 APIs/admin; 2 = new dashboard.
   if (!update && models.some(m => m.fields.some(f => f.from))) throw new Error('A copy backfill is only for adding a scalar to an existing table.');
-  return {name, command, models, version:4, ci:flags.has('--ci'), admin:flags.has('--admin') ? 2 : false,
+  return {name, command, models, version:5, ci:flags.has('--ci'), admin:flags.has('--admin') ? 2 : false,
     dryRun:flags.has('--dry-run'), update, apply, previous, check, planJson};
 }
 
@@ -242,15 +243,44 @@ function migrations({command, models}, steps = []) {
   return steps;
 }
 
-function application({name, command, models, admin}, steps) {
+// Seed this module once. Its contents are never part of the replay or update plan.
+const customApiPath = 'app/src/custom_api.rt';
+function customApi(first, admin) {
+  return `//! App-owned routes and OpenAPI. Edit this file, not the generated registration in main.rt.
+use hum::{ApiMethod, ApiOperation, ApiSchema, Database, HttpResult, Request, Response, Router, typed};
+
+const COUNT_PATH: &str = "/_custom/count";
+
+fn count(db: &Database, _: &Request) -> HttpResult {
+    let row = db.query("SELECT COUNT(*) AS count FROM ${first.table}", vec![])?.pop().unwrap();
+    Ok(Response::json(200, row))
+}
+
+pub(super) fn register(app: &mut Router<Database>, ops: &mut Vec<ApiOperation>) {
+${admin ? `    // The count reads ${first.name}; use the same role as its generated collection.
+    app.require(hum::Policy::AllRoles(&["${modelRole(first)}"]));
+` : ''}    app.read(COUNT_PATH, typed!(count; request));
+    ops.push(ApiOperation::new(ApiMethod::Get, COUNT_PATH, "Count ${first.name}")
+        .json_response(200, ApiSchema::object(vec![("count", ApiSchema::Integer(0, 2147483647), true)]), "Current number of ${first.name}")${admin ? '\n        .response(401, "Sign-in required").response(403, "Collection role required")' : ''});
+}
+`;
+}
+
+function application({name, command, models, admin, version}, steps) {
   const multi = command === 'models';
   const hasText = models.some(m => m.fields.some(f => f.type === 'text'));
+  // Scope the hook so its middleware cannot affect generated routes or the OpenAPI snapshot.
+  const extensions = version >= 5;
+  const registerCustom = !extensions ? '' : admin ? `    app.scope(|app| {
+        app.require(hum::Policy::User);
+        custom_api::register(app, &mut ops);
+    });\n` : '    app.scope(|app| custom_api::register(app, &mut ops));\n';
   return `//! Revision-checked ${name} API. Each successful write request commits one database transaction.
 #![dialect(Rust)]
 
 use hum::{ApiMethod, ApiOperation, ApiSchema, Bind, Database, Fields, HttpResult, Invalid, Json, Native, Response, Router, typed};
 use hum::query::{Integer, Keyset, Model, Order, Table${hasText ? ', Text' : ''}};
-${multi ? '\n' + models.map(m => `mod ${m.module};`).join('\n') + '\n' : ''}
+${extensions ? '\nmod custom_api;\n' : ''}${multi ? '\n' + models.map(m => `mod ${m.module};`).join('\n') + '\n' : ''}
 const MAX: u32 = 2147483647;
 const MIGRATIONS: &[(&str, &str)] = &[
 ${steps.map(s => `    ("${s.id}", ${s.file ? `include_str!("${s.file}")` : JSON.stringify(s.sql)}),`).join('\n')}
@@ -277,7 +307,7 @@ fn main() -> std::io::Result<()> {
     let mut app = Router::new(Database::new());
 ${admin === 2 ? `    let mut ops = Vec::new();
 ${models.map(m => `    app.scope(|app| { app.require(hum::Policy::AllRoles(&["${modelRole(m)}"])); ${m.module}::register(app, &mut ops); });`).join('\n')}
-    app.openapi("${name} API", "1.0", ops);
+${registerCustom}    app.openapi("${name} API", "1.0", ops);
     app.scope(|app| { app.require(hum::Policy::AnyRole(&[${[...new Set(models.map(modelRole))].map(JSON.stringify).join(', ')}])); register_overview(app); });
 ${models.map(m => `    app.scope(|app| { app.require(hum::Policy::AllRoles(&["${modelRole(m)}"])); ${m.module}::register_admin(app); });`).join('\n')}` : admin ? `    let mut ops = Vec::new();
     let policy = hum::Policy::AllRoles(&["admin"]);
@@ -294,7 +324,7 @@ ${models.map(m => `        ${m.module}::register_admin(app);`).join('\n')}
     });` : `    app.read("/", |_, _| Response::text(200, "Collections: ${models.map(m => `/${m.name}`).join(', ')}. See /docs for the API reference.\\n"));
     let mut ops = vec![ApiOperation::new(ApiMethod::Get, "/", "Service overview").response(200, "Collection URLs in plain text")];
 ${models.map(m => `    ${multi ? m.module+'::' : ''}register(&mut app, &mut ops);`).join('\n')}
-    app.openapi("${name} API", "1.0", ops);`}
+${registerCustom}    app.openapi("${name} API", "1.0", ops);`}
     match Native::from_args()? {
         Some(native) => native.stylesheet(include_str!("app.css")).serve_postgres(app, "hum", "hum", MIGRATIONS),
         None => app.run_sql(MIGRATIONS),
@@ -833,7 +863,7 @@ function replay(name, events, admin, version) {
       const m = model(prior.name, shape.fields, byName, shape.defaults, [...prior.indexes, event.index], prior.admin, copySources(prior));
       searchIndex(m, event.index, prior.indexes.length, steps);
       byName.set(m.name, m);
-    } else if (exactKeys(event, ['name','add','default']) || (version === 4 && exactKeys(event, ['name','add','default','from']))) {
+    } else if (exactKeys(event, ['name','add','default']) || (version >= 4 && exactKeys(event, ['name','add','default','from']))) {
       const prior = byName.get(event.name);
       if (!prior || typeof event.add !== 'string') throw new Error('Invalid field addition in manifest.');
       const key = event.add.split(':')[0], shape = createEvent(prior);
@@ -870,7 +900,7 @@ function manifest(name, events, admin, version) {
 }
 
 function modelFiles(spec) {
-  const {models, steps, admin, version} = spec, queries = admin !== undefined, current = version === 4;
+  const {models, steps, admin, version} = spec, queries = admin !== undefined, current = version >= 4;
   return new Map([
     ['app/BUILD.bazel', build], ...steps.map(s => ['app/src/' + s.file, s.sql]),
     ...models.map(m => [`app/src/${m.module}.rt`, modelSource(m, models, true, queries, admin, current) +
@@ -904,7 +934,7 @@ function additions(oldModels, newModels, version) {
       const label = `${old.name}.${declaration(f)}`;
       if (f.parent) errors.push(`+ ${label}: cannot backfill a new required relationship on an existing model`);
       else if (!Object.hasOwn(f,'default')) errors.push(`+ ${label}: missing typed default for existing rows`);
-      else if (f.from && (version !== 4 || !old.fields.some(source => source.name === f.from))) errors.push(`+ ${label}: copy from an existing field on an alpha.18 project`);
+      else if (f.from && (version < 4 || !old.fields.some(source => source.name === f.from))) errors.push(`+ ${label}: copy from an existing field on an alpha.18 or later project`);
       else {
         diff.push(`+ ${old.name}.${describeField(f)}${f.from ? `; copy existing rows from ${old.name}.${f.from}` : ''}`);
         changes.push({name:old.name, add:declaration(f), default:f.default, ...(f.from ? {from:f.from} : {})});
@@ -974,7 +1004,7 @@ function updateProject(spec, root) {
     if (!state.isFile() || state.nlink !== 1) throw new Error(`Expected a regular model manifest, not a link: ${file}`);
     const bytes = boundedRead(file, manifestLimit, 'model manifest'), doc = parseJson(bytes);
     version = doc.version;
-    if (exactKeys(doc, ['version','name','admin','events']) && version === 4 && typeof doc.admin === 'boolean') admin = doc.admin ? 2 : false;
+    if (exactKeys(doc, ['version','name','admin','events']) && (version === 4 || version === 5) && typeof doc.admin === 'boolean') admin = doc.admin ? 2 : false;
     else if (exactKeys(doc, ['version','name','admin','events']) && doc.version === 2 && typeof doc.admin === 'boolean') admin = doc.admin;
     else if (exactKeys(doc, ['version','name','admin','events']) && doc.version === 3 && doc.admin === true) admin = 2;
     else if (!exactKeys(doc, ['version','name','events']) || doc.version !== 1) throw new Error('Invalid model manifest version or settings.');
@@ -1002,6 +1032,10 @@ function updateProject(spec, root) {
   after.set(manifestPath, manifest(spec.name, history, admin, version));
   const check = () => {
     for (const [rel] of after) matches(checkedPath(root, rel), before.get(rel));
+    if (version >= 5) {
+      const hook = stat(checkedPath(root, customApiPath));
+      if (!hook?.isFile() || hook.nlink !== 1) throw new Error(`Restore ${customApiPath} as a regular, unlinked file. Hum never regenerates app-owned code.`);
+    }
     // A leftover numbered SQL step may belong to an interrupted or hand-edited
     // history. Do not silently generate a second history beside it.
     const dir = opendirSync(join(root, 'app/src/migrations'));
@@ -1128,13 +1162,15 @@ function run(args) {
       if (spec.admin) summary.push(`Role ${modelRole(m)}: /admin/${m.name} (search, filter, sort, create, edit, delete, bulk delete, import/export up to ${transferSize(m)} records)`);
       for (const keys of m.indexes) summary.push(`Index: ${m.name} (${keys.join(', ')}, id)`);
     }
-    console.log([`Would create ${dest}.`, ...summary, 'app/BUILD.bazel', 'app/app.css', 'app/src/main.rt',
+    console.log([`Would create ${dest}.`, ...summary, `GET /_custom/count (app-owned count of ${spec.models[0].name})`,
+      'app/BUILD.bazel', 'app/app.css', 'app/src/main.rt', customApiPath,
       ...(multi ? spec.models.map(m => `app/src/${m.module}.rt`) : []), ...steps.filter(s => s.file).map(s => 'app/src/' + s.file),
       ...(spec.admin === 2 ? ['app/src/admin_layout.rt'] : []), testFile, ...(multi ? [manifestPath] : []), ...(spec.ci ? ['.github/workflows/hum.yml'] : [])].join('\n'));
     return;
   }
   // The server starter supplies the reference stylesheet and its native include link.
   createProject(dest, 'server', spec.ci, project => {
+    writeFileSync(join(project, customApiPath), customApi(spec.models[0], spec.admin), {flag:'wx'});
     if (multi) {
       mkdirSync(join(project, 'app/src/migrations'));
       if (spec.admin) writeFileSync(join(project, 'app/app.css'), readFileSync(new URL('./admin.css', import.meta.url)));
@@ -1153,7 +1189,7 @@ function run(args) {
   });
   const start = spec.admin ? `Issue a key outside the project and save the printed value:\nkeys=$(mktemp -d)/keys\n./hum key operator "$keys" --roles ${[...new Set(spec.models.map(modelRole))].join(',')}\nHUM_KEYS="$keys" ./hum watch\nOpen http://hum-4317.localhost:4317/ and sign in.` :
     `Start with ./hum watch, then GET http://127.0.0.1:4317/${spec.models[0].name}.`;
-  console.log(`Created ${dest}\nRun: cd ${spec.name} && ./hum doctor && ./hum test\n${start} SQLite needs Node 24.16+ LTS or 26.1+.`);
+  console.log(`Created ${dest}\nAdd routes and OpenAPI in ${customApiPath}.\nRun: cd ${spec.name} && ./hum doctor && ./hum test\n${start} SQLite needs Node 24.16+ LTS or 26.1+.`);
 }
 
 if (process.argv[1] && import.meta.url === import.meta.resolve(pathToFileURL(process.argv[1]).href)) try { process.exitCode = run(process.argv.slice(2)) ?? 0; }

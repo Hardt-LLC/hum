@@ -9,6 +9,7 @@ import { createAccess } from './auth.mjs';
 import { accountFile } from './accounts.mjs';
 import { assetGuard, readAssetSync } from './files.mjs';
 import { createRedis } from './redis.mjs';
+import { loadMigrationCompat } from './database.mjs';
 import { createOperations } from './operations.mjs';
 import { createSecurity } from './security.mjs';
 import { createStreams } from './streams.mjs';
@@ -46,8 +47,8 @@ export function renderDocument({title = 'Hum', lang = 'en', description, icon, s
   return `<!doctype html><html lang="${htmlEscape(lang)}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${htmlEscape(title)}</title>${meta}<link rel="icon" href="${htmlEscape(icon ?? 'data:,')}">${style}</head><body><div id="hum-root"${session}${visit}>${html}</div>${runtime}${client}</body></html>`;
 }
 
-export function createServer({ command, args = [], css, title = 'Hum', lang = 'en', proxy, log,
-  manifest, database, readers = 0, writers = 1, keys, identity, accounts, authMode, mailDir, sessionSeconds, redis, redisNamespace, jobRole,
+export function createServer({ command, args = [], css, title = 'Hum', lang = 'en', proxy, log, instanceId,
+  manifest, database, migrationsCompat, readers = 0, writers = 1, keys, identity, accounts, authMode, mailDir, sessionSeconds, redis, redisNamespace, jobRole,
   corsOrigins, requestsPerMinute, metrics = false, trustTraceparent = false, otlpTracesUrl, staticDir, uploadDir, s3, pageScript,
   maxSessions = 32, maxPerUser = proxy ? 6 : maxSessions, idleTimeoutMs = 15 * 60_000,
   frameTimeoutMs = 30_000, shutdownTimeoutMs = 15_000, preDrainMs = 0, workerEnv = proxy ? {} : undefined }) {
@@ -80,6 +81,10 @@ export function createServer({ command, args = [], css, title = 'Hum', lang = 'e
       createAccess({keys, identity, accounts, authMode, mailDir, staticDir, uploadDir, origin: policy?.origin, secure: !!policy, sessionSeconds, maxSessions, maxPerUser, shared});
     return {access, shared};
   }
+  const reviewedMigrations = loadMigrationCompat(migrationsCompat);
+  const sessions = new Map();
+  const operations = createOperations({metrics, log, sessions, otlpTracesUrl, instanceId, saturation: () => app.saturation(),
+    dependencies: () => ({...health.snapshot(), recoveryCounts, lastHealthy})});
   const initial = services();
   const pageKey = pageScript && (proxy?.secret ?? randomBytes(32));
   let streams = createStreams();
@@ -106,18 +111,15 @@ export function createServer({ command, args = [], css, title = 'Hum', lang = 'e
       return await file.readFile();
     } finally { await file.close(); }
   }
-  const sessions = new Map();
   const counters = () => ({attempts:0, failures:0, recoveries:0});
   const recoveryCounts = {pool:counters()};
   if (initial.shared) recoveryCounts.redis = counters();
   let health, storage, lastHealthy = 0;
-  const operations = createOperations({metrics, log, sessions, otlpTracesUrl, saturation: () => app.saturation(),
-    dependencies: () => ({...health.snapshot(), recoveryCounts, lastHealthy})});
   const security = createSecurity({policy, access:initial.access, corsOrigins, requestsPerMinute, pageScript,
     onAuthenticated: trustTraceparent ? operations.continueTrace : undefined});
   const counts = new Map();
   const workers = new Set();
-  const requiresHttp = initial.shared || initial.access || readers || writers > 1 || staticDir || uploadDir || s3 !== undefined || metrics || corsOrigins?.length || pageScript;
+  const requiresHttp = initial.shared || initial.access || reviewedMigrations !== undefined || readers || writers > 1 || staticDir || uploadDir || s3 !== undefined || metrics || corsOrigins?.length || pageScript;
   let draining, closing = false, closed = false, probe, app, retry, recovery, ready = !requiresHttp;
 
   function stopAll() {
@@ -154,7 +156,7 @@ export function createServer({ command, args = [], css, title = 'Hum', lang = 'e
       sessions.delete(token);
       const remaining = counts.get(user) - 1;
       if (remaining) counts.set(user, remaining); else counts.delete(user);
-      log?.({event: 'session_closed', sessions: sessions.size});
+      log?.({event: 'session_closed', sessions: sessions.size, instanceId});
     });
     watchDisconnect(res, worker);
     const html = await worker.firstFrame();
@@ -326,6 +328,7 @@ export function createServer({ command, args = [], css, title = 'Hum', lang = 'e
       const mode = await worker.probe();
       if (draining || closed) throw error(503, 'Service is shutting down.');
       if (previous && (mode !== 'http' || !worker.sameProtocol(previous))) throw error(503, 'HTTP worker protocol changed.');
+      if (reviewedMigrations !== undefined && !worker.migrations) throw error(503, 'HUM_MIGRATIONS_COMPAT requires a SQL application.');
       const {shared, access} = previous && (initial.shared || initial.access?.open) ? services() : initial;
       if (mode === 'http') {
         if (shared) {
@@ -344,7 +347,7 @@ export function createServer({ command, args = [], css, title = 'Hum', lang = 'e
         let dependencies;
         const candidate = await httpApplication(worker, (reply, nonce, actor, get) => renderDocument({title: reply.title || title, lang,
           stylesheet: css ? '/app.css' : undefined, script: nonce ? '/app.js' : undefined, nonce, actor, get}, reply.body), pageCsp,
-          {database, expectedFiles:storage?.files, readers, writers, startPeer:launch, startWorker:spawn, access, shared, jobRole, staticDir, uploadDir, s3, mailDir, keys, identity, accounts,
+          {database, reviewedMigrations, expectedFiles:storage?.files, readers, writers, startPeer:launch, startWorker:spawn, access, shared, jobRole, staticDir, uploadDir, s3, mailDir, keys, identity, accounts,
             streams:streamSet, operations, admit, css, pageScript, pageKey, observeDependencies: value => { dependencies = value; }});
         const durable = (worker.migrations || worker.stored) && database && database !== ':memory:';
         const local = candidate.files.database || candidate.files.accounts;
@@ -380,7 +383,7 @@ export function createServer({ command, args = [], css, title = 'Hum', lang = 'e
   async function shutdown() {
     for (const withdraw of readinessWaiters) withdraw(false);
     readinessWaiters.clear();
-    log?.({event: 'draining', sessions: sessions.size});
+    log?.({event: 'draining', sessions: sessions.size, instanceId});
     clearTimeout(retry);
     app?.stopScheduling();
     // Only a serving listener needs time for routing changes to propagate.
@@ -413,7 +416,7 @@ export function createServer({ command, args = [], css, title = 'Hum', lang = 'e
 }
 
 async function main(argv) {
-  for (const name of ['HUM_NATIVE_KEYS', 'HUM_NATIVE_SESSION_TTL', 'HUM_NATIVE_RATE_LIMIT', 'HUM_NATIVE_TIMING']) {
+  for (const name of ['HUM_NATIVE_KEYS', 'HUM_NATIVE_SESSION_TTL', 'HUM_NATIVE_RATE_LIMIT', 'HUM_NATIVE_TIMING', 'HUM_NATIVE_PG_BURST']) {
     if (process.env[name] !== undefined) throw error(400, `${name} is for the native server, not the Node host.`);
   }
   const sep = argv.indexOf('--');
@@ -426,6 +429,8 @@ async function main(argv) {
   if (!/^\d+$/.test(values.port) || Number(values.port) > 65535) throw error(400, 'Invalid port.');
   const {production, port, ...options} = values;
   options.database = process.env.HUM_DATABASE ?? options.database ?? (production ? '/var/lib/hum/app.sqlite' : undefined);
+  options.migrationsCompat = process.env.HUM_MIGRATIONS_COMPAT;
+  options.instanceId = process.env.HUM_INSTANCE_ID;
   options.readers = Number(process.env.HUM_READERS ?? 0);
   options.writers = Number(process.env.HUM_WRITERS ?? 1);
   const grace = process.env.HUM_PRE_DRAIN_MS;
@@ -476,7 +481,7 @@ async function main(argv) {
     await server.probe();
     if (stopping) return;
     server.listen(Number(port), production ? '0.0.0.0' : '127.0.0.1', () => {
-      if (options.log) options.log({event: 'ready', port: server.address().port});
+      if (options.log) options.log({event: 'ready', port: server.address().port, instanceId:options.instanceId});
       else console.log(`http://127.0.0.1:${server.address().port}`);
     });
   } catch (e) {

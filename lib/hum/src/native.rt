@@ -35,6 +35,7 @@ pub struct Native {
     postgres: Option<postgres::Endpoint>,
     pg_pool: Option<usize>,
     pg_readers: usize,
+    pg_burst: usize,
     timing: bool,
     stylesheet: Option<&'static str>,
 }
@@ -44,7 +45,7 @@ impl Native {
         if !(1..=MAX_WORKERS).contains(&workers) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "Expected 1 to 8 native workers"));
         }
-        Ok(Self { workers, keys: None, store: false, postgres: None, pg_pool: None, pg_readers: 0, timing: false, stylesheet: None })
+        Ok(Self { workers, keys: None, store: false, postgres: None, pg_pool: None, pg_readers: 0, pg_burst: 0, timing: false, stylesheet: None })
     }
 
     /// No arguments selects the hosted worker. Native keys and storage require an explicit worker count.
@@ -63,7 +64,7 @@ impl Native {
             out.flush()?;
             std::process::exit(0);
         }
-        let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "Expected --hum-native [WORKERS [--keys [--sessions TTL] [--rate-limit REQUESTS]] [--store|[--timing] (--postgres|--postgres-tcp 127.0.0.1:PORT) [POOL [--readers COUNT]]]] (1 <= COUNT < POOL <= WORKERS <= 8; TTL 1..3600; REQUESTS 1..10000)");
+        let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "Expected --hum-native [WORKERS [--keys [--sessions TTL] [--rate-limit REQUESTS]] [--store|[--timing] (--postgres|--postgres-tcp 127.0.0.1:PORT) [POOL [--readers COUNT [--burst N]]]]] (1 <= N < COUNT < POOL <= WORKERS <= 8; TTL 1..3600; REQUESTS 1..10000)");
         let count = |s: &[u8]| -> io::Result<usize> {
             if s.len() == 1 && matches!(s[0], b'1'..=b'8') { Ok((s[0] - b'0') as usize) }
             else { Err(invalid()) }
@@ -110,6 +111,12 @@ impl Native {
                         let readers = count(next().ok_or_else(invalid)?)?;
                         if readers >= size { return Err(invalid()); }
                         native.pg_readers = readers;
+                        if let Some(flag) = next() {
+                            if flag != b"--burst" { return Err(invalid()); }
+                            let burst = count(next().ok_or_else(invalid)?)?;
+                            if burst >= readers { return Err(invalid()); }
+                            native.pg_burst = burst;
+                        }
                     }
                 }
             } else { return Err(invalid()); }
@@ -729,6 +736,14 @@ mod tests {
         assert!(parse(&["--hum-native", "4", "--postgres", "3", "--readers"]).is_err());
         assert!(parse(&["--hum-native", "4", "--postgres", "--readers", "1"]).is_err());
         assert!(parse(&["--hum-native", "4", "--postgres", "2", "--readers", "1", "x"]).is_err());
+        let burst = parse(&["--hum-native", "8", "--timing", "--postgres", "4", "--readers", "3", "--burst", "2"]).unwrap().unwrap();
+        assert_eq!((burst.pg_pool, burst.pg_readers, burst.pg_burst), (Some(4), 3, 2));
+        for n in ["0", "2", "3", "01", "-1", ""] {
+            assert!(parse(&["--hum-native", "4", "--postgres", "3", "--readers", "2", "--burst", n]).is_err());
+        }
+        assert!(parse(&["--hum-native", "4", "--postgres", "3", "--burst", "1"]).is_err());
+        assert!(parse(&["--hum-native", "4", "--postgres", "3", "--readers", "2", "--burst"]).is_err());
+        assert!(parse(&["--hum-native", "4", "--postgres", "3", "--readers", "2", "--burst", "1", "extra"]).is_err());
         assert!(parse(&["--hum-native", "4", "--store", "2"]).is_err());
         let mut invalid_utf8 = [b"--hum-native".as_slice(), &[0xff]].into_iter();
         assert!(matches!(Native::parse(|| invalid_utf8.next()), Err(error) if error.kind() == io::ErrorKind::InvalidInput));

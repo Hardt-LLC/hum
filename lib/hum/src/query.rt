@@ -362,7 +362,7 @@ impl Relation {
 enum Source<'a> {
     Single(Table, &'a [Column]), Joined(Relation, &'a [(Column, &'static str)]),
     Model(Table, &'static [Column]), Related(Relation, &'static [Column], &'static [Column]),
-    Grouped(Column, Grouping), Collection(model::CollectionPage, &'a [Predicate<'a>]),
+    Grouped(Column, Grouping), Collection(model::CollectionPage<'a>),
     Invalid,
 }
 
@@ -493,10 +493,10 @@ impl<'a, T> Select<'a, T> {
     }
 
     pub(crate) fn build(self) -> Option<Statement> {
-        if let Source::Collection(page, children) = self.source {
+        if let Source::Collection(page) = self.source {
             // The page owns its order and limit; filters on parents run before that limit.
             if self.order.is_some() || self.limit.is_some() || self.page.is_some() { return None; }
-            return page.build(&self.filters, children);
+            return page.build(&self.filters);
         }
         let mut stmt = Statement::new("SELECT ");
         let source = self.source;

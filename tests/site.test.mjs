@@ -19,7 +19,7 @@ test('a relative guide bundle includes a standalone starter even when tar change
 });
 
 test('the live-only guide cannot silently ignore an authentication configuration', () => {
-  for (const key of ['HUM_KEYS', 'HUM_NATIVE_KEYS', 'HUM_NATIVE_SESSION_TTL', 'HUM_NATIVE_RATE_LIMIT', 'HUM_NATIVE_TIMING', 'HUM_S3', 'HUM_IDENTITY', 'HUM_AUTH_MODE', 'HUM_ACCOUNTS', 'HUM_MAIL_DIR', 'HUM_REDIS', 'HUM_JOB_ROLE', 'HUM_WRITERS', 'HUM_PAGE_SCRIPT', 'HUM_VISITS', 'HUM_TRUST_TRACEPARENT', 'HUM_PRE_DRAIN_MS']) {
+  for (const key of ['HUM_KEYS', 'HUM_NATIVE_KEYS', 'HUM_NATIVE_SESSION_TTL', 'HUM_NATIVE_RATE_LIMIT', 'HUM_NATIVE_TIMING', 'HUM_S3', 'HUM_IDENTITY', 'HUM_AUTH_MODE', 'HUM_ACCOUNTS', 'HUM_MAIL_DIR', 'HUM_REDIS', 'HUM_JOB_ROLE', 'HUM_WRITERS', 'HUM_PAGE_SCRIPT', 'HUM_VISITS', 'HUM_TRUST_TRACEPARENT', 'HUM_PRE_DRAIN_MS', 'HUM_MIGRATIONS_COMPAT', 'HUM_NATIVE_PG_BURST']) {
     assert.throws(() => execFileSync('./hum', ['serve', 'site', '0'], {
       env: {...process.env, [key]: 'missing'}, timeout: 3000, stdio: 'pipe',
     }), {status: 1});

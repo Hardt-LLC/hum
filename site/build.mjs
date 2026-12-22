@@ -39,6 +39,7 @@ function archive(chapters, output) {
       'gin/go.sum', 'gin/main.go', 'axum/Cargo.toml', 'axum/Cargo.lock', 'axum/src/main.rs'].map(file => `bench/service/${file}`),
     'examples/desk/src/screen.rt', 'bench/routes/BUILD.bazel', 'bench/routes/src/main.rt', 'tests/serve.mjs',
     'bench/service/codec/BUILD.bazel', 'bench/service/codec/src/main.rt',
+    ...['Dockerfile', 'bench.sh', 'driver.mjs', 'driver.test.mjs', 'pg_hba.conf', 'app/BUILD.bazel', 'app/src/main.rt'].map(file => `bench/batch/${file}`),
     ...['app/BUILD.bazel', 'app/src/main.rt', 'run.sh', 'drill.mjs', 'postgres.sh', 'postgres.mjs'].map(file => `bench/reliability/${file}`),
     ...['auth', 'board', 'browser', 'catalog', 'export', 'fieldnotes', 'files', 'gateway', 'generate', 'http', 'ledger', 'live', 'new', 'operations', 'policy', 'release', 'security', 'tools',
       'service', 'site', 'sql', 'state', 'store', 'streams', 'watch', 'dispatch', 'identity', 'jobs', 'native', 'postgres', 'redis',
@@ -122,13 +123,13 @@ function build(bundleDir) {
 export function siteServer() {
   if (['HUM_KEYS', 'HUM_IDENTITY', 'HUM_AUTH_MODE', 'HUM_ACCOUNTS', 'HUM_MAIL_DIR', 'HUM_REDIS', 'HUM_REDIS_NAMESPACE', 'HUM_JOB_ROLE',
     'HUM_CORS_ORIGINS', 'HUM_STATIC_DIR', 'HUM_UPLOAD_DIR', 'HUM_S3', 'HUM_NATIVE_KEYS', 'HUM_NATIVE_SESSION_TTL', 'HUM_NATIVE_RATE_LIMIT',
-    'HUM_PAGE_SCRIPT', 'HUM_TRUST_TRACEPARENT', 'HUM_PRE_DRAIN_MS'].some(k => process.env[k] !== undefined) ||
+    'HUM_PAGE_SCRIPT', 'HUM_TRUST_TRACEPARENT', 'HUM_PRE_DRAIN_MS', 'HUM_MIGRATIONS_COMPAT'].some(k => process.env[k] !== undefined) ||
       Number(process.env.HUM_READERS ?? 0) !== 0 || Number(process.env.HUM_WRITERS ?? 1) !== 1 || Number(process.env.HUM_METRICS ?? 0) !== 0) {
     throw new Error('Configured HTTP services require an HTTP router.');
   }
   const dir = process.env.HUM_WATCH_DIR;
   const manifest = dir ? pathToFileURL(join(dir, 'routes.json')) : build(join(root, '.hum/site-live'));
-  return createServer({command, args, manifest, requestsPerMinute: process.env.HUM_REQUESTS_PER_MINUTE === undefined
+  return createServer({command, args, manifest, instanceId: process.env.HUM_INSTANCE_ID, requestsPerMinute: process.env.HUM_REQUESTS_PER_MINUTE === undefined
     ? undefined : Number(process.env.HUM_REQUESTS_PER_MINUTE)});
 }
 

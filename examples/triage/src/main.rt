@@ -328,20 +328,43 @@ fn dashboard(db: &Database, req: &Request) -> Reply {
     if api(req) { Ok(Response::json(200, Json::object(vec![("id", Json::u32(team)), ("name", Json::string(txt(&space, "name"))), ("role", Json::string(txt(&space, "role"))), ("seats_used", Json::u32(num(&space, "seats"))), ("seat_limit", Json::u32(SEAT_LIMIT)), ("members", Json::Array(people)), ("activity", Json::Array(log)), ("next_before", next_json(next))]))) }
     else { Ok(pages::dashboard(req, &space, &people, &log, next)) }
 }
-// Each filter combination is a static keyset query on a matching index. A rare
-// status or unassigned filter must not scan the team's entire issue history.
+struct InboxFilters<'a> { status: &'a str, scope: &'a str, term: &'a str }
+impl<'a> InboxFilters<'a> {
+    fn read(req: &'a Request) -> Result<Self, Response> {
+        let status = filter(req, "status", &["all", "open", "active", "closed"])?;
+        let scope = filter(req, "scope", &["all", "mine", "unassigned"])?;
+        let q = req.query();
+        let term = if q.get("q").is_some() {
+            q.single("q").map(str::trim).filter(|s| s.chars().nth(80).is_none())
+                .ok_or_else(|| err(req, 400, "Use one title search of up to 80 characters."))?
+        } else { "" };
+        Ok(Self { status, scope, term })
+    }
+}
+fn title_pattern(term: &str) -> Json {
+    let mut pattern = String::with_capacity(term.len() + 2);
+    pattern.push('%');
+    for ch in term.chars() {
+        if matches!(ch, '!' | '%' | '_') { pattern.push('!'); }
+        pattern.push(ch);
+    }
+    pattern.push('%');
+    Json::String(pattern)
+}
+// The workspace, status and assignee remain indexed keyset constraints. Search
+// tests titles within that range before LIMIT; ordinary browsing never runs LIKE.
 macro_rules! queue_sql {
-    ($filter:literal) => { concat!("SELECT id,title,status,assignee,revision FROM triage_issues WHERE team_id = ? AND id < ?", $filter, " ORDER BY id DESC LIMIT 13") };
+    ($filter:literal) => { (queue_sql!($filter, ""), queue_sql!($filter, " AND lower(title) LIKE lower(?) ESCAPE '!'")) };
+    ($filter:literal, $search:literal) => { concat!("SELECT id,title,status,assignee,revision FROM triage_issues WHERE team_id = ? AND id < ?", $filter, $search, " ORDER BY id DESC LIMIT 13") };
 }
 fn queue(db: &Database, req: &Request) -> Reply {
     let space = workspace(db, req)?;
-    let cursor = before(req, &["status", "scope", "before"])?;
-    let status = filter(req, "status", &["all", "open", "active", "closed"])?;
-    let scope = filter(req, "scope", &["all", "mine", "unassigned"])?;
+    let cursor = before(req, &["status", "scope", "q", "before"])?;
+    let filters = InboxFilters::read(req)?;
     let mut params = vec![Json::u32(num(&space, "id")), Json::u32(cursor)];
-    if status != "all" { params.push(Json::string(status)); }
-    if scope == "mine" { params.push(Json::string(account(req)?)); }
-    let sql = match (status == "all", scope) {
+    if filters.status != "all" { params.push(Json::string(filters.status)); }
+    if filters.scope == "mine" { params.push(Json::string(account(req)?)); }
+    let (browse, search) = match (filters.status == "all", filters.scope) {
         (true, "mine") => queue_sql!(" AND assignee = ?"),
         (true, "unassigned") => queue_sql!(" AND assignee IS NULL"),
         (true, _) => queue_sql!(""),
@@ -349,11 +372,12 @@ fn queue(db: &Database, req: &Request) -> Reply {
         (false, "unassigned") => queue_sql!(" AND status = ? AND assignee IS NULL"),
         (false, _) => queue_sql!(" AND status = ?"),
     };
+    let sql = if filters.term.is_empty() { browse } else { params.push(title_pattern(filters.term)); search };
     let mut rows = db.query(sql, params)?;
     let next = next_page(&mut rows, "id");
     let meter = billing::state(db, req, num(&space, "id"))?;
     if api(req) { Ok(Response::json(200, Json::object(vec![("issues", Json::Array(rows)), ("next_before", next_json(next)), ("usage", billing::usage(&meter))]))) }
-    else { Ok(pages::queue(req, &space, &rows, next, status, scope, &meter)) }
+    else { Ok(pages::queue(req, &space, &rows, next, &filters, &meter)) }
 }
 fn issue_row(db: &Database, req: &Request, team: u32, issue: u32) -> Result<Json, Response> {
     db.query("SELECT id,title,details,reporter,status,assignee,revision FROM triage_issues WHERE team_id = ? AND id = ?", vec![Json::u32(team), Json::u32(issue)])?.pop().ok_or_else(|| err(req, 404, "Issue not found."))

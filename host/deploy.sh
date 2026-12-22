@@ -30,6 +30,12 @@ if [[ -n $overlay ]]; then
     compose+=(-f "deploy/$overlay.yaml")
     if [[ $overlay = keys ]]; then files+=(keys); else files+=(identity.json); fi
 fi
+shared=("${compose[@]}")
+if [[ -n ${HUM_MIGRATIONS_COMPAT+x} ]]; then
+    [[ $HUM_MIGRATIONS_COMPAT = "$HUM_SECRETS_DIR/migrations.json" ]] || fail 'For deploy, set HUM_MIGRATIONS_COMPAT to $HUM_SECRETS_DIR/migrations.json.'
+    compose+=(-f deploy/compat.yaml)
+    files+=(migrations.json)
+fi
 for file in "${files[@]}"; do
     path=$HUM_SECRETS_DIR/$file
     [[ -f $path && ! -L $path && -s $path && -r $path ]] || fail "Expected a readable, nonempty regular secret: $file"
@@ -77,27 +83,37 @@ if [[ -n $current ]]; then
     recorded=$(docker container inspect -f '{{index .Config.Labels "org.hum.previous-image"}}' "$current")
     printf 'Previous app image: %s\n' "$previous"
 fi
-# Include the project, environment, mounts and mounted secret contents; a renamed
-# key file can have the same path but a different inode than the running mount.
-# Normalize only the image. No rendered model or individual secret digest is stored.
+# Rollback keeps the current deployment settings but restores the predecessor's
+# migration approval. Never store the rendered model or an individual secret hash.
 if command -v sha256sum >/dev/null; then digest=(sha256sum); else digest=(shasum -a 256); fi
-model=$({
-    HUM_IMAGE=hum-model:local "${compose[@]}" config --format json || exit 1
-    for file in "${files[@]}"; do
-        path=$HUM_SECRETS_DIR/$file
-        # Local Compose secrets preserve host ownership and mode on the bind mount.
-        if [[ $OSTYPE = darwin* ]]; then stat -f '%u:%g:%Lp' "$path" || exit 1
-        else stat -c '%u:%g:%a' -- "$path" || exit 1; fi
-        "${digest[@]}" < "$path" || exit 1
-    done
-} | "${digest[@]}")
-model=${model%% *}
-[[ $model =~ ^[0-9a-f]{64}$ ]] || fail 'Could not fingerprint the Compose configuration.'
+fingerprint() {
+    local scope=$1 file path sum
+    shift
+    sum=$({
+        HUM_IMAGE=hum-model:local "$@" config --format json || exit 1
+        for file in "${files[@]}"; do
+            if [[ $scope = shared && $file = migrations.json ]]; then continue; fi
+            path=$HUM_SECRETS_DIR/$file
+            # Local Compose secrets preserve host ownership and mode on the bind mount.
+            if [[ $OSTYPE = darwin* ]]; then stat -f '%u:%g:%Lp' "$path" || exit 1
+            else stat -c '%u:%g:%a' -- "$path" || exit 1; fi
+            "${digest[@]}" < "$path" || exit 1
+        done
+    } | "${digest[@]}") || return 1
+    sum=${sum%% *}
+    [[ $sum =~ ^[0-9a-f]{64}$ ]] || fail 'Could not fingerprint the Compose configuration.'
+    printf '%s' "$sum"
+}
+model=$(fingerprint shared "${shared[@]}")
+approval=strict
+if [[ -n ${HUM_MIGRATIONS_COMPAT+x} ]]; then approval=$(fingerprint approved "${compose[@]}"); fi
 if [[ -n $from ]]; then
     [[ $previous = "$from" ]] || fail 'The current image does not match --rollback-from.'
     [[ $candidate = "$recorded" && $candidate != "$previous" ]] || fail 'The app has no matching recorded previous image.'
     saved=$(docker container inspect -f '{{index .Config.Labels "org.hum.deployment-model"}}' "$current")
     [[ $saved = "$model" ]] || fail 'The deployment configuration or secret files changed; review settings and credentials separately.'
+    required=$(docker container inspect -f '{{index .Config.Labels "org.hum.previous-approval"}}' "$current")
+    [[ $required = "$approval" ]] || fail 'Supply the recorded migration approval for the previous image, including its original file contents, owner and mode.'
     proxy=$("${compose[@]}" ps --status running --quiet proxy)
     [[ -n $proxy ]] || echo 'The private proxy is not running. App-only rollback leaves it stopped; restore it separately.'
     echo 'Rollback preflight: app image only. Confirm schema compatibility or restore your verified backup separately.'
@@ -109,13 +125,22 @@ if [[ $apply = false ]]; then
 fi
 # Record the predecessor on the new container (including an unhealthy replacement).
 # Re-applying an identical image must not overwrite the last distinct predecessor.
+previous_approval=strict
 if [[ $previous = "$candidate" ]]; then
     previous=''; if full_id "$recorded"; then previous=$recorded; fi
+    previous_approval=$(docker container inspect -f '{{index .Config.Labels "org.hum.previous-approval"}}' "$current")
+elif [[ -n $current ]] && grep -Fxq /run/secrets/hum_migrations <<<"$mounts"; then
+    previous_approval=$(docker container inspect -f '{{index .Config.Labels "org.hum.migration-approval"}}' "$current")
+    [[ $previous_approval =~ ^[0-9a-f]{64}$ ]] || previous_approval=unknown
 fi
+# An unmanaged predecessor cannot supply an approval. Do not interpolate arbitrary labels.
+[[ $previous_approval = strict || $previous_approval =~ ^[0-9a-f]{64}$ ]] || previous_approval=unknown
 metadata="services:
   app:
     labels:
       org.hum.previous-image: '$previous'
+      org.hum.previous-approval: '$previous_approval'
+      org.hum.migration-approval: '$approval'
       org.hum.deployment-model: '$model'"
 # A tag moving after inspection must not select what Compose actually starts.
 export HUM_IMAGE=$candidate

@@ -233,6 +233,14 @@ impl<'a, M: Copy> Element<'a, M> {
         if local(events) && !events.contains('#') { region.attribute("data-hum-events", events) } else { region }
     }
 
+    /// Preserve this public field's local edit across background refreshes only.
+    /// Use a unique nonsecret key for this exact record and field, never its position.
+    pub fn live_draft(self, key: &str) -> Self {
+        if matches!(self.tag, Tag::Input | Tag::Textarea | Tag::Select) && region_name(key) {
+            self.attribute("data-hum-draft", key)
+        } else { self }
+    }
+
     /// Optional publishing counterpart for a visited POST form. On 204, GET the
     /// complete page at `after`. Without enhancement the original form is unchanged.
     pub fn publish_via(self, action: &str, after: &str) -> Self {

@@ -83,7 +83,32 @@ curl -i -X DELETE -H 'Content-Type: application/json' -d '{"revision":2}' "$base
 
 Use the `id` and `revision` returned by the service, not the sample numbers, when your database already has rows. `GET /tickets/:id` reads one item. A page contains `items` and `next_after`; pass a non-null cursor as `?after=<next_after>&size=1` to continue. An outdated revision returns `409` instead of overwriting a newer edit. Deleted IDs are not reused.
 
-Edit `app/src/main.rt` for the model, validation and routes. The first table migration is `app/src/schema.sql`; after it has been applied, append a new step to `MIGRATIONS` rather than editing history. `tests/resource.test.mjs` exercises the API through the real HTTP host with a fresh in-memory database. `--ci` adds the same `./hum test` command to a GitHub Actions workflow. The generated routes have no application-specific access policy; [configure access](security.html) before publishing a writeable service.
+Add custom endpoints in `app/src/custom_api.rt`. The resource model and validation live in `app/src/main.rt`. The first table migration is `app/src/schema.sql`; after it has been applied, append a new step to `MIGRATIONS` rather than editing history. `tests/resource.test.mjs` exercises the API through the real HTTP host with a fresh in-memory database. `--ci` adds the same `./hum test` command to a GitHub Actions workflow. The generated routes have no application-specific access policy; [configure access](security.html) before publishing a writeable service.
+
+## Add a custom endpoint {#custom-api}
+
+New resource and models projects include a working `GET /_custom/count` endpoint. It returns `{"count":0}` on an empty database and counts the rows in the **first declared collection** as you add or delete records. The handler and its OpenAPI operation both live in **`app/src/custom_api.rt`**, which belongs to your app. Hum calls its `register` function once, before taking the OpenAPI snapshot. Model updates never rewrite this file. Older projects keep their original registration code.
+
+For example, to count **active, high-priority tickets** instead of all tickets in the resource above, change `COUNT_PATH` to `"/_custom/urgent-count"`. In `count`, replace the query with:
+
+```rust
+let row = db.query(
+    "SELECT COUNT(*) AS count FROM resource_tickets WHERE field_active = 1 AND field_priority >= 2",
+    vec![],
+)?.pop().unwrap();
+```
+
+In `register`, change the operation summary to `"Count urgent tickets"` and the response description to `"Active tickets with priority 2 or above"`. The existing `{count: integer}` response schema still fits. Save the file, run `./hum routes --json` to see the new method, path and summary, then `./hum watch`. From another terminal:
+
+```sh
+curl -s http://127.0.0.1:4317/_custom/urgent-count
+```
+
+To add another endpoint rather than replacing this one, register its handler on `app` and append a matching `ApiOperation` to `ops` inside the same `pub(super) fn register`. Use a distinct method and path such as `/_custom/urgent-count`; do not call `app.openapi()` a second time. Check its contract in `/docs` or with `./hum openapi`. Put app-specific HTTP tests in a separate file such as `tests/custom-api.test.mjs`, alongside the generated tests.
+
+In an **admin** project, the extension runs in its own signed-in scope. Its starter `app.require(...)` also requires the first collection’s exact role. If an endpoint reads other collections, require their roles too; policies from generated model modules do **not** carry over. Use separate `app.scope` blocks for endpoints with different role requirements. A guard added inside the extension does not change the generated CRUD, dashboard or docs routes.
+
+If `./hum check` fails, start with the first compiler error. Hum leaves the full output intact and adds hints for recognized errors. For an error inside a typed route macro, the hint points to the app’s invocation (for example `app/src/custom_api.rt:28:7`) when the compiler reports it. The expansion location may be in `lib/hum`; check the handler’s input or result type at the call site before changing the library.
 
 ## Generate related models {#generate-models}
 
@@ -238,7 +263,7 @@ With no pending changes, `plan.json` contains:
 
 Every added scalar on an **existing** model needs a `defaults` entry, even if the database happens to be empty. Use a JSON `true` or `false`, a signed 32-bit integer, or 1–200 Unicode characters of text without surrounding whitespace or NUL. The generator quotes text as a SQL literal; expressions and references are not backfills. Defaults on **new models** are optional. Future declarations may omit recorded defaults or repeat them unchanged.
 
-Projects generated with version 4 of `.hum-models.json` (alpha.18 through alpha.20) can initialize a new scalar from a different value on **each existing row**. For example, add `caption:text` to the existing projects model, set `"defaults":{"caption":"Untitled"}`, and set `"backfill":{"caption":"title"}` on that model. The column addition and copy run in the same migration transaction. Existing captions take their own project title; changing a title later does not change its caption. The default remains a literal for inserts that omit the SQL column; API callers must still supply it. The source must already exist on that model, have the same scalar type and not be a reference. A later declaration may omit the recorded copy instruction, but cannot change it.
+Projects generated with version 4 or later of `.hum-models.json` (alpha.18 onward) can initialize a new scalar from a different value on **each existing row**. For example, add `caption:text` to the existing projects model, set `"defaults":{"caption":"Untitled"}`, and set `"backfill":{"caption":"title"}` on that model. The column addition and copy run in the same migration transaction. Existing captions take their own project title; changing a title later does not change its caption. The default remains a literal for inserts that omit the SQL column; API callers must still supply it. The source must already exist on that model, have the same scalar type and not be a reference. A later declaration may omit the recorded copy instruction, but cannot change it.
 
 When the plan looks right, commit or back up the project. Stop the development watcher and pause editors, formatters and other writers until the update finishes:
 
@@ -257,6 +282,6 @@ Updates may add models (including references to earlier models), scalar fields a
 
 `--admin` is a creation option. Repeat each existing model’s configured role in the desired declaration: an update cannot change or silently drop it. New admin projects can update screen titles, labels and column order without a database migration. Updates replay the renderer compatible with the embedded framework: alpha.17 retains its original search and bulk-delete screens, alpha.16 retains its original admin screens or JSON-only interface, and alpha.14/15 retains its original CRUD interface. An additive migration does not install relationship search, import/export or a newer framework into an older project.
 
-Commit `.hum-models.json` with the generated sources. It records the declarations in migration order, not database contents. Hum compares the previous generated build file, main module, model modules, SQL and HTTP tests byte for byte; it refuses edits, missing files, symlinks, unexpected numbered SQL migrations and occupied new paths. Unrelated files, styles, workflows and installed adapters are left alone. If you customize generator-owned files, maintain those changes yourself rather than dropping the manifest to force an update.
+Commit `.hum-models.json` with the generated sources. The manifest records the declarations in migration order, not database contents. In version 5 projects, also commit your `app/src/custom_api.rt` as a regular file, not a link. Updates check its presence, never its contents; if it goes missing, restore your copy rather than rerunning the generator. Hum compares the previous generated build file, main module, model modules, SQL and HTTP tests byte for byte; it refuses edits, missing files, symlinks, unexpected numbered SQL migrations and occupied new paths. Unrelated files, styles, workflows and installed adapters are left alone. If you customize generator-owned files, maintain those changes yourself rather than dropping the manifest to force an update.
 
 For an **unmodified alpha.14 models project** without a manifest, add `--previous schema.json` to both preview and apply. This must be the exact previous model declaration, not the desired one. Hum checks it against the existing generated files before adopting them. No previous schema is guessed. If a process was interrupted, do not run builds or migrations on a partial tree. Inspect `.hum-models-update/paths.json` (entry `N` names the target for `N.old` and `N.new`), restore the prior consistent files from backups or source control, then remove the transaction directory before retrying.

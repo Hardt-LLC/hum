@@ -47,22 +47,20 @@ struct Open<'a> {
 ```
 
 ```rt Inside main
-let mut operations = Vec::new();
-app.group("/api/incidents", |api| {
-    operations = api_routes!(api;
-        (read, "/", "Read the incident queue", query: Filter<'_> => 200, Queue, queue),
-        (post, "/", "Open an incident", request, json: Open<'_> => 201, Incident, create)
-            errors [409 => "Conflicting opening or exhausted incident numbers"],
-        (read, "/:id", "Read an incident and its timeline", path: Key => 200, Detail, detail)
-            errors [404 => "Incident not found"],
-        (post, "/:id/transition", "Advance the incident", request, path: Key, json: Change<'_> => 200, Incident, transition)
-            errors [404 => "Incident not found", 409 => "Stale revision or unavailable action"],
-    );
-});
+let operations = api_routes!(app; resource "/api/incidents", id: Key;
+    list ("Read the incident queue", query: Filter<'_> => Queue, queue),
+    create request ("Open an incident", json: Open<'_> => Incident, create)
+        errors [409 => "Conflicting opening or exhausted incident numbers"],
+    get ("Read an incident and its timeline" => Detail, detail) errors [MISSING],
+    action "transition" request ("Advance the incident", json: Change<'_> => Incident, transition)
+        errors [MISSING, STALE],
+);
 app.openapi("On-call", "1.0", operations);
 ```
 
-`create` takes `&mut Database`, `&Request` and `Open<'_>`. Its two strings borrow the request. It returns `Result<Incident, Response>`, not a partially written connection. `Incident` derives `ApiObject`. On success, Hum encodes it as JSON with status `201`. `transition` returns a domain error instead: `From<DeskError> for Response` maps it to the wire response, while `errors` documents the additional statuses. `/docs` and `/openapi.json` use the prefixed paths from these same declarations. The HTML endpoints call the same application functions but render their own pages and redirects. See [the complete minimal handler](http.html#api-route) for a version without a database.
+`create` takes `&mut Database`, `&Request` and `Open<'_>`. Its two strings borrow the request. On success Hum encodes its `Incident` as JSON with status `201`. Both `get` and `action` take the declared `Key`; `action "transition"` appends `/transition` to the member path and passes the key before the change. Neither PUT nor DELETE is registered: the incident history is not a replaceable or deletable record.
+
+`MISSING` and `STALE` are `ApiFault` constants. The same fault returned through `DeskError` supplies the JSON error status and description for `/docs` and `/openapi.json`. The HTML endpoints call the same application functions but render their own pages and redirects. See [the runnable create/delete example](http.html#api-route) for a version without a database.
 
 Check compatibility before switching traffic. `json:` requires a JSON body, not a form. A wrong media type yields `415`, malformed JSON `400`, and a missing, unknown or invalid field `422`. Text is trimmed before its nonempty and character limits are checked. On-call also rejects embedded control characters. If an existing client expects different errors, adapt them explicitly with a [group error handler](http.html#guards). Compare sample responses as well as the schema.
 

@@ -32,6 +32,7 @@ test('preview describes the API and optional workflow without claiming a destina
   assert.equal(preview.status, 0, preview.stderr);
   assert.match(preview.stdout, /POST \/tickets/);
   assert.match(preview.stdout, /tests\/resource\.test\.mjs/);
+  assert.match(preview.stdout, /app\/src\/custom_api\.rt/);
   assert.match(preview.stdout, /\.github\/workflows\/hum\.yml/);
   assert.deepEqual(readdirSync(cwd), []);
   const help = cli(cwd, '--help');
@@ -388,6 +389,65 @@ test('custom admin policies cannot be discarded by an update or used on an unpro
   assert.equal(applied.status, 0, applied.stderr);
   assert.equal(readFileSync(layout,'utf8'), original + '\n// Local branding.\n');
   assert.match(generate('--update').stdout, /No model changes/);
+});
+
+test('an additive update preserves the app-owned API and refuses to repair a missing or linked hook', t => {
+  const cwd = workspace(t), file = join(cwd,'models.json');
+  for (const [name, flags] of [['tracker', []], ['desk', ['--admin']]]) {
+    const generate = (...args) => cli(cwd,'models',name,file,...args);
+    writeFileSync(file, JSON.stringify(models));
+    const created = generate(...flags);
+    assert.equal(created.status, 0, created.stderr);
+    const hook = join(cwd,name,'app/src/custom_api.rt');
+    const original = readFileSync(hook,'utf8'), custom = original.replace('/_custom/count','/_custom/inventory');
+    assert.notEqual(custom, original);
+    writeFileSync(hook, custom);
+    writeFileSync(file, JSON.stringify({models:[...models.models,{name:'notes',fields:['body:text']}]}));
+    const update = generate('--update','--apply');
+    assert.equal(update.status, 0, update.stderr);
+    assert.equal(readFileSync(hook,'utf8'), custom);
+    assert.equal(generate('--update','--check').status, 0);
+    rmSync(hook);
+    const outside = join(cwd, name + '.rt');
+    writeFileSync(outside, custom);
+    for (const linked of [false, true]) {
+      if (linked) symlinkSync(outside,hook);
+      const check = generate('--update','--check','--plan-json');
+      assert.equal(check.status, 1);
+      assert.equal(check.stdout, '');
+      assert.match(check.stderr, /custom_api\.rt/);
+      assert.equal(generate('--update','--apply').status, 1);
+      if (linked) assert.equal(readlinkSync(hook), outside);
+      else assert.equal(existsSync(hook), false);
+    }
+    assert.equal(readFileSync(outside,'utf8'), custom);
+  }
+});
+
+test('alpha.20 admin and public histories stay byte-identical and never adopt a local custom_api module', t => {
+  for (const [admin, digest] of [[false,'a22b1d31dfa88d9c6a06c024fa5e7bc38b7b612abb5bbf425e4726280a3f9128'],
+    [2,'d6294fbc0a24fd9dc13966a9b441df749b7d6294ecb9ee3c616cb4fe598e804d']]) {
+    const cwd = workspace(t), dir = join(cwd,'tracker'), file = join(cwd,'next.json');
+    const [projects,tasks] = models.models;
+    const events = [projects, {...tasks,...(admin ? {admin:{role:'staff'}} : {})}, {name:'projects',add:'caption:text',default:'Untitled',from:'title'}];
+    const files = renderModelHistory('tracker',events,admin,4), hash = createHash('sha256');
+    mkdirSync(join(dir,'app/src/migrations'),{recursive:true});
+    mkdirSync(join(dir,'tests'));
+    for (const [path,text] of files) {
+      hash.update(path).update('\0').update(text).update('\0');
+      writeFileSync(join(dir,path),text);
+    }
+    assert.equal(hash.digest('hex'), digest);
+    const manifest = join(dir,'.hum-models.json'), hook = join(dir,'app/src/custom_api.rt');
+    writeFileSync(manifest, JSON.stringify({version:4,name:'tracker',admin:Boolean(admin),events},null,2)+'\n');
+    writeFileSync(hook, '// This name already belonged to the app.\n');
+    writeFileSync(file, JSON.stringify({models:[{...projects,fields:['title:text','caption:text']}, events[1], {name:'notes',fields:['body:text']}]}));
+    const apply = cli(cwd,'models','tracker',file,'--update','--apply');
+    assert.equal(apply.status, 0, apply.stderr);
+    assert.equal(JSON.parse(readFileSync(manifest)).version, 4);
+    assert.equal(readFileSync(hook,'utf8'), '// This name already belonged to the app.\n');
+    assert.equal(cli(cwd,'models','tracker',file,'--update','--check').status, 0);
+  }
 });
 
 test('model evolution reports incompatible declarations without changing any project files', t => {

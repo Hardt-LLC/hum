@@ -292,21 +292,59 @@ test('same-name members remain distinguishable when assigning work and removing 
   }
 });
 
-test('filtered pages retain their boundary and duplicate invitations do not consume seats', async t => {
+test('shared inbox searches keep literal titles, membership and keyset boundaries across pages', async t => {
+  const {alice, bob, keys} = fixture(t);
+  const app = await testClient(t, {pkg, keys});
+  const {id} = await json(await app.json('POST', spaces, {name:'Support'}, alice), 201);
+  const team = `${spaces}/${id}`, issues = team + '/issues', inbox = `/workspaces/${id}`;
+  const term = 'receipt 50%!_ +&/café#', q = '?' + new URLSearchParams({q:term, scope:'unassigned', status:'open'});
+  const other = await json(await app.json('POST', spaces, {name:'Private'}, alice), 201);
+  await json(await app.json('POST', `${spaces}/${other.id}/issues`, {title:term, details:'Private intake.'}, alice), 201);
+  for (let n = 1; n <= 17; n++) {
+    const prefix = n === 15 ? 'receipt 500!_ +&/café#' : n === 16 ? 'receipt 50%!z +&/café#' : 'Receipt 50%!_ +&/café#';
+    const draft = {title:`${prefix} ${n}`, details:'A real intake note.'};
+    const created = await json(await app.json('POST', issues, draft, alice), 201);
+    if (n === 7 || n === 17) await json(await app.json('PATCH', `${issues}/${created.id}`, {...draft,
+      status:n === 7 ? 'closed' : 'open', assignee:n === 7 ? '' : 'alice', revision:1}, alice));
+  }
+  const first = await json(await app.request(issues + q, alice));
+  assert.deepEqual(first.issues.map(r => r.id), [14,13,12,11,10,9,8,6,5,4,3,2]);
+  assert.equal(first.next_before, 2);
+  const link = (html, label) => {
+    const match = html.match(new RegExp(`href="([^"]+)"[^>]*>${label}</a>`));
+    assert.ok(match, `Missing ${label} link`);
+    return new URL(match[1].replaceAll('&amp;', '&'), app.origin);
+  };
+  const html = await (await app.request(inbox + q, alice)).text();
+  const older = link(html, 'Older issues');
+  assert.equal(older.pathname, inbox);
+  assert.deepEqual(Object.fromEntries(older.searchParams), {q:term, scope:'unassigned', status:'open', before:'2'});
+  const last = await json(await app.request(issues + older.search, alice));
+  assert.deepEqual(last.issues.map(r => r.id), [1]); assert.equal(last.next_before, null);
+  const lastHtml = await (await app.request(inbox + older.search, alice)).text();
+  assert.deepEqual(Object.fromEntries(link(lastHtml, 'Latest matching issues').searchParams), {q:term, scope:'unassigned', status:'open'});
+  const reset = link(lastHtml, 'Reset inbox filters');
+  assert.equal(reset.pathname + reset.search, inbox);
+  assert.deepEqual((await json(await app.request(issues + '?q=intake', alice))).issues, [], 'search does not include details');
+  const scalar = '\u{10400}';
+  assert.equal((await app.request(issues + '?q=' + encodeURIComponent(scalar.repeat(80)), alice)).status, 200);
+  for (const query of ['q=x&q=y', 'q=' + encodeURIComponent(scalar.repeat(81)), 'before=1&before=2', 'before=2147483648', 'scope=other', 'extra=1']) {
+    assert.equal((await app.request(issues + '?' + query, alice)).status, 400);
+  }
+  const invalid = await app.request(inbox + '?q=x&q=y', alice);
+  assert.equal(invalid.status, 400);
+  const notice = await invalid.text();
+  assert.match(notice, /one title search/i);
+  assert.equal(link(notice, 'Open workspace').pathname, inbox);
+  assert.equal((await app.json('POST', team + '/invites', {account:'bob'}, alice)).status, 201);
+  for (const endpoint of [inbox, issues]) assert.equal((await app.request(endpoint + '?q=x&q=y', bob)).status, 404);
+});
+
+test('duplicate invitations do not consume seats', async t => {
   const {alice, keys} = fixture(t);
   const app = await testClient(t, {pkg, keys});
   const {id} = await json(await app.json('POST', spaces, {name:'Support'}, alice), 201);
-  const team = `${spaces}/${id}`, issues = team + '/issues';
-  for (let n = 1; n <= 14; n++) {
-    const draft = {title:`Issue ${n}`, details:'A real intake note.'};
-    const created = await json(await app.json('POST', issues, draft, alice), 201);
-    if (n === 7) await json(await app.json('PATCH', `${issues}/${created.id}`, {...draft,status:'closed',assignee:'alice',revision:1}, alice));
-  }
-  const q = '?scope=unassigned&status=open';
-  const first = await json(await app.request(issues + q, alice));
-  assert.deepEqual(first.issues.map(r => r.id), [14,13,12,11,10,9,8,6,5,4,3,2]);
-  const last = await json(await app.request(`${issues}${q}&before=${first.next_before}`, alice));
-  assert.deepEqual(last.issues.map(r => r.id), [1]); assert.equal(last.next_before, null);
+  const team = `${spaces}/${id}`;
   for (let n = 1; n <= 23; n++) {
     assert.equal((await app.json('POST', team + '/invites', {account:`reader-${n}`}, alice)).status, 201);
     if (n === 1) assert.equal((await app.json('POST', team + '/invites', {account:'reader-1'}, alice)).status, 409);
@@ -607,6 +645,8 @@ test('a PostgreSQL revision race commits only the winner and a removed member lo
     assert.deepEqual(lastUnit.map(r => r.status).sort(),[201,409]);
     const accepted = await json(lastUnit.find(r => r.status === 201),201);
     const inbox = await json(await app.request(team+'/issues',alice));
+    const search = await json(await app.request(team+'/issues?q=INTAKE&status=open&scope=unassigned',alice));
+    assert.deepEqual(search.issues.map(r => r.id), [accepted.id]);
     assert.equal(inbox.usage.issues_used,20); assert.equal(accepted.id,20);
     assert.deepEqual(inbox.issues.filter(r => r.title.startsWith('Intake ')).map(r => r.title),[accepted.title]);
     assert.equal((await app.json('POST',team+'/billing/authorize',{revision:3,reference:'team-sale',cents:5000},alice)).status,204);

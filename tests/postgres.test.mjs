@@ -221,9 +221,39 @@ test('PostgreSQL router on a dedicated disposable database', {skip:!target && 's
       assert.equal(await list(reopened), null);
       assert.equal(await reopened.finish(true), false);
     } finally { await reopened.close(); }
+    // The old worker can reopen on either side of this atomic expansion, but
+    // neither a partial expansion nor an edited or undeclared future is valid.
+    const reviewed = [...steps, {id:'note-label', sql:'ALTER TABLE notes ADD COLUMN label TEXT'},
+      {id:'label-index', sql:'CREATE INDEX idx_note_label ON notes(label)'}];
+    const old = () => openDatabase(target, steps, undefined, undefined, reviewed);
+    const running = await old();
+    try {
+      assert.equal(await migrationStatus(target, steps, reviewed), steps.length);
+      await (await openDatabase(target, reviewed.slice(0, -1))).close();
+      await assert.rejects(old());
+      await assert.rejects(migrationStatus(target, steps, reviewed));
+      await (await openDatabase(target, reviewed)).close();
+      running.begin(false);
+      assert.equal(await write(running, 309, 'old connection across expand'), 1);
+      assert.equal(await running.finish(true), true);
+    } finally { await running.close(); }
+    await assert.rejects(openDatabase(target, steps));
+    await assert.rejects(openDatabase(target, steps, undefined, undefined,
+      [...reviewed.slice(0, -1), {...reviewed.at(-1), sql:reviewed.at(-1).sql + ' '}]));
+    assert.equal(await migrationStatus(target, steps, reviewed), reviewed.length);
+    const rolledBack = await old();
+    try {
+      rolledBack.begin(false);
+      assert.equal(await write(rolledBack, 310, 'old writer after expand'), 1);
+      assert.equal(await rolledBack.finish(true), true);
+      assert.deepEqual((await admin.query('SELECT label FROM notes WHERE id=310')).rows, [{label:null}]);
+    } finally { await rolledBack.close(); }
+    const later = [...reviewed, {id:'unreviewed', sql:'CREATE INDEX idx_more ON notes(label,id)'}];
+    await (await openDatabase(target, later)).close();
+    await assert.rejects(old());
     await admin.query('ALTER TABLE public.hum_migrations ADD COLUMN unexpected integer');
-    await assert.rejects(migrationStatus(target, steps));
-    await assert.rejects(openDatabase(target, steps).then(db => db.close()));
+    await assert.rejects(migrationStatus(target, later));
+    await assert.rejects(openDatabase(target, later).then(db => db.close()));
   } finally {
     await admin.query('DROP TABLE IF EXISTS public.foreign_data, public.links, public.notes, public.hum_migrations');
   }

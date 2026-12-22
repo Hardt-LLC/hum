@@ -92,6 +92,7 @@ button:hover,.button:hover { background:#30465c; color:white; }
 .filters { display:flex; flex-wrap:wrap; align-items:end; gap:.65rem; padding:1rem 0; border-bottom:1px solid var(--rule); }
 .filters label { margin-bottom:.23rem; font-size:.8rem; }
 .filters > div { min-width:8rem; flex:1; }
+.filters > .title-filter { flex-basis:100%; }
 .queue li { display:grid; align-items:center; grid-template-columns:3.1rem minmax(0,1fr) auto; gap:.65rem; padding:.85rem 0; border-bottom:1px solid var(--rule); }
 .ticket { color:var(--muted); font-size:.85rem; }
 .subject small,.history p,.history small,.byline { color:var(--muted); }

@@ -18,6 +18,7 @@ on:
       - .github/workflows/benchmark.yml
       - bench/http/**
       - bench/service/**
+      - bench/batch/**
       - bench/reliability/**
       - deploy/pg-tunnel/**
       - examples/native/**
@@ -81,6 +82,60 @@ jobs:
           path: results/
           if-no-files-found: error
 
+  batch:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Measure four independent updates per PostgreSQL transaction
+        shell: bash
+        env:
+          PROFILE: ${{ inputs.profile || 'measure' }}
+        run: |
+          ./hum build bench/batch/app
+          mode=run; if [[ $PROFILE == smoke ]]; then mode=smoke; fi
+          mkdir results
+          {
+            echo "Revision: $GITHUB_SHA"
+            echo "Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            uname -srmo; lscpu
+            sha256sum .hum/bin/bench/batch/app/app
+          } > results/runner.txt
+          bash bench/batch/bench.sh "$mode" | tee results/batch-bench.jsonl
+          jq -es --arg mode "$mode" '
+            (if $mode == "run" then [6,8,1024] else [1,4,16] end) as [$rounds,$clients,$requests] |
+            .[0] as $env | .[1:-1] as $trials |
+            $env.type == "environment" and $env.profile == $mode and $env.workers == 8 and
+            [$env.rounds,$env.clients,$env.measured_requests] == [$rounds,$clients,$requests] and
+            ($env.database | .fsync == "on" and .synchronous_commit == "on" and .full_page_writes == "on") and
+            ([$trials[] | [.round,.pool,.method]] | sort) ==
+              ([range(1;$rounds+1) as $r | ["elastic","fixed","strict"][] as $p | ["execute","execute_batch"][] | [$r,$p,.]]) and
+            all(range(0; $trials | length); . as $i |
+              $trials[$i].round == (1 + ($i / 6 | floor)) and $trials[$i].position == (1 + $i % 6)) and
+            ($mode == "smoke" or (
+              [$env.platform,$env.server_cpu,$env.client_cpu,$env.postgres_cpu] == ["linux/x64",0,1,1] and
+              ([$trials[] | [.position,.pool,.method]] | unique | length) == 36 and
+              ([range(1;36) | select(. % 6 != 0) as $i |
+                [$trials[$i-1], $trials[$i]] | map([.pool,.method])] | unique | length) == 30)) and
+            all($trials[]; .type == "trial" and .rollback_verified == true and .requests == $requests and
+              .verified_rows == ($clients * $env.lane_stride) and .session_counts == $env.pool_sessions[.pool] and
+              .write_isolation == "serializable" and .measured_mutations == (4 * $requests) and
+              all(.seconds,.requests_per_second,.p50_us,.p95_us,.p99_us; type == "number" and . > 0) and
+              ((.requests_per_second * .seconds / .requests) as $ratio | $ratio >= 0.999999999 and $ratio <= 1.000000001) and
+              .p99_us >= .p95_us and .p95_us >= .p50_us and
+              (.pool_wait_p95_us | type == "number" and . >= 0)) and
+            (.[-1] | .type == "pass" and .trials == (6 * $rounds) and .measured_requests == (.trials * $requests) and
+              .measured_mutations == (4 * .measured_requests) and .rollback_checks == .trials and
+              .state_checks == (2 * .trials) and .budget_checks == (2 * .trials))' results/batch-bench.jsonl
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: batch-benchmark
+          path: results/
+          if-no-files-found: error
+
   recovery:
     runs-on: ubuntu-24.04
     timeout-minutes: 35
@@ -112,8 +167,16 @@ jobs:
           bash "bench/reliability/$DRILL.sh" "$seconds" 8 | tee "$OUTPUT"
           if [[ $DRILL == postgres ]]; then
             jq -es '([.[] | select(.type == "audit") | .stage] == ["after-database-restart", "after-both-hosts-exited"]) and
+              ([.[] | select(.type == "load-phase")] | map(.stage) == ["before-crash","after-recovery"] and
+                all(.[]; .byHost.old > 0 and .byHost.replacement > 0)) and
+              ([.[] | select(.type == "recovery")] | length == 1 and
+                (.[0].byHost | all(.old,.replacement; .recoveries == 1 and .recoveryAttempts >= 2))) and
+              ([.[] | select(.type == "drain")] | length == 1 and (.[0] |
+                all(.preDrainReceipt,.replacementReceipt,.postExitReceipt; .[0] == 1) and
+                .preDrainReceipt[1] < .replacementReceipt[1] and .replacementReceipt[1] < .postExitReceipt[1])) and
               (.[-1] | .type == "pass" and .interruptDispatches == 1 and .interruptedReceiptAbsent == true and
                 .cleanHostExits == 2 and .acknowledgedWrites > 0 and .acknowledgedWrites == .verifiedReceipts and
+                (.byHost.old + .byHost.replacement) == .verifiedReceipts and
                 .fsync == "on" and .synchronous_commit == "on")' "$OUTPUT"
           else
             jq -es '.[-1].type == "pass" and .[-1].interruptDispatches == 2' "$OUTPUT"
@@ -136,7 +199,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: 0b86b27fc4a410e867cba98caea1d4d329d1ddcf # v0.1.0-alpha.19
+          ref: b0d69abfa9e2c08688d9e60d2eeec8081fbb248a # v0.1.0-alpha.20
           path: prior
           persist-credentials: false
       - name: Test service evidence checks and the paired regression detector

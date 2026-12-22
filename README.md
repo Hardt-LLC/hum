@@ -42,9 +42,9 @@ cd board
 
 Prefer not to clone the repository? [Install the project generator](https://hardt-llc.github.io/hum/docs/deployment.html#install) and run `hum new --server board`. Use `--api` for versioned records, `--sql` for a SQL-backed team board, `--triage` for a private issue inbox, `--fieldnotes` for a community journal, `--jobs` for a report queue, `--relay` for WebSocket updates, or omit the flag for an interactive counter. Each project includes its own `./hum`. Add `--ci` before the destination to run the project’s checks in GitHub Actions on pushes to `main`.
 
-For a [shared incident desk](https://hardt-llc.github.io/hum/docs/gin.html#start), run `hum new --oncall incidents` or [download the starter](https://hardt-llc.github.io/hum/hum-oncall.tar.gz). The browser and API share a transaction that changes the report and appends a timeline entry. Try acknowledging the same revision in two tabs. A stale action gets `409`. Both this example and the [task server](https://hardt-llc.github.io/hum/hum-server.tar.gz) support optional [region visits](https://hardt-llc.github.io/hum/docs/views.html#visits) with `HUM_VISITS=1 ./hum dev`.
+For a [shared incident desk](https://hardt-llc.github.io/hum/docs/gin.html#start), run `hum new --oncall incidents` or [download the starter](https://hardt-llc.github.io/hum/hum-oncall.tar.gz). The browser and API share a transaction that changes the report and appends a timeline entry. Try acknowledging the same revision in two tabs. A stale action gets `409`. Both this example and the [task server](https://hardt-llc.github.io/hum/hum-server.tar.gz) support optional [region visits](https://hardt-llc.github.io/hum/docs/views.html#visits) with `HUM_VISITS=1 ./hum dev`. A live region can [preserve selected unsent fields](https://hardt-llc.github.io/hum/docs/views.html#live-drafts) while the server updates the surrounding rows.
 
-[Try the JSON API in your browser](https://hardt-llc.github.io/hum/try/dispatch/). Create a handoff, run a two-note update with a missing ID, then check the actual stored rows. The demo runs the compiled Rattle app with a private SQLite database in your tab. No installation or sign-in.
+[Try the JSON API in your browser](https://hardt-llc.github.io/hum/try/dispatch/). Choose a route, edit the JSON and inspect the response. Try a two-note update with a missing ID, then check the stored rows after rollback. The demo runs the compiled Rattle app with a private SQLite database in your tab. No installation or sign-in.
 
 Open [127.0.0.1:4317](http://127.0.0.1:4317/). In a second terminal, add a task and mark it complete on a fresh server:
 
@@ -61,7 +61,7 @@ Run `./hum test` in the starter to exercise the same form and API with an [isola
 
 Open [the API reference](http://127.0.0.1:4317/docs) or fetch [the OpenAPI 3.1 document](http://127.0.0.1:4317/openapi.json). Hum takes paths and methods from the router. `#[derive(ApiInput)]` generates the request binder and schema; `#[derive(ApiObject)]` generates the JSON encoder and schema. [Operations](https://hardt-llc.github.io/hum/docs/openapi.html) associate those schemas with each route, status and media type.
 
-Use [`api_routes!`](https://hardt-llc.github.io/hum/docs/openapi.html#api-route) to register a group of typed handlers and document their domain errors in one place. `no_content` returns a schema-free `204`. See [On-call](examples/oncall/src/main.rt) for a router shared with HTML forms. For a generated project, `hum generate models PROJECT next.json --update --check` detects pending changes without applying them; `--plan-json` prints the [file and migration plan](https://hardt-llc.github.io/hum/docs/first-app.html#update-models).
+Use [`api_routes!`](https://hardt-llc.github.io/hum/docs/http.html#api-route) to declare a resource path and key once. The router and OpenAPI share the bindings, response schemas and `ApiFault` status and message. `no_content` returns a schema-free `204`. See [On-call](examples/oncall/src/main.rt) for a router shared with HTML forms. For a generated project, `hum generate models PROJECT next.json --update --check` detects pending changes without applying them; `--plan-json` prints the [file and migration plan](https://hardt-llc.github.io/hum/docs/first-app.html#update-models).
 
 Filter `/docs` by method and path, or bookmark an operation. Browsing a write operation never sends the write. Run `./hum routes` to list the published operations, `./hum routes --json` to inspect them in a script, and `./hum openapi > board.json` to export the contract without starting a listener or opening a database.
 
@@ -118,7 +118,7 @@ cd tracker
 ./hum watch
 ```
 
-Create a project, add a task, then request `GET /tasks?project_id=1`. A missing parent or an attempt to delete a project with tasks returns `409`. The [generated service](https://hardt-llc.github.io/hum/docs/first-app.html#generate-models) includes typed models, migrations, foreign keys, indexes, OpenAPI and HTTP tests.
+Create a project, add a task, then request `GET /tasks?project_id=1`. A missing parent or an attempt to delete a project with tasks returns `409`. The [generated service](https://hardt-llc.github.io/hum/docs/first-app.html#generate-models) includes typed models, migrations, foreign keys, indexes, OpenAPI and HTTP tests. Edit [`app/src/custom_api.rt`](https://hardt-llc.github.io/hum/docs/first-app.html#custom-api) to add your own handlers and documentation. Try `GET /_custom/count` first. Model updates leave this file alone.
 
 For [an admin site](https://hardt-llc.github.io/hum/docs/first-app.html#admin) on the same schema, start from the directory containing `models.json`:
 
@@ -171,7 +171,7 @@ The records API registers `app.put("/:key", typed!(replace; path, json))`. The h
 
 Run `./hum package search` in any starter to find the bundled records, CSV and pagination libraries. [Install an exact version](https://hardt-llc.github.io/hum/docs/packages.html) with `./hum package install hum_csv 0.1.0` or pin a GitHub commit or local snapshot. Builds check the installed sources against `hum-packages.lock` offline.
 
-Records, Dispatch and generated APIs can [serve PostgreSQL directly from Rattle](https://hardt-llc.github.io/hum/docs/native.html#postgres). Use a private Unix socket or [loopback TCP in a disposable database container](https://hardt-llc.github.io/hum/docs/native.html#postgres-tcp). Each worker has its own session by default. Set `HUM_NATIVE_WORKERS=8 HUM_NATIVE_PG_POOL=3 HUM_NATIVE_PG_READERS=2` to [reserve two sessions for reads and one for writes](https://hardt-llc.github.io/hum/docs/native.html#readers). Compare [throughput and latency](https://hardt-llc.github.io/hum/docs/benchmark.html#native-sql) with the same database connection budget as Gin and Axum. For remote databases, the optional [TLS connector](https://hardt-llc.github.io/hum/docs/postgres.html#native-tls) uses verified TLS and channel-bound SCRAM outside the Rattle process. This does not add HTTP authentication. Choose the Node host for sign-in, uploads and jobs.
+Records, Dispatch and generated APIs can [serve PostgreSQL directly from Rattle](https://hardt-llc.github.io/hum/docs/native.html#postgres). Use a private Unix socket or [loopback TCP in a disposable database container](https://hardt-llc.github.io/hum/docs/native.html#postgres-tcp). Each worker has its own session by default. Set `HUM_NATIVE_WORKERS=8 HUM_NATIVE_PG_POOL=3 HUM_NATIVE_PG_READERS=2` to [reserve two sessions for reads and one for writes](https://hardt-llc.github.io/hum/docs/native.html#readers). Add `HUM_NATIVE_PG_BURST=1` to let a second writer use [one of those read sessions](https://hardt-llc.github.io/hum/docs/native.html#burst) without changing the total. Compare [throughput and latency](https://hardt-llc.github.io/hum/docs/benchmark.html#native-sql) with the same database connection budget as Gin and Axum. For remote databases, the optional [TLS connector](https://hardt-llc.github.io/hum/docs/postgres.html#native-tls) uses verified TLS and channel-bound SCRAM outside the Rattle process. This does not add HTTP authentication. Choose the Node host for sign-in, uploads and jobs.
 
 [Route middleware](https://hardt-llc.github.io/hum/docs/http.html#service-layers) can combine a role policy, per-user limits and a redacted audit callback. Only opt public, path-only representations into `cached_read`. Authorization and quotas still run on hits. Native threads share a limiter; separate hosted workers and replicas do not.
 
@@ -211,7 +211,7 @@ cd ../inbox
 HUM_ACCOUNTS=.hum/data/accounts.sqlite ./hum dev
 ```
 
-Open [the session host](http://hum-4317.localhost:4317/), create a workspace and invite a second account. Sign in separately to accept the invitation. On the [workspace admin page](https://hardt-llc.github.io/hum/docs/triage.html#admin), grant or revoke admin access, check reserved seats and see who changed a role. Only the owner can delegate. [Triage](https://hardt-llc.github.io/hum/docs/triage.html) uses the same membership and revision checks for HTML forms and JSON requests. Changes and their history entries commit together. [Download the starter](https://hardt-llc.github.io/hum/hum-triage.tar.gz) or [read the source](examples/triage/src/main.rt).
+Open [the session host](http://hum-4317.localhost:4317/), create a workspace and invite a second account. Sign in separately to accept the invitation. Narrow the inbox by title, status and assignment. Share the filtered URL: “Assigned to me” follows the viewer, not the sender. On the [workspace admin page](https://hardt-llc.github.io/hum/docs/triage.html#admin), grant or revoke admin access, check reserved seats and see who changed a role. Only the owner can delegate. [Triage](https://hardt-llc.github.io/hum/docs/triage.html) uses the same membership and revision checks for HTML forms and JSON requests. Changes and their history entries commit together. [Download the starter](https://hardt-llc.github.io/hum/hum-triage.tar.gz) or [read the source](examples/triage/src/main.rt).
 
 In [Workspace billing](https://hardt-llc.github.io/hum/docs/triage.html#billing), record a payment authorization, then use **Paid Team activation** to record an external 2,500-cent capture and move from Starter to Team in one revision. Monthly usage carries over. Owners can still change plans manually. Hum checks amounts and records external references; it does not charge a card or contact a payment processor.
 
@@ -543,6 +543,7 @@ Methods other than `GET`, `HEAD` and `OPTIONS` require an `Origin` matching `HUM
 | `HUM_SESSION_SECONDS` | 3600 | Key-based sessions expire after this fixed lifetime (1 to 86400 seconds). |
 | `HUM_READERS` | 0 | Add up to 8 read workers on a snapshot or PostgreSQL router. |
 | `HUM_WRITERS` | 1 | Set the total writer count, 1–8. Multiple writers require PostgreSQL. |
+| `HUM_MIGRATIONS_COMPAT` | unset | On an old hosted SQL app, accept one [reviewed expansion](https://hardt-llc.github.io/hum/docs/postgres.html#compatible-rollout) exported with `./hum migrate --manifest`. Use an absolute path. |
 | `HUM_ACCOUNTS` | unset | Enable local password registration on one host with a separate private SQLite path. Do not combine with keys or Redis. |
 | `HUM_AUTH_MODE` | unset | Defaults to a single credential source. `local-oidc` requires local accounts and an OIDC browser provider. It never links accounts by name. |
 | `HUM_MAIL_DIR` | unset | Require verified email and enable password reset for local accounts. Mount an existing private, writable outbox and configure a relay. |
@@ -550,6 +551,7 @@ Methods other than `GET`, `HEAD` and `OPTIONS` require an `Origin` matching `HUM
 | `HUM_REDIS`, `HUM_REDIS_NAMESPACE` | unset | Configure both for shared HTTP sessions or PostgreSQL job dispatch. Connection loss withdraws readiness until [Redis recovers](https://hardt-llc.github.io/hum/docs/redis.html#recovery). |
 | `HUM_JOB_ROLE` | both | With Redis jobs, use `producer` to reserve work or `consumer` to execute it. |
 | `HUM_OTLP_TRACES_URL` | unset | Send [completed spans](https://hardt-llc.github.io/hum/docs/operations.html#otlp) to a trusted collector reachable from the host. Export failure does not fail requests. |
+| `HUM_INSTANCE_ID` | unset | Identify a hosted replica in structured logs, traces and private metrics. Use a stable non-secret name such as `west-1`. |
 | `HUM_REQUESTS_PER_MINUTE` | 240 | App requests share a 60-second window starting at the user's first request. Excess requests get `429` with `Retry-After`. |
 | `HUM_IDLE_TIMEOUT_MS` | 900000 | The idle document worker exits. Further events get `410`. |
 | `HUM_FRAME_TIMEOUT_MS` | 30000 | The host stops the unresponsive worker and returns `504`. |

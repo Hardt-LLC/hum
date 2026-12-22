@@ -23,7 +23,7 @@ mod tests;
 #[cfg(test)]
 mod http_tests;
 
-pub use bind::{ApiError, Bind, Fields, Invalid};
+pub use bind::{ApiError, ApiFault, Bind, Fields, Invalid};
 pub use dispatch::{bounded_transfer, next_revision};
 pub use files::Upload;
 pub use http::{Context, ContextValue, HttpResult, Layout, Page, Policy, Request, Response, Router};

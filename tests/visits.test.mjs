@@ -238,9 +238,11 @@ test('a GET form includes repeated fields and the chosen button in its bookmark'
 async function pauseOpenBody(page) {
   await page.evaluate(() => {
     const fetchPage = window.fetch;
+    let first = true;
     window.fetch = async (...args) => {
       const result = await fetchPage(...args);
-      if (new URL(result.url).search === '?state=open') {
+      if (first && new URL(result.url).search === '?state=open') {
+        first = false;
         const read = result.text.bind(result);
         result.text = async () => {
           const body = await read();
@@ -333,13 +335,38 @@ test('changing accounts in another tab refreshes the whole shell and cannot subm
     await tab.getByRole('button', {name:'Sign in'}).click();
     await tab.getByText(`Signed in as ${user}`).waitFor();
   }
+  const initial = page.waitForResponse(r => r.request().resourceType() === 'fetch' && new URL(r.url()).pathname === '/');
   await signIn(page, alice, 'alice');
+  await (await initial).finished();
+  await field.fill('Only for Alice');
   const other = await page.context().newPage();
-  await other.goto(page.url());
+  const bookmark = page.url(), origin = new URL(bookmark).origin;
+  await other.goto(bookmark);
+  // An actual stream invalidation starts in Alice's page. Delay the network
+  // request itself until the cookie now identifies Bob: its HTML must not land.
+  await page.evaluate(() => {
+    const request = window.fetch;
+    window.fetch = async (...args) => {
+      window.fetch = request;
+      await new Promise(resolve => { window.sendLiveRead = resolve; });
+      return request(...args);
+    };
+  });
+  const change = await other.request.post(`${origin}/board/tasks`, {headers:{Origin:origin}, data:{title:'Published before switch'}});
+  assert.equal(change.status(), 204);
+  await page.waitForFunction(() => typeof window.sendLiveRead === 'function');
   await other.getByRole('button', {name:'Sign out'}).click();
   await signIn(other, bob, 'bob');
+  const incoming = page.waitForResponse(r => r.url() === bookmark && r.request().resourceType() === 'fetch');
+  await page.evaluate(() => window.sendLiveRead());
+  const response = await incoming;
+  assert.match(await response.text(), /Signed in as bob/);
+  await page.evaluate(() => new Promise(requestAnimationFrame));
+  assert.equal(await page.getByText('Published before switch', {exact:true}).count(), 0);
+  assert.equal(await field.inputValue(), 'Only for Alice');
   await link('Open').click();
   await page.getByText('Signed in as bob').waitFor();
+  assert.equal(await field.inputValue(), '');
   await page.goto(`${page.url()}#new-task`);
   await field.fill('Logout'); // Ordinary content, not an account action.
   await other.getByRole('button', {name:'Sign out'}).click();
@@ -352,17 +379,32 @@ test('changing accounts in another tab refreshes the whole shell and cannot subm
   assert.ok(!tasks.some(task => task.title === 'Logout'));
 });
 
-async function signedBoard(t) {
+async function signedBoard(t, javaScriptEnabled = true) {
   const dir = mkdtempSync(join(tmpdir(), 'hum-board-updates-'));
   t.after(() => rmSync(dir, {recursive:true, force:true}));
   const keys = join(dir, 'keys');
   const key = execFileSync('./hum', ['key', 'reviewer', keys], {encoding:'utf8'}).trim();
-  const {page: writer, field} = await board(t, true, {keys});
+  const {page: writer, field} = await board(t, javaScriptEnabled, {keys});
   await writer.getByLabel('Access key').fill(key);
   await writer.getByRole('button', {name:'Sign in'}).click();
   await writer.getByText('Signed in as reviewer').waitFor();
   return {writer, field, origin:new URL(writer.url()).origin}; // Login uses a dedicated origin.
 }
+
+test('signed-in draft controls submit and recover from validation natively with JavaScript disabled', async t => {
+  const {writer, origin, field} = await signedBoard(t, false);
+  const writes = [];
+  writer.on('request', req => { if (req.method() === 'POST') writes.push([req.url(), req.isNavigationRequest()]); });
+  await field.fill('   ');
+  await field.press('Enter');
+  await writer.getByRole('alert').waitFor();
+  assert.equal(await field.inputValue(), '   ');
+  await field.fill('Ship without scripts');
+  await field.press('Enter');
+  await writer.getByText('Ship without scripts', {exact:true}).waitFor();
+  assert.equal(await field.inputValue(), '');
+  assert.deepEqual(writes, [[`${origin}/tasks`, true], [`${origin}/tasks`, true]]);
+});
 
 test('two signed-in boards refresh filtered rows without losing a draft, focus or history', async t => {
   const {writer, field, origin} = await signedBoard(t);
@@ -372,7 +414,9 @@ test('two signed-in boards refresh filtered rows without losing a draft, focus o
   await reader.goto(bookmark);
   await connected;
   const draft = reader.getByLabel('New task');
-  await draft.fill('My unsent draft');
+  await draft.focus();
+  await reader.keyboard.insertText('My unsent draft'); // One native undo transaction.
+  await draft.evaluate(el => el.setSelectionRange(3, 9, 'backward'));
   const before = await reader.evaluate(() => history.length);
   const requests = [];
   reader.on('request', req => { if (req.method() !== 'GET' || req.isNavigationRequest()) requests.push(req.url()); });
@@ -382,12 +426,61 @@ test('two signed-in boards refresh filtered rows without losing a draft, focus o
   await writer.getByRole('button', {name:'Complete Confirm <release>'}).click();
   await reader.getByText('Confirm <release>', {exact:true}).waitFor({state:'detached'});
   assert.equal(await draft.inputValue(), 'My unsent draft');
-  assert.ok(await draft.evaluate(el => document.activeElement === el));
+  assert.deepEqual(await draft.evaluate(el => [el === document.activeElement, el.selectionStart, el.selectionEnd,
+    el.selectionDirection, el.closest('[data-hum-events]')?.querySelector('li span')?.textContent]),
+    [true, 3, 9, 'backward', 'Check the release notes']);
+  await draft.press('ControlOrMeta+z');
+  assert.equal(await draft.inputValue(), '');
   assert.equal(reader.url(), bookmark);
   assert.equal(await reader.evaluate(() => history.length), before);
   assert.deepEqual(requests, []);
   const tasks = await (await reader.request.get(`${origin}/api/tasks`)).json();
   assert.deepEqual(tasks.filter(task => task.title === 'Confirm <release>'), [{id:3, title:'Confirm <release>', done:true}]);
+});
+
+// An independent region on the real stream witnesses a completed background
+// read, even when the editor's region must defer its own replacement.
+function withPulse(html, revision) {
+  return html.replace('<footer>', `<footer data-hum-region="pulse" data-hum-events="/board/events"><output>Stream revision ${revision}</output>`);
+}
+
+test('publishing validation survives a late live read, a filter and a later notification until the form succeeds', async t => {
+  const {writer, origin, field} = await signedBoard(t);
+  const bookmark = `${origin}/?state=open`;
+  let revision = 0;
+  await writer.route(url => url.origin === origin && url.pathname === '/', async route => {
+    const response = await route.fetch();
+    await route.fulfill({response, body:withPulse(await response.text(), revision)});
+  });
+  const initial = writer.waitForResponse(r => r.url() === bookmark && r.request().resourceType() === 'fetch');
+  await writer.goto(bookmark);
+  await (await initial).finished();
+  await pauseOpenBody(writer);
+  const change = await writer.request.post(`${origin}/board/tasks/2`, {headers:{Origin:origin}, data:{done:false}});
+  assert.equal(change.status(), 204);
+  const release = await heldBody(writer);
+  try {
+    await field.fill('   ');
+    await field.press('Enter');
+    await writer.getByRole('alert').waitFor();
+  } finally { await release(); }
+  assert.equal(await field.inputValue(), '   ');
+  assert.ok(await field.evaluate(el => el === document.activeElement && el.getAttribute('aria-invalid') === 'true'));
+  assert.equal(writer.url(), bookmark);
+  await writer.getByRole('link', {name:'Done', exact:true}).click();
+  await writer.waitForURL(`${origin}/?state=done`);
+  revision = 1;
+  const changed = await writer.request.post(`${origin}/board/tasks`, {headers:{Origin:origin}, data:{title:'Another task'}});
+  assert.equal(changed.status(), 204);
+  await writer.getByText('Stream revision 1', {exact:true}).waitFor();
+  assert.equal(await field.inputValue(), '   ');
+  assert.equal(await field.getAttribute('aria-invalid'), 'true');
+  assert.ok(await writer.getByRole('alert').isVisible());
+  await field.fill('Ready to ship');
+  await field.press('Enter');
+  await writer.getByText('Ready to ship', {exact:true}).waitFor();
+  assert.equal(await field.inputValue(), '');
+  assert.equal(await writer.getByRole('alert').count(), 0);
 });
 
 test('a notification about a lost publishing POST never replays the write or erases its warning', async t => {
@@ -457,8 +550,7 @@ test('a draft edited during a live GET survives its late body and the next visit
   const changed = await writer.request.post(`${origin}/board/tasks/2`, {headers:{Origin:origin}, data:{done:false}});
   assert.equal(changed.status(), 204);
   const release = await heldBody(reader);
-  // This board normally keeps the draft outside the list. Exercise a different
-  // consumer that has an editable field *inside* its subscribed region.
+  // Unmarked fields still defer a background refresh, even after blur.
   await reader.locator('[data-hum-region="tasks"]').evaluate(region => {
     const input = document.createElement('input'); input.setAttribute('aria-label', 'Row note'); region.append(input);
   });
@@ -471,6 +563,80 @@ test('a draft edited during a live GET survives its late body and the next visit
   await reader.getByRole('link', {name:'Done', exact:true}).click();
   await reader.getByText('No completed tasks.', {exact:true}).waitFor();
   assert.equal(reader.url(), `${origin}/?state=done`);
+});
+
+test('late live HTML keeps only matching public edits and adopts new server defaults and form boundaries', async t => {
+  const {writer, origin} = await signedBoard(t);
+  const reader = await writer.context().newPage();
+  const bookmark = `${origin}/?state=open`;
+  let revision = 0;
+  // Serve a second consumer's ordinary forms with the real page, identity,
+  // events endpoint and publisher. Only the response markup varies by revision.
+  await reader.route(bookmark, async route => {
+    const response = await route.fetch();
+    const live = route.request().resourceType() === 'fetch';
+    const extra = `<p>Review ${live ? revision : 'document'}</p><form id="review" method="post" action="/reviews/7">
+      <textarea name="note" aria-label="Note" maxlength="${revision ? 80 : 120}" data-hum-draft="review-7-note">Default ${revision}</textarea>
+      <input type="checkbox" name="pinned" aria-label="Pinned" data-hum-draft="review-7-pin">
+      <select name="stage" aria-label="Stage" data-hum-draft="review-7-stage"><option value="a">A</option><option value="b">B</option></select>
+      <input type="text" name="caption" aria-label="Untouched caption" data-hum-draft="review-7-caption" value="Caption ${revision}">
+      <input type="text" name="item" aria-label="Current item" data-hum-draft="item-${revision}" value="Item ${revision}">
+      <input type="hidden" name="csrf" data-hum-draft="bad-token" value="server-${revision}">
+    </form><form method="post" action="${revision ? '/reviews/8' : '/reviews/7'}">
+      <input name="alias" aria-label="Alias" data-hum-draft="alias" value="Server alias ${revision}"></form>
+    <form method="post" action="/account/profile"><input name="memo" aria-label="Account memo" data-hum-draft="memo" value="Server memo ${revision}"></form>
+    <form method="post" action="/reviews/7"><input name="xsrf" aria-label="Token" data-hum-draft="bad-xsrf" value="Server token ${revision}"></form>`;
+    const body = withPulse(await response.text(), revision).replace('<div class="task-entry">', `${extra}<div class="task-entry">`);
+    await route.fulfill({response, body});
+  });
+  await reader.goto(bookmark);
+  await reader.getByText('Review 0', {exact:true}).waitFor();
+  const note = reader.getByLabel('Note', {exact:true});
+  const pinned = reader.getByLabel('Pinned'), stage = reader.getByLabel('Stage');
+  await pinned.check();
+  await stage.selectOption('b');
+  await reader.getByLabel('Current item').fill('Belongs to the first record');
+  await reader.getByLabel('Alias').fill('Only for the review form');
+  await reader.getByLabel('Account memo').fill('Account only');
+  await reader.getByLabel('Token').fill('Not for transfer');
+  await reader.locator('input[name=csrf]').evaluate(el => {
+    el.value = 'obsolete'; el.dispatchEvent(new Event('input', {bubbles:true}));
+  });
+  await pauseOpenBody(reader);
+  const publish = () => writer.request.post(`${origin}/board/tasks/2`, {headers:{Origin:origin}, data:{done:false}});
+  revision = 1;
+  assert.equal((await publish()).status(), 204);
+  const release = await heldBody(reader);
+  await note.fill('Typed after the request');
+  await note.evaluate(el => el.setSelectionRange(6, 11, 'backward'));
+  await release();
+  await reader.getByText('Review 1', {exact:true}).waitFor();
+  assert.deepEqual(await note.evaluate(el => [el.value, el === document.activeElement, el.selectionStart, el.selectionEnd, el.selectionDirection]),
+    ['Typed after the request', true, 6, 11, 'backward']);
+  assert.equal(await note.getAttribute('maxlength'), '80');
+  assert.ok(await pinned.isChecked());
+  assert.equal(await stage.inputValue(), 'b');
+  assert.equal(await reader.getByLabel('Untouched caption').inputValue(), 'Caption 1');
+  assert.equal(await reader.getByLabel('Current item').inputValue(), 'Item 1');
+  assert.equal(await reader.getByLabel('Alias').inputValue(), 'Server alias 1');
+  assert.equal(await reader.getByLabel('Account memo').inputValue(), 'Server memo 1');
+  assert.equal(await reader.getByLabel('Token').inputValue(), 'Server token 1');
+  assert.equal(await reader.locator('input[name=csrf]').inputValue(), 'server-1');
+  assert.ok(!await reader.evaluate(() => JSON.stringify(history.state).includes('Typed after')));
+  // The native reset uses the *latest server defaults*, not a cached snapshot.
+  await note.evaluate(el => el.form.reset());
+  assert.equal(await note.inputValue(), 'Default 1');
+  assert.equal(await pinned.isChecked(), false);
+  assert.equal(await stage.inputValue(), 'a');
+  await stage.focus(); // A native picker can be open; do not replace it even if its draft is recoverable.
+  revision = 2;
+  assert.equal((await publish()).status(), 204);
+  await reader.getByText('Stream revision 2', {exact:true}).waitFor();
+  assert.ok(await reader.getByText('Review 1', {exact:true}).isVisible());
+  assert.ok(await stage.evaluate(el => el === document.activeElement));
+  await note.focus();
+  await reader.getByText('Review 2', {exact:true}).waitFor();
+  assert.equal(await note.inputValue(), 'Default 2');
 });
 
 test('multipart, credentials outside the form and sign-out actions remain native', async t => {

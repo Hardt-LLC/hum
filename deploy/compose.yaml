@@ -27,6 +27,7 @@ services:
       HUM_SESSION_SECONDS: ${HUM_SESSION_SECONDS:-3600}
       HUM_METRICS: ${HUM_METRICS:-0}
       HUM_OTLP_TRACES_URL:
+      HUM_INSTANCE_ID:
       HUM_CORS_ORIGINS:
     volumes:
       - app_data:/var/lib/hum

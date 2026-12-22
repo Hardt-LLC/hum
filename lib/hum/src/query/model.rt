@@ -160,13 +160,19 @@ impl Relation {
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct CollectionPage {
+struct LinkFilters<'a> { table: Table, columns: &'static [Column], terms: &'a [Predicate<'a>] }
+
+#[derive(Clone, Copy)]
+struct Link<'a> { target: Integer, filters: Option<LinkFilters<'a>> }
+
+#[derive(Clone, Copy)]
+pub(super) struct CollectionPage<'a> {
     relation: Relation, parents: &'static [Column], children: &'static [Column], child_id: Integer,
-    link_child: Option<Integer>, child_order: Order, after: Option<i64>, size: u32,
+    link: Option<Link<'a>>, child_filters: &'a [Predicate<'a>], child_order: Order, after: Option<i64>, size: u32,
 }
 
-impl CollectionPage {
-    pub(super) fn build(self, parent_filters: &[Predicate<'_>], child_filters: &[Predicate<'_>]) -> Option<Statement> {
+impl CollectionPage<'_> {
+    pub(super) fn build(self, parent_filters: &[Predicate<'_>]) -> Option<Statement> {
         let r = self.relation;
         let (pk, fk) = (r.keys.0, r.keys.1);
         let child = self.child_id.0.table;
@@ -174,17 +180,21 @@ impl CollectionPage {
         if !r.outer || r.left.name == r.right.name || !pk.integer || !fk.integer || !(1..=256).contains(&self.size) ||
             !r.left.columns(self.parents, |c| *c) || !child.columns(self.children, |c| *c) ||
             projected > 64 || !declared(self.parents, pk) || !declared(self.children, self.child_id.0) { return None; }
-        match self.link_child {
-            Some(target) => {
+        match self.link {
+            Some(link) => {
                 if child.name == r.left.name || child.name == r.right.name || projected > 62 ||
-                    !r.right.columns(&[fk, target.0], |c| *c) { return None; }
+                    !r.right.columns(&[fk, link.target.0], |c| *c) { return None; }
+                if let Some(f) = link.filters {
+                    if f.table.name != r.right.name || !r.right.columns(f.columns, |c| *c) ||
+                        !declared(f.columns, fk) || !declared(f.columns, link.target.0) { return None; }
+                }
             }
             None => { if child.name != r.right.name || !declared(self.children, fk) { return None; } }
         }
         let mut stmt = Statement::new("SELECT ");
         project(&mut stmt.sql, self.parents, 0);
         project(&mut stmt.sql, self.children, self.parents.len());
-        if let Some(target) = self.link_child { project(&mut stmt.sql, &[fk, target.0], projected); }
+        if let Some(link) = self.link { project(&mut stmt.sql, &[fk, link.target.0], projected); }
         stmt.sql.push_str(" FROM (SELECT ");
         for (i, c) in self.parents.iter().enumerate() {
             if i != 0 { stmt.sql.push(','); }
@@ -201,8 +211,25 @@ impl CollectionPage {
         write!(stmt.sql, " ORDER BY {} ASC LIMIT ?) AS {}", pk.name, r.left.name).unwrap();
         super::Value::Integer(i64::from(self.size)).bind(&mut stmt.params)?;
         r.write_join(&mut stmt.sql);
-        if let Some(target) = self.link_child { r.right.left_join(child, target.matches(self.child_id)).write_join(&mut stmt.sql); }
-        stmt.predicates(child_filters, " AND ", |c| declared(self.children, c), &mut leaves)?;
+        let child_owns = |c| declared(self.children, c);
+        if let Some(link) = self.link {
+            if let Some(f) = link.filters {
+                stmt.predicates(f.terms, " AND ", |c| declared(f.columns, c), &mut leaves)?;
+            }
+            let target = link.target.matches(self.child_id);
+            if !self.child_filters.is_empty() {
+                // Exclude a link only when its existing target fails the filters (including SQL UNKNOWN).
+                // Keep dangling links visible to the decoder. Putting filters on the second LEFT JOIN
+                // would make nonmatching children indistinguishable from dangling links.
+                write!(stmt.sql, " AND NOT EXISTS (SELECT 1 FROM {} WHERE ", child.name).unwrap();
+                target.write(&mut stmt.sql);
+                stmt.predicates(self.child_filters, " AND CASE WHEN ", child_owns, &mut leaves)?;
+                stmt.sql.push_str(" THEN 0 ELSE 1 END = 1)");
+            }
+            r.right.left_join(child, target).write_join(&mut stmt.sql);
+        } else {
+            stmt.predicates(self.child_filters, " AND ", child_owns, &mut leaves)?;
+        }
         stmt.sql.push_str(" ORDER BY "); pk.qualified(&mut stmt.sql);
         stmt.sql.push_str(" ASC,"); self.child_id.0.qualified(&mut stmt.sql); stmt.sql.push_str(self.child_order.sql());
         if stmt.sql.len() > 8192 { None } else { Some(stmt) }
@@ -213,7 +240,7 @@ impl CollectionPage {
         let p = self.parents.iter().position(|&c| same_column(c, pk))?;
         // The link keys follow the child projection. A dangling link must not look
         // like an unlinked parent, even when all of the child's cells are NULL.
-        let link_columns = if self.link_child.is_some() { 2 } else { 0 };
+        let link_columns = if self.link.is_some() { 2 } else { 0 };
         let f = if link_columns == 0 { self.children.iter().position(|&c| same_column(c, fk))? } else { self.children.len() };
         let k = self.children.iter().position(|&c| same_column(c, self.child_id.0))?;
         let mut groups = Vec::new();
@@ -270,15 +297,23 @@ impl Relation {
     /// Page whole parents through a link table in one query. Start with a parent-to-link
     /// left join; supply the link's other integer key, the child primary key and its order.
     pub fn through<'a, P: Model, C: Model>(self, link_child: Integer, child_id: Integer, order: Order, after: Option<i64>, size: u32) -> Select<'a, (P, Vec<C>)> {
-        self.collection_page::<P, C>(Some(link_child), child_id, order, &[], after, size)
+        self.collection_page::<P, C>(Some(Link { target: link_child, filters: None }), child_id, order, &[], after, size)
     }
 
-    fn collection_page<'a, P: Model, C: Model>(self, link_child: Option<Integer>, child_id: Integer, child_order: Order, filters: &'a [Predicate<'a>], after: Option<i64>, size: u32) -> Select<'a, (P, Vec<C>)> {
+    /// Filter link rows and their target models independently, without removing parents.
+    /// The link model declares both keys and any additional columns used by link filters.
+    pub fn through_where<'a, P: Model, L: Model, C: Model>(self, link_child: Integer, child_id: Integer, order: Order,
+        link_filters: &'a [Predicate<'a>], child_filters: &'a [Predicate<'a>], after: Option<i64>, size: u32) -> Select<'a, (P, Vec<C>)> {
+        let scope = LinkFilters { table: L::TABLE, columns: L::COLUMNS, terms: link_filters };
+        self.collection_page::<P, C>(Some(Link { target: link_child, filters: Some(scope) }), child_id, order, child_filters, after, size)
+    }
+
+    fn collection_page<'a, P: Model, C: Model>(self, link: Option<Link<'a>>, child_id: Integer, child_order: Order, child_filters: &'a [Predicate<'a>], after: Option<i64>, size: u32) -> Select<'a, (P, Vec<C>)> {
         let source = if self.left.name == P::TABLE.name && child_id.0.table.name == C::TABLE.name {
-            Source::Collection(CollectionPage { relation: self, parents: P::COLUMNS, children: C::COLUMNS, child_id, link_child, child_order, after, size }, filters)
+            Source::Collection(CollectionPage { relation: self, parents: P::COLUMNS, children: C::COLUMNS, child_id, link, child_filters, child_order, after, size })
         } else { Source::Invalid };
         Select::typed(source, |source, rows| match source {
-            Source::Collection(page, _) => page.groups::<P, C>(rows), _ => None,
+            Source::Collection(page) => page.groups::<P, C>(rows), _ => None,
         })
     }
 }
@@ -552,6 +587,32 @@ mod tests {
         assert!(query().limit(1).build().is_none());
     }
 
+    #[test]
+    fn filtered_links_scope_three_models_and_share_one_statement_budget() {
+        const LINKS: Table = Table::new("article_links");
+        const OWNER: Integer = LINKS.integer("brand_id");
+        const REF: Integer = LINKS.integer("article_id");
+        const LABEL: Text = LINKS.text("label");
+        crate::model! { struct LinkRow(LINKS) { owner: i64 => OWNER, target: i64 => REF, label: String => LABEL } }
+        let rel = B.left_join(LINKS, ID.matches(OWNER));
+        let either = [LABEL.eq("a'b?"), REF.eq(10)];
+        let stmt = rel.through_where::<Brand, LinkRow, Article>(REF, FK, Order::Desc,
+            &[Predicate::any(&either)], &[FK.gt(2)], Some(-1), 4).filter(NAME.eq("brand")).build().unwrap();
+        assert_eq!(stmt.params, vec![Json::string("brand"), Json::i64(-1), Json::i64(4), Json::string("a'b?"), Json::i64(10), Json::i64(2)]);
+        for invalid in [ID.eq(1), FK.eq(1), LINKS.integer("label").eq(1), LINKS.integer("missing").eq(1), Predicate::any(&[])] {
+            assert!(rel.through_where::<Brand, LinkRow, Article>(REF, FK, Order::Asc, &[invalid], &[], None, 1).build().is_none());
+        }
+        for invalid in [REF.eq(1), ID.eq(1), A.text("brand_id").eq("1"), Predicate::all(&[])] {
+            assert!(rel.through_where::<Brand, LinkRow, Article>(REF, FK, Order::Asc, &[], &[invalid], None, 1).build().is_none());
+        }
+        assert!(rel.through_where::<Brand, Brand, Article>(REF, FK, Order::Asc, &[], &[], None, 1).build().is_none());
+        let terms: Vec<_> = (0..64).map(|_| LABEL.eq("flag")).collect();
+        assert!(rel.through_where::<Brand, LinkRow, Article>(REF, FK, Order::Asc, &terms[..60], &[FK.ge(0)], Some(2), 1).filter(ID.ge(0)).build().is_some());
+        assert!(rel.through_where::<Brand, LinkRow, Article>(REF, FK, Order::Asc, &terms[..61], &[FK.ge(0)], Some(2), 1).filter(ID.ge(0)).build().is_none());
+        let terms: Vec<_> = (0..64).map(|_| LABEL.column().is_null()).collect();
+        assert!(rel.through_where::<Brand, LinkRow, Article>(REF, FK, Order::Asc, &terms[..62], &[FK.column().is_null()], None, 1).filter(NAME.column().is_null()).build().is_some());
+        assert!(rel.through_where::<Brand, LinkRow, Article>(REF, FK, Order::Asc, &terms[..63], &[FK.column().is_null()], None, 1).filter(NAME.column().is_null()).build().is_none());
+    }
     #[test]
     fn grouped_counts_preserve_all_null_and_reject_inexact_results() {
         let result = |json: &str| NAME.group_stats(ID).run(|_| Some(vec![Json::parse(json).unwrap()]));
