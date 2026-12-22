@@ -26,6 +26,8 @@ async function board(t, javaScriptEnabled = true, options = {}) {
 
 test('bookmarked filters and native form submissions work without the module', async t => {
   const {page, origin, field, link} = await board(t, false);
+  await page.getByText('Board progress', {exact:true}).click();
+  await page.getByText('50% of all release tasks are complete.').waitFor();
   await link('Open').click();
   assert.equal(page.url(), `${origin}/?state=open`);
   assert.deepEqual(await page.locator('li span').allTextContents(), ['Check the release notes']);
@@ -338,6 +340,7 @@ test('changing accounts in another tab refreshes the whole shell and cannot subm
   const initial = page.waitForResponse(r => r.request().resourceType() === 'fetch' && new URL(r.url()).pathname === '/');
   await signIn(page, alice, 'alice');
   await (await initial).finished();
+  await page.locator('summary', {hasText:'Board progress'}).click();
   await field.fill('Only for Alice');
   const other = await page.context().newPage();
   const bookmark = page.url(), origin = new URL(bookmark).origin;
@@ -366,6 +369,7 @@ test('changing accounts in another tab refreshes the whole shell and cannot subm
   assert.equal(await field.inputValue(), 'Only for Alice');
   await link('Open').click();
   await page.getByText('Signed in as bob').waitFor();
+  assert.equal(await page.locator('summary', {hasText:'Board progress'}).evaluate(node => node.parentElement.open), false);
   assert.equal(await field.inputValue(), '');
   await page.goto(`${page.url()}#new-task`);
   await field.fill('Logout'); // Ordinary content, not an account action.
@@ -436,6 +440,62 @@ test('two signed-in boards refresh filtered rows without losing a draft, focus o
   assert.deepEqual(requests, []);
   const tasks = await (await reader.request.get(`${origin}/api/tasks`)).json();
   assert.deepEqual(tasks.filter(task => task.title === 'Confirm <release>'), [{id:3, title:'Confirm <release>', done:true}]);
+});
+
+test('a keyboard-opened board disclosure refreshes its content and focus, but a filter visit resets it', async t => {
+  const {writer, origin} = await signedBoard(t);
+  const summary = writer.locator('summary', {hasText:'Board progress'});
+  await summary.focus();
+  await summary.press('Enter');
+  await writer.getByText('50% of all release tasks are complete.').waitFor();
+  const changed = await writer.request.post(`${origin}/board/tasks/1`, {headers:{Origin:origin}, data:{done:true}});
+  assert.equal(changed.status(), 204);
+  await writer.getByText('100% of all release tasks are complete.').waitFor();
+  assert.ok(await summary.evaluate(node => node === document.activeElement));
+  await writer.getByRole('link', {name:'Done', exact:true}).click();
+  await writer.waitForURL(`${origin}/?state=done`);
+  assert.equal(await summary.evaluate(node => node.parentElement.open), false);
+});
+
+test('a late disclosure refresh keeps only unambiguous local toggles in the same region', async t => {
+  const {writer, origin} = await signedBoard(t);
+  const reader = await writer.context().newPage(), bookmark = `${origin}/?state=open`;
+  let revision = 0;
+  await reader.route(bookmark, async route => {
+    const response = await route.fetch();
+    const part = (label, key, open = false) => `<details ${key ? `data-hum-disclosure="${key}"` : ''} ${open ? 'open' : ''} title="Version ${revision}"><summary>${label}</summary><p>Revision ${revision}</p></details>`;
+    const previous = !revision;
+    const panels = part('Closing', 'closing', true) + part('Untouched', 'default', !previous) +
+      part('Old duplicate', 'old-dup') + (previous ? part('Other old copy', 'old-dup') : '') +
+      part('New duplicate', 'new-dup') + (previous ? '' : part('Other new copy', 'new-dup')) +
+      part('Removed key', previous ? 'old-key' : '') + part('Changed key', previous ? 'first' : 'second') +
+      `<div data-hum-region="${previous ? 'first-panel' : 'second-panel'}"><div data-hum-region="inner">${part('Moved', 'moved')}</div></div>` +
+      `<div data-hum-region="feed" ${previous ? 'data-hum-events="/board/events"' : ''}>${part('Stream changed', 'stream')}</div>` +
+      `<div data-hum-region="left">${part('First region', 'shared')}</div><div data-hum-region="right">${part('Other region', 'shared')}</div>`;
+    const body = (await response.text()).replace('<div class="task-entry">', `${panels}<div class="task-entry">`);
+    await route.fulfill({response, body});
+  });
+  const initial = reader.waitForResponse(r => r.url() === bookmark && r.request().resourceType() === 'fetch');
+  await reader.goto(bookmark);
+  await (await initial).finished();
+  const panel = name => reader.locator('details').filter({has:reader.getByText(name, {exact:true})});
+  await pauseOpenBody(reader);
+  revision = 1;
+  assert.equal((await writer.request.post(`${origin}/board/tasks/2`, {headers:{Origin:origin}, data:{done:false}})).status(), 204);
+  const release = await heldBody(reader);
+  try {
+    for (const name of ['Old duplicate','Other old copy','New duplicate','Removed key','Changed key','Moved','Stream changed','First region','Closing']) {
+      await panel(name).locator('summary').click();
+    }
+    await panel('Closing').evaluate(node => { node.title = 'Local title'; node.querySelector('p').textContent = 'Local note'; });
+  } finally { await release(); }
+  await reader.getByRole('button', {name:'Complete Run the library tests'}).waitFor();
+  assert.deepEqual(await panel('Closing').evaluate(node => [node.open, node.title, node.querySelector('p').textContent]), [false, 'Version 1', 'Revision 1']);
+  assert.equal(await panel('Untouched').evaluate(node => node.open), true);
+  assert.equal(await panel('First region').evaluate(node => node.open), true);
+  for (const name of ['Old duplicate','New duplicate','Other new copy','Removed key','Changed key','Moved','Stream changed','Other region']) {
+    assert.equal(await panel(name).evaluate(node => node.open), false, name);
+  }
 });
 
 // An independent region on the real stream witnesses a completed background

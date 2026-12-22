@@ -121,6 +121,17 @@ jobs:
           npm run test:browser
           npm run test:site
           npm run test:export
+      - name: Build without Node and run the unpacked Rattle server directly on Linux
+        run: |
+          bash tests/native-cli.sh "$RUNNER_TEMP/board-release"
+          cd "$RUNNER_TEMP/board-release"
+          sha256sum hum-board-linux-amd64.tar.gz
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: native-board
+          path: ${{ runner.temp }}/board-release/hum-board-linux-amd64.tar.gz
+          compression-level: 0
+          if-no-files-found: error
       - name: Build the starter as a standalone project
         run: |
           mkdir "$RUNNER_TEMP/starter"

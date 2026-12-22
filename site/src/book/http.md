@@ -4,6 +4,8 @@ Serve a web page and a JSON API from one Rattle program. Add a task in a browser
 
 ## Start a server {#start}
 
+**Without Node.js:** [create a native board](native.html#project) with `hum new --native --server board` or [download it](../hum-native-server.tar.gz). Run `./hum dev` there and try the same form and JSON calls below. The native board is in memory unless you configure [a snapshot](native.html#store). The rest of this walkthrough uses the hosted SQLite starter.
+
 Check the [build prerequisites](index.html#prerequisites). [Download the server starter](../hum-server.tar.gz) and unpack it in an empty directory:
 
 ```
@@ -318,6 +320,19 @@ For a JSON batch that someone will paste into a form, `Response::json_for_form(s
 The response must fit in a 2 MiB worker frame, including JSON escaping, metadata and any [snapshot](state.html#commit). An oversized reply becomes a `500` error. A stored router rolls the model back. `run()` does not.
 
 ## Group routes and apply middleware {#guards}
+
+Use `routes!` to give each path its methods and optional middleware. Import `hum::routes` and call it inside `main` or an existing group:
+
+```rt Scope a policy to one registration
+routes!(app;
+    "/" => { read: home },
+    "/api/tasks" => { read: list },
+    "/api/tasks" [require(Policy::Session)] => { post: create },
+    "/api/tasks/:id" => { read: read, patch: update, delete: remove },
+);
+```
+
+Each entry opens its own scope, even when two entries name the same path. Here the session policy protects only creation. Use `guard(check)` or `middleware(before, after)` in the brackets, in registration order. Enclosing policies still apply. `read` borrows shared state, `post` can mutate it, and `try_read` or `try_post` can return a fallible response. Use [api_routes!](#api-route) when you also want typed binding and OpenAPI annotations.
 
 A group prefixes its routes and can nest other groups. The child `/` means the group root: the first route below is `GET /api/tasks`, not `GET /api/tasks/`. Parameters in the prefix are available through `req.params()`.
 

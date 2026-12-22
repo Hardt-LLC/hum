@@ -61,14 +61,15 @@ exit $?
   const save = (file, content) => writeFileSync(join(root, file), content);
   const source = version => save(`${pkg}/src/main.rt`, version);
   source('first');
-  function start(options) {
-    const child = spawn(process.execPath, [watch, pkg, '0'], {cwd: root, stdio: 'pipe', env: {...process.env, ...options}});
+  function start(options, native = false) {
+    const args = native ? [join(watch, '../native.sh'), 'watch', pkg, '0'] : [watch, pkg, '0'];
+    const child = spawn(native ? 'bash' : process.execPath, args, {cwd: root, stdio: 'pipe', env: {...process.env, ...options}});
     const lines = createInterface({input: child.stdout})[Symbol.asyncIterator]();
     const closed = once(child, 'close');
     const diagnostics = createInterface({input: child.stderr})[Symbol.asyncIterator]();
     let errors = '';
     child.stderr.setEncoding('utf8').on('data', chunk => { errors += chunk; });
-    t.after(async () => { child.kill('SIGTERM'); await closed; });
+    t.after(async () => { child.stdin.end(); child.kill('SIGTERM'); await closed; });
     async function next(type) {
       const {value, done} = await lines.next();
       assert.ok(!done, `Watch exited before ${type}: ${errors}`);
@@ -87,6 +88,40 @@ exit $?
   }
   return {root, save, source, start};
 }
+
+function nativeProject(t) {
+  const app = project(t);
+  for (const file of ['.bazelrc','.bazelversion','MODULE.bazel']) app.save(file, '');
+  app.save('hum', `#!/bin/sh
+if [ "$1" = native ]; then exec node commands.cjs serve "$2" "$3"; fi
+trap 'wait; exit 143' TERM
+node commands.cjs build "$2"
+`);
+  return app;
+}
+
+test('native watch rejects reverted builds, follows linked styles and cancels a build on shutdown', {timeout:12_000}, async t => {
+  const {root, save, source, start} = nativeProject(t);
+  source('include_str!("app.css")');
+  save('app/light.css', 'light'); save('app/dark.css', 'dark');
+  symlinkSync('light.css', join(root,'app/app.css'));
+  const loop = start({}, true);
+  assert.equal((await loop.next('build')).version, 'light');
+  source('transient'); source('include_str!("app.css")');
+  loop.verdict('+');
+  assert.equal((await loop.next('build')).version, 'light');
+  assert.equal(existsSync(join(root,'.hum/bin/app/app')), false);
+  loop.verdict('+');
+  const server = await loop.next('serve');
+  symlinkSync('dark.css', join(root,'replacement'));
+  renameSync(join(root,'replacement'), join(root,'app/app.css'));
+  const building = await loop.next('build');
+  assert.equal(building.version, 'dark');
+  assert.equal((await refresh(server)).version, 'light');
+  loop.stop('SIGTERM');
+  assert.deepEqual(await loop.closed, [143,null]);
+  gone(building.pid); gone(server.pid);
+});
 
 const refresh = async server => (await fetch(`http://127.0.0.1:${server.port}/`)).json();
 const gone = pid => assert.throws(() => process.kill(pid, 0), {code: 'ESRCH'});
@@ -286,11 +321,11 @@ test('successful but obsolete candidates never reach either a new server or the 
   assert.equal(readFileSync(notices, 'utf8'), 'notices: first');
 });
 
-test('a save during HTTP drain restores the checked router instead of publishing the superseded one', {timeout: 8000}, async t => {
-  const {root, save, source, start} = project(t);
+for (const native of [false, true]) test(`a save during ${native ? 'native' : 'hosted'} HTTP drain restores the checked router instead of publishing the superseded one`, {timeout: 8000}, async t => {
+  const {root, save, source, start} = native ? nativeProject(t) : project(t);
   source('http first');
   save('pause-drain', '');
-  const loop = start();
+  const loop = start({}, native);
   await loop.next('build');
   loop.verdict('+');
   const old = await loop.next('serve');
@@ -305,8 +340,9 @@ test('a save during HTTP drain restores the checked router instead of publishing
   assert.equal((await refresh(restored)).version, 'http first');
   assert.equal((await loop.next('build')).version, 'broken');
   loop.verdict('-');
-  await loop.message(/still serving the last checked app/i);
+  await loop.message(native ? /Native check failed/ : /still serving the last checked app/i);
   assert.equal((await refresh(restored)).version, 'http first');
+  assert.equal(readFileSync(join(root, '.hum/bin/rattle-licenses.tar.gz'), 'utf8'), 'notices: http first');
 });
 
 test('embedding app.css keeps the served style and the binary on the same successful check', {timeout: 8000}, async t => {

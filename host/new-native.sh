@@ -1,0 +1,109 @@
+#!/usr/bin/env bash
+set -euo pipefail
+unset CDPATH
+root=$(cd -P -- "$(dirname "$0")/.." && pwd)
+usage() { echo 'Usage: hum new --native [--server|--api|--sql|--triage] [--ci] [--dry-run] <destination>' >&2; exit 2; }
+fail() { echo "$1" >&2; exit 1; }
+if [[ $# = 1 && $1 = --list ]]; then
+    cat <<'LIST'
+default      Interactive counter
+--server     HTML and task API
+--api        Versioned records
+--sql        Dispatch handoff log
+--jobs       Report queue
+--fieldnotes Community journal
+--relay      WebSocket room
+--triage     Team inbox
+--oncall     Incident desk
+--native     Rattle HTTP counter, or combine with --server, --api, --sql or --triage (no Node)
+LIST
+    exit
+fi
+native=false ci=false preview=false example=native
+while (( $# > 1 )); do
+    case $1 in
+        --native) [[ $native = false ]] || usage; native=true ;;
+        --ci) [[ $ci = false ]] || usage; ci=true ;;
+        --dry-run) [[ $preview = false ]] || usage; preview=true ;;
+        --server|--api|--sql|--triage)
+            [[ $example = native ]] || usage
+            example=${1#--}; if [[ $example = sql ]]; then example=dispatch; fi ;;
+        *) usage ;;
+    esac
+    shift
+done
+[[ $native = true && $# = 1 && -n $1 && $1 != -* ]] || usage
+dest=$1
+while [[ $dest != / && $dest = */ ]]; do dest=${dest%/}; done
+# Anchor both creation and rollback in the physical parent, even when the
+# caller entered through a symlink that gets retargeted during generation.
+parent=.
+if [[ $dest = */* ]]; then parent=${dest%/*}; fi
+cd -P -- "${parent:-/}" || fail 'Expected a parent directory.'
+leaf=${dest##*/}
+dest=./$leaf
+[[ ! -e $dest && ! -L $dest ]] || fail "Destination already exists: $1"
+
+# Read the same explicit build-input list as the hosted generator. A private
+# installation uses mode 0600; create fresh files under the calling user's umask.
+copy() {
+    local src=$root/$1 target=$dest/${2:-$1}
+    [[ -f $src && ! -L $src ]] || fail "Expected a regular file: $src"
+    if [[ $preview = false ]]; then
+        mkdir -p -- "${target%/*}"
+        if [[ $2 = app/BUILD.bazel ]]; then
+            sed "s/name = \"$example\"/name = \"app\"/" "$src" > "$target"
+        else
+            cat "$src" > "$target"
+        fi
+    fi
+}
+if [[ $preview = false ]]; then
+    mkdir -m 700 -- "$dest"
+    [[ ! -L $dest ]] && cd -P -- "$dest" || fail 'Cannot enter the new project.'
+    dest=.
+    cleanup() {
+        if [[ ! -L ../$leaf && . -ef ../$leaf ]]; then
+            shopt -s dotglob nullglob
+            rm -rf -- ./*
+            rmdir -- "../$leaf"
+        fi
+    }
+    trap cleanup EXIT
+    trap 'exit 130' INT; trap 'exit 143' TERM
+fi
+while read -r -a row; do
+    for file in "${row[@]:1}"; do copy "${row[0]}/$file" "${row[0]}/$file"; done
+done < "$root/host/native.files"
+copy host/native.sh host/native.sh
+copy "examples/$example/BUILD.bazel" app/BUILD.bazel
+copy "examples/$example/src/main.rt" app/src/main.rt
+case $example in
+    server|dispatch|triage)
+        copy "examples/$example/app.css" app/app.css
+        if [[ $preview = false ]]; then ln -s ../app.css "$dest/app/src/app.css"; fi ;;
+esac
+if [[ $example = triage ]]; then
+    for name in billing pages; do copy "examples/triage/src/$name.rt" "app/src/$name.rt"; done
+fi
+if [[ $example = api ]]; then
+    for file in BUILD.bazel src/lib.rt; do copy "lib/hum_records/$file" "lib/hum_records/$file"; done
+fi
+if [[ $example = api || $example = dispatch || $example = triage ]]; then
+    copy host/pg-tunnel.sh host/pg-tunnel.sh
+    for file in Dockerfile main.go go.mod go.sum; do copy "deploy/pg-tunnel/$file" "deploy/pg-tunnel/$file"; done
+fi
+if [[ $ci = true ]]; then copy host/native-ci.yml .github/workflows/hum.yml; fi
+if [[ $preview = true ]]; then
+    echo "Would create a native project at $1 from examples/$example. No files written."
+else
+    printf -v mode '%o' "$((0755 & ~$(umask)))"
+    chmod "$mode" "$dest/hum" "$dest"
+    trap - EXIT
+    echo "Created native Hum project at $1"
+fi
+case $example in
+    triage) echo 'Set HUM_NATIVE_KEYS and HUM_NATIVE_PG_SOCKET or HUM_NATIVE_PG_TUNNEL first. See https://hardt-llc.github.io/hum/docs/triage.html#native' ;;
+    api|dispatch) echo 'Set HUM_NATIVE_PG_SOCKET or HUM_NATIVE_PG_TUNNEL first. See https://hardt-llc.github.io/hum/docs/native.html#postgres' ;;
+esac
+echo 'Inside that directory, run ./hum doctor, then ./hum dev. Edit app/src/main.rt and run ./hum watch to rebuild on save.'

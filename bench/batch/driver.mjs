@@ -13,11 +13,18 @@ const pools = {
   elastic: {writer:1, reader:1, flex:2},
   fixed: {writer:3, reader:1, flex:0},
 };
+const writeOnly = 'four-counter-updates', mixed = 'mixed-read-write';
 const profiles = {
-  smoke: {rounds:1, clients:4, warmup_requests:4, measured_requests:16},
-  run: {rounds:6, clients:8, warmup_requests:64, measured_requests:1024},
+  smoke: {rounds:1, workloads:{
+    [writeOnly]:{clients:4, warmup_requests:4, measured_requests:16},
+    [mixed]:{clients:8, warmup_requests:16, measured_requests:16},
+  }},
+  run: {rounds:6, workloads:{
+    [writeOnly]:{clients:8, warmup_requests:64, measured_requests:1024},
+    [mixed]:{clients:16, warmup_requests:64, measured_requests:1024},
+  }},
 };
-const width = 4, stride = 2048, workload = 'four-counter-updates';
+const width = 4, stride = 2048;
 const print = data => console.log(JSON.stringify(data));
 const agent = () => new http.Agent({keepAlive:true, maxSockets:1});
 const readProbe = a => exchange(a, 'GET', '/probe', 200, {type:'application/json', check:t => assert.deepEqual(JSON.parse(t), [])});
@@ -28,9 +35,10 @@ const rollback = (a, path) => exchange(a, 'POST', path, 409, {
 export function schedule(profile) {
   const cases = Object.keys(pools).flatMap(pool => ['execute','execute_batch'].map(method => ({pool, method})));
   // Balanced Latin square: all six positions and all 30 directed adjacent pairs.
-  return Array.from({length:profiles[profile].rounds}, (_, r) => [0,1,5,2,4,3].map((k,p) => ({
+  const rotation = Array.from({length:profiles[profile].rounds}, (_, r) => [0,1,5,2,4,3].map((k,p) => ({
     round:r+1, position:p+1, ...cases[(k+r)%cases.length],
   }))).flat();
+  return Object.keys(profiles[profile].workloads).flatMap(workload => rotation.map(entry => ({workload,...entry})));
 }
 
 function counts(rows) {
@@ -72,11 +80,26 @@ export function checkFixture(rows, clients, laneSize, completed) {
   }
 }
 
+// Writes touch each quartet exactly once. A read racing its writer may see
+// either generation, but all four rows must belong to the same generation.
+export function checkSnapshot(rows, first, acknowledgedAtStart, issuedAtEnd) {
+  assert.ok(Array.isArray(rows) && rows.length === width, 'Expected four counters');
+  const updated = rows[0].value === 1;
+  assert.ok(!acknowledgedAtStart || updated, 'Read missed a previously acknowledged write');
+  assert.ok(issuedAtEnd || !updated, 'Read observed an unissued write');
+  for (let i = 0; i < width; i++) {
+    const row = rows[i];
+    assert.equal(row.id, first+i, 'Wrong key or order in read');
+    assert.equal(row.value, updated ? i+1 : 0, 'Invalid counter or torn transaction');
+  }
+  return updated;
+}
+
 const readAll = async db => (await db.query('SELECT id,value FROM counters ORDER BY id')).rows;
 const sessions = async db => (await db.query(`SELECT pid, application_name, usename, client_addr IS NULL AS local
   FROM pg_stat_activity WHERE backend_type='client backend' AND datname=current_database() AND pid<>pg_backend_pid() ORDER BY pid`)).rows;
 
-async function verifyTransaction(db, method) {
+async function verifyTransaction(db, method, workload) {
   await db.query('TRUNCATE counters');
   await db.query('INSERT INTO counters VALUES (1,0),(2,0),(3,0),(4,0)');
   // Enforce isolation inside the actual write transaction, not in the auditor's
@@ -85,11 +108,15 @@ async function verifyTransaction(db, method) {
     (current_setting('transaction_isolation')='serializable' AND current_setting('transaction_read_only')='off') NOT VALID`);
   const a = agent();
   const committed = [{id:1,value:1},{id:2,value:2},{id:3,value:3},{id:4,value:4}];
+  const snapshot = updated => exchange(a, 'GET', '/counters/1', 200, {type:'application/json',
+    check:text => checkSnapshot(JSON.parse(text), 1, updated, updated)});
   try {
+    if (workload === mixed) await snapshot(false);
     await exchange(a, 'POST', `/${method}/1`, 204);
     assert.deepEqual(await readAll(db), committed, 'Wrong four-statement commit');
     await rollback(a, `/${method}/2`); // fourth key missing after three successful updates
     assert.deepEqual(await readAll(db), committed, 'Rejected request left partial changes');
+    if (workload === mixed) await snapshot(true);
   } finally { a.destroy(); }
   await db.query('ALTER TABLE counters DROP CONSTRAINT probe_isolation');
 }
@@ -152,8 +179,52 @@ async function traffic(method, clients, requests, prior) {
   } finally { for (const a of agents) a.destroy(); }
 }
 
+async function mixedTraffic(method, clients, requests, prior) {
+  // Neighbors alternate opposite verbs and read the same quartet the other
+  // lane writes. Neither client waits for its neighbor; there is no barrier.
+  assert.equal(clients % 2, 0);
+  assert.equal(requests % (2*clients), 0); assert.equal(prior % (2*clients), 0);
+  const firstGroup = prior / (2*clients), endGroup = firstGroup + requests / (2*clients);
+  assert.ok(width * endGroup <= stride - 1024, 'Leave an untouched range between clients');
+  const issued = Array(clients).fill(firstGroup), acknowledged = issued.slice();
+  const agents = Array.from({length:clients}, agent);
+  const us = {read:[],write:[]}, headers = {read:[],write:[]}, read_snapshots = {before:0,after:0};
+  const start = performance.now();
+  try {
+    await Promise.all(agents.map(async (a, lane) => {
+      const peer = lane ^ 1;
+      for (let g = firstGroup; g < endGroup; g++) {
+        for (let turn = 0; turn < 2; turn++) {
+          const write = turn === lane % 2, kind = write ? 'write' : 'read';
+          const first = 1 + (write ? lane : peer) * stride + g * width;
+          const t = performance.now();
+          let res;
+          if (write) {
+            issued[lane] = g+1;
+            res = await exchange(a, 'POST', `/${method}/${first}`, 204);
+            acknowledged[lane] = g+1;
+          } else {
+            const committed = acknowledged[peer] > g;
+            res = await exchange(a, 'GET', `/counters/${first}`, 200, {type:'application/json', check:text => {
+              const updated = checkSnapshot(JSON.parse(text), first, committed, issued[peer] > g);
+              read_snapshots[updated ? 'after' : 'before']++;
+            }});
+          }
+          us[kind].push((performance.now() - t) * 1000);
+          headers[kind].push(res.headers['server-timing']);
+        }
+      }
+    }));
+    const seconds = (performance.now() - start) / 1000;
+    const metrics = (samples, timings) => ({...summary(samples, seconds), pool_wait_p95_us:nativeTiming(timings).pool.p95_us});
+    assert.equal(us.read.length, requests/2); assert.equal(us.write.length, requests/2);
+    return {...metrics(us.read.concat(us.write), headers.read.concat(headers.write)), read_snapshots,
+      operations:{read:metrics(us.read,headers.read), write:metrics(us.write,headers.write)}};
+  } finally { for (const a of agents) a.destroy(); }
+}
+
 async function trial(db, opts, entry, pinned) {
-  const {pool, method} = entry, {reader, flex} = pools[pool];
+  const {pool, method, workload} = entry, {reader, flex} = pools[pool];
   const args = ['--hum-native','8','--timing','--postgres','4','--readers',String(reader+flex)];
   if (flex) args.push('--burst',String(flex));
   const child = pinned ? spawn('taskset', ['-c','0','/app',...args], {stdio:['ignore',2,2]})
@@ -173,7 +244,7 @@ async function trial(db, opts, entry, pinned) {
     a.destroy(); // An idle keep-alive must not occupy one of the eight probe workers.
     const before = await sessions(db);
     const session_counts = checkSessions(before, pool);
-    await verifyTransaction(db, method);
+    await verifyTransaction(db, method, workload);
     const write_first = await pressure(db, pool, method, 'write');
     const read_first = pool === 'elastic' ? await pressure(db, pool, method, 'read') : undefined;
     const {clients, warmup_requests:warm, measured_requests:requests} = opts;
@@ -183,14 +254,18 @@ async function trial(db, opts, entry, pinned) {
     await db.query('TRUNCATE counters');
     await db.query('INSERT INTO counters SELECT id,0 FROM generate_series(1,$1::integer) id', [clients*stride]);
     await db.query('ANALYZE counters');
-    await traffic(method, clients, warm, 0);
-    checkFixture(await readAll(db), clients, stride, warm);
-    const measured = await traffic(method, clients, requests, warm);
-    checkFixture(await readAll(db), clients, stride, warm+requests);
+    const load = workload === mixed ? mixedTraffic : traffic;
+    const warmup = await load(method, clients, warm, 0);
+    const warmWrites = warmup.operations?.write.requests ?? warmup.requests;
+    checkFixture(await readAll(db), clients, stride, warmWrites);
+    const measured = await load(method, clients, requests, warm);
+    const operations = measured.operations ?? {write:measured};
+    const measured_writes = operations.write.requests, measured_reads = operations.read?.requests ?? 0;
+    checkFixture(await readAll(db), clients, stride, warmWrites + measured_writes);
     assert.deepEqual(await sessions(db), before, 'Session budget, identities or transport changed');
     verified = true;
-    return {...entry, native_args:args, workload, mutations_per_request:width, ...opts, ...measured,
-      measured_mutations:requests*width, session_counts, blocked:{write_first,read_first},
+    return {...entry, native_args:args, mutations_per_write:width, ...opts, ...measured, operations,
+      measured_writes, measured_reads, measured_mutations:measured_writes*width, session_counts, blocked:{write_first,read_first},
       verified_rows:clients*stride, rollback_verified:true, write_isolation:'serializable', database_transport:'unix'};
   } finally {
     a.destroy();
@@ -215,23 +290,26 @@ async function main() {
       current_setting('full_page_writes') AS full_page_writes, current_setting('listen_addresses') AS listen_addresses`);
     for (const setting of ['fsync','synchronous_commit','full_page_writes']) assert.equal(database[setting], 'on');
     assert.equal(database.listen_addresses, '');
-    print({type:'environment', benchmark:'native-batch', profile, utc:new Date().toISOString(), ...opts, workload,
-      mutations_per_request:width, trials:plan.length, workers:8, pool_sessions:pools, lane_stride:stride,
+    print({type:'environment', benchmark:'native-batch', profile, utc:new Date().toISOString(), ...opts,
+      mutations_per_write:width, trials:plan.length, workers:8, pool_sessions:pools, lane_stride:stride,
       platform:`${process.platform}/${process.arch}`, host, engine, docker_version, image, postgres_image, database,
       cpu:cpus()[0].model, kernel:release(), server_cpu:pinned ? 0 : null, client_cpu:pinned ? 1 : null, postgres_cpu:pinned ? 1 : null,
       server_client_memory_mib:1024, database_memory_mib:1024, node:process.version,
       app_sha256, driver_sha256:sha(new URL(import.meta.url)), http_client_sha256:sha(new URL('../service/client.mjs',import.meta.url))});
-    let trials = 0, measured_requests = 0;
+    let trials = 0, measured_requests = 0, measured_reads = 0, measured_writes = 0;
     for (const entry of plan) {
-      console.error(`Round ${entry.round}, position ${entry.position}: ${entry.pool} / ${entry.method}`);
-      const result = await trial(db, opts, entry, pinned);
+      console.error(`${entry.workload}, round ${entry.round}, position ${entry.position}: ${entry.pool} / ${entry.method}`);
+      const result = await trial(db, opts.workloads[entry.workload], entry, pinned);
       print({type:'trial', profile, ...result});
       trials++; measured_requests += result.requests;
+      measured_reads += result.measured_reads; measured_writes += result.measured_writes;
     }
-    assert.equal(trials, opts.rounds * 6);
-    assert.equal(measured_requests, trials * opts.measured_requests);
-    print({type:'pass', benchmark:'native-batch', profile, rounds:opts.rounds, trials, measured_requests,
-      measured_mutations:width*measured_requests, rollback_checks:trials, state_checks:2*trials, budget_checks:2*trials});
+    assert.equal(trials, opts.rounds * 12);
+    assert.equal(measured_reads, opts.rounds * 6 * opts.workloads[mixed].measured_requests / 2);
+    assert.equal(measured_writes, opts.rounds * 6 * opts.workloads[writeOnly].measured_requests + measured_reads);
+    assert.equal(measured_requests, measured_reads + measured_writes);
+    print({type:'pass', benchmark:'native-batch', profile, rounds:opts.rounds, trials, measured_requests, measured_reads, measured_writes,
+      measured_mutations:width*measured_writes, rollback_checks:trials, state_checks:2*trials, budget_checks:2*trials});
   } finally { await db.end(); }
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) await main();

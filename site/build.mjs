@@ -22,12 +22,15 @@ const assets = [
   'geist-license.txt', 'newsreader-license.txt', 'phosphor-license.txt',
 ];
 
+const nativeStarters = ['native', 'native-server', 'native-api', 'native-sql', 'native-triage'];
+
 // Distribute only named project files, never a checkout, build cache or secrets directory.
 function archive(chapters, output) {
   const source = [
     ...template.flatMap(([dir, files]) => files.map(file => join(dir, file))),
     'README.md', 'package.json', 'package-lock.json', 'host/new.mjs', 'host/generate.mjs', 'install-hum.py',
     'host/generate-admin.mjs', 'host/generate-desk.mjs', 'host/admin.css', 'host/generate-query.mjs', 'host/ci.yml', 'tests/records.test.mjs',
+    'host/native.files', 'host/new-native.sh', 'host/native.sh', 'host/native-ci.yml', 'tests/native-cli.sh',
     ...['counter', 'desk', 'server', 'api', 'gateway', 'ledger', 'native', 'jobs', 'dispatch', 'catalog', 'fieldnotes', 'relay', 'triage', 'oncall'].flatMap(app =>
       ['BUILD.bazel', 'src/main.rt'].map(file => `examples/${app}/${file}`)),
     'examples/relay/app.js', 'examples/triage/src/pages.rt', 'examples/triage/src/billing.rt',
@@ -39,8 +42,8 @@ function archive(chapters, output) {
       'gin/go.sum', 'gin/main.go', 'axum/Cargo.toml', 'axum/Cargo.lock', 'axum/src/main.rs'].map(file => `bench/service/${file}`),
     'examples/desk/src/screen.rt', 'bench/routes/BUILD.bazel', 'bench/routes/src/main.rt', 'tests/serve.mjs',
     'bench/service/codec/BUILD.bazel', 'bench/service/codec/src/main.rt',
-    ...['Dockerfile', 'bench.sh', 'driver.mjs', 'driver.test.mjs', 'pg_hba.conf', 'app/BUILD.bazel', 'app/src/main.rt'].map(file => `bench/batch/${file}`),
-    ...['app/BUILD.bazel', 'app/src/main.rt', 'run.sh', 'drill.mjs', 'postgres.sh', 'postgres.mjs'].map(file => `bench/reliability/${file}`),
+    ...['Dockerfile', 'bench.sh', 'driver.mjs', 'driver.test.mjs', 'evidence.jq', 'pg_hba.conf', 'app/BUILD.bazel', 'app/src/main.rt'].map(file => `bench/batch/${file}`),
+    ...['app/BUILD.bazel', 'app/src/main.rt', 'run.sh', 'drill.mjs', 'postgres.sh', 'postgres.mjs', 'failover.sh'].map(file => `bench/reliability/${file}`),
     ...['auth', 'board', 'browser', 'catalog', 'export', 'fieldnotes', 'files', 'gateway', 'generate', 'http', 'ledger', 'live', 'new', 'operations', 'policy', 'release', 'security', 'tools',
       'service', 'site', 'sql', 'state', 'store', 'streams', 'watch', 'dispatch', 'identity', 'jobs', 'native', 'postgres', 'redis',
       'package', 'pg-tunnel', 'relay', 'relay-browser', 's3', 'triage', 'triage-browser', 'visits', 'oncall', 'oncall-browser'].map(name => `tests/${name}.test.mjs`),
@@ -56,6 +59,7 @@ function archive(chapters, output) {
     ['site/src/server.txt', '../../examples/server/src/main.rt'],
     ['examples/server/src/app.css', '../app.css'],
     ['examples/dispatch/src/app.css', '../app.css'],
+    ['examples/triage/src/app.css', '../app.css'],
   ]) {
     if (readlinkSync(join(root, file)) !== target) throw new Error(`Unexpected source link: ${file}`);
     source.push(file);
@@ -65,7 +69,12 @@ function archive(chapters, output) {
   execFileSync('tar', ['-czf', join(output, 'hum-cli.tar.gz'), '--', ...cliFiles], {cwd: root, env});
   const temp = mkdtempSync(join(tmpdir(), 'hum-download-'));
   try {
-    for (const [name, example] of [['starter', 'counter'], ['server', 'server'], ['api', 'api'], ['sql', 'dispatch'], ['jobs', 'jobs'], ['fieldnotes', 'fieldnotes'], ['relay', 'relay'], ['triage', 'triage'], ['oncall', 'oncall'], ['native', 'native']]) {
+    for (const name of nativeStarters) {
+      const cwd = join(temp, name);
+      execFileSync(command, ['new', ...name.split('-').map(part => `--${part}`), cwd], {env});
+      execFileSync('tar', ['-czf', join(output, `hum-${name}.tar.gz`), '.'], {cwd, env});
+    }
+    for (const [name, example] of [['starter', 'counter'], ['server', 'server'], ['api', 'api'], ['sql', 'dispatch'], ['jobs', 'jobs'], ['fieldnotes', 'fieldnotes'], ['relay', 'relay'], ['triage', 'triage'], ['oncall', 'oncall']]) {
       const cwd = createProject(join(temp, name), example);
       execFileSync('tar', ['-czf', join(output, `hum-${name}.tar.gz`), '.'], {cwd, env});
     }
@@ -114,7 +123,8 @@ function build(bundleDir) {
     return;
   }
   const files = [...assets.map(name => '/assets/' + name), '/hum.tar.gz', '/hum-starter.tar.gz', '/hum-server.tar.gz',
-    '/hum-api.tar.gz', '/hum-sql.tar.gz', '/hum-jobs.tar.gz', '/hum-fieldnotes.tar.gz', '/hum-relay.tar.gz', '/hum-triage.tar.gz', '/hum-oncall.tar.gz', '/hum-native.tar.gz', '/hum-cli.tar.gz'];
+    '/hum-api.tar.gz', '/hum-sql.tar.gz', '/hum-jobs.tar.gz', '/hum-fieldnotes.tar.gz', '/hum-relay.tar.gz', '/hum-triage.tar.gz', '/hum-oncall.tar.gz',
+    ...nativeStarters.map(name => `/hum-${name}.tar.gz`), '/hum-cli.tar.gz'];
   const manifest = pathToFileURL(join(output, 'routes.json'));
   writeFileSync(manifest, JSON.stringify({pages: [...pages], assets: files.map(path => [path, types[extname(path)]])}));
   return manifest;

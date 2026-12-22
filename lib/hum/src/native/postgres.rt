@@ -438,13 +438,13 @@ impl Handler for Lane<'_> {
 impl Native {
     /// Serve an existing SQL router over a private, local PostgreSQL socket.
     pub fn serve_postgres(self, mut app: Router<Database>, user: &'static str, database: &'static str, steps: &'static [(&'static str, &'static str)]) -> io::Result<()> {
+        self.mount(&mut app)?;
         let endpoint = self.postgres.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput,
             "Native SQL requires HUM_NATIVE_PG_SOCKET or HUM_NATIVE_PG_TCP_CONTAINER"))?;
         if !app.reads_only() {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "Native SQL requires read-only GET handlers"));
         }
         crate::sql::migration_steps(&[Migration::History(steps)], false)?;
-        self.mount(&mut app)?;
         let (_, routes) = app.into_parts();
         let config = Config { endpoint, user, database, steps, application: if self.pg_readers == 0 { "hum-native" } else { "hum-native-writer" } };
         let mut lanes = Vec::with_capacity(self.workers);

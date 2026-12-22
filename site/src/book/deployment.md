@@ -4,13 +4,13 @@ Build an app, check its behavior, and run a single instance on a private network
 
 ## Install the project generator {#install}
 
-On macOS or Linux, use Python 3.8+ to install the generator under your home directory. Save `install-hum.py` and `hum-cli.tar.gz.sha256` from [v0.1.0-alpha.21](https://github.com/Hardt-LLC/hum/releases/tag/v0.1.0-alpha.21) in a new directory. Inspect the installer before running it. The checksum file must come from the trusted release, not from the copy of the archive you want to check.
+On macOS or Linux, use Python 3.8+ to install the generator under your home directory. Save `install-hum.py` and `hum-cli.tar.gz.sha256` from [v0.1.0-alpha.22](https://github.com/Hardt-LLC/hum/releases/tag/v0.1.0-alpha.22) in a new directory. Inspect the installer before running it. The checksum file must come from the trusted release, not from the copy of the archive you want to check.
 
 ```
 python3 install-hum.py --sha256 "$(awk '{print $1}' hum-cli.tar.gz.sha256)"
 export PATH="$HOME/.local/bin:$PATH"
 hum --version
-hum new --server my-site
+hum new --native --server my-site
 cd my-site
 ./hum doctor
 ./hum watch
@@ -24,7 +24,7 @@ For an offline install, save the same release archive alongside its trusted chec
 node --test tests/new.test.mjs
 ```
 
-Use `--prefix "$HOME/tools"` to choose a different prefix, and put that prefix's `bin` on PATH. Install directories must belong to you and must not be symlinks or writable by group or others. The installer refuses to replace an existing `bin/hum` or version directory. To uninstall, check the target with `readlink "$HOME/.local/bin/hum"`. If it points to this installation, remove just that link and `~/.local/share/hum/v0.1.0-alpha.21`. Substitute your prefix if you used one.
+Use `--prefix "$HOME/tools"` to choose a different prefix, and put that prefix's `bin` on PATH. Install directories must belong to you and must not be symlinks or writable by group or others. The installer refuses to replace an existing `bin/hum` or version directory. To uninstall, check the target with `readlink "$HOME/.local/bin/hum"`. If it points to this installation, remove just that link and `~/.local/share/hum/v0.1.0-alpha.22`. Substitute your prefix if you used one.
 
 Installing a new generator does not upgrade existing projects. Each project owns its launcher, host and Rattle sources. Before using [batched writes](sql.html#pipeline), update the host and library together and rebuild the worker. Check [generic handler error types](http.html#api-route) when recompiling. For Triage, [check the starting version](triage.html#persistence) before switching hosts. An alpha.19 inbox needs the comments migration. An alpha.20 inbox already has the alpha.21 schema.
 
@@ -34,9 +34,13 @@ On Linux the build container mounts the project read-only without permission ove
 
 Run these commands from the project root. The default package is `app` in a starter project and `examples/desk` in the framework checkout. The default port is `4317`.
 
+For **native** projects, use the [native command guide](native.html#project). `hum doctor --native` checks the build environment without Node. In a generated native project `./hum doctor` does the same. `./hum pack` exports a [standalone Linux executable](native.html#pack) and `./hum release` builds a [minimal image](native.html#image). The hosted commands below describe projects generated **without** `--native`.
+
 `hum new --list`
-: List all starters. Use `hum new --native listener` for a [native Rattle HTTP app](native.html#start). Run `./hum build` and `./hum native` in its directory. Pass `--dry-run` before the destination to preview project creation without writing files.
-`hum new [--server|--api|--sql|--jobs|--fieldnotes|--relay|--triage|--oncall|--native] [--postgres] [--ci] [--dry-run] <destination>`
+: List all starters. Pass `--dry-run` before the destination to preview project creation without writing files.
+`hum new --native [--server|--api|--sql|--triage] [--ci] [--dry-run] <destination>`
+: Create a [native Rattle HTTP app](native.html#project) without Node or npm. Omit the second flag for the counter. Run `./hum dev` in the new directory after configuring any required storage or keys.
+`hum new [--server|--api|--sql|--jobs|--fieldnotes|--relay|--triage|--oncall] [--postgres] [--ci] [--dry-run] <destination>`
 : With `--api`, `--sql`, `--jobs`, `--fieldnotes`, `--oncall` or `--triage`, add `--postgres` to generate pinned PostgreSQL manifests. Run `npm ci --prefix host --ignore-scripts` and set `HUM_DATABASE` before starting. The flag does not connect to a database or run npm during creation.
 : Choose `--oncall` for the [incident desk and Gin migration guide](gin.html). Use `HUM_VISITS=1 ./hum watch` for [partial page navigation](views.html#visits) on a hosted HTTP router. You can also enable it with `dev`, `serve` or at image build time with `release`. It uses the same module slot as `HUM_PAGE_SCRIPT`; do not set both.
 : Create a [snapshot server](http.html#start) with `--server`, a [versioned records API](sql.html#records) with `--api`, [Dispatch](dispatch-app.html#start) with `--sql`, a [background job service](jobs.html#reports) with `--jobs`, [Fieldnotes](fieldnotes.html) with `--fieldnotes`, [Relay](streams.html#relay) with `--relay`, [Triage](triage.html) with `--triage`, or a [counter](first-app.html#package) without a flag. Add `--ci` for a [GitHub Actions check](#tests). The parent directory must exist and the destination must not. In a framework checkout use `./hum new` instead. Generated projects use SQLite by default when storage is needed. Relay includes pinned WebSocket manifests under `host/`. Commit both manifests so CI can restore the adapter. Run `./hum add websocket` before testing locally.

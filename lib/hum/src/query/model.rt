@@ -145,14 +145,19 @@ impl Relation {
         } else { Source::Invalid };
         Select::typed(source, |source, rows| {
             let Source::Related(rel, left, right) = source else { return None; };
-            let key = right.iter().position(|&c| same_column(c, rel.keys.1))?;
+            let slot = |column| right.iter().position(|&c| same_column(c, column));
+            let key = slot(rel.keys.first.1)?;
+            let second = match rel.keys.second { Some(pair) => Some(slot(pair.1)?), None => None };
             rows.into_iter().map(|row| {
                 let mut cells = fields(row, left.len() + right.len())?;
                 let (a, b) = cells.split_at_mut(left.len());
                 let related = if matches!(b[key].1, Json::Null) {
                     if !rel.outer || !b.iter().all(|f| matches!(f.1, Json::Null)) { return None; }
                     None
-                } else { Some(decode::<R>(b)?) };
+                } else {
+                    if second.map_or(false, |i| matches!(b[i].1, Json::Null)) { return None; }
+                    Some(decode::<R>(b)?)
+                };
                 Some((decode::<L>(a)?, related))
             }).collect()
         })
@@ -174,7 +179,7 @@ pub(super) struct CollectionPage<'a> {
 impl CollectionPage<'_> {
     pub(super) fn build(self, parent_filters: &[Predicate<'_>]) -> Option<Statement> {
         let r = self.relation;
-        let (pk, fk) = (r.keys.0, r.keys.1);
+        let super::JoinKey(pk, fk) = r.keys.first;
         let child = self.child_id.0.table;
         let projected = self.parents.len() + self.children.len();
         if !r.outer || r.left.name == r.right.name || !pk.integer || !fk.integer || !(1..=256).contains(&self.size) ||
@@ -236,7 +241,7 @@ impl CollectionPage<'_> {
     }
 
     fn groups<P: Model, C: Model>(self, rows: Vec<Json>) -> Option<Vec<(P, Vec<C>)>> {
-        let (pk, fk) = (self.relation.keys.0, self.relation.keys.1);
+        let super::JoinKey(pk, fk) = self.relation.keys.first;
         let p = self.parents.iter().position(|&c| same_column(c, pk))?;
         // The link keys follow the child projection. A dangling link must not look
         // like an unlinked parent, even when all of the child's cells are NULL.
@@ -309,7 +314,8 @@ impl Relation {
     }
 
     fn collection_page<'a, P: Model, C: Model>(self, link: Option<Link<'a>>, child_id: Integer, child_order: Order, child_filters: &'a [Predicate<'a>], after: Option<i64>, size: u32) -> Select<'a, (P, Vec<C>)> {
-        let source = if self.left.name == P::TABLE.name && child_id.0.table.name == C::TABLE.name {
+        // Grouping and continuation both use one unique integer parent key, not a tenant-local tuple.
+        let source = if self.keys.second.is_none() && self.left.name == P::TABLE.name && child_id.0.table.name == C::TABLE.name {
             Source::Collection(CollectionPage { relation: self, parents: P::COLUMNS, children: C::COLUMNS, child_id, link, child_filters, child_order, after, size })
         } else { Source::Invalid };
         Select::typed(source, |source, rows| match source {
@@ -501,6 +507,26 @@ mod tests {
         assert!(left.models::<Brand, Article>().build().is_none());
         let inner = A.inner_join(B, FK.matches(ID));
         assert!(inner.models::<Article, Brand>().run(|_| Some(vec![Json::parse(r#"{"c0":1,"c1":null,"c2":null}"#).unwrap()])).is_none());
+    }
+
+    #[test]
+    fn composite_models_require_all_key_fields_and_detect_partial_nulls() {
+        const SCOPE: Text = A.text("tenant");
+        crate::model! { struct Scoped(A) { brand: Option<i64> => FK, tenant: Option<String> => SCOPE } }
+        let keys = FK.matches(ID).and(SCOPE.matches(NAME));
+        let relation = A.left_join(B, keys);
+        let run = |json: &str| relation.models::<Scoped, Brand>().run(|_| Some(vec![Json::parse(json).unwrap()]));
+        assert!(run(r#"{"c0":1,"c1":null,"c2":null,"c3":null}"#).unwrap()[0].1.is_none());
+        assert_eq!(run(r#"{"c3":"west","c2":1,"c1":"west","c0":1}"#).unwrap()[0].1.as_ref().unwrap().id, 1);
+        assert!(run(r#"{"c0":1,"c1":"west","c2":1,"c3":null}"#).is_none());
+        assert!(relation.models::<Article, Brand>().build().is_none());
+        assert!(A.left_join(B, FK.matches(ID).and(SCOPE.matches(B.text("missing")))).models::<Scoped, Brand>().build().is_none());
+        assert!(relation.collection::<Scoped, Brand>(ID, None, 1).build().is_none());
+        let exists = |filters| Scoped::select().filter(Predicate::exists::<Brand>(keys, filters)).build();
+        let terms: Vec<_> = (0..63).map(|_| ID.column().is_not_null()).collect();
+        assert!(exists(&terms[..62]).unwrap().sql.contains("articles.brand_id = brands.id AND articles.tenant = brands.name"));
+        assert!(exists(&terms).is_none());
+        assert!(Article::select().filter(Predicate::not_exists::<Brand>(keys, &[])).build().is_none());
     }
 
     #[test]

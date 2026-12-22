@@ -174,6 +174,15 @@ Migration::IndexNotNull("published-name-index", "catalog_published_name", ITEMS,
 
 For portability, use 1–32 distinct columns from one table. `Migration::Index` still accepts up to 64 for existing SQLite projects. `Migration::IndexNotNull` accepts at most 32. Its final argument names a column on the same table: only rows where it `IS NOT NULL` enter the index. This does not change which values an application can insert. Use a fresh migration ID; never replace a previously applied full index step with a partial one.
 
+Use `Migration::UniqueIndex` when an identifier is unique **within a tenant**, not globally. For example, a brand may annotate a featured item once, while other brands can annotate the same item:
+
+```rt Inside the catalog migration sequence
+Migration::UniqueIndex("feature-note-key", "catalog_feature_note_key", NOTES,
+    &[NOTE_BRAND.column(), NOTE_ITEM.column()]),
+```
+
+Supply 1–32 distinct columns from the indexed table, in lookup order. Use non-null columns for identifiers: SQLite and PostgreSQL both permit multiple tuples containing nulls in a unique index. Adding this index to an existing table fails the migration transaction if duplicate non-null tuples already exist. Resolve duplicates before deploying; the migration does not discard them. A unique index constrains future writes, so it is not eligible for older binaries' reviewed additive-schema compatibility mode.
+
 ## Query with typed columns {#queries}
 
 ```rt Inside handlers returning Result<_, Response>
@@ -289,6 +298,32 @@ After [featuring items](#through), try `/brands/feature-board?match=Field%20Pres
 For a non-null, unique integer key, use `.page(Keyset::Id(ID, after_id), Order::Asc, size)`. For non-unique display ranks, use `Keyset::Pair(RANK, ID, after)`: equal ranks are ordered by ID, not by insertion order. Start with `None`. For the next page pass `Some(last_id)` or `Some((last_rank, last_id))` from the last row returned. `Desc` reverses **both** keys and the exclusive cursor comparison. Keep the same order and filters for subsequent requests; an empty page means there are no further matches.
 
 `page` supplies the order and limit; do not combine it with `order_by` or `limit`. Page sizes are 1–256 and the bound limit and cursor values count toward the 64-parameter maximum. Use non-null, immutable key columns with a unique final ID **in the result**, not just in one input table. For example, page a one-to-many join by the child ID, not the repeated parent ID. The builder checks ownership but cannot inspect a live uniqueness constraint. Index the ordering columns. Pages are separate requests, not one frozen snapshot: new rows before a cursor do not shift a later page, but changes to key values can move rows across it.
+
+## Match a tenant and its local key {#tenant-joins}
+
+A feature note belongs to the pair `(brand_id, item_id)`. Joining only on `item_id` would return another brand's note. Combine two typed equalities with `.and(...)` to place **both** in the join's `ON` clause:
+
+```rt Inside the catalog
+let key = FEATURE_BRAND.matches(NOTE_BRAND).and(FEATURE_ITEM.matches(NOTE_ITEM));
+let fields = [(FEATURE_BRAND.column(), "brand_id"), (FEATURE_ITEM.column(), "item_id"),
+              (NOTE_BODY.column(), "note")];
+let rows = db.select(FEATURES.left_join(NOTES, key).select(&fields)
+    .filter(FEATURE_BRAND.eq(brand_id)).page(Keyset::Id(FEATURE_ITEM, after_id), Order::Asc, 32))?;
+```
+
+The left-side filter chooses one brand's features. The join then looks for that brand's own note. An unannotated feature has `"note":null`, even when another brand has a note for the same item. Within this brand, `item_id` uniquely orders the results. In an authenticated application derive the brand from the caller's permissions; matching a tenant key prevents a wrong join, not unauthorized access to the endpoint.
+
+After [featuring an item](#through), try:
+
+```sh
+base=http://127.0.0.1:4317
+curl -i --json '{"brand_id":1,"item_id":17,"note":"Spring selection"}' "$base/brands/feature-notes"
+curl "$base/brands/feature-notes?brand_id=1&size=8"
+```
+
+`POST` returns `201`, or `409` if the feature is missing or already has a note. Replacing the feature removes its note. `GET` requires `brand_id`; `size` is 1–64 and `after_id` is the exclusive last item ID. The demo accepts the brand ID from the request and has no access control.
+
+Each equality compares two integers or two text columns; the two equalities can use different types. Both must run from **the same left table to the same right table**, with distinct columns on each side. A null in either component never matches, even against another null. The same key works with inner joins, chained joins, `models`, and `exists`/`not_exists`. Models must declare both key components; each comparison in an existence predicate consumes one filter leaf. Output aliases must still be distinct. Paged `collection` and `through` queries require a single integer parent key. Use static SQL for self-joins, three or more key components, or null-safe equality.
 
 ## Import a shipment atomically {#batches}
 
@@ -425,7 +460,7 @@ curl "$base?size=1"
 curl -i --json '{"brand_id":1,"item_id":17,"replaces":4}' "$base"
 ```
 
-Each successful write returns `201`. If either ID is unknown, the link already exists, or the old item is not featured by that brand, the request returns `409` and the feature list is unchanged. A successful replacement changes only the link, not the publisher of either item.
+Each successful write returns `201`. If either ID is unknown, the link already exists, or the old item is not featured by that brand, the request returns `409` and the feature list is unchanged. A successful replacement removes the old link and its [feature note](#tenant-joins), without changing the publisher of either item.
 
 After the replacement, `GET /brands/featured?min_item_id=10&name=Almanac&min_rank=1&size=1` returns Field Press with Almanac. Raise `min_item_id` to `18` and the same brand returns with `items:[]`. `min_item_id` filters the link’s target ID; `name`, `min_rank` and `publisher_id` filter the referenced item. For example, `publisher_id=1` shows what each brand recommends from Field Press, excluding unbranded items. Use `order=asc` or `order=desc` (default) for child IDs. To continue, keep these settings and send the last `brand.id` as `after_id`.
 
@@ -459,7 +494,7 @@ Ok(Response::empty(204))
 
 PostgreSQL receives one group of bound statements, not a concatenated SQL script. SQLite executes the same group in one worker exchange. A statement error invalidates the entire request, including any earlier writes. A zero count does **not** stop later statements: use `expect_one` to veto the transaction, or ordinary `execute` calls if the next operation depends on the count. Success is not a commit receipt.
 
-Batching reduces exchanges, not the number of commits. Four `execute` calls in the same handler already share a transaction. In the [native PostgreSQL test](benchmark.html#native-batch) over a local socket, four separate calls were faster in every round with shared writers. Measure both paths with your database connection and workload.
+Batching reduces exchanges, not the number of commits. Four `execute` calls in the same handler already share a transaction. In [alpha.21](benchmark.html#native-batch) the batch path parsed each statement again while single writes could reuse a plan. Native batches now [share prepared statements](native.html#postgres) with single writes. Measure both paths with your database connection and workload.
 
 A group holds 1–16 static `INSERT`, `UPDATE` or `DELETE` statements. Each consumes one of the 128 statements per request and has its own 8,192-byte SQL and 64-binding limits. The entire encoded group must fit in 65,536 bytes. Reads, `RETURNING`, transaction commands and nested batches are not allowed.
 

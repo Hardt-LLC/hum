@@ -164,6 +164,20 @@ Open the board, sign in with the printed key, then open the **signed-in address*
 
 Use `.live_region("board", "/board/events")` **instead of** `.region("board")` on the container. The stream is a same-origin, root-relative GET handled by `Response::events` on a server-selected channel. Each connection (including a reconnect) and each message invalidate the region. Hum reads the **current** bookmark, checks its identity and replaces only the matching region with the server’s HTML. It never executes or renders event data. Connections to the same endpoint are shared; leaving the page closes them. There is no replay log, polling loop or claim that every write was delivered. A disconnected reader can always navigate normally.
 
+## Keep a disclosure open during refreshes {#live-disclosures}
+
+`ui.disclosure(summary, open, live_key, body)` renders a native `<details>` with an escaped `<summary>` and a body written into the same view. Set `open` for the initial state. Pass `None` for ordinary server-controlled details, or a public key to keep a reader's toggle during background updates:
+
+```rt A release review panel inside a live region
+ui.disclosure("Review notes", false, Some("release-17-review"), |ui| {
+    ui.el(Tag::P).text(note);
+});
+```
+
+A live refresh preserves only the **open/closed bit** when it differs from the last server default. An untouched panel follows the new default. Content, links, attributes and permissions still come from the new page; collapsed content is sent to the browser, so never use a disclosure to hide unauthorized information. A focused summary stays focused on its matching replacement.
+
+Use a stable, nonsecret key unique within the nearest named region (ASCII letters, digits, `-`, `_`), including the workspace and record when appropriate. Matches require the same public GET bookmark, page identity, stream and enclosing regions. Missing, invalid or duplicate keys, hidden panels and exclusive groups (`details[name]`) do not transfer state. A foreground visit uses the server's new details as rendered; a reload starts fresh. No switch state is written to history, storage or the server. The summary works with a mouse or keyboard even without JavaScript or a stream.
+
 ## Keep an edit inside a live region {#live-drafts}
 
 Mark each **non-sensitive** field separately with `.live_draft(key)`. This example edits a specific review’s note. Render the form and its controls inside the same live region on every GET:

@@ -100,6 +100,10 @@ test('the overview and guide are independent Hum sessions, including a delayed s
   await catalog.getByRole('article', {name: 'Relay', exact: true}).getByRole('link', {name: 'Guide'}).click();
   await plain.waitForURL(`${base}/docs/streams.html#relay`);
   assert.equal(await plain.locator('#relay').count(), 1);
+  await plain.goto(`${base}/docs/native.html#pack`);
+  const binding = plain.locator('strong').filter({hasText:'127.0.0.1'});
+  assert.equal(await binding.locator('code').textContent(), '127.0.0.1');
+  assert.doesNotMatch(await binding.innerText(), /`/);
   await plain.close();
 
   await page.getByRole('navigation', {name: 'Main'}).getByRole('link', {name: 'Docs'}).click();

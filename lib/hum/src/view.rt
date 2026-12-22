@@ -165,6 +165,20 @@ impl<M: Copy> View<M> {
         self.native_form("get", action)
     }
 
+    /// Render native details. A unique, public live key opts its open state into background refreshes.
+    pub fn disclosure(&mut self, summary: &str, open: bool, live_key: Option<&str>, body: impl FnOnce(&mut View<M>)) {
+        let details = self.el(Tag::Details);
+        let details = if open { details.attr(Attr::Open, "") } else { details };
+        let details = match live_key {
+            Some(key) if region_name(key) => details.attribute("data-hum-disclosure", key),
+            _ => details,
+        };
+        details.with(|ui| {
+            ui.el(Tag::Summary).text(summary);
+            body(ui);
+        });
+    }
+
     /// Render a visible label and a caller-configured input, linking an optional inline error.
     pub fn input_field(&mut self, id: &str, label: &str, error: Option<&str>, input: impl FnOnce(Element<'_, M>)) {
         self.el(Tag::Label).attr(Attr::For, id).text(label);

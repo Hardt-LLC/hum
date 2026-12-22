@@ -96,6 +96,8 @@ pub(crate) struct Connection {
     input: Input<Socket>,
     output: Vec<u8>,
     plans: Plans,
+    // In wire order, excluding BEGIN. Reuse this allocation across requests.
+    exchanges: Vec<Preparation>,
     // Separate session-local transaction commands for serializable writes
     // and read-only snapshots. Application plan names are decimal numbers.
     starts: [bool; 2],
@@ -279,6 +281,12 @@ struct Plan { query: bool, source: String, types: Vec<u8>, name: String }
 struct Plans { active: Vec<Plan>, next_name: usize }
 enum Preparation { Unnamed, New(Plan), Reuse, Control }
 
+impl Preparation {
+    fn first_step(&self) -> u8 {
+        match self { Self::Control => 3, Self::Reuse => 1, _ => 0 }
+    }
+}
+
 fn signature<'a>(params: &[Json], buffer: &'a mut [u8; 64]) -> Option<&'a [u8]> {
     if params.len() > buffer.len() { return None; }
     for (index, value) in params.iter().enumerate() {
@@ -336,33 +344,28 @@ fn packet(out: &mut Vec<u8>, sql: &str, params: &[Json]) -> Option<()> {
     bind(out, "", params, true)
 }
 
-fn batch_packets(out: &mut Vec<u8>, writes: &[(&str, Vec<Json>)]) -> Option<()> {
-    // An error skips later Parse messages up to Sync. Unnamed statements
-    // leave no speculative plan names behind, even on a partial failure.
-    for (i, (sql, params)) in writes.iter().enumerate() {
-        // Flush completed commands before the next statement can block. A
-        // group can outlast the socket's idle timeout; Flush is not a Sync.
-        if i != 0 { out.extend_from_slice(b"H\0\0\0\x04"); }
-        let program = super::statement("execute", sql, params.len())?;
-        parse(out, "", &program, signature(params, &mut [0; 64])?)?;
-        bind(out, "", params, false)?;
-    }
-    Some(())
-}
-
-fn prepare(out: &mut Vec<u8>, plans: &Plans, op: &str, sql: &str, params: &[Json]) -> Option<Preparation> {
+fn prepare(out: &mut Vec<u8>, plans: &Plans, earlier: &[Preparation], op: &str, sql: &str, params: &[Json]) -> Option<Preparation> {
     let query = match op { "query" => true, "execute" => false, _ => return None };
     let mut buffer = [0; 64];
     let types = signature(params, &mut buffer)?;
-    for plan in &plans.active {
-        if query == plan.query && plan.source == sql && plan.types.as_slice() == types {
-            bind(out, &plan.name, params, query)?;
-            return Some(Preparation::Reuse);
+    // OID zero is inferred at Parse. Reusing it after DDL can silently bind
+    // "007" as integer 7 even when the destination is now text.
+    let mut name = String::new();
+    if !types.contains(&0) {
+        // An earlier Parse in this group dominates its later Binds: PostgreSQL
+        // either installs the name first or skips those Binds through Sync.
+        let pending = earlier.iter().filter_map(|p| match p { Preparation::New(plan) => Some(plan), _ => None });
+        for plan in plans.active.iter().chain(pending.clone()) {
+            if query == plan.query && plan.source == sql && plan.types.as_slice() == types {
+                bind(out, &plan.name, params, query)?;
+                return Some(Preparation::Reuse);
+            }
         }
+        // PostgreSQL can turn a literal such as 'now' into a constant at Parse.
+        let next = plans.next_name + pending.count();
+        if next < 64 && !sql.contains('\'') { name = next.to_string(); }
     }
     let program = super::statement(op, sql, params.len())?;
-    // PostgreSQL can turn a literal such as 'now' into a constant at Parse.
-    let name = if plans.next_name < 64 && !sql.contains('\'') { plans.next_name.to_string() } else { String::new() };
     parse(out, &name, &program, types)?;
     // The SQL allowlist rejects RETURNING. A mutation needs only its command
     // tag; a SELECT must still describe every portal, including cached plans.
@@ -379,7 +382,7 @@ impl Connection {
         let socket = Socket::connect(endpoint).ok()?;
         let plans = Plans { active: Vec::new(), next_name: 0 };
         let input = Input { socket: BufReader::new(socket), fragment: Vec::new(), consumed: 0 };
-        let mut conn = Self { input, output: Vec::new(), plans, starts: [false; 2], metadata: None, state: 0, conflict: false };
+        let mut conn = Self { input, output: Vec::new(), plans, exchanges: Vec::new(), starts: [false; 2], metadata: None, state: 0, conflict: false };
         let out = &mut conn.output;
         let start = begin(out, 0);
         out.extend_from_slice(&196608u32.to_be_bytes());
@@ -403,9 +406,20 @@ impl Connection {
         None
     }
 
+    fn reset_output(&mut self) {
+        self.output.clear();
+        self.exchanges.clear(); // Drop speculative names from rejected or unsent groups.
+    }
+
+    fn append_statement(&mut self, op: &str, sql: &str, params: &[Json]) -> Option<()> {
+        let exchange = prepare(&mut self.output, &self.plans, &self.exchanges, op, sql, params)?;
+        self.exchanges.push(exchange);
+        Some(())
+    }
+
     fn start_transaction(&mut self, read: bool) -> Option<Option<usize>> {
         if !matches!(self.state, b'I' | b'T') { return None; }
-        self.output.clear();
+        self.reset_output();
         let opening = (self.state == b'I').then_some(read as usize);
         if let Some(index) = opening {
             let name = if read { "r" } else { "w" };
@@ -420,41 +434,49 @@ impl Connection {
 
     pub(super) fn statement(&mut self, read: bool, op: &str, sql: &str, params: &[Json]) -> Option<ResultSet> {
         let opening = self.start_transaction(read)?;
-        let prepared = prepare(&mut self.output, &self.plans, op, sql, params)?;
-        self.send(opening, prepared, op == "query", &mut [])
+        self.append_statement(op, sql, params)?;
+        self.send(opening, op == "query", &mut [])
     }
 
     pub(crate) fn batch(&mut self, writes: &[(&str, Vec<Json>)]) -> Option<Vec<u32>> {
         if !super::batch_fits(writes) { return None; }
         let opening = self.start_transaction(false)?;
-        batch_packets(&mut self.output, writes)?;
+        for (i, (sql, params)) in writes.iter().enumerate() {
+            // Flush completed commands before the next statement can block.
+            // This resets no backend error state; only the final Sync does.
+            if i != 0 { self.output.extend_from_slice(b"H\0\0\0\x04"); }
+            self.append_statement("execute", sql, params)?;
+        }
         let mut counts = vec![0; writes.len()];
-        self.send(opening, Preparation::Unnamed, false, &mut counts)?;
+        self.send(opening, false, &mut counts)?;
         if self.state == b'T' { Some(counts) } else { None }
     }
 
     pub(super) fn exchange(&mut self, sql: &str, params: &[Json]) -> Option<ResultSet> {
-        self.output.clear();
+        self.reset_output();
         packet(&mut self.output, sql, params)?;
-        self.send(None, Preparation::Unnamed, true, &mut [])
+        self.exchanges.push(Preparation::Unnamed);
+        self.send(None, true, &mut [])
     }
 
     // Only fixed, standalone transaction commands use simple Query. It
     // produces CommandComplete or ErrorResponse followed by ReadyForQuery,
     // without parsing, binding and describing a new portal for every commit.
     pub(super) fn control(&mut self, sql: &'static str, expected: Command, ready: u8) -> Option<()> {
-        self.output.clear();
+        self.reset_output();
         let start = begin(&mut self.output, b'Q');
         string(&mut self.output, sql);
         end(&mut self.output, start);
-        let reply = self.send(None, Preparation::Control, false, &mut [])?;
+        self.exchanges.push(Preparation::Control);
+        let reply = self.send(None, false, &mut [])?;
         if reply.command == expected && self.state == ready { Some(()) } else { None }
     }
 
     // Never Sync between BEGIN and its dependent statement. On error the
     // server skips the remaining messages instead of autocommitting a write.
-    fn send(&mut self, mut opening: Option<usize>, prepared: Preparation, describe: bool, counts: &mut [u32]) -> Option<ResultSet> {
-        if !matches!(prepared, Preparation::Control) { self.output.extend_from_slice(b"S\0\0\0\x04"); }
+    fn send(&mut self, mut opening: Option<usize>, describe: bool, counts: &mut [u32]) -> Option<ResultSet> {
+        let first = self.exchanges.first()?.first_step();
+        if !matches!(self.exchanges[0], Preparation::Control) { self.output.extend_from_slice(b"S\0\0\0\x04"); }
         self.state = 0;
         self.input.socket.get_mut().write_all(&self.output).ok()?;
         let mut result = ResultSet { command: Command::Other, rows: Vec::new(), columns: false };
@@ -463,25 +485,23 @@ impl Connection {
         let mut budget = RowBudget::new();
         // Extended statements start at ParseComplete (or BindComplete for a
         // saved plan). A simple transaction command starts at its tag.
-        let first = match prepared { Preparation::Control => 3, Preparation::Reuse => 1, _ => 0 };
-        let mut pending = match prepared { Preparation::New(plan) => Some(plan), _ => None };
         let mut step = match opening { Some(index) => if self.starts[index] { 1 } else { 0 }, None => first };
         for _ in 0..384 {
             let (tag, frame) = self.input.receive()?;
             match tag {
                 b'N' | b'S' => {},
-                b'1' if step == 0 => {
+                b'1' if step == 0 && frame.bytes.is_empty() => {
                     // Only ParseComplete installs a name. Bind or Execute can
                     // still fail, but rolling back does not deallocate a plan.
                     if let Some(index) = opening { self.starts[index] = true; }
-                    else if let Some(plan) = pending.take() {
+                    else if let Preparation::New(plan) = std::mem::replace(&mut self.exchanges[completed], Preparation::Unnamed) {
                         self.plans.next_name += 1;
                         self.plans.active.push(plan);
                     }
                     step = 1;
                 },
-                b'2' if step == 1 => step = if opening.is_none() && describe { 2 } else { 3 },
-                b'n' if step == 2 => step = 3,
+                b'2' if step == 1 && frame.bytes.is_empty() => step = if opening.is_none() && describe { 2 } else { 3 },
+                b'n' if step == 2 && frame.bytes.is_empty() => step = 3,
                 b'T' if step == 2 => {
                     // Always Describe row portals. Reuse the decoding, not an
                     // assumption that a prepared plan's column names or types are stable.
@@ -508,10 +528,10 @@ impl Connection {
                     let Command::Changed(n) = command(frame)? else { return None; };
                     counts[completed] = n;
                     completed += 1;
-                    step = if completed == counts.len() { 4 } else { 0 };
+                    step = if completed == counts.len() { 4 } else { self.exchanges[completed].first_step() };
                 },
                 b'C' if step == 3 => { result.command = command(frame)?; step = 4; },
-                b'E' => {
+                b'E' if !rejected => {
                     match error_code(frame)? {
                         "40001" | "40P01" | "55P03" => self.conflict = true,
                         // DDL can invalidate multiple projections. Roll back
@@ -633,20 +653,119 @@ fn invalid_types_and_incomplete_frames_never_yield_rows() {
 }
 
 #[cfg(test)]
-#[test]
-fn long_write_groups_flush_progress_without_intermediate_syncs() {
+fn batch_session() -> (Connection, UnixStream) {
+    let (client, backend) = UnixStream::pair().unwrap();
+    client.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+    let input = Input { socket: BufReader::new(Socket::Unix(client)), fragment: Vec::new(), consumed: 0 };
+    (Connection { input, output: Vec::new(), plans: Plans { active: Vec::new(), next_name: 0 },
+        exchanges: Vec::new(), starts: [false; 2], metadata: None, state: b'I', conflict: false }, backend)
+}
+
+#[cfg(test)]
+fn replies(backend: &mut UnixStream, frames: &[(u8, &[u8])]) {
     let mut bytes = Vec::new();
-    batch_packets(&mut bytes, &[("UPDATE logs SET n = ?", vec![Json::u32(1)]),
-        ("DELETE FROM logs WHERE n = ?", vec![Json::u32(2)]), ("INSERT INTO logs VALUES (3)", vec![])]).unwrap();
-    let mut tags = Vec::new();
-    let mut frames = bytes.as_slice();
-    while !frames.is_empty() {
-        tags.push(frames[0]);
-        let length = u32::from_be_bytes(frames[1..5].try_into().unwrap()) as usize;
-        if frames[0] == b'H' { assert_eq!(length, 4); }
-        frames = &frames[1 + length..];
+    for &(tag, body) in frames {
+        bytes.push(tag);
+        bytes.extend_from_slice(&(4 + body.len() as u32).to_be_bytes());
+        bytes.extend_from_slice(body);
     }
-    assert_eq!(tags.as_slice(), b"PBEHPBEHPBE");
+    backend.write_all(&bytes).unwrap();
+}
+
+#[cfg(test)]
+fn frontend_exchanges(bytes: &[u8]) -> Vec<(u8, &str)> {
+    let mut frames = Frame { bytes };
+    let mut messages = Vec::new();
+    while !frames.bytes.is_empty() {
+        let tag = frames.take(1).unwrap()[0];
+        let len = frames.int().unwrap() as usize;
+        let mut body = Frame { bytes: frames.take(len - 4).unwrap() };
+        let name = match tag {
+            b'P' => body.string().unwrap(),
+            b'B' => { assert_eq!(body.string(), Some("")); body.string().unwrap() },
+            b'H' | b'S' => { assert!(body.bytes.is_empty()); "" },
+            _ => "",
+        };
+        messages.push((tag, name));
+    }
+    messages
+}
+
+#[cfg(test)]
+#[test]
+fn batch_error_preserves_only_acknowledged_typed_plans_for_the_next_request() {
+    let (mut conn, mut backend) = batch_session();
+    let update = "UPDATE logs SET n = ?";
+    let delete = "DELETE FROM logs WHERE n = ?";
+    // A repeated int4 binds directly. The int8 Parse succeeds but its Execute
+    // fails; PostgreSQL ignores the pending DELETE Parse through Sync.
+    replies(&mut backend, &[(b'1', b""), (b'2', b""), (b'C', b"BEGIN\0"),
+        (b'1', b""), (b'2', b""), (b'C', b"UPDATE 1\0"), (b'2', b""), (b'C', b"UPDATE 1\0"),
+        (b'1', b""), (b'2', b""), (b'E', b"C23505\0\0"), (b'Z', b"E")]);
+    assert!(conn.batch(&[(update, vec![Json::u32(1)]), (update, vec![Json::u32(2)]),
+        (update, vec![Json::i64(2147483648)]), (delete, vec![Json::u32(3)])]).is_none());
+    assert_eq!(conn.state, b'E');
+    assert_eq!(frontend_exchanges(&conn.output), vec![(b'P', "w"), (b'B', "w"), (b'E', ""),
+        (b'P', "0"), (b'B', "0"), (b'E', ""), (b'H', ""), (b'B', "0"), (b'E', ""), (b'H', ""),
+        (b'P', "1"), (b'B', "1"), (b'E', ""), (b'H', ""), (b'P', "2"), (b'B', "2"), (b'E', ""), (b'S', "")]);
+    replies(&mut backend, &[(b'C', b"ROLLBACK\0"), (b'Z', b"I")]);
+    conn.control("ROLLBACK", Command::Rollback, b'I').unwrap();
+    replies(&mut backend, &[(b'2', b""), (b'C', b"BEGIN\0"), (b'2', b""), (b'C', b"UPDATE 2\0"),
+        (b'1', b""), (b'2', b""), (b'C', b"DELETE 0\0"), (b'2', b""), (b'C', b"UPDATE 3\0"), (b'Z', b"T")]);
+    assert_eq!(conn.batch(&[(update, vec![Json::i64(2147483649)]), (delete, vec![Json::u32(3)]),
+        (update, vec![Json::u32(4)])]), Some(vec![2, 0, 3]));
+    assert_eq!(frontend_exchanges(&conn.output), vec![(b'B', "w"), (b'E', ""), (b'B', "1"), (b'E', ""), (b'H', ""),
+        (b'P', "2"), (b'B', "2"), (b'E', ""), (b'H', ""), (b'B', "0"), (b'E', ""), (b'S', "")]);
+}
+
+#[cfg(test)]
+#[test]
+fn invalid_late_write_sends_nothing_and_does_not_reserve_a_name() {
+    let (mut conn, mut backend) = batch_session();
+    let update = "UPDATE logs SET n = ?";
+    for (sql, params) in [("DELETE FROM hum_migrations", vec![]), ("SELECT 1", vec![]),
+        ("UPDATE logs SET n = ? RETURNING n", vec![Json::u32(1)]), (update, vec![]),
+        (update, vec![Json::string("bad\0text")]), (update, vec![Json::i64(9007199254740992)])] {
+        assert!(conn.batch(&[(update, vec![Json::u32(1)]), (sql, params)]).is_none());
+        assert_eq!(conn.state, b'I');
+    }
+    backend.set_nonblocking(true).unwrap();
+    assert_eq!(backend.read(&mut [0u8; 1]).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+    backend.set_nonblocking(false).unwrap();
+    replies(&mut backend, &[(b'1', b""), (b'2', b""), (b'C', b"BEGIN\0"),
+        (b'1', b""), (b'2', b""), (b'C', b"UPDATE 1\0"), (b'Z', b"T")]);
+    assert_eq!(conn.batch(&[(update, vec![Json::u32(2)])]), Some(vec![1]));
+    assert_eq!(frontend_exchanges(&conn.output)[3], (b'P', "0"));
+}
+
+#[cfg(test)]
+#[test]
+fn batch_keeps_literals_and_overflow_shapes_unnamed() {
+    let (mut conn, mut backend) = batch_session();
+    conn.plans.next_name = 63; // All but one name already issued on this backend.
+    let literal = "INSERT INTO log_times VALUES ('now')";
+    let update = "UPDATE logs SET n = ?";
+    let delete = "DELETE FROM logs WHERE n = ?";
+    replies(&mut backend, &[(b'1', b""), (b'2', b""), (b'C', b"BEGIN\0"),
+        (b'1', b""), (b'2', b""), (b'C', b"INSERT 0 1\0"), (b'1', b""), (b'2', b""), (b'C', b"UPDATE 1\0"),
+        (b'1', b""), (b'2', b""), (b'C', b"DELETE 0\0"), (b'1', b""), (b'2', b""), (b'C', b"INSERT 0 1\0"),
+        (b'2', b""), (b'C', b"UPDATE 1\0"), (b'Z', b"T")]);
+    assert_eq!(conn.batch(&[(literal, vec![]), (update, vec![Json::u32(1)]), (delete, vec![Json::u32(2)]),
+        (literal, vec![]), (update, vec![Json::u32(3)])]), Some(vec![1, 1, 0, 1, 1]));
+    let names: Vec<_> = frontend_exchanges(&conn.output).into_iter().filter(|(tag, _)| *tag == b'P' || *tag == b'B').collect();
+    assert_eq!(names, vec![(b'P', "w"), (b'B', "w"), (b'P', ""), (b'B', ""), (b'P', "63"), (b'B', "63"),
+        (b'P', ""), (b'B', ""), (b'P', ""), (b'B', ""), (b'B', "63")]);
+}
+
+#[cfg(test)]
+#[test]
+fn reused_batch_exchange_rejects_an_unexpected_parse_complete() {
+    let (mut conn, mut backend) = batch_session();
+    let sql = "UPDATE logs SET n = ?";
+    replies(&mut backend, &[(b'1', b""), (b'2', b""), (b'C', b"BEGIN\0"),
+        (b'1', b""), (b'2', b""), (b'C', b"UPDATE 1\0"), (b'1', b""), (b'2', b""), (b'C', b"UPDATE 1\0"), (b'Z', b"T")]);
+    assert!(conn.batch(&[(sql, vec![Json::u32(1)]), (sql, vec![Json::u32(2)])]).is_none());
+    assert_eq!(conn.state, 0);
 }
 
 #[cfg(test)]
@@ -655,26 +774,27 @@ fn prepared_names_never_cross_parameter_types_or_bypass_checks() {
     let sql = "SELECT ? AS n";
     let mut out = Vec::new();
     let mut plans = Plans { active: Vec::new(), next_name: 0 };
-    let Preparation::New(plan) = prepare(&mut out, &plans, "query", sql, &[Json::u32(7)]).unwrap() else { panic!("missing plan"); };
+    let Preparation::New(plan) = prepare(&mut out, &plans, &[], "query", sql, &[Json::u32(7)]).unwrap() else { panic!("missing plan"); };
     plans.active.push(plan);
     plans.next_name = 1;
     out.clear();
-    assert!(matches!(prepare(&mut out, &plans, "query", sql, &[Json::i64(-23)]), Some(Preparation::Reuse)));
+    assert!(matches!(prepare(&mut out, &plans, &[], "query", sql, &[Json::i64(-23)]), Some(Preparation::Reuse)));
     assert_eq!(out[0], b'B');
     assert!(out.windows(3).any(|s| s == b"-23"));
-    for other in [Json::i64(2147483648), Json::Null, Json::string("7")] {
-        assert!(matches!(prepare(&mut out, &plans, "query", sql, &[other]), Some(Preparation::New(_))));
+    assert!(matches!(prepare(&mut out, &plans, &[], "query", sql, &[Json::i64(2147483648)]), Some(Preparation::New(_))));
+    for other in [Json::Null, Json::string("007")] {
+        assert!(matches!(prepare(&mut out, &plans, &[], "query", sql, &[other]), Some(Preparation::Unnamed)));
     }
     for bad in [Json::i64(9007199254740992), Json::Bool(true), Json::string("bad\0text")] {
-        assert!(prepare(&mut out, &plans, "query", sql, &[bad]).is_none());
+        assert!(prepare(&mut out, &plans, &[], "query", sql, &[bad]).is_none());
     }
-    assert!(prepare(&mut out, &plans, "query", sql, &[]).is_none());
-    assert!(prepare(&mut out, &plans, "execute", sql, &[Json::u32(7)]).is_none());
+    assert!(prepare(&mut out, &plans, &[], "query", sql, &[]).is_none());
+    assert!(prepare(&mut out, &plans, &[], "execute", sql, &[Json::u32(7)]).is_none());
     let audit = "INSERT INTO audit(created_at) VALUES ('now')";
-    assert!(matches!(prepare(&mut out, &plans, "execute", audit, &[]), Some(Preparation::Unnamed)));
+    assert!(matches!(prepare(&mut out, &plans, &[], "execute", audit, &[]), Some(Preparation::Unnamed)));
     plans.active.clear();
     plans.next_name = 64;
-    assert!(matches!(prepare(&mut out, &plans, "query", sql, &[Json::u32(7)]), Some(Preparation::Unnamed)));
+    assert!(matches!(prepare(&mut out, &plans, &[], "query", sql, &[Json::u32(7)]), Some(Preparation::Unnamed)));
 }
 
 #[cfg(test)]

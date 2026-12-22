@@ -290,17 +290,18 @@ export async function openPostgres(database, migrations, disconnect, registerClo
   let nextName = 0;
   function plan(mode, sql, values) {
     if (typeof sql !== 'string') throw invalid();
-    let shape = mode;
+    let shape = '';
     for (const value of values) shape += binding(value);
-    const key = shape + ':' + sql;
+    const key = mode + shape + ':' + sql;
     const cached = plans.get(key);
     if (cached) return cached;
     const source = statement(mode, sql, values);
     // The lookahead detects overflow; never silently truncate results.
     const plan = {source: mode === 'query' ? `SELECT * FROM (${source}) AS hum_result LIMIT ${maxRows + 1}` : source};
-    // Do not freeze parse-time constants such as a timestamp literal 'now'.
-    if (nextName < 64 && !sql.includes("'")) {
-      plan.name = `hum_${nextName++}`;
+    // Reuse the translation, but not PostgreSQL's parse-time interpretation
+    // of quoted constants or parameter types inferred from a previous schema.
+    if (plans.size < 64) {
+      if (nextName < 64 && !shape.includes('t') && !sql.includes("'")) plan.name = `hum_${nextName++}`;
       plans.set(key, plan);
     }
     return plan;

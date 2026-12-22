@@ -206,6 +206,10 @@ pub(crate) fn migration_steps(migrations: &[Migration<'_>], jobs: bool) -> io::R
                 let sql = table.index_sql(name, columns).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Invalid index definition"))?;
                 append(id, &sql)?;
             }
+            Migration::UniqueIndex(id, name, table, columns) => {
+                let sql = table.unique_index_sql(name, columns).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Invalid unique index definition"))?;
+                append(id, &sql)?;
+            }
             Migration::IndexNotNull(id, name, table, columns, guard) => {
                 let sql = table.index_not_null_sql(name, columns, *guard).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Invalid partial index definition"))?;
                 append(id, &sql)?;
@@ -382,6 +386,12 @@ fn partial_indexes_reject_foreign_guards_and_conflicting_column_types() {
     let keys: Vec<_> = names.iter().map(|name| notes.integer(name).column()).collect();
     assert!(index(&keys[..32], parent).is_ok());
     assert!(index(&keys, parent).is_err());
+    let unique = |columns: &[crate::query::Column]| migration_steps(&[
+        Migration::UniqueIndex("v3", "notes_by_parent", notes, columns),
+    ], false);
+    assert!(unique(&[parent, parent]).is_err());
+    assert!(unique(&keys).is_err());
+    assert_eq!(unique(&[parent, body]).unwrap(), r#"[{"id":"v3","sql":"CREATE UNIQUE INDEX notes_by_parent ON notes(parent_id,body)"}]"#);
     // Already-applied full indexes must still match the exact SQLite ledger entry.
     let steps = migration_steps(&[Migration::Index("v2", "notes_all", notes, &keys)], false).unwrap();
     assert_eq!(steps, r#"[{"id":"v2","sql":"CREATE INDEX notes_all ON notes(a,b,c,d,e,f,g,h,i,j,k,l,m,n,o,p,q,r,s,t,u,v,w,x,y,z,aa,ab,ac,ad,ae,af,ag)"}]"#);

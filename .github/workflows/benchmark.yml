@@ -94,6 +94,7 @@ jobs:
         env:
           PROFILE: ${{ inputs.profile || 'measure' }}
         run: |
+          node --test bench/batch/driver.test.mjs
           ./hum build bench/batch/app
           mode=run; if [[ $PROFILE == smoke ]]; then mode=smoke; fi
           mkdir results
@@ -104,36 +105,43 @@ jobs:
             sha256sum .hum/bin/bench/batch/app/app
           } > results/runner.txt
           bash bench/batch/bench.sh "$mode" | tee results/batch-bench.jsonl
-          jq -es --arg mode "$mode" '
-            (if $mode == "run" then [6,8,1024] else [1,4,16] end) as [$rounds,$clients,$requests] |
-            .[0] as $env | .[1:-1] as $trials |
-            $env.type == "environment" and $env.profile == $mode and $env.workers == 8 and
-            [$env.rounds,$env.clients,$env.measured_requests] == [$rounds,$clients,$requests] and
-            ($env.database | .fsync == "on" and .synchronous_commit == "on" and .full_page_writes == "on") and
-            ([$trials[] | [.round,.pool,.method]] | sort) ==
-              ([range(1;$rounds+1) as $r | ["elastic","fixed","strict"][] as $p | ["execute","execute_batch"][] | [$r,$p,.]]) and
-            all(range(0; $trials | length); . as $i |
-              $trials[$i].round == (1 + ($i / 6 | floor)) and $trials[$i].position == (1 + $i % 6)) and
-            ($mode == "smoke" or (
-              [$env.platform,$env.server_cpu,$env.client_cpu,$env.postgres_cpu] == ["linux/x64",0,1,1] and
-              ([$trials[] | [.position,.pool,.method]] | unique | length) == 36 and
-              ([range(1;36) | select(. % 6 != 0) as $i |
-                [$trials[$i-1], $trials[$i]] | map([.pool,.method])] | unique | length) == 30)) and
-            all($trials[]; .type == "trial" and .rollback_verified == true and .requests == $requests and
-              .verified_rows == ($clients * $env.lane_stride) and .session_counts == $env.pool_sessions[.pool] and
-              .write_isolation == "serializable" and .measured_mutations == (4 * $requests) and
-              all(.seconds,.requests_per_second,.p50_us,.p95_us,.p99_us; type == "number" and . > 0) and
-              ((.requests_per_second * .seconds / .requests) as $ratio | $ratio >= 0.999999999 and $ratio <= 1.000000001) and
-              .p99_us >= .p95_us and .p95_us >= .p50_us and
-              (.pool_wait_p95_us | type == "number" and . >= 0)) and
-            (.[-1] | .type == "pass" and .trials == (6 * $rounds) and .measured_requests == (.trials * $requests) and
-              .measured_mutations == (4 * .measured_requests) and .rollback_checks == .trials and
-              .state_checks == (2 * .trials) and .budget_checks == (2 * .trials))' results/batch-bench.jsonl
+          jq -es --arg mode "$mode" -f bench/batch/evidence.jq results/batch-bench.jsonl
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() }}
         with:
           name: batch-benchmark
           path: results/
+          if-no-files-found: error
+
+  failover:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Fence the primary and repoint two native listeners to a promoted standby
+        shell: bash
+        env:
+          PROFILE: ${{ inputs.profile || 'measure' }}
+        run: |
+          ./hum build bench/reliability/app
+          seconds=450; if [[ $PROFILE == smoke ]]; then seconds=smoke; fi
+          bash bench/reliability/failover.sh "$seconds" | tee native-failover.jsonl
+          jq -es --argjson seconds "${seconds/smoke/2}" '
+            map(.type) == ["replication","load","fence","audit","promotion","load","audit","pass"] and
+            .[0].syncState == "sync" and .[0].synchronousCommit == "remote_apply" and
+            .[2].oldPrimary == "stopped" and .[2].rejectedWrites == 2 and .[4].inRecovery == false and
+            all(.[1],.[5]; .secondsPerStage == $seconds and .replicaA > 0 and .replicaB > 0) and
+            all(.[3],.[6]; .invalidSlots == 0 and .acknowledgedWrites == .verifiedReceipts) and
+            .[3].verifiedReceipts == (.[1].replicaA + .[1].replicaB) and
+            .[6].verifiedReceipts == (.[3].verifiedReceipts + .[5].replicaA + .[5].replicaB) and
+            .[7].acknowledgedWrites == .[6].verifiedReceipts and .[7].verifiedReceipts == .[6].verifiedReceipts' native-failover.jsonl
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: native-failover-drill
+          path: native-failover.jsonl
           if-no-files-found: error
 
   recovery:
@@ -199,7 +207,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: b0d69abfa9e2c08688d9e60d2eeec8081fbb248a # v0.1.0-alpha.20
+          ref: 0fd06e5c3d406b62bfe93894d0aac5301c8ff0d0 # v0.1.0-alpha.21
           path: prior
           persist-credentials: false
       - name: Test service evidence checks and the paired regression detector

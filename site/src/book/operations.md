@@ -171,6 +171,31 @@ Look for JSON `audit` records after the database restart and after both hosts ex
 
 The benchmark workflow runs both drills independently. Download `postgres-recovery-drill` for `postgres-recovery.jsonl` and `recovery-drill` for the SQLite results. The [published results](benchmark.html#service-results) distinguish load requests from the extra writes used to test recovery and drain. For PostgreSQL, compare `verifiedReceipts` in the final `pass` with `acknowledgedWrites` in that same record, not the smaller count in `load`.
 
+## Rehearse a native PostgreSQL failover {#native-failover}
+
+Use this drill to check whether **every acknowledged write survives promotion to a different database server**. It starts two [native Hum listeners](native.html#postgres) and a disposable PostgreSQL 17 primary and physical standby, each with its own data volume. Nothing is published. All four containers have networking disabled; the apps use loopback HTTP and the database connections, including the replication stream, use private Unix sockets. The drill accepts no database URL or volume name and removes its own containers and anonymous volumes on exit.
+
+Run from a full checkout on x86-64-v3 Linux with Bash, GNU `timeout`, and a local Linux/amd64 Docker Engine. The first run needs access to the pinned PostgreSQL and curl images. Neither the listeners nor the load driver use Node, npm or a Hum release image.
+
+```sh
+./hum build bench/reliability/app
+bash bench/reliability/failover.sh smoke    # two-second load window on each primary
+
+# Fifteen minutes of load: 450 seconds before promotion and 450 seconds after.
+set -o pipefail
+bash bench/reliability/failover.sh 450 | tee native-failover.jsonl
+```
+
+The numeric argument is **seconds per stage**, from 1 to 3600. Two clients issue concurrent load, one to each replica. Each client numbers its writes from one within its own slot; only HTTP `204` advances that sequence. A missing reply or unexpected status fails the run without replaying the write. The driver keeps four counts; database space grows with the number of acknowledgements.
+
+1. **Replicate.** The drill takes a physical base backup of the primary, starts the copy in recovery, and waits for the named standby to report `streaming` and `sync` on the primary. `synchronous_commit=remote_apply` makes pre-cutover commits wait for replay. Both listeners must accept writes before the fence.
+2. **Fence, then promote.** After the first load window finishes, the drill sends `SIGKILL` to the primary and checks that it has exited with restart disabled. One fresh write through each old listener must return `503`. An independent `psql` connection audits the pre-fence receipts **on the standby while it is still in recovery**. Only then does the drill remove both old listeners and explicitly promote that standby.
+3. **Repoint and audit.** The drill starts two native listeners against the promoted server's socket and confirms both can read and commit new writes. It removes the listeners, confirms the old primary is still stopped, and audits all four slots on the new primary. For each slot, the row count and distinct sequence count must equal the HTTP acknowledgement count, with sequence numbers from one through that count and the expected database login. An extra slot, duplicate, gap, or persisted outage probe fails the audit even if total row counts match.
+
+**Pass condition:** require a zero exit status, two positive replica counts in each `load` record, and `audit` records for `fenced-standby` and `promoted-primary` with `invalidSlots: 0`. The last line must be `type: pass`, with equal `acknowledgedWrites` and `verifiedReceipts` covering both windows. If piping to `tee`, keep `pipefail` on so an aborted drill cannot appear successful.
+
+This is a **controlled cutover**, not automatic HA. It pauses the load between windows, kills a known primary without restarting it, and changes the apps' socket mounts explicitly. The promoted database has no remaining synchronous standby. The drill does not test automatic election, network partitions, fencing a live machine, uninterrupted service, or arbitrary writes whose replies were lost. In production, establish that the old primary cannot accept writes before promotion, restore redundancy, and reconcile uncertain operations rather than retrying blindly.
+
 ## Roll back the app image only {#rollback}
 
 For an experimental [private Compose deployment](deployment.html#deploy), keep the full **local image IDs** printed by the rollout preview and retain both images. Use the same Docker daemon, project name, checkout, exported settings, secret files and authentication overlay. Do not use a tag, shortened ID or registry manifest digest. Stop competing deploys, secret rotations and manual Compose changes during preflight and apply.

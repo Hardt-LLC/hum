@@ -31,8 +31,16 @@ pub enum Keyset { Id(Integer, Option<i64>), Pair(Integer, Integer, Option<(i64, 
 #[derive(Clone, Copy)]
 pub struct JoinKey(Column, Column);
 
+/// One typed equality, or two equalities between the same two tables.
 #[derive(Clone, Copy)]
-pub struct Relation { left: Table, right: Table, keys: JoinKey, outer: bool }
+pub struct JoinKeys { first: JoinKey, second: Option<JoinKey> }
+
+impl From<JoinKey> for JoinKeys {
+    fn from(first: JoinKey) -> Self { Self { first, second: None } }
+}
+
+#[derive(Clone, Copy)]
+pub struct Relation { left: Table, right: Table, keys: JoinKeys, outer: bool }
 
 #[derive(Clone, Copy)]
 enum Constraint { Required, Optional, PrimaryKey }
@@ -47,6 +55,8 @@ pub enum Migration<'a> {
     Create(&'static str, Table, &'a [Definition]),
     AddColumn(&'static str, Table, AddedColumn<'a>),
     Index(&'static str, &'static str, Table, &'a [Column]),
+    /// Enforce uniqueness of a tuple (use required columns for a non-null key).
+    UniqueIndex(&'static str, &'static str, Table, &'a [Column]),
     /// A non-unique index covering only rows whose guard column is non-null.
     IndexNotNull(&'static str, &'static str, Table, &'a [Column], Column),
 }
@@ -75,8 +85,17 @@ impl Table {
     fn valid(self) -> bool { identifier(self.name) }
 
     pub(crate) fn index_sql(self, name: &str, columns: &[Column]) -> Option<String> {
+        self.create_index_sql(name, columns, false)
+    }
+
+    pub(crate) fn unique_index_sql(self, name: &str, columns: &[Column]) -> Option<String> {
+        if columns.len() > 32 { return None; }
+        self.create_index_sql(name, columns, true)
+    }
+
+    fn create_index_sql(self, name: &str, columns: &[Column], unique: bool) -> Option<String> {
         if !identifier(name) || !self.columns(columns, |c| *c) { return None; }
-        let mut sql = format!("CREATE INDEX {} ON {}(", name, self.name);
+        let mut sql = format!("CREATE {}INDEX {} ON {}(", if unique { "UNIQUE " } else { "" }, name, self.name);
         for (i, c) in columns.iter().enumerate() {
             if i != 0 { sql.push(','); }
             sql.push_str(c.name);
@@ -104,12 +123,12 @@ impl Table {
         Select::new(Source::Single(self, columns))
     }
 
-    pub fn inner_join(self, right: Table, keys: JoinKey) -> Relation {
-        Relation { left: self, right, keys, outer: false }
+    pub fn inner_join(self, right: Table, keys: impl Into<JoinKeys>) -> Relation {
+        Relation { left: self, right, keys: keys.into(), outer: false }
     }
 
-    pub fn left_join(self, right: Table, keys: JoinKey) -> Relation {
-        Relation { left: self, right, keys, outer: true }
+    pub fn left_join(self, right: Table, keys: impl Into<JoinKeys>) -> Relation {
+        Relation { left: self, right, keys: keys.into(), outer: true }
     }
 
     pub(crate) fn create_sql(self, definitions: &[Definition]) -> Option<String> {
@@ -210,7 +229,7 @@ pub struct Predicate<'a>(Condition<'a>);
 enum Condition<'a> {
     Test(Column, &'static str, Option<Value<'a>>),
     Group(&'a [Predicate<'a>], &'static str),
-    Exists(JoinKey, Table, &'static [Column], &'a [Predicate<'a>], bool),
+    Exists(JoinKeys, Table, &'static [Column], &'a [Predicate<'a>], bool),
 }
 
 impl<'a> Predicate<'a> {
@@ -220,12 +239,12 @@ impl<'a> Predicate<'a> {
 
     /// Test for a child whose key equals the parent's key and satisfies every filter.
     /// With no child filters, any matching child suffices.
-    pub fn exists<C: Model>(key: JoinKey, filters: &'a [Self]) -> Self {
-        Self(Condition::Exists(key, C::TABLE, C::COLUMNS, filters, false))
+    pub fn exists<C: Model>(key: impl Into<JoinKeys>, filters: &'a [Self]) -> Self {
+        Self(Condition::Exists(key.into(), C::TABLE, C::COLUMNS, filters, false))
     }
     /// The complement of `exists`, including parents without children.
-    pub fn not_exists<C: Model>(key: JoinKey, filters: &'a [Self]) -> Self {
-        Self(Condition::Exists(key, C::TABLE, C::COLUMNS, filters, true))
+    pub fn not_exists<C: Model>(key: impl Into<JoinKeys>, filters: &'a [Self]) -> Self {
+        Self(Condition::Exists(key.into(), C::TABLE, C::COLUMNS, filters, true))
     }
 
     fn write(&self, stmt: &mut Statement, owns: &dyn Fn(Column) -> bool, leaves: &mut usize, depth: u8) -> Option<()> {
@@ -238,12 +257,12 @@ impl<'a> Predicate<'a> {
                 if let Some(v) = value { v.bind(&mut stmt.params)?; }
             }
             Condition::Exists(key, table, columns, filters, absent) => {
-                let JoinKey(parent, child) = *key;
-                // The correlation itself is a leaf. Share both budgets with the outer query;
-                // only the names in scope change while rendering the child predicates.
-                if *leaves == 64 || depth == 16 || filters.len() > 63 || !owns(parent) || parent.table.name == table.name ||
-                    !table.columns(columns, |c| *c) || !model::declared(columns, child) { return None; }
-                *leaves += 1;
+                // Each correlation equality consumes one leaf in the outer query's budget.
+                let width = if key.second.is_some() { 2 } else { 1 };
+                if *leaves + width > 64 || depth == 16 || filters.len() > 64 - width ||
+                    !key.valid(key.first.0.table, *table) || !table.columns(columns, |c| *c) ||
+                    !key.all(|pair| owns(pair.0) && model::declared(columns, pair.1)) { return None; }
+                *leaves += width;
                 stmt.sql.push_str(if *absent { "NOT EXISTS (SELECT 1 FROM " } else { "EXISTS (SELECT 1 FROM " });
                 stmt.sql.push_str(table.name); stmt.sql.push_str(" WHERE ");
                 key.write(&mut stmt.sql);
@@ -327,17 +346,37 @@ impl Statement {
 }
 
 impl JoinKey {
+    /// Match both components in the ON clause; each side must use two distinct columns.
+    pub fn and(self, other: JoinKey) -> JoinKeys { JoinKeys { first: self, second: Some(other) } }
+
     fn write(self, sql: &mut String) {
         // SQLite gives the left column's collation precedence in both joins and subqueries.
         self.0.qualified(sql); sql.push_str(" = "); self.1.qualified(sql);
     }
 }
 
-impl Relation {
-    fn valid(self) -> bool {
-        self.left.valid() && self.right.valid() && self.left.name != self.right.name &&
-            self.keys.0.belongs(self.left) && self.keys.1.belongs(self.right)
+impl JoinKeys {
+    fn all(self, test: impl Fn(JoinKey) -> bool) -> bool { test(self.first) && self.second.map_or(true, test) }
+
+    fn valid(self, left: Table, right: Table) -> bool {
+        left.valid() && right.valid() && left.name != right.name &&
+            self.all(|pair| pair.0.belongs(left) && pair.1.belongs(right)) &&
+            self.second.map_or(true, |pair| self.first.0.name != pair.0.name && self.first.1.name != pair.1.name)
     }
+
+    fn agrees(self, c: Column) -> bool {
+        let agrees = |other: Column| c.integer == other.integer || c.name != other.name || c.table.name != other.table.name;
+        self.all(|pair| agrees(pair.0) && agrees(pair.1))
+    }
+
+    fn write(self, sql: &mut String) {
+        self.first.write(sql);
+        if let Some(pair) = self.second { sql.push_str(" AND "); pair.write(sql); }
+    }
+}
+
+impl Relation {
+    fn valid(self) -> bool { self.keys.valid(self.left, self.right) }
 
     fn write_from(self, sql: &mut String) -> Option<()> {
         if !self.valid() { return None; }
@@ -377,7 +416,9 @@ impl Source<'_> {
     }
 
     fn owns(self, c: Column, joins: &[Relation]) -> bool {
+        if joins.iter().any(|r| !r.keys.agrees(c)) { return false; }
         match self {
+            Self::Joined(r, _) => r.keys.agrees(c) && identifier(c.name) && self.contains_table(c.table, joins),
             Self::Model(_, fields) => model::declared(fields, c),
             Self::Related(_, left, right) => model::declared(left, c) || model::declared(right, c),
             Self::Grouped(key, grouping) => {
@@ -391,7 +432,7 @@ impl Source<'_> {
     fn write(self, sql: &mut String, joins: &[Relation]) -> Option<()> {
         match self {
             Self::Single(t, columns) => {
-                if !t.columns(columns, |c| *c) { return None; }
+                if !t.columns(columns, |c| *c) || !joins.is_empty() && !columns.iter().all(|&c| self.owns(c, joins)) { return None; }
                 for (i, c) in columns.iter().enumerate() {
                     if i != 0 { sql.push(','); }
                     c.qualified(sql);
@@ -418,7 +459,7 @@ impl Source<'_> {
             }
             Self::Related(r, left, right) => {
                 if !r.left.columns(left, |c| *c) || !r.right.columns(right, |c| *c) ||
-                    left.len() + right.len() > 64 || !model::declared(left, r.keys.0) || !model::declared(right, r.keys.1) { return None; }
+                    left.len() + right.len() > 64 || !r.keys.all(|pair| model::declared(left, pair.0) && model::declared(right, pair.1)) { return None; }
                 model::project(sql, left, 0);
                 model::project(sql, right, left.len());
                 r.write_from(sql)?;
@@ -474,13 +515,13 @@ impl<'a, T> Select<'a, T> {
         self
     }
     /// Extend a table, aliased projection or grouped report with another distinct table.
-    pub fn inner_join(self, right: Table, keys: JoinKey) -> Self { self.join(right, keys, false) }
-    pub fn left_join(self, right: Table, keys: JoinKey) -> Self { self.join(right, keys, true) }
-    fn join(mut self, right: Table, keys: JoinKey, outer: bool) -> Self {
-        let edge = Relation { left: keys.0.table, right, keys, outer };
+    pub fn inner_join(self, right: Table, keys: impl Into<JoinKeys>) -> Self { self.join(right, keys.into(), false) }
+    pub fn left_join(self, right: Table, keys: impl Into<JoinKeys>) -> Self { self.join(right, keys.into(), true) }
+    fn join(mut self, right: Table, keys: JoinKeys, outer: bool) -> Self {
+        let edge = Relation { left: keys.first.0.table, right, keys, outer };
         let initial = if matches!(self.source, Source::Joined(_, _)) { 2 } else { 1 };
         if self.joins.len() + initial >= 64 || !edge.valid() || !self.source.contains_table(edge.left, &self.joins) ||
-            self.source.contains_table(right, &self.joins) { self.source = Source::Invalid; }
+            self.source.contains_table(right, &self.joins) || !keys.all(|pair| self.source.owns(pair.0, &self.joins)) { self.source = Source::Invalid; }
         else { self.joins.push(edge); }
         self
     }
@@ -715,6 +756,50 @@ mod tests {
         assert!(NOTES.inner_join(NOTES, ID.matches(ID)).select(&fields).build().is_none());
         let text_key = BODY.matches(OTHER.text("label"));
         assert!(NOTES.left_join(OTHER, text_key).select(&fields).build().is_some());
+    }
+
+    #[test]
+    fn composite_joins_check_both_owners_kinds_and_aliases() {
+        let tenant = NOTES.text("tenant");
+        let scope = OTHER.text("scope");
+        let local = OTHER.integer("local_id");
+        let tenant_pair = tenant.matches(scope);
+        let local_pair = ID.matches(local);
+        let keys = tenant_pair.and(local_pair);
+        let fields = [(tenant.column(), "requested_scope"), (scope.column(), "matched_scope"), (local.column(), "local_id")];
+        let stmt = NOTES.left_join(OTHER, keys).select(&fields).filter(tenant.eq("a'b")).build().unwrap();
+        assert_eq!(stmt.sql, "SELECT notes.tenant AS requested_scope,other.scope AS matched_scope,other.local_id AS local_id FROM notes LEFT JOIN other ON notes.tenant = other.scope AND notes.id = other.local_id WHERE notes.tenant = ?");
+        assert_eq!(stmt.params, vec![Json::string("a'b")]);
+        let third = Table::new("third");
+        for bad in [tenant_pair.and(local.matches(ID)), tenant_pair.and(third.integer("id").matches(local)),
+            tenant_pair.and(ID.matches(third.integer("id"))), tenant_pair.and(tenant.matches(OTHER.text("other"))),
+            tenant_pair.and(BODY.matches(scope))] {
+            assert!(NOTES.inner_join(OTHER, bad).select(&fields).build().is_none());
+            assert!(NOTES.select(&[ID.column()]).left_join(OTHER, bad).build().is_none());
+        }
+        let relation = NOTES.inner_join(OTHER, keys);
+        assert!(relation.select(&[(ID.column(), "id"), (local.column(), "id")]).build().is_none());
+        assert!(relation.select(&[(OTHER.text("local_id").column(), "other_id")]).build().is_none());
+        let third_key = scope.matches(third.text("scope")).and(local.matches(third.integer("id")));
+        assert!(relation.select(&[(third.integer("id").column(), "third_id")]).inner_join(third, third_key).build().is_some());
+        let wrong_kind = scope.matches(third.text("scope")).and(OTHER.text("local_id").matches(third.text("id")));
+        assert!(relation.select(&fields).left_join(third, wrong_kind).build().is_none());
+    }
+
+    #[test]
+    fn unique_index_steps_require_distinct_portable_keys() {
+        let step = |name, columns: &[Column]| crate::sql::migration_steps(&[Migration::UniqueIndex("local", name, NOTES, columns)], false);
+        assert_eq!(step("notes_local", &[BODY.column(), ID.column()]).unwrap(),
+            r#"[{"id":"local","sql":"CREATE UNIQUE INDEX notes_local ON notes(body,id)"}]"#);
+        assert!(step("notes_local", &[]).is_err());
+        assert!(step("notes_local", &[BODY.column(), OTHER.integer("id").column()]).is_err());
+        assert!(step("notes_local", &[ID.column(), NOTES.text("id").column()]).is_err());
+        assert!(step("bad.index", &[ID.column()]).is_err());
+        let names = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q",
+            "r", "s", "t", "u", "v", "w", "x", "y", "z", "aa", "ab", "ac", "ad", "ae", "af", "ag"];
+        let keys: Vec<_> = names.iter().map(|name| NOTES.integer(name).column()).collect();
+        assert!(step("notes_local", &keys[..32]).is_ok());
+        assert!(step("notes_local", &keys).is_err());
     }
 
     #[test]

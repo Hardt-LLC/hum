@@ -4,7 +4,16 @@ Start a website and JSON API, or try an interactive app in a browser tab.
 
 ## Try it now {#try}
 
-For a website or API, follow [Websites and APIs](http.html). The [server starter](../hum-server.tar.gz) has a native HTML form and a JSON API backed by one SQLite database. Run it locally, read the [generated API reference](openapi.html) at `/docs`, then [require an access key](state.html#keys).
+On x86-64-v3 Linux, [run the prebuilt task board](native.html#prebuilt) without Docker. To edit the code, [download the native server source](../hum-native-server.tar.gz) or create it with the [installed CLI](deployment.html#install). The site, form, CSS and JSON API run in one Rattle executable. No Node.js or npm required.
+
+```sh
+hum new --native --server board
+cd board
+./hum doctor
+./hum dev
+```
+
+Open `http://127.0.0.1:4317/`, submit a task, then fetch `http://127.0.0.1:4317/api/tasks`. The board resets on restart unless you enable [snapshots](native.html#store). [Pack the Linux executable](native.html#pack) to run it without Docker. For SQLite, browser accounts or live updates, use the [hosted server starter](http.html#start) instead.
 
 Coming from Go? [Port a Gin handler](gin.html#binding) or run the [On-call incident desk](gin.html#start). Open a report in the browser, change it over HTTP and check what happens when a second operator submits an older revision.
 
@@ -41,9 +50,9 @@ A generated project has its own `./hum` and does not depend on the installed CLI
 
 ## Build prerequisites {#prerequisites}
 
-- Bash, `tar`, and Node.js with `node:sqlite`. Use Node 24.16+ LTS or 26.1+ for SQL and the full test run. The counter and snapshot server also run on Node 22.13+.
-- Docker with `linux/amd64` and AVX2 support
-- At least 8 GiB of memory available to Docker
+- Bash, `tar` and standard Unix utilities. Python 3.8+ is only needed for the optional CLI installer.
+- Docker Engine 28+ with `linux/amd64`, AVX2 support and at least 8 GiB of memory for the pinned compiler.
+- For **hosted** projects and the full framework test suite, also install Node.js with `node:sqlite`. Use Node 24.16+ LTS or 26.1+. The hosted counter and snapshot server also run on Node 22.13+.
 
 ## Run the counter {#run}
 
