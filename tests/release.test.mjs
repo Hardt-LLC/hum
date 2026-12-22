@@ -21,6 +21,17 @@ function challenge(origin, ca) {
   });
 }
 
+// On Linux, recreating Compose interfaces can cancel an in-flight Chromium
+// navigation even on loopback. Reissue only that GET, once, in the same tab.
+async function openReleasePage(page, url) {
+  const response = await page.goto(url).catch(error => {
+    if (!/^page\.goto: net::ERR_NETWORK_CHANGED\b/.test(error.message)) throw error;
+    return page.goto(url);
+  });
+  assert.equal(response.status(), 200);
+  return response;
+}
+
 async function release(t, image, useKeys = false) {
   const project = `hum-test-${randomUUID()}`;
   const dir = await mkdtemp(join(tmpdir(), 'hum-release-'));
@@ -93,8 +104,7 @@ async function release(t, image, useKeys = false) {
     const context = await browser.newContext({ ignoreHTTPSErrors: true, httpCredentials: { ...credentials, origin } });
     const page = await context.newPage();
     page.setDefaultTimeout(10000);
-    const response = await page.goto(origin + path);
-    assert.equal(response.status(), 200);
+    await openReleasePage(page, origin + path);
     return page;
   }
   function deploy(args, settings = {}) {
@@ -240,7 +250,7 @@ test('guarded rollback requires the predecessor’s exact approval after a real 
       await rm(work, {recursive:true, force:true});
     });
   }
-  const {deploy, compose, dir, login, alice} = stack;
+  const {deploy, compose, dir, login, alice, origin} = stack;
   const manifest = join(dir, 'migrations.json'), approved = {HUM_MIGRATIONS_COMPAT:manifest};
   const text = run(project, './hum', 'migrate', '--manifest');
   async function install(content) {
@@ -267,11 +277,11 @@ test('guarded rollback requires the predecessor’s exact approval after a real 
   });
   assert.deepEqual(saved, [201, {id:1, revision:1, title:'Retained', priority:8}]);
   deploy(rollback, approved);
-  assert.deepEqual(await (await owner.reload()).json(), {items:[{id:1, revision:1, title:'Retained'}], next_after:null});
+  assert.deepEqual(await (await openReleasePage(owner, origin + '/notes')).json(), {items:[{id:1, revision:1, title:'Retained'}], next_after:null});
   const forward = [next,'--rollback-from',old,'--apply'];
   assert.throws(() => deploy(forward, approved), /migration approval/i);
   deploy(forward);
-  assert.deepEqual(await (await owner.reload()).json(), {items:[saved[1]], next_after:null});
+  assert.deepEqual(await (await openReleasePage(owner, origin + '/notes')).json(), {items:[saved[1]], next_after:null});
 });
 
 test('guarded rollback restores the exact previous server, proxy login and committed tasks', async t => {
@@ -339,7 +349,7 @@ test('guarded rollback restores the exact previous server, proxy login and commi
   } finally { await rename(keys + '.saved', keys); }
   assert.equal(active('app'), replacement);
   assert.equal(active('proxy'), proxy);
-  await owner.goto(origin);
+  await openReleasePage(owner, origin);
   await signIn(owner);
   await owner.getByText(title, {exact:true}).waitFor();
   const during = 'Written on the candidate';
@@ -355,7 +365,7 @@ test('guarded rollback restores the exact previous server, proxy login and commi
   assert.throws(() => deploy([...rollback, '--apply']), /current image/i);
   assert.equal(active('proxy'), proxy);
   assert.equal((await challenge(origin, compose(['exec', '-T', 'proxy', 'cat', '/data/caddy/pki/authorities/local/root.crt'])))[0], 401);
-  await owner.goto(origin);
+  await openReleasePage(owner, origin);
   await signIn(owner);
   await owner.getByText(title, {exact: true}).waitFor();
   await owner.getByRole('link', {name: 'View JSON'}).click();
