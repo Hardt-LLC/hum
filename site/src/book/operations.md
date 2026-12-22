@@ -169,7 +169,7 @@ For changeover, the driver suspends another insert before commit and sends `SIGT
 
 Look for JSON `audit` records after the database restart and after both hosts exit. An independent SQL connection checks the unique receipt IDs and writer login against each client's acknowledged sequence, detecting gaps, extras or an unexpected client or host. A zero exit and a final `type: pass` require both audits, not just matching row totals or a green readiness probe. This is a single-node PostgreSQL crash/restart with ordinary durable settings and a driver-directed handoff between two processes. It does not test a proxy rollout, replicated failover, power loss, recovery from backup or the fate of arbitrary writes whose replies are lost.
 
-The benchmark workflow runs both drills independently. Download `postgres-recovery-drill` for `postgres-recovery.jsonl` and `recovery-drill` for the SQLite results.
+The benchmark workflow runs both drills independently. Download `postgres-recovery-drill` for `postgres-recovery.jsonl` and `recovery-drill` for the SQLite results. The [published results](benchmark.html#service-results) distinguish load requests from the extra writes used to test recovery and drain. For PostgreSQL, compare `verifiedReceipts` in the final `pass` with `acknowledgedWrites` in that same record, not the smaller count in `load`.
 
 ## Roll back the app image only {#rollback}
 
