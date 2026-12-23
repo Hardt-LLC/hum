@@ -2,11 +2,14 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/base64"
 	"fmt"
 	"html"
 	"net/http"
 	"regexp"
 	"strings"
+	"sync"
 	"sync/atomic"
 )
 
@@ -84,6 +87,21 @@ func (log *devBuildLog) detail() string {
 	return msg
 }
 
+// The application can take over the port between requests. Keep the page
+// self-contained and allow only its fixed stylesheet, never inline scripts.
+const devStyles = `
+:root { background: #faf9f5; color: #25241f; font: 100%/1.55 system-ui, sans-serif; }
+main { width: min(38rem, 100% - 2rem); margin: clamp(3rem, 12vh, 9rem) auto; overflow-wrap: anywhere; }
+header { font-weight: 650; color: #92391e; }
+h1 { margin: 1.5rem 0; font: 500 clamp(2.25rem, 7vw, 3.5rem)/1.08 Georgia, serif; letter-spacing: -.04em; }
+pre { margin: 0; padding: 1.25rem 0; border-block: 1px solid #ccc9be; white-space: pre-wrap; font: .9375rem/1.65 ui-monospace, monospace; }
+p { color: #595851; }`
+
+var devPolicy = sync.OnceValue(func() string {
+	digest := sha256.Sum256([]byte(devStyles))
+	return "default-src 'none'; style-src 'sha256-" + base64.StdEncoding.EncodeToString(digest[:]) + "'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+})
+
 type devPage struct {
 	port    string
 	message atomic.Pointer[string]
@@ -94,7 +112,7 @@ func (page *devPage) set(msg string) { page.message.Store(&msg) }
 func (page *devPage) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h := w.Header()
 	h.Set("Cache-Control", "no-store")
-	h.Set("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
+	h.Set("Content-Security-Policy", devPolicy())
 	h.Set("Referrer-Policy", "no-referrer")
 	h.Set("X-Content-Type-Options", "nosniff")
 	h.Set("Cross-Origin-Resource-Policy", "same-origin")
@@ -114,6 +132,11 @@ func (page *devPage) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.Set("Retry-After", "2")
 	w.WriteHeader(http.StatusServiceUnavailable)
 	if r.Method == "GET" {
-		fmt.Fprintf(w, `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta http-equiv="refresh" content="2"><title>Hum development</title><h1>Application unavailable</h1><pre>%s</pre><p>This page refreshes while Hum waits for a checked build.</p></html>`, html.EscapeString(*page.message.Load()))
+		fmt.Fprintf(w, `<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1"><meta http-equiv="refresh" content="2">
+<title>Hum development</title><style>%s</style></head>
+<body><main><header>Hum development</header><h1>Application unavailable</h1>
+<pre>%s</pre><p>This page refreshes every two seconds until a checked build is ready.</p>
+</main></body></html>`, devStyles, html.EscapeString(*page.message.Load()))
 	}
 }
