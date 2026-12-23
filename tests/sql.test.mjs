@@ -203,7 +203,11 @@ test('migration CLI exports the compiled greeting offline and distinguishes futu
   assert.deepEqual(JSON.parse(manifest.stdout), next);
   assert.equal(existsSync(dirname(database)), false);
   writeFileSync(file, manifest.stdout);
+  assert.deepEqual(JSON.parse(run('next', ['--plan']).stdout), {applied:0, pending:next});
+  assert.equal(existsSync(dirname(database)), false);
   openSql(database, schema).close();
+  assert.deepEqual(JSON.parse(run('next', ['--plan']).stdout), {applied:schema.length, pending:next.slice(schema.length)});
+  assert.deepEqual(JSON.parse(run('old', ['--plan'], true).stdout), {applied:schema.length, pending:[]});
   const before = run('old', ['--check'], true);
   assert.equal(before.status, 0, before.stderr);
   assert.match(before.stdout, /reviewed-only\tnote-index/);
@@ -216,6 +220,8 @@ test('migration CLI exports the compiled greeting offline and distinguishes futu
   assert.match(after.stdout, /reviewed-applied\tnote-index/);
   assert.match(after.stdout, /1 applied, 0 pending/);
   assert.equal(run('old', ['--check']).status, 1);
+  assert.equal(run('old', ['--plan']).status, 1);
+  assert.deepEqual(JSON.parse(run('old', ['--plan'], true).stdout), {applied:next.length, pending:[]});
 });
 
 test('inspection refuses a cleanly closed WAL database without creating sidecars', async t => {

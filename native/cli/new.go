@@ -15,7 +15,7 @@ import (
 	"unicode"
 )
 
-var variants = []string{"server", "sql", "api", "jobs", "triage", "relay", "oncall"}
+var variants = []string{"server", "sql", "api", "jobs", "triage", "relay", "oncall", "roster"}
 
 func newProject(tools string, args []string) error {
 	if slices.Equal(args, []string{"--list"}) || slices.Equal(args, []string{"--native", "--list"}) {

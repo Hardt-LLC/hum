@@ -2,10 +2,10 @@
 lib/hum BUILD.bazel
 lib/hum/src lib.rt dispatch.rt route.rt wire.rt view.rt http.rt bind.rt json.rt store.rt sql.rt query.rt jobs.rt openapi.rt files.rt streams.rt native.rt middleware.rt verified.rt http_tests.rt tests.rt
 lib/hum/src/openapi typed.rt
-lib/hum/src/native auth.rt live.rt login.css objects.rt persistence.rt postgres.rt sqlite.rt
+lib/hum/src/native auth.rt command.rt live.rt login.css objects.rt persistence.rt postgres.rt sqlite.rt
 lib/hum/src/native/auth digest.rt durable.rt
 lib/hum/src/native/postgres wire.rt
 lib/hum/src/query model.rt
 lib/hum/proofs Lib.antt
 lib/hum/specs Lib.antt
-host format.sh build.sh accounts.sh
+host format.sh build.sh accounts.sh owners.sh

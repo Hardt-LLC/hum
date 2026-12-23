@@ -25,6 +25,7 @@ const NOTE_BODY: Text = NOTES.text("note");
 hum::model! { struct Item(ITEMS) { id: i64 => ID, name: String => NAME, rank: i64 => RANK, brand_id: Option<i64> => ITEM_BRAND } }
 hum::model! { struct Brand(BRANDS) { id: i64 => BRAND_ID, name: String => BRAND_NAME, imprint: String => IMPRINT } }
 hum::model! { struct FeatureLink(FEATURES) { brand: i64 => FEATURE_BRAND, item: i64 => FEATURE_ITEM } }
+hum::model! { struct Annotation(NOTES) { brand: i64 => NOTE_BRAND, item: i64 => NOTE_ITEM, note: String => NOTE_BODY } }
 
 impl Brand {
     fn json(self) -> Json {
@@ -165,21 +166,30 @@ impl<'a> Bind<'a> for ItemPage<'a> {
     }
 }
 
-struct MatchingItems<'a> { without: bool, items: ItemPage<'a> }
+struct MatchingItems<'a> { without: bool, count: u32, feature_note: Option<&'a str>, items: ItemPage<'a> }
 impl<'a> Bind<'a> for MatchingItems<'a> {
     fn bind(f: Fields<'a>) -> Result<Self, Invalid> {
-        f.only(&["mode", "name", "min_rank", "after_id", "size"])?;
+        f.only(&["mode", "count", "feature_note", "name", "min_rank", "after_id", "size"])?;
         let without = if f.has("mode") { match f.text("mode", 7)? {
             "with" => false, "without" => true, _ => return Err(Invalid::new("mode", "Use with or without")),
         } } else { false };
-        Ok(Self { without, items: ItemPage::parse(&f)? })
+        Ok(Self { without, count: if f.has("count") { f.u32("count", 1, u32::MAX)? } else { 1 },
+            feature_note: if f.has("feature_note") { Some(f.text("feature_note", 120)?) } else { None }, items: ItemPage::parse(&f)? })
     }
 }
 
 fn matching_items(db: &Database, req: &Request) -> Response {
     let args = match req.bind_query::<MatchingItems>() { Ok(v) => v, Err(e) => return e };
+    let note = args.feature_note.map(|text| NOTE_BODY.eq(text));
+    let mut filters = args.items.filters;
+    if note.is_some() {
+        // Several brands can annotate the same item. Only its publisher's own note qualifies.
+        let own_note = ITEM_BRAND.matches(NOTE_BRAND).and(ID.matches(NOTE_ITEM));
+        filters.push(Predicate::exists::<Annotation>(own_note, note.as_slice()));
+    }
     let key = BRAND_ID.matches(ITEM_BRAND);
-    let predicate = if args.without { Predicate::not_exists::<Item>(key, &args.items.filters) } else { Predicate::exists::<Item>(key, &args.items.filters) };
+    let predicate = if args.without { Predicate::related_fewer_than::<Item>(key, &filters, args.count) }
+        else { Predicate::related_at_least::<Item>(key, &filters, args.count) };
     brand_page(db, Brand::select().filter(predicate), args.items.page)
 }
 

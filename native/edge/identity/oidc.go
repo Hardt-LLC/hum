@@ -102,7 +102,7 @@ func newProvider(ctx context.Context, config OIDC, origin string, owners map[str
 }
 
 func (s *Service) flowCookie(w http.ResponseWriter, value string, age int) {
-	http.SetCookie(w, &http.Cookie{Name: s.cookie + "_flow", Value: value, Path: prefix + "callback", HttpOnly: true, SameSite: http.SameSiteLaxMode, MaxAge: age})
+	http.SetCookie(w, &http.Cookie{Name: s.cookie + "_flow", Value: value, Path: prefix + "callback", Secure: s.secure, HttpOnly: true, SameSite: http.SameSiteLaxMode, MaxAge: age})
 }
 
 func (s *Service) startOIDC(w http.ResponseWriter, r *http.Request) {

@@ -10,14 +10,17 @@ try {
   await worker.probe();
   if (!worker.migrations) throw new Error('Expected a compiled run_sql or run_sql_jobs application.');
   const mode = process.argv[3], steps = worker.migrations;
-  if (process.argv.length > 4 || ![undefined, '--manifest', '--check', '--status'].includes(mode)) throw new Error('Unexpected migration option.');
+  if (process.argv.length > 4 || ![undefined, '--manifest', '--check', '--status', '--plan'].includes(mode)) throw new Error('Unexpected migration option.');
   if (mode === '--manifest') {
     migrationsValid(steps);
     console.log(JSON.stringify(steps)); // Export the compiled declaration without opening a database.
   } else {
     if (!database || database === ':memory:') throw new Error('Choose a persistent HUM_DATABASE for migrations.');
     const reviewed = loadMigrationCompat(process.env.HUM_MIGRATIONS_COMPAT);
-    if (mode === '--status' || mode === '--check') {
+    if (mode === '--plan') {
+      const applied = await migrationStatus(database, steps, reviewed);
+      console.log(JSON.stringify({applied, pending:steps.slice(applied)}));
+    } else if (mode === '--status' || mode === '--check') {
       const applied = await migrationStatus(database, steps, reviewed);
       const current = Math.min(steps.length, applied), pending = steps.length - current;
       for (const [i, step] of (reviewed ?? steps).entries()) {

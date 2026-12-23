@@ -6,7 +6,8 @@ unset CDPATH
 export LC_ALL=C
 umask 077
 fail() { printf '%s\n' "$1" >&2; exit 2; }
-usage() { fail 'Usage: ./hum account list FILE | {add|rotate} USER FILE [--roles ROLE[,ROLE...]] | roles USER FILE --roles ROLE[,ROLE...] | remove USER FILE'; }
+source "$(dirname "$0")/owners.sh"
+usage() { fail 'Usage: ./hum account list FILE | id USER FILE | {add|rotate} USER FILE [--roles ROLE[,ROLE...]] | roles USER FILE --roles ROLE[,ROLE...] | remove USER FILE'; }
 valid_user() { [[ $1 =~ ^[a-zA-Z0-9_.@+-]{1,128}$ ]]; }
 valid_roles() {
     [[ $1 = - ]] && return 0
@@ -21,8 +22,8 @@ valid_roles() {
 mode=${1:-}; user='' roles=-
 case $mode in
     list) [[ $# = 2 ]] || usage; file=$2 ;;
-    add|rotate|roles|remove)
-        [[ $# = 3 || ( $# = 5 && $4 = --roles && $mode != remove ) ]] || usage
+    id|add|rotate|roles|remove)
+        [[ $# = 3 || ( $# = 5 && $4 = --roles && $mode != remove && $mode != id ) ]] || usage
         [[ $mode != roles || $# = 5 ]] || usage
         user=$2 file=$3 roles=${5--}
         valid_user "$user" && valid_roles "$roles" || fail 'Invalid user or role list. Use - for no roles.' ;;
@@ -70,9 +71,10 @@ if [[ -e $file || -L $file ]]; then
         seen+="$key "
         printf '%s %s %s\n' "$name" "$claims" "$key" >> "$lock/old"
         if [[ $name = "$user" ]]; then
-            if [[ $mode = rotate && $# = 3 ]]; then
-                [[ $found = false || $roles = "$claims" ]] || fail 'Multiple role sets. Pass --roles explicitly when rotating.'
-                roles=$claims
+            if [[ $mode = rotate || $mode = id ]]; then
+                [[ $found = false ]] || fail 'Expected one key for this account; distinct owners cannot be merged.'
+                account_owner "$file" "$name" "$key" || fail 'Cannot resolve the native account ID.'
+                if [[ $# = 3 ]]; then roles=$claims; fi
             fi
             found=true
             if [[ $mode = remove || $mode = rotate ]]; then continue; fi
@@ -89,6 +91,7 @@ case $mode in
     add) [[ $found = false ]] || fail 'User already exists. Use rotate to replace their keys.' ;;
     *) [[ $found = true ]] || fail 'Unknown user.' ;;
 esac
+if [[ $mode = id ]]; then printf '%s\n' "$owner"; exit; fi
 if [[ $mode = add || $mode = rotate ]]; then
     key=$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')
     [[ $key =~ ^[0-9a-f]{64}$ && $seen != *" $key "* ]] || fail 'Could not generate a new random key.'
@@ -99,6 +102,12 @@ fi
 (( count <= 64 && $(wc -c < "$lock/new") <= 16384 )) || fail 'The updated file would exceed the native key limits.'
 if [[ $original = true ]]; then
     [[ ! -L $file && -f $file ]] && cmp -s "$lock/old" "$file" || fail 'The account file changed during this operation.'
+    if [[ $mode = rotate ]]; then
+        # Publish an immutable binding first. An interrupted edit leaves the
+        # existing key intact; a stray binding cannot authorize any request.
+        next=$(account_fingerprint "$user" "$key") || fail 'Cannot fingerprint the replacement key.'
+        (set -C; printf '%s' "$owner" > "$file.$next.owner") || fail 'Cannot persist the account ID.'
+    fi
     mv -f -- "$lock/new" "$file"
 else
     mv -n -- "$lock/new" "$file"

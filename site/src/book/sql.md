@@ -105,10 +105,11 @@ To inspect the compiled plan without changing anything, stop any SQLite owner an
 ```
 ./hum build examples/ledger
 ./hum migrate examples/ledger --status
+./hum migrate examples/ledger --plan
 ./hum migrate examples/ledger --check
 ```
 
-Both commands validate that the stored position, ID and SQL of each applied step match the compiled prefix. A missing SQLite file stays missing; an empty PostgreSQL database gets no tables. `--status` lists the applied and pending IDs. `--check` also exits `2` when changes are pending, `0` when current and `1` on an inspection failure. Neither command executes the pending SQL or predicts whether it will succeed. Rebuild after editing the migration list. A new deployment may change the history after inspection; startup always checks again.
+All three commands validate that the stored position, ID and SQL of each applied step match the compiled prefix. `--plan` prints JSON containing the `applied` count and the ordered `pending` steps with their exact SQL. A missing SQLite file stays missing; an empty PostgreSQL database gets no tables. `--status` lists the applied and pending IDs. `--check` also exits `2` when changes are pending, `0` when current and `1` on an inspection failure. No inspection command executes the pending SQL or predicts whether it will succeed. Rebuild after editing the migration list. A new deployment may change the history after inspection; startup always checks again.
 
 ## Define typed columns and schema {#schema}
 
@@ -394,6 +395,10 @@ let brands = db.select(Brand::select().filter(Predicate::exists::<Item>(key, &fi
 Put the parent key first in `matches`. The keys must have the same type and belong to distinct tables. On a model query each key must be declared by its own model; use only child-model columns inside the child filter. Compose either predicate with ordinary `.filter(...)`, `Predicate::any` or `Predicate::all`. The correlated subquery runs in the same statement as the parent filters and page. Each key comparison counts as one of the 64 leaves, each relationship or group as one nesting level (maximum 16), and child values, cursor and limit share the usual 64 bindings.
 
 Try `/brands/matching-items?name=Almanac&min_rank=1` and `/brands/matching-items?mode=without&name=Almanac`. `mode` defaults to `with`; omit both child filters to test for any published item. Supply `size` (1–64) and the last brand’s `id` as exclusive `after_id` to continue in ascending ID order with the same filters. Unbranded items match no brand.
+
+To require at least three qualifying children, replace `exists` with `Predicate::related_at_least::<Item>(key, &filters, 3)`. Use `related_fewer_than` for the complement, including parents with no matches. The threshold is a positive `u32`; zero is invalid. Hum looks for the Nth matching row in SQL instead of loading all children or returning a count. This does not depend on the application’s result-row limit. Index the correlation keys and selective filters for large sets.
+
+Try `/brands/matching-items?count=3&min_rank=5` or add `mode=without`. The optional `feature_note` filter requires a matching annotation from the item’s own publisher. It correlates both the brand and the item, so a different brand’s note on the same item does not count.
 
 ## Page parents with their children {#collections}
 

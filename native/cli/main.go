@@ -9,14 +9,13 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strings"
 	"syscall"
 	"time"
 
 	"hum/sqlite"
 )
 
-const usage = "usage: hum new --native [--STARTER] [--dry-run] NAME | new --list | build | check | serve [PORT] | routes [--json] | openapi | migrate [--manifest|--status|--check] | account ... | --version; use the project launcher for other commands"
+const usage = "usage: hum new --native [--STARTER] [--dry-run] NAME | new --list | build | check | dev [PORT] | serve [PORT] | routes [--json] | openapi | migrate [--manifest|--plan|--status|--check] | backup FILE | restore FILE | account ... | --version"
 
 func main() {
 	if err := run(os.Args[1:]); err != nil {
@@ -43,7 +42,7 @@ func run(args []string) error {
 		if len(args) != 0 {
 			return errors.New(usage)
 		}
-		fmt.Println("v0.1.0-alpha.25")
+		fmt.Println("v0.1.0-alpha.26")
 		return nil
 	case "--help", "help":
 		if len(args) != 0 {
@@ -58,7 +57,12 @@ func run(args []string) error {
 			return errors.New(usage)
 		}
 		return build(cmd == "check")
-	case "new", "serve", "routes", "openapi", "migrate":
+	case "backup", "restore":
+		if len(args) != 1 || args[0] == "" {
+			return errors.New(usage)
+		}
+		return snapshot(cmd, args[0])
+	case "new", "dev", "serve", "routes", "openapi", "migrate":
 	default:
 		return errors.New(usage)
 	}
@@ -81,12 +85,15 @@ func run(args []string) error {
 		arg = args[0]
 	}
 	switch cmd {
-	case "serve":
+	case "serve", "dev":
 		if len(args) == 0 {
 			arg = "4317"
 		}
 		if _, err := number("port", arg, 65535); err != nil {
 			return err
+		}
+		if cmd == "dev" {
+			return dev(arg)
 		}
 	case "routes":
 		if len(args) != 0 && arg != "--json" {
@@ -97,68 +104,53 @@ func run(args []string) error {
 			return errors.New(usage)
 		}
 	case "migrate":
-		if len(args) == 0 {
-			arg = "apply"
-		} else {
-			switch arg {
-			case "--manifest", "--status", "--check":
-				arg = strings.TrimPrefix(arg, "--")
-			default:
-				return errors.New(usage)
-			}
-		}
-	}
-	var s settings
-	if cmd == "serve" || cmd == "migrate" && arg != "manifest" {
-		env := os.Environ()
-		if cmd == "migrate" {
-			// An offline migration needs storage, not listener credentials.
-			storage := env[:0]
-			for _, setting := range env {
-				if strings.HasPrefix(setting, "HUM_NATIVE_SQLITE=") || strings.HasPrefix(setting, "HUM_NATIVE_PG_PORT=") || strings.HasPrefix(setting, "HUM_DATABASE=") {
-					storage = append(storage, setting)
-				}
-			}
-			env = storage
-		}
-		var err error
-		s, err = parseRuntime(env)
-		if err != nil {
-			return err
+		if len(args) == 1 && arg != "--manifest" && arg != "--plan" && arg != "--status" && arg != "--check" {
+			return errors.New(usage)
 		}
 	}
 	cwd, err := physicalCWD()
 	if err != nil {
 		return err
 	}
-	app := filepath.Join(cwd, ".hum/bin/app/app")
-	if err := requireExecutable(app); err != nil {
-		return fmt.Errorf("build the app first with hum build: %w", err)
-	}
-	dir, argv, err := s.invocation(cmd, arg)
-	if err != nil {
-		return err
-	}
-	if err := probeNative(app, "local"); err != nil {
-		return err
-	}
-	if s["KEYS"] != "" {
-		capability := "keys"
-		if s["SESSION_TTL"] != "" || s["RATE_LIMIT"] != "" {
-			capability = "auth"
-		}
-		if err := probeNative(app, capability); err != nil {
-			return err
-		}
-	}
-	argv = append([]string{app}, argv...)
-	if dir != "" {
-		syscall.Umask(0077)
-		code, err := sqlite.Local(dir, argv)
+	name := "app"
+	if cmd == "serve" {
+		name, err = serveAppName(os.Args[0])
 		if err != nil {
 			return err
 		}
-		os.Exit(code)
+	}
+	app := filepath.Join(cwd, ".hum/bin/app", name)
+	if err := requireExecutable(app); err != nil {
+		return fmt.Errorf("build the app first with hum build: %w", err)
+	}
+	// Never hand a security-sensitive command to an older binary that might
+	// ignore its arguments. The app parses its own environment and arguments.
+	if err := probeNative(app, "command"); err != nil {
+		return err
+	}
+	argv := append([]string{app, cmd}, args...)
+	if cmd == "serve" || cmd == "migrate" && arg != "--manifest" {
+		if cmd == "serve" {
+			if keys, set := os.LookupEnv("HUM_NATIVE_KEYS"); set {
+				if err := privatePath(keys, false); err != nil {
+					return fmt.Errorf("HUM_NATIVE_KEYS: %w", err)
+				}
+			}
+		}
+		if dir, set := os.LookupEnv("HUM_NATIVE_SQLITE"); set {
+			if err := privatePath(dir, true); err != nil {
+				return fmt.Errorf("HUM_NATIVE_SQLITE: %w", err)
+			}
+			if arg == "" {
+				arg = "--apply"
+			}
+			syscall.Umask(0077)
+			code, err := sqlite.Local(dir, []string{app, "--hum-sqlite", cmd, arg})
+			if err != nil {
+				return err
+			}
+			os.Exit(code)
+		}
 	}
 	return syscall.Exec(app, argv, os.Environ())
 }

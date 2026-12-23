@@ -88,7 +88,7 @@ func pack(output, root string, kind archiveKind, members archiveFiles) {
 type appSpec struct {
 	Archive             string
 	Files, Embed, Tests []string
-	Native              bool
+	Native              string
 }
 type starterCatalog struct {
 	CLI  []string
@@ -223,11 +223,10 @@ func archives(output, stage string, assets, chapters []string) {
 			}
 			pack(filepath.Join(output, "hum-"+app.Archive+".tar.gz"), ".", hostedStarter, files)
 		}
-		if app.Native {
-			archive, args := "native", []string{"new", "--native"}
-			if app.Archive != "" {
-				archive += "-" + app.Archive
-				args = append(args, "--"+app.Archive)
+		if app.Native != "" {
+			archive, args := app.Native, []string{"new", "--native"}
+			if archive != "native" {
+				args = append(args, "--"+strings.TrimPrefix(archive, "native-"))
 			}
 			dir := filepath.Join(stage, archive)
 			cmd := exec.Command("./hum", append(args, dir)...)

@@ -122,7 +122,7 @@ jq -r 'select((.type == "native-split" or .type == "trial") and .scenario == "po
 
 ## Separate checkout, SQL, application and commit time {#diagnostics}
 
-Each round runs the listeners again on fresh databases with [native timing](native.html#timing) enabled. These `timing` rows are **not** part of the four-server rotation or the paired comparison. The driver checks every measured response for acquisition, SQL and commit timings, plus application time on the candidate. For example, inspect the update in each CRUD cycle:
+Each round runs the listeners again on fresh databases with [native timing](native.html#timing) enabled. These `timing` rows are **not** part of the four-server rotation or the paired comparison. The driver requires checkout, SQL, commit and application timings on every measured response from both revisions. For example, inspect the update in each CRUD cycle:
 
 ```sh
 jq -r 'select(.type == "timing" and .scenario == "postgres-crud") | .operations.update as $u | [.framework, (.revision // "candidate"), .round, $u.p95_us, ($u.server_timing | .pool.p95_us, .sql.p95_us, .commit.p95_us, (.app.p95_us // "n/a"))] | @tsv' .hum/service-bench.jsonl
@@ -130,11 +130,11 @@ jq -r 'select(.type == "timing" and .scenario == "postgres-crud") | .operations.
 
 The columns are deployment, revision, round, then five p95s in microseconds: client, checkout, SQL, commit and application. A worker holding a connection through a slow commit can make other workers wait. The percentiles can come from different requests: do not sum or subtract them to estimate another phase. Application time covers dispatch outside checkout and SQL, including response construction but not commit or network writes. Hum measures it per request before rounding.
 
-With a baseline, both revisions of the single-session Unix listener (`hum-native`) and split TCP listener (`hum-tcp`) alternate first position over four rounds. Inspect `operations.list.server_timing` for JSON and `operations.render.server_timing` for HTML. The split Unix listener (`hum-split`) runs once per round on the candidate, with no `revision` field. Older binaries did not report `app`; a missing phase is not a zero.
+With a baseline, both revisions of the single-session Unix listener (`hum-native`) and split TCP listener (`hum-tcp`) alternate first position over four rounds. Inspect `operations.list.server_timing` for JSON and `operations.render.server_timing` for HTML. The split Unix listener (`hum-split`) runs once per round on the candidate, with no `revision` field. When reading archived data from before alpha.25, a missing `app` phase means it was not measured, not that it took zero time.
 
 ## Compare two Hum revisions {#paired}
 
-The benchmark workflow reads the commit from [bench/service/baseline](https://github.com/Hardt-LLC/hum/blob/main/bench/service/baseline), currently the shipped [alpha.24 revision](https://github.com/Hardt-LLC/hum/tree/7f055c06d13c7fbdd89b571f93635bcb3e037d77), and builds the same SQL app and codec probe at both revisions. It measures both versions on the same machine and PostgreSQL cluster with fresh databases, switching which revision goes first by round. Each pair uses the same client, workload, installed dependencies, CPU placement and durability checks.
+The benchmark workflow reads the commit from [bench/service/baseline](https://github.com/Hardt-LLC/hum/blob/main/bench/service/baseline), currently the shipped [alpha.25 revision](https://github.com/Hardt-LLC/hum/tree/25623d09195f5bd84b003730b3e2bdadd25adc1f), and builds the same SQL app and codec probe at both revisions. It measures both versions on the same machine and PostgreSQL cluster with fresh databases, switching which revision goes first by round. Each pair uses the same client, workload, installed dependencies, CPU placement and durability checks.
 
 Compare like deployments: hosted, one-worker single-connection Unix (`hum-native`), eight-worker split Unix (`hum-split`) or eight-worker split TCP (`hum-tcp`). Each split revision starts on a fresh `native` database. The driver checks for exactly two named readers and one named writer on the expected transport. TCP trials also verify those roles under contention.
 

@@ -2,7 +2,7 @@
 set -euo pipefail
 unset CDPATH
 root=$(cd -P -- "$(dirname "$0")/.." && pwd)
-usage() { echo 'Usage: hum new --native [--server|--api|--sql|--jobs|--triage|--relay|--oncall] [--ci] [--dry-run] <destination>' >&2; exit 2; }
+usage() { echo 'Usage: hum new --native [--server|--api|--sql|--jobs|--triage|--relay|--oncall|--roster] [--ci] [--dry-run] <destination>' >&2; exit 2; }
 fail() { echo "$1" >&2; exit 1; }
 if [[ $# = 1 && $1 = --list ]]; then
     cat <<'LIST'
@@ -15,7 +15,8 @@ default      Interactive counter
 --relay      WebSocket room
 --triage     Team inbox
 --oncall     Incident desk
---native     Rattle HTTP counter, or combine with --server, --api, --sql, --jobs, --triage, --relay or --oncall (no Node)
+--roster     Organization access register (requires --native)
+--native     Rattle HTTP counter, or combine with --server, --api, --sql, --jobs, --triage, --relay, --oncall or --roster (no Node)
 LIST
     exit
 fi
@@ -25,7 +26,7 @@ while (( $# > 1 )); do
         --native) [[ $native = false ]] || usage; native=true ;;
         --ci) [[ $ci = false ]] || usage; ci=true ;;
         --dry-run) [[ $preview = false ]] || usage; preview=true ;;
-        --server|--api|--sql|--jobs|--triage|--relay|--oncall)
+        --server|--api|--sql|--jobs|--triage|--relay|--oncall|--roster)
             [[ $example = native ]] || usage
             example=${1#--}; if [[ $example = sql ]]; then example=dispatch; fi ;;
         *) usage ;;
@@ -79,7 +80,7 @@ copy host/native.sh host/native.sh
 copy "examples/$example/BUILD.bazel" app/BUILD.bazel
 copy "examples/$example/src/main.rt" app/src/main.rt
 case $example in
-    server|dispatch|triage|relay|oncall)
+    server|dispatch|triage|relay|oncall|roster)
         copy "examples/$example/app.css" app/app.css
         if [[ $preview = false ]]; then ln -s ../app.css "$dest/app/src/app.css"; fi ;;
 esac
@@ -87,16 +88,17 @@ if [[ $example = relay ]]; then
     copy examples/relay/app.js app/app.js
     if [[ $preview = false ]]; then ln -s ../app.js "$dest/app/src/app.js"; fi
 fi
-if [[ $example = triage ]]; then
-    for name in billing pages; do copy "examples/triage/src/$name.rt" "app/src/$name.rt"; done
+if [[ $example = triage || $example = roster ]]; then
+    copy "examples/$example/src/pages.rt" app/src/pages.rt
 fi
+if [[ $example = triage ]]; then copy examples/triage/src/billing.rt app/src/billing.rt; fi
 if [[ $example = api ]]; then
     for file in BUILD.bazel src/lib.rt; do copy "lib/hum_records/$file" "lib/hum_records/$file"; done
 fi
-if [[ $example = api || $example = dispatch || $example = jobs || $example = triage || $example = oncall ]]; then
+if [[ $example = api || $example = dispatch || $example = jobs || $example = triage || $example = oncall || $example = roster ]]; then
     copy host/pg-tunnel.sh host/pg-tunnel.sh
     for file in Dockerfile main.go go.mod go.sum; do copy "deploy/pg-tunnel/$file" "deploy/pg-tunnel/$file"; done
-    for file in .dockerignore Dockerfile go.mod main.go cmd/main.go process_linux.go process_darwin.go protocol.go storage.go driver.go driver.c driver.h driver_test.go; do
+    for file in .dockerignore Dockerfile go.mod main.go cmd/main.go process_linux.go process_darwin.go protocol.go storage.go driver.go driver.c driver.h driver_test.go backup.go backup_test.go; do
         copy "deploy/sqlite/$file" "deploy/sqlite/$file"
     done
 fi
@@ -111,6 +113,7 @@ else
 fi
 case $example in
     triage) echo 'Set HUM_NATIVE_KEYS and choose native SQLite or PostgreSQL. See https://hardt-llc.github.io/hum/docs/triage.html#native' ;;
+    roster) echo 'Set HUM_NATIVE_KEYS and choose native SQLite or PostgreSQL. See https://hardt-llc.github.io/hum/docs/roster.html#start' ;;
     api|dispatch|jobs|oncall) echo 'Set HUM_NATIVE_SQLITE to a private directory or configure native PostgreSQL. See https://hardt-llc.github.io/hum/docs/native.html#sqlite' ;;
 esac
 echo 'Inside that directory, run ./hum doctor, then ./hum dev. Edit app/src/main.rt and run ./hum watch to rebuild on save.'

@@ -97,7 +97,16 @@ for (const driver of ['SQLite', 'PostgreSQL']) {
       assert.deepEqual(await list(matching + '?name=' + encodeURIComponent(b.name)), [first]);
       assert.deepEqual(await list(matching + '?name=' + encodeURIComponent(b.name) + '&min_rank=2'), [],
         'the same child must satisfy both conditions');
-      for (const args of ['mode=unknown', 'min_rank=1.5', 'size=0', 'after_id=1&after_id=2', 'name=', 'table=items']) {
+      const threshold = await fetch(base + matching + '?count=2&min_rank=1');
+      assert.equal(threshold.status, 200);
+      assert.deepEqual(await threshold.json(), [first]);
+      assert.equal(events.find(e => e.event === 'request' && e.requestId === threshold.headers.get('x-request-id'))?.statements, 1);
+      assert.deepEqual(await list(matching + '?count=3'), [], 'unbranded inventory does not count towards any publisher');
+      assert.deepEqual(await list(matching + '?count=2&name=' + encodeURIComponent(b.name)), [], 'filter before testing cardinality');
+      assert.deepEqual(await list(matching + '?count=2&mode=without&size=1'), [archive], 'filter before paging parents');
+      assert.deepEqual(await list(matching + '?count=3&mode=without'), [first, archive, brand], 'include parents with no items');
+      for (const args of ['mode=unknown', 'min_rank=1.5', 'size=0', 'after_id=1&after_id=2', 'name=', 'table=items',
+        'count=0', 'count=1.5', 'count=4294967296', 'count=2&count=1', 'feature_note=']) {
         assert.equal((await fetch(`${base}${matching}?${args}`)).status, 400, args);
       }
       assert.deepEqual(await list('/brands/items?size=1'), [{brand:first, items:[c, b]}]);
@@ -134,6 +143,12 @@ for (const driver of ['SQLite', 'PostgreSQL']) {
         'an item annotated by another brand is still an unmatched left join');
       const text = "Field's ?; 雪";
       assert.equal((await annotate(1, 2, text)).status, 201);
+      assert.deepEqual(await list(matching + '?feature_note=Archive%20only'), [],
+        'a feature note from another brand on the very same item must not qualify its publisher');
+      const annotated = matching + '?feature_note=' + encodeURIComponent(text);
+      assert.deepEqual(await list(annotated), [first]);
+      assert.deepEqual(await list(annotated + '&count=2'), [], 'one matching item cannot qualify another item by the same publisher');
+      assert.deepEqual(await list(annotated + '&name=' + encodeURIComponent(b.name)), [], 'the note and item filters must match the same item');
       assert.equal((await annotate(1, 2, 'overwrite')).status, 409, 'each brand can annotate its feature only once');
       assert.equal((await annotate(7, 4, 'not featured here')).status, 409);
       assert.deepEqual(await list(notes + '1&size=1'), [featureNote(1, 2, text)]);
@@ -349,6 +364,11 @@ for (const driver of ['SQLite', 'PostgreSQL']) {
       const parents = await fetch(base + '/brands/matching-items?name=Page');
       assert.equal(parents.status, 200);
       assert.deepEqual((await parents.json()).map(brand => brand.id), [1], 'a large child set must not exhaust the parent row budget');
+      for (const [count, ids] of [[2050, [1]], [2051, []], [4294967295, []]]) {
+        const res = await fetch(`${base}/brands/matching-items?name=Page&count=${count}`);
+        assert.equal(res.status, 200);
+        assert.deepEqual((await res.json()).map(brand => brand.id), ids, `threshold ${count} on a large related set`);
+      }
       const response = await fetch(base + '/items/stats');
       assert.equal(response.status, 200);
       assert.deepEqual(await response.json(), [{brand_id:1, items:2050, ranked:2050, min:-9007199254740991, max:9007199254740991, total:0}]);

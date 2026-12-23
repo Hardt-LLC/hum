@@ -20,6 +20,12 @@ import (
 )
 
 func TestOIDCVerifiedLocalTLS(t *testing.T) {
+	for _, origin := range []string{testOrigin, "https://127.0.0.1:8088"} {
+		t.Run(origin, func(t *testing.T) { testOIDC(t, origin) })
+	}
+}
+
+func testOIDC(t *testing.T, origin string) {
 	// The fixture authorizes the same email for different subjects. Only the
 	// explicitly mapped, signed subject may become a native principal.
 	privateKey, err := rsa.GenerateKey(rand.Reader, 2048)
@@ -50,7 +56,7 @@ func TestOIDCVerifiedLocalTLS(t *testing.T) {
 	grants := map[string]grant{}
 	mux.HandleFunc("GET /authorize", func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
-		if q.Get("response_type") != "code" || q.Get("client_id") != "hum-test" || q.Get("redirect_uri") != testOrigin+"/_hum/edge/callback" {
+		if q.Get("response_type") != "code" || q.Get("client_id") != "hum-test" || q.Get("redirect_uri") != origin+"/_hum/edge/callback" {
 			http.Error(w, "invalid authorization request", 400)
 			return
 		}
@@ -111,23 +117,23 @@ func TestOIDCVerifiedLocalTLS(t *testing.T) {
 	})
 	ctx := context.WithValue(context.Background(), oauth2.HTTPClient, provider.Client())
 	conf := Config{Directory: privateDir(t), OIDC: &OIDC{Issuer: provider.URL, ClientID: "hum-test", ClientSecret: "fixture-secret", Subjects: map[string]string{"fixed-subject": "first-owner"}}}
-	s, err := New(ctx, conf, testOrigin, map[string]string{"alice": "first-owner"})
+	s, err := New(ctx, conf, origin, map[string]string{"alice": "first-owner"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, mode := range []string{"wrong-subject", "wrong-nonce", "wrong-audience", "wrong-party", "expired", "bad-signature", "success"} {
 		t.Run(mode, func(t *testing.T) {
-			start := serve(t, s, request("POST", "oidc", testOrigin, nil), 303)
+			start := serve(t, s, request("POST", "oidc", origin, nil), 303)
 			link, err := url.Parse(start.Header().Get("Location"))
 			if err != nil {
 				t.Fatal(err)
 			}
 			auth := link.Query()
-			if link.Scheme+"://"+link.Host+link.Path != provider.URL+"/authorize" || auth.Get("state") == "" || auth.Get("nonce") == "" || auth.Get("code_challenge_method") != "S256" || auth.Get("code_challenge") == "" || auth.Get("scope") != "openid" || auth.Get("redirect_uri") != testOrigin+"/_hum/edge/callback" {
+			if link.Scheme+"://"+link.Host+link.Path != provider.URL+"/authorize" || auth.Get("state") == "" || auth.Get("nonce") == "" || auth.Get("code_challenge_method") != "S256" || auth.Get("code_challenge") == "" || auth.Get("scope") != "openid" || auth.Get("redirect_uri") != origin+"/_hum/edge/callback" {
 				t.Fatal("incorrect OIDC authorization request")
 			}
 			cookies := start.Result().Cookies()
-			if len(cookies) != 1 || !cookies[0].HttpOnly || cookies[0].SameSite != http.SameSiteLaxMode || cookies[0].Path != "/_hum/edge/callback" || cookies[0].Value == auth.Get("state") {
+			if len(cookies) != 1 || cookies[0].Secure != strings.HasPrefix(origin, "https:") || !cookies[0].HttpOnly || cookies[0].SameSite != http.SameSiteLaxMode || cookies[0].Path != "/_hum/edge/callback" || cookies[0].Value == auth.Get("state") {
 				t.Fatal("flow must bind a distinct callback-only browser secret")
 			}
 			authorize, err := http.NewRequest(http.MethodGet, link.String(), nil)
@@ -156,6 +162,9 @@ func TestOIDCVerifiedLocalTLS(t *testing.T) {
 			w := serve(t, s, r, status)
 			user, valid := "", false
 			for _, c := range w.Result().Cookies() {
+				if c.Secure != strings.HasPrefix(origin, "https:") {
+					t.Fatal("wrong Secure attribute on callback cookie")
+				}
 				if c.MaxAge >= 0 {
 					user, valid = s.User(request("GET", "account", "", nil, c))
 				}
@@ -166,16 +175,16 @@ func TestOIDCVerifiedLocalTLS(t *testing.T) {
 			serve(t, s, request("GET", path, "", nil, cookies[0]), 401)
 		})
 	}
-	if _, err := New(ctx, conf, testOrigin, map[string]string{"alice": "replacement-owner"}); err == nil {
+	if _, err := New(ctx, conf, origin, map[string]string{"alice": "replacement-owner"}); err == nil {
 		t.Fatal("OIDC subject followed a reassigned username")
 	}
 	conf.OIDC.Subjects["unknown"] = "disabled"
-	if _, err := New(ctx, conf, testOrigin, map[string]string{"alice": "first-owner"}); err == nil {
+	if _, err := New(ctx, conf, origin, map[string]string{"alice": "first-owner"}); err == nil {
 		t.Fatal("accepted OIDC mapping to disabled user")
 	}
 	conf.OIDC.Issuer = "http://127.0.0.1:1"
 	delete(conf.OIDC.Subjects, "unknown")
-	if _, err := New(ctx, conf, testOrigin, map[string]string{"alice": "first-owner"}); err == nil {
+	if _, err := New(ctx, conf, origin, map[string]string{"alice": "first-owner"}); err == nil {
 		t.Fatal("accepted plaintext issuer")
 	}
 }

@@ -41,6 +41,7 @@ type session struct {
 type Service struct {
 	directory, origin, host, cookie string
 	ttl                             int
+	secure                          bool
 	users                           map[string]string
 	idp                             *provider
 	hashing                         chan struct{}
@@ -53,18 +54,23 @@ type Service struct {
 
 func New(ctx context.Context, config Config, origin string, users map[string]string) (*Service, error) {
 	u, err := url.Parse(origin)
-	if err != nil || u.Scheme != "http" || u.Hostname() != "127.0.0.1" || origin != "http://"+u.Host {
-		return nil, errors.New("identity origin must be an HTTP IPv4 loopback origin")
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() != "127.0.0.1" || origin != u.Scheme+"://"+u.Host {
+		return nil, errors.New("identity origin must be an HTTP or HTTPS IPv4 loopback origin")
+	}
+	secure := u.Scheme == "https"
+	defaultPort := "80"
+	if secure {
+		defaultPort = "443"
 	}
 	port := u.Port()
 	if u.Host == "127.0.0.1" {
-		port = "80"
+		port = defaultPort
 	} else if n, err := strconv.ParseUint(port, 10, 16); err != nil || n == 0 || strconv.FormatUint(n, 10) != port || u.Host != "127.0.0.1:"+port {
 		return nil, errors.New("invalid identity origin port")
 	}
-	if port == "80" {
+	if port == defaultPort {
 		u.Host = "127.0.0.1"
-		origin = "http://" + u.Host
+		origin = u.Scheme + "://" + u.Host
 	}
 	ttl := config.TTL
 	if ttl == 0 {
@@ -87,7 +93,7 @@ func New(ctx context.Context, config Config, origin string, users map[string]str
 	if err := dir.Close(); err != nil {
 		return nil, err
 	}
-	s := &Service{directory: config.Directory, origin: origin, host: u.Host, ttl: ttl, cookie: "hum_edge_" + port, users: maps.Clone(users), hashing: make(chan struct{}, 1), sessions: make(map[[32]byte]session)}
+	s := &Service{directory: config.Directory, origin: origin, host: u.Host, ttl: ttl, secure: secure, cookie: "hum_edge_" + port, users: maps.Clone(users), hashing: make(chan struct{}, 1), sessions: make(map[[32]byte]session)}
 	if config.OIDC != nil {
 		s.idp, err = newProvider(ctx, *config.OIDC, origin, owners)
 		if err != nil {
@@ -106,7 +112,7 @@ func cookieValue(r *http.Request, name string) string {
 }
 
 func (s *Service) hostOK(r *http.Request) bool {
-	return r.Host == s.host || s.host == "127.0.0.1" && r.Host == "127.0.0.1:80"
+	return r.Host == s.host || s.host == "127.0.0.1" && (s.secure && r.Host == "127.0.0.1:443" || !s.secure && r.Host == "127.0.0.1:80")
 }
 
 // For unsafe requests a missing Origin is not a same-origin assertion.
@@ -147,7 +153,7 @@ func (s *Service) User(r *http.Request) (string, bool) {
 }
 
 func (s *Service) setSession(w http.ResponseWriter, value string, age int) {
-	http.SetCookie(w, &http.Cookie{Name: s.cookie, Value: value, Path: "/", HttpOnly: true, SameSite: http.SameSiteStrictMode, MaxAge: age})
+	http.SetCookie(w, &http.Cookie{Name: s.cookie, Value: value, Path: "/", Secure: s.secure, HttpOnly: true, SameSite: http.SameSiteStrictMode, MaxAge: age})
 }
 
 func (s *Service) issue(w http.ResponseWriter, r *http.Request, user string) bool {

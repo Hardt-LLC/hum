@@ -34,7 +34,7 @@ function evidence(profile = 'measure') {
         requests_per_second: 100, ...latency, operations: Object.fromEntries(ops.map(k => [k, {requests: load.measured_units, ...latency,
           ...(framework === 'hum' && scenario === 'postgres-crud' && {server_timing:{queue:{...latency,p50_us:0}, worker:{...latency}}}),
           ...(type === 'timing' && {server_timing:{pool:{...latency,p50_us:0},sql:{...latency},commit:{...latency},
-            ...(extra.revision !== 'baseline' && {app:{...latency}})}})}])),
+            app:{...latency}}})}])),
         database: {version: '17.12', fsync: 'on', synchronous_commit: 'on'}});
     }
     for (let i = 0; i < 3; i++) {
@@ -193,9 +193,9 @@ test('all diagnostic deployments need every phase and cannot change the regressi
   }
 });
 
-test('TCP timing pairs require revision-specific stages, session budget, lock roles and alternation', t => {
+test('TCP timing pairs require complete stages, session budget, lock roles and alternation', t => {
   for (const [revision, damage] of [
-    ['baseline', r => { r.operations.render.server_timing.app = r.operations.render.server_timing.sql; }],
+    ['baseline', r => { delete r.operations.render.server_timing.app; }],
     ['candidate', r => { delete r.operations.render.server_timing.app; }],
     ['candidate', r => { r.operations.render.server_timing.app.p99_us = 0; }],
     ['candidate', r => { r.position = 1; }], ['baseline', r => { delete r.revision; }],

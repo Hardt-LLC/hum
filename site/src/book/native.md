@@ -6,12 +6,12 @@ Run a website and JSON API directly over TCP. The compiled Rattle process accept
 
 Need a database instead of an in-memory board? The [Linux CLI bundle](platform.html#run) includes the On-call incident desk, SQLite and an optional browser gateway. It runs without a shell or a separate driver installation.
 
-On a trusted **x86-64-v3 Linux** machine, download the [board executable and licenses](https://github.com/Hardt-LLC/hum/releases/download/v0.1.0-alpha.25/hum-board-linux-amd64.tar.gz) and [SHA256SUMS](https://github.com/Hardt-LLC/hum/releases/download/v0.1.0-alpha.25/SHA256SUMS) into an empty directory. This is the [archive tested on Linux](https://github.com/Hardt-LLC/hum/actions/runs/51221315347), not the [editable starter](../hum-native-server.tar.gz). As an unprivileged user, check the archive before extracting it:
+On a trusted **x86-64-v3 Linux** machine, download the [board executable and licenses](https://github.com/Hardt-LLC/hum/releases/download/v0.1.0-alpha.26/hum-board-linux-amd64.tar.gz) and [SHA256SUMS](https://github.com/Hardt-LLC/hum/releases/download/v0.1.0-alpha.26/SHA256SUMS) into an empty directory. This is the prebuilt archive, not the [editable starter](../hum-native-server.tar.gz). As an unprivileged user, check the archive before extracting it:
 
 ```sh
 sha256sum --check --ignore-missing SHA256SUMS &&
   tar -xzf hum-board-linux-amd64.tar.gz &&
-  ./app --hum-local 4317 2
+  HUM_NATIVE_WORKERS=2 ./app serve 4317
 ```
 
 Open `http://127.0.0.1:4317/` and add a task. Visit `/api/tasks/3` to read it as JSON or `/docs` to browse the API. The board accepts anonymous requests on loopback and forgets changes when you stop it with Ctrl-C. Keep the license files with `app`. You do not need Node, Docker or the compiler to run it.
@@ -50,6 +50,7 @@ Stop with Ctrl-C. Run `./hum watch` to check changes under `app` and `lib`, then
 - `--sql` — [Dispatch](../hum-native-sql.tar.gz), a shift handoff board.
 - `--jobs` — [reports](../hum-native-jobs.tar.gz), a [SQL queue and scheduler](jobs.html#native).
 - `--oncall` — [incident desk](../hum-native-oncall.tar.gz), a shared [queue, timeline and API](gin.html#native).
+- `--roster` — [organization directory](../hum-native-roster.tar.gz) with [membership reviews and an audit log](roster.html#start).
 - `--triage` — [private inbox](../hum-native-triage.tar.gz) with [required keys and workspace isolation](triage.html#native).
 - `--relay` — [Relay starter](../hum-native-relay.tar.gz), a [live room with WebSocket and SSE subscriptions](streams.html#native-relay).
 
@@ -246,7 +247,9 @@ export HUM_NATIVE_KEYS="$private/keys"
 ./hum account remove buildbot "$HUM_NATIVE_KEYS"
 ```
 
-Restart the listener to load changes. `roles` changes every key for that user; use `--roles -` for no grants. Rotation replaces all the user’s keys with one new key and preserves the role list unless you specify another. With different role lists you must choose explicitly. You cannot remove the final account. This is an offline key file, not public signup or a hosted identity provider.
+Stop the listener and gateway before editing accounts. `roles` changes every key for that user; use `--roles -` for no grants. `id` and `rotate` require exactly one key for the user. Rotation preserves the role list unless overridden. It also preserves the subject returned by `req.subject()` through a private `.owner` file next to the key file. Keep the complete directory together when backing it up. Recreating a username gives it a different ID. You cannot remove the final account.
+
+`./hum account id buildbot "$HUM_NATIVE_KEYS"` prints a 64-digit hexadecimal ID, not a sign-in key. Roster adds `acct_` when displaying a shareable ID. Both the compiled CLI and this project launcher understand the bindings; the Bash launcher needs `sha256sum` or `shasum` for IDs and rotation. For a custom container, mount the active `.owner` files beside `/run/secrets/hum_native_keys` with the same filename prefix as the mounted key file. The project launcher does this automatically.
 
 ## Issue and revoke a native session {#native-sessions}
 
@@ -366,7 +369,7 @@ A saved file is durable before a SQL or snapshot commit. A confirmed rejection r
 
 ## Store SQL data in SQLite {#sqlite}
 
-Use a native SQL starter (`--sql`, `--api`, `--jobs`, `--triage`, `--oncall` or a [generated resource](#resource)). For a container-free alternative, use the [compiled Linux CLI](platform.html#run). The Docker launcher runs the Rattle app with a separate compiled SQLite companion. They communicate over a private Unix socket; neither process uses Node. This is **not** SQLite embedded in the application executable. The standalone `pack` archive and scratch application image do not include the companion.
+Use a native SQL starter (`--sql`, `--api`, `--jobs`, `--triage`, `--oncall`, `--roster` or a [generated resource](#resource)). For a container-free alternative, use the [compiled Linux CLI](platform.html#run). The Docker launcher runs the Rattle app with a separate compiled SQLite companion. They communicate over a private Unix socket; neither process uses Node. This is **not** SQLite embedded in the application executable. The standalone `pack` archive and scratch application image do not include the companion.
 
 ```sh
 ./hum new --native --sql ../shift
@@ -386,6 +389,8 @@ Open `http://127.0.0.1:4317/` and add a handoff. Restart with the same directory
 SQLite serializes request transactions through one database lane. If a deferred foreign-key constraint rejects `COMMIT` and the companion confirms rollback, Hum returns `409` and the connection can serve another request. Do not treat every database error as a conflict. A lost connection or missing commit reply is **not** a confirmed rollback. Hum does not retry that write. Read the stored state before submitting anything again.
 
 ## Inspect and apply native migrations {#migrations}
+
+`./hum migrate --plan` checks the database history and prints JSON with `applied` (a count) and `pending` (ordered ID and SQL pairs). It does not create a missing database or execute pending SQL. An empty `pending` list means this build has nothing to apply. Use [the compiled CLI](platform.html#backup) to rehearse SQLite recovery in an empty directory.
 
 Build the target SQL app first. `./hum migrate --manifest` prints its compiled migration list as JSON without connecting to a database. With the intended SQLite directory or PostgreSQL endpoint configured, `--status` reports applied and pending IDs without applying them. `--check` also exits with status `2` if any are pending. Plain `./hum migrate` applies pending steps. These commands do not open HTTP or require a login key; SQL startup also checks and applies pending migrations before listening.
 

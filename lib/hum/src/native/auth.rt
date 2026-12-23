@@ -2,7 +2,7 @@
 mod digest;
 mod durable;
 use crate::Response;
-use crate::http::SessionKind;
+use crate::http::{Caller, SessionKind};
 use std::fs::{self, OpenOptions};
 use std::hint::black_box;
 use std::io::{self, Read};
@@ -15,7 +15,7 @@ const LIMIT: u64 = 16384;
 const KEY_BYTES: usize = 64; // 32 random bytes in lowercase hex, compared as issued.
 const MAX_KEYS: usize = 64;
 
-struct Entry { user: String, roles: String, key: [u8; KEY_BYTES] }
+struct Entry { user: String, roles: String, key: [u8; KEY_BYTES], subject: [u8; KEY_BYTES] }
 pub(super) struct Keys { entries: Vec<Entry>, policy: Option<Policy>, pub(super) probes: &'static [&'static str] }
 
 const MAX_SESSIONS: usize = 128;
@@ -56,7 +56,7 @@ struct State {
 }
 struct Policy { ttl: u64, rate: usize, login: bool, persistent: bool, state: Mutex<State> }
 
-pub(super) enum Admission<'a> { Principal(&'a str, &'a str, Lease), Control(Response, Option<String>), Pending }
+pub(super) enum Admission<'a> { Principal(Caller<'a>, Lease), Control(Response, Option<String>), Pending }
 
 // Cookies are scoped to hosts, not ports. Use the validated HTTP authority,
 // not the container's listener port, and still check the complete issuing host.
@@ -210,6 +210,29 @@ impl Keys {
         file.take(LIMIT + 1).read_to_end(&mut bytes).map_err(|_| invalid())?;
         if bytes.len() as u64 != meta.len() { return Err(invalid()); }
         let mut keys = Self::parse(std::str::from_utf8(&bytes).map_err(|_| invalid())?).ok_or_else(invalid)?;
+        for entry in &mut keys.entries {
+            // The account editor publishes this private binding before the new key.
+            // Missing means a fresh account generation; malformed must never mean missing.
+            let binding = format!("{}.{}.owner", path, std::str::from_utf8(&entry.subject).unwrap());
+            match fs::symlink_metadata(binding.as_str()) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Ok(meta) if meta.is_file() => {},
+                _ => return Err(invalid()),
+            }
+            let (dir, _) = path.rsplit_once('/').ok_or_else(invalid)?;
+            let parent = fs::symlink_metadata(dir).map_err(|_| invalid())?;
+            // The container launcher validates the private host directory and
+            // mounts individual files under a root-owned, read-only secrets path.
+            let mounted = path == "/run/secrets/hum_native_keys" && parent.uid() == 0 && parent.mode() & 0o022 == 0;
+            let private = parent.uid() as isize == linux::geteuid() && parent.mode() & 0o7777 == 0o700;
+            if !parent.is_dir() || !(mounted || private) { return Err(invalid()); }
+            let mut owner = OpenOptions::new().read(true).custom_flags(0o400000 | 0o4000).open(binding.as_str()).map_err(|_| invalid())?;
+            let meta = owner.metadata().map_err(|_| invalid())?;
+            if !meta.is_file() || meta.nlink() != 1 || meta.uid() as isize != linux::geteuid() ||
+                !matches!(meta.mode() & 0o7777, 0o400 | 0o600) || meta.len() != 64 { return Err(invalid()); }
+            owner.read_exact(&mut entry.subject).map_err(|_| invalid())?;
+            if !entry.subject.iter().all(|b| matches!(*b, b'0'..=b'9' | b'a'..=b'f')) { return Err(invalid()); }
+        }
         if ttl != 0 || rate != 0 {
             // The last window is shared by the application's opt-in health probes.
             let windows = if rate != 0 { vec![(0, 0); keys.entries.len() + 1] } else { Vec::new() };
@@ -248,7 +271,8 @@ impl Keys {
             };
             let mut key = [0u8; KEY_BYTES];
             key.copy_from_slice(raw.as_bytes());
-            entries.push(Entry { user: user.to_string(), roles: roles.to_string(), key });
+            let subject = digest::sha256(format!("hum-account-v1\0{}\0{}", user, raw).as_bytes());
+            entries.push(Entry { user: user.to_string(), roles: roles.to_string(), key, subject });
         }
         Some(Self { entries, policy: None, probes: &[] })
     }
@@ -266,13 +290,15 @@ impl Keys {
         found
     }
 
-    fn principal(&self, lease: Lease) -> Admission<'_> {
+    fn caller(&self, lease: Lease) -> Caller<'_> {
         let e = &self.entries[lease.key];
-        Admission::Principal(&e.user, &e.roles, lease)
+        Caller { user: &e.user, roles: &e.roles, subject: std::str::from_utf8(&e.subject).unwrap(), session: lease.session() }
     }
 
+    fn principal(&self, lease: Lease) -> Admission<'_> { Admission::Principal(self.caller(lease), lease) }
+
     #[unconfined]
-    pub(super) fn revalidate(&self, lease: &Lease, charge: bool) -> Result<(&str, &str), u16> {
+    pub(super) fn revalidate(&self, lease: &Lease, charge: bool) -> Result<Caller<'_>, u16> {
         if let Some(policy) = &self.policy {
             if lease.serial != 0 || policy.persistent || (charge && policy.rate != 0) {
                 let mut state = policy.state.lock().unwrap();
@@ -284,8 +310,7 @@ impl Keys {
                 if charge { state.charge(lease.key, now, policy.rate)?; }
             }
         }
-        let e = &self.entries[lease.key];
-        Ok((&e.user, &e.roles))
+        Ok(self.caller(*lease))
     }
 
     #[unconfined]
@@ -411,7 +436,7 @@ impl Keys {
         }
         let probe = policy.rate != 0 && machine.is_some() && method == "GET" && length == 0 &&
             head.ws_key.is_none() && self.probes.contains(&target);
-        let (window, rate) = if probe { (self.entries.len(), 240) } else { (lease.key, policy.rate) };
+        let (window, rate) = if probe { (self.entries.len(), 480) } else { (lease.key, policy.rate) };
         if let Err(status) = state.charge(window, now, rate) {
             // A subsequent pipelined self-revocation may still proceed.
             return Ok(Admission::Control(Response::error(status, super::reason(status)), None));

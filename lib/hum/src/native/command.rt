@@ -1,0 +1,152 @@
+//! The executable owns the public command line. The Linux CLI only supplies a
+//! private socket for SQLite; a PostgreSQL or in-memory app can run alone.
+use super::Native;
+use std::io;
+
+fn invalid(message: &'static str) -> io::Error { io::Error::new(io::ErrorKind::InvalidInput, message) }
+fn usage() -> io::Error { invalid("Expected serve [PORT], routes [--json], openapi or migrate [--plan|--manifest|--status|--check]") }
+
+struct Settings(Vec<(String, String)>);
+
+impl Settings {
+    fn get(&self, key: &str) -> Option<&str> {
+        self.0.iter().find(|(name, _)| name.as_str() == key).map(|(_, value)| value.as_str())
+    }
+
+    fn set(&mut self, name: &[u8], bytes: &[u8], serve: bool) -> io::Result<()> {
+        if !name.starts_with(b"HUM_") { return Ok(()); }
+        let name = std::str::from_utf8(name).map_err(|_| invalid("Invalid Hum variable name"))?;
+        if !serve && matches!(name, "HUM_NATIVE_KEYS" | "HUM_NATIVE_LOGIN" | "HUM_NATIVE_SESSION_TTL" | "HUM_NATIVE_RATE_LIMIT" |
+            "HUM_NATIVE_WORKERS" | "HUM_NATIVE_TIMING" | "HUM_NATIVE_PG_POOL" | "HUM_NATIVE_PG_READERS" | "HUM_NATIVE_PG_BURST") {
+            return Ok(()); // An offline operation has no listeners, sessions, quotas or worker pool.
+        }
+        let Some(key) = name.strip_prefix("HUM_NATIVE_") else {
+            if matches!(name, "HUM_DATABASE" | "HUM_MIGRATIONS_COMPAT") || (serve && matches!(name,
+                "HUM_KEYS" | "HUM_IDENTITY" | "HUM_AUTH_MODE" | "HUM_ACCOUNTS" | "HUM_MAIL_DIR" | "HUM_ORIGIN" |
+                "HUM_CORS_ORIGINS" | "HUM_REQUESTS_PER_MINUTE" | "HUM_SESSION_SECONDS" | "HUM_READERS" | "HUM_WRITERS" |
+                "HUM_UPLOAD_DIR" | "HUM_S3" | "HUM_STATIC_DIR" | "HUM_LOG" | "HUM_METRICS" | "HUM_REDIS" | "HUM_REDIS_NAMESPACE" |
+                "HUM_JOB_ROLE" | "HUM_PAGE_SCRIPT" | "HUM_TRUST_TRACEPARENT" | "HUM_OTLP_TRACES_URL" | "HUM_PRE_DRAIN_MS" |
+                "HUM_INSTANCE_ID" | "HUM_VISITS")) { return Err(invalid("Hosted settings are not supported by native commands")); }
+            return Ok(());
+        };
+        if !matches!(key, "KEYS" | "SESSION_TTL" | "LOGIN" | "RATE_LIMIT" | "WORKERS" | "SQLITE" |
+            "PG_PORT" | "PG_POOL" | "PG_READERS" | "PG_BURST" | "TIMING") { return Err(invalid("Unsupported HUM_NATIVE_ setting")); }
+        let value = std::str::from_utf8(bytes).map_err(|_| invalid("Invalid native setting encoding"))?;
+        if value.is_empty() || self.get(key).is_some() { return Err(invalid("Empty or repeated native setting")); }
+        self.0.push((key.to_string(), value.to_string()));
+        Ok(())
+    }
+
+    // Normalize to the same strict argument parser as container launches. Never
+    // put environment values into flag positions; a malformed value must fail.
+    fn launch(&self, serve: bool, arg: &[u8], socket: Option<&[u8]>) -> io::Result<Option<Native>> {
+        let mut args: Vec<&[u8]> = Vec::new();
+        if serve {
+            args.push(b"--hum-local");
+            args.push(arg);
+            args.push(self.get("WORKERS").unwrap_or("1").as_bytes());
+            if let Some(path) = self.get("KEYS") {
+                if !path.starts_with('/') || std::fs::canonicalize(path)?.as_os_str().as_bytes() != path.as_bytes() {
+                    return Err(invalid("HUM_NATIVE_KEYS requires a physical absolute path"));
+                }
+                if let Some(dir) = self.get("SQLITE") {
+                    if path.strip_prefix(dir).is_some_and(|rest| rest.starts_with('/')) { return Err(invalid("Keep keys outside HUM_NATIVE_SQLITE")); }
+                }
+                args.push(b"--keys-file"); args.push(path.as_bytes());
+            } else if self.get("SESSION_TTL").is_some() || self.get("RATE_LIMIT").is_some() {
+                return Err(invalid("Sessions and rate limits require HUM_NATIVE_KEYS"));
+            }
+            if let Some(ttl) = self.get("SESSION_TTL") { args.push(b"--sessions"); args.push(ttl.as_bytes()); }
+            if let Some(login) = self.get("LOGIN") {
+                if login != "1" || self.get("SESSION_TTL").is_none() { return Err(invalid("HUM_NATIVE_LOGIN requires 1 and HUM_NATIVE_SESSION_TTL")); }
+                args.push(b"--login");
+            }
+            if let Some(rate) = self.get("RATE_LIMIT") { args.push(b"--rate-limit"); args.push(rate.as_bytes()); }
+            if let Some(timing) = self.get("TIMING") {
+                if timing != "1" { return Err(invalid("HUM_NATIVE_TIMING must be 1")); }
+                args.push(b"--timing");
+            }
+        } else {
+            args.push(b"--hum-migrate"); args.push(arg);
+        }
+        let address;
+        if let Some(port) = self.get("PG_PORT") {
+            if socket.is_some() || self.get("SQLITE").is_some() { return Err(invalid("Choose SQLite or PostgreSQL, not both")); }
+            address = format!("127.0.0.1:{}", port);
+            args.push(b"--postgres-tcp"); args.push(address.as_bytes());
+            if let Some(pool) = self.get("PG_POOL") { args.push(pool.as_bytes()); }
+            if let Some(readers) = self.get("PG_READERS") { args.push(b"--readers"); args.push(readers.as_bytes()); }
+            if let Some(burst) = self.get("PG_BURST") { args.push(b"--burst"); args.push(burst.as_bytes()); }
+        } else {
+            if self.get("PG_POOL").is_some() || self.get("PG_READERS").is_some() || self.get("PG_BURST").is_some() || self.get("TIMING").is_some() {
+                return Err(invalid("Native pooling and timing require HUM_NATIVE_PG_PORT"));
+            }
+            match (self.get("SQLITE"), socket) {
+                (Some(_), Some(path)) => { args.push(b"--sqlite-socket"); args.push(path); },
+                (None, None) if serve => {},
+                (None, None) => return Err(invalid("Choose HUM_NATIVE_PG_PORT or run hum migrate with HUM_NATIVE_SQLITE")),
+                _ => return Err(invalid("SQLite requires the compiled hum supervisor and HUM_NATIVE_SQLITE")),
+            }
+        }
+        let mut args = args.into_iter();
+        Native::parse(|| args.next())
+    }
+}
+
+pub(super) fn run<'a>(first: &'a [u8], mut next: impl FnMut() -> Option<&'a [u8]>) -> io::Result<Option<Native>> {
+    let supervised = first == b"--hum-sqlite";
+    let command = if supervised { next().ok_or_else(usage)? } else { first };
+    let option = next();
+    let socket = if supervised {
+        if next() != Some(b"--sqlite-socket".as_slice()) { return Err(usage()); }
+        Some(next().ok_or_else(usage)?)
+    } else { None };
+    if next().is_some() { return Err(usage()); }
+    let arg: &[u8] = match (command, option) {
+        (b"routes", None) if !supervised => b"--hum-routes",
+        (b"routes", Some(b"--json")) if !supervised => b"--hum-routes-json",
+        (b"openapi", None) if !supervised => b"--hum-openapi",
+        (b"migrate", Some(b"--manifest")) if !supervised => {
+            let mut flags = [b"--hum-migrate".as_slice(), b"manifest".as_slice()].into_iter();
+            return Native::parse(|| flags.next());
+        },
+        (b"migrate", None) => b"apply",
+        (b"migrate", Some(b"--apply")) if supervised => b"apply",
+        (b"migrate", Some(b"--check")) => b"check",
+        (b"migrate", Some(b"--plan")) => b"plan",
+        (b"migrate", Some(b"--status")) => b"status",
+        (b"serve", port) => port.unwrap_or(b"4317"),
+        _ => return Err(usage()),
+    };
+    if command == b"routes" || command == b"openapi" {
+        let mut flag = Some(arg);
+        return Native::parse(|| flag.take());
+    }
+    let serve = command == b"serve";
+    let mut settings = Settings(Vec::new());
+    for (key, value) in std::env::vars_os() {
+        settings.set(key.as_os_str().as_bytes(), value.as_os_str().as_bytes(), serve)?;
+    }
+    settings.launch(serve, arg, socket)
+}
+
+#[cfg(test)]
+#[test]
+fn standalone_options_do_not_downgrade_to_anonymous_or_ignore_database_limits() {
+    for name in ["HUM_NATIVE_KEY", "HUM_NATIVE_STORE", "HUM_KEYS", "HUM_DATABASE", "HUM_MIGRATIONS_COMPAT"] {
+        assert!(Settings(Vec::new()).set(name.as_bytes(), b"x", true).is_err());
+    }
+    let mut settings = Settings(Vec::new());
+    assert!(settings.set(b"HUM_NATIVE_KEYS", b"", true).is_err());
+    assert!(settings.set(b"HUM_NATIVE_KEYS", &[0xff], true).is_err());
+    for (key, value) in [("WORKERS", "4"), ("PG_PORT", "5432"), ("PG_POOL", "4"), ("PG_READERS", "3"), ("PG_BURST", "1"), ("TIMING", "1")] {
+        settings.set(format!("HUM_NATIVE_{}", key).as_bytes(), value.as_bytes(), true).unwrap();
+    }
+    assert!(settings.set(b"HUM_NATIVE_WORKERS", b"2", true).is_err());
+    let app = settings.launch(true, b"4317", None).unwrap().unwrap();
+    assert_eq!((app.pg_pool, app.pg_readers, app.pg_burst), (Some(4), 3, 1));
+    assert!(app.timing);
+    assert!(settings.launch(true, b"4317", Some(b"/tmp/s")).is_err());
+    settings.set(b"HUM_NATIVE_SESSION_TTL", b"300", true).unwrap();
+    assert!(settings.launch(true, b"4317", None).is_err());
+}

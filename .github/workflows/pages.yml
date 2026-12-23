@@ -130,9 +130,19 @@ jobs:
           tar -xzf "$RUNNER_TEMP/platform/hum-linux-amd64.tar.gz" -C "$RUNNER_TEMP/platform"
           docker run --rm --platform linux/amd64 --cap-drop ALL --security-opt no-new-privileges \
             -v "$RUNNER_TEMP/platform/hum-linux-amd64:/tools:ro" -v hum-bazel-3237c14:/root/.cache/bazel \
-            -e HUM_LOCAL_RATTLE=/opt/rattle/rattle -w /tmp \
+            -v "$PWD/tests/native-dev.sh:/dev-test.sh:ro" -e HUM_LOCAL_RATTLE=/opt/rattle/rattle -w /tmp \
             ghcr.io/martinshane/rattle-toolchain@sha256:31c9d8ccd5b2340cdeeaab08a767a8aa426a063632bd0c123c2c7d358234e137 \
-            sh -ec '/tools/hum new --native --oncall desk; cd desk; /tools/hum check; /tools/hum routes --json'
+            bash -ec '/tools/hum new --native --oncall desk; cd desk; /tools/hum check; /tools/hum routes --json; bash /dev-test.sh'
+      - name: Exercise Roster, TLS and listener failover with the packaged executables
+        run: |
+          pg=$(docker run -d --rm -p 127.0.0.1::5432 -e POSTGRES_USER=hum -e POSTGRES_HOST_AUTH_METHOD=trust \
+            postgres:17-alpine -c hum.deployment_id=roster-ci)
+          trap 'docker rm -f "$pg"' EXIT
+          docker exec "$pg" timeout 30 sh -c 'until pg_isready -qh 127.0.0.1 -U hum; do sleep .2; done'
+          export HUM_TEST_ROSTER_PORT=$(docker port "$pg" 5432/tcp | cut -d: -f2)
+          export HUM_ROSTER_TOOLS="$RUNNER_TEMP/platform/hum-linux-amd64"
+          node --test tests/roster.test.mjs
+          bash tests/native-failover.sh "$HUM_ROSTER_TOOLS" "$HUM_TEST_ROSTER_PORT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: native-platform

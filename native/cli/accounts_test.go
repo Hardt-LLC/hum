@@ -75,6 +75,26 @@ func TestAccountRotationPreservesGrantsAndRefusesAlias(t *testing.T) {
 	}
 }
 
+func TestRotationCannotMergeSeparateOwners(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(dir, "keys")
+	original := "shared - " + strings.Repeat("a", 64) + "\nshared - " + strings.Repeat("b", 64) + "\n"
+	if err := os.WriteFile(file, []byte(original), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, options := range [][]string{nil, {"--roles", "ops"}} {
+		if account(append([]string{"rotate", "shared", file}, options...)) == nil {
+			t.Fatal("rotation would orphan one owner's organizations")
+		}
+		if data, err := os.ReadFile(file); err != nil || string(data) != original {
+			t.Fatal("rejected rotation changed the account file")
+		}
+	}
+}
+
 func TestMalformedAccountFileSurvivesFailedEdit(t *testing.T) {
 	dir := t.TempDir()
 	if err := os.Chmod(dir, 0700); err != nil {

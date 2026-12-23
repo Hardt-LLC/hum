@@ -27,6 +27,8 @@ type config struct {
 	ProbeUser   string          `json:"probeUser"`
 	Identity    identity.Config `json:"identity"`
 	Objects     *objects.Config `json:"objects"`
+	TLS         *tlsFiles       `json:"tls,omitempty"`
+	Failover    *failoverConfig `json:"failover,omitempty"`
 }
 
 func load(path string) (config, error) {
@@ -37,10 +39,25 @@ func load(path string) (config, error) {
 	d := json.NewDecoder(bytes.NewReader(data))
 	d.DisallowUnknownFields()
 	var c config
-	if d.Decode(&c) != nil || d.Decode(new(any)) != io.EOF || c.Port < 1024 || c.Port > 65535 || c.BackendPort < 1 || c.BackendPort > 65535 || c.BackendPort == c.Port {
+	// An explicit null must not silently downgrade TLS or disable failover.
+	var disk = struct {
+		*config
+		TLS      json.RawMessage `json:"tls"`
+		Failover json.RawMessage `json:"failover"`
+	}{config: &c}
+	if d.Decode(&disk) != nil || d.Decode(new(any)) != io.EOF || !decodeOption(disk.TLS, &c.TLS) || !decodeOption(disk.Failover, &c.Failover) || c.Port < 1024 || c.Port > 65535 || c.BackendPort < 1 || c.BackendPort > 65535 || c.BackendPort == c.Port {
 		return config{}, errors.New("invalid private gateway configuration")
 	}
 	return c, nil
+}
+
+func decodeOption[T any](raw json.RawMessage, dst **T) bool {
+	if raw == nil {
+		return true
+	}
+	d := json.NewDecoder(bytes.NewReader(raw))
+	d.DisallowUnknownFields()
+	return d.Decode(dst) == nil && *dst != nil
 }
 
 type principal struct{ key, owner string }
@@ -68,6 +85,10 @@ func (c config) accounts() (map[string]principal, error) {
 }
 
 func reload(ctx context.Context, g *gateway, path string, original config) error {
+	if g.auto != nil {
+		g.rejected()
+		return errors.New("reload refused: automatic failover owns the backend pair; restart to reconfigure")
+	}
 	next, err := load(path)
 	if err == nil {
 		original.BackendPort = next.BackendPort
@@ -101,7 +122,12 @@ func serve(path string, c config) error {
 	}
 	server := &http.Server{Handler: g, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 90 * time.Second, WriteTimeout: 120 * time.Second, IdleTimeout: 15 * time.Second, MaxHeaderBytes: 16384}
 	done := make(chan error, 1)
-	go func() { done <- server.Serve(listener) }()
+	go func() { done <- g.serveListener(server, listener) }()
+	if g.auto != nil {
+		stopped := make(chan struct{})
+		go func() { defer close(stopped); g.monitor(ctx) }()
+		defer func() { cancel(); <-stopped }()
+	}
 	fmt.Fprintln(os.Stderr, "Listening on", g.origin)
 	for {
 		select {

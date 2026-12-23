@@ -66,24 +66,14 @@ fn main() -> std::io::Result<()> {
     app.openapi("On-call", "1.0", operations);
     match Native::from_args()? {
         Some(native) => {
-            app.read("/edge/ready", |db, req| {
-                if req.user().is_none() { return Response::error(401, "Sign in first."); }
-                match db.query("SELECT last_id FROM oncall_sequence", vec![]) {
-                    Ok(rows) if rows.len() == 1 => Response::empty(204),
-                    _ => Response::error(503, "Incident history unavailable."),
-                }
-            });
-            app.read("/edge/identity", |_, req| match req.user() {
-                Some(user) => Response::text(200, user),
-                None => Response::error(401, "Sign in first."),
-            });
+            app.edge_probes(|db| matches!(db.query("SELECT last_id FROM oncall_sequence", vec![]), Ok(rows) if rows.len() == 1));
             app.read("/edge/metrics", |_, req| {
                 if req.has_role("ops") { Response::empty(204) } else { Response::error(403, "Operations access required.") }
             });
             app.read("/edge/files", |_, req| {
                 if req.has_role("files") { Response::empty(204) } else { Response::error(403, "File access required.") }
             });
-            native.probe_paths(&["/edge/ready", "/edge/identity"])
+            native.edge_probes()
                 .stylesheet(include_str!("app.css")).serve_sql(app, "hum", "hum", MIGRATIONS)
         },
         None => app.run_sql(MIGRATIONS),

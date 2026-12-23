@@ -1,5 +1,6 @@
 //! A bounded HTTP/1.1 socket loop for a loopback-published container.
 mod auth;
+mod command;
 mod live;
 mod objects;
 mod persistence;
@@ -35,14 +36,19 @@ const DRAIN_MILLIS: u64 = 250;
 enum Inspect { Probe, Routes, Json, OpenApi }
 
 #[derive(Clone, Copy)]
-enum MigrationMode { Manifest, Status, Check, Apply }
+enum MigrationMode { Manifest, Plan, Status, Check, Apply }
 
 impl MigrationMode {
-    fn report(self, steps: &[(&str, &str)], applied: usize) -> io::Result<()> {
+    fn report(self, steps: &[(&'static str, &'static str)], applied: usize) -> io::Result<()> {
         if applied > steps.len() || (matches!(self, Self::Apply) && applied != steps.len()) {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "Invalid migration status"));
         }
         let mut out = io::stdout().lock();
+        if matches!(self, Self::Plan) {
+            let pending = crate::sql::migration_steps(&[crate::query::Migration::History(&steps[applied..])], false)?;
+            writeln!(out, "{{\"applied\":{},\"pending\":{}}}", applied, pending)?;
+            return out.flush();
+        }
         for (i, (id, _)) in steps.iter().enumerate() {
             writeln!(out, "{}\t{}", if i < applied { "applied" } else { "pending" }, id)?;
         }
@@ -86,11 +92,23 @@ impl Native {
                   sqlite: None, postgres: None, pg_pool: None, pg_readers: 0, pg_burst: 0, timing: false, stylesheet: None, script: None })
     }
 
-    /// No arguments selects the hosted worker. Native keys and storage require an explicit worker count.
+    /// No arguments selects the hosted worker. Public commands run directly on Linux;
+    /// low-level --hum-* arguments are reserved for the launcher and containers.
     pub fn from_args() -> io::Result<Option<Self>> {
         let mut args = std::env::args();
         let _program = args.next_bytes();
-        Self::parse(|| args.next_bytes())
+        let Some(first) = args.next_bytes() else { return Ok(None); };
+        if matches!(first, b"serve" | b"migrate" | b"routes" | b"openapi" | b"--hum-sqlite") {
+            return command::run(first, || args.next_bytes());
+        }
+        if first == b"--hum-probe-native-command" && args.next_bytes().is_none() {
+            let mut out = io::stdout().lock();
+            out.write_all(b"hum-native-command-v1\n")?;
+            out.flush()?;
+            std::process::exit(0);
+        }
+        let mut flag = Some(first);
+        Self::parse(|| flag.take().or_else(|| args.next_bytes()))
     }
 
     fn parse<'a>(mut next: impl FnMut() -> Option<&'a [u8]>) -> io::Result<Option<Self>> {
@@ -122,7 +140,7 @@ impl Native {
             let mut native = Self::new(1)?;
             let mode = match next().ok_or_else(invalid)? {
                 b"manifest" => MigrationMode::Manifest, b"status" => MigrationMode::Status,
-                b"check" => MigrationMode::Check, b"apply" => MigrationMode::Apply,
+                b"check" => MigrationMode::Check, b"apply" => MigrationMode::Apply, b"plan" => MigrationMode::Plan,
                 _ => return Err(invalid()),
             };
             native.launch = Launch::Migrate(mode);
@@ -232,7 +250,12 @@ impl Native {
         self
     }
 
-    /// Give exact, bodyless machine-key GET probes a shared 240/minute allowance
+    /// Keep gateway health and identity probes separate from normal application quotas.
+    pub fn edge_probes(self) -> Self {
+        self.probe_paths(&["/edge/ready", "/edge/identity", "/edge/subject", "/edge/deployment"])
+    }
+
+    /// Give exact, bodyless machine-key GET probes a shared 480/minute allowance
     /// when rate limiting is enabled. Routing and authorization are unchanged.
     pub fn probe_paths(mut self, paths: &'static [&'static str]) -> Self {
         if let Some(keys) = &mut self.keys { keys.probes = paths; }
@@ -266,14 +289,9 @@ struct Head<'a> {
     ws_key: Option<&'a str>,
     socket_post: bool,
     objects: Option<objects::Transfer<'a>>,
-    user: &'a str,
-    roles: &'a str,
+    caller: crate::http::Caller<'a>,
     length: usize,
     close: bool,
-}
-
-impl Head<'_> {
-    fn session(&self) -> Option<crate::http::SessionKind> { self.lease.and_then(auth::Lease::session) }
 }
 
 fn loopback(host: &str) -> bool {
@@ -361,7 +379,7 @@ fn parse_head<'a>(input: &'a str, keys: Option<&Keys>) -> Result<Head<'a>, u16> 
     if length != 0 && media.is_none() { return Err(415); }
     let ws_key = upgrade.finish(method, origin, close, length)?;
     Ok(Head { method, target, length, media: media.unwrap_or(""), close, host, origin, authorization, cookie,
-        ws_key, socket_post: false, objects: None, lease: None, user: "", roles: "" })
+        ws_key, socket_post: false, objects: None, lease: None, caller: crate::http::ANONYMOUS })
 }
 
 fn reason(status: u16) -> &'static str {
@@ -516,14 +534,14 @@ trait Handler {
 
 impl<S> Handler for &mut Router<S> {
     fn response(&mut self, head: &Head<'_>, body: &str, _timing: &mut Option<postgres::Timing>, hub: &live::Hub) -> Response {
-        hub.committed(checked(head, self.dispatch(head.method, head.target, head.user, head.session(), head.roles, "", true, head.media, body)))
+        hub.committed(checked(head, self.dispatch(head.method, head.target, head.caller, "", true, head.media, body)))
     }
 }
 
 impl<S> Handler for (&Routes<S>, &RwLock<S>) {
     fn response(&mut self, head: &Head<'_>, body: &str, _timing: &mut Option<postgres::Timing>, hub: &live::Hub) -> Response {
         let mut wrote = false;
-        let response = self.0.handle_native(self.1, head.method, head.target, head.media, body, head.user, head.roles, head.session(), |r| {
+        let response = self.0.handle_native(self.1, head.method, head.target, head.media, body, head.caller, |r| {
             wrote = true;
             hub.committed(checked(head, r))
         });
@@ -619,8 +637,8 @@ impl Client {
         if let Some(keys) = site.keys {
             let payload = if complete { Some(&bytes[end..frame_len]) } else { None };
             match keys.admit(&head, payload)? {
-                Admission::Principal(user, roles, lease) => {
-                    head.user = user; head.roles = roles; head.lease = Some(lease);
+                Admission::Principal(caller, lease) => {
+                    head.caller = caller; head.lease = Some(lease);
                 }
                 Admission::Control(response, cookie) => { control = Some((response, cookie)); }
                 Admission::Pending => {},
@@ -905,7 +923,7 @@ impl Native {
                     return Err(io::Error::new(io::ErrorKind::InvalidInput, "Native launcher options require Native::from_args"));
                 }
             }
-        } else if flag.starts_with(b"--hum-") {
+        } else if flag.starts_with(b"--hum-") || matches!(flag, b"serve" | b"migrate" | b"routes" | b"openapi") {
             if let Some(mode) = Inspect::command(flag) {
                 if next().is_none() { return Ok(Some(mode)); }
             }
@@ -1164,7 +1182,7 @@ mod tests {
         let state = RwLock::new(state);
         for (method, path, shared) in [("GET", "/read", true), ("HEAD", "/read", true), ("HEAD", "/increment", false)] {
             thread::scope(|scope| {
-                let worker = scope.spawn(|| routes.handle_native(&state, method, path, "", "", "", "", None, |r| r).status());
+                let worker = scope.spawn(|| routes.handle_native(&state, method, path, "", "", crate::http::ANONYMOUS, |r| r).status());
                 gate.wait(); // The handler holds its borrow until the next rendezvous.
                 let can_read = state.try_read().is_ok();
                 let can_write = state.try_write().is_ok();
