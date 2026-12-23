@@ -59,19 +59,19 @@ Compare writer counts on the same machine. These are independent updates, not si
 
 Does grouping four known writes change throughput or latency when writers queue? This Hum-only benchmark compares four `db.execute` calls with one `db.execute_batch` call containing [the same four writes](sql.html#pipeline). Both routes bind the same parameters to the same SQL, increment four consecutive counters by 1, 2, 3 and 4, check every affected-row count and return an empty `204` after **one serializable commit**. The driver runs a write-only rotation, then repeats the comparison with twice as many clients sending equal numbers of reads and writes.
 
-**The same batch helped one pool and hurt another.** In the [alpha.25 run](https://github.com/Hardt-LLC/hum/actions/runs/51221315224), 16 clients alternated reads and writes. With three dedicated writers, batching increased total throughput in all six rounds. With one writer and three dedicated readers, it did so in only three.
+**Check read and write latency separately.** In the [alpha.26 run](https://github.com/Hardt-LLC/hum/actions/runs/51257394824), 16 clients alternated reads and writes. With one writer and three readers, batching lowered read p95 in all six rounds but raised write p95 in four. With [two shared sessions](native.html#burst), write p95 fell in five rounds.
 
 We compared one batch with four calls within each round, then took the median of those six percentage changes. Throughput counts reads and writes together.
 
-- **One writer, three readers:** Throughput fell 2.92%, write p95 fell 5.14% and read p95 fell 16.83%.
-- **One writer, one reader, two shared:** Throughput rose 17.97% and write p95 fell 22.12%, but read p95 rose 11.81%.
-- **Three writers, one reader:** Throughput rose 27.93%, write p95 fell 51.81% and read p95 fell 10.44%.
+- **One writer, three readers:** Throughput rose 8.47%, write p95 rose 17.31% and read p95 fell 30.17%.
+- **One writer, one reader, two shared:** Throughput rose 6.46%, write p95 fell 30.25% and read p95 fell 8.35%.
+- **Three writers, one reader:** Throughput fell 21.52%, write p95 rose 150.60% and read p95 rose 10.06%.
 
-**Check the pairs.** With [two shared sessions](native.html#burst), the separate read p95 medians were 10.90 ms for four calls and 9.75 ms for a batch. Comparing just those two numbers suggests an improvement. The paired result above goes the other way: three rounds improved and three got worse, including one jump from 9.83 to 29.07 ms. Six rounds on a shared runner do not predict production latency.
+**Why pair the rounds?** With three dedicated writers, the separate throughput medians were 1,596 requests per second for four calls and 1,713 for a batch. Those numbers suggest an improvement, but the batch was faster in only two rounds. Its rate ranged from 684 to 2,931 requests per second. Six rounds on a shared runner do not predict production capacity.
 
-**Writes alone.** With eight clients and three dedicated writers, throughput rose in only two of six rounds. The median paired change was 1.00% lower throughput and 9.97% higher p95. The mixed workload uses twice as many clients, so the difference does not isolate the cost of adding reads.
+**Writes alone.** With eight clients and three dedicated writers, batching raised write p95 in all six rounds. The median paired change was 2.46% lower throughput and 28.60% higher p95. The mixed workload uses twice as many clients, so the difference does not isolate the cost of adding reads.
 
-Download [batch-bench.jsonl](https://github.com/Hardt-LLC/hum/releases/download/v0.1.0-alpha.25/batch-bench.jsonl) and [batch-runner.txt](https://github.com/Hardt-LLC/hum/releases/download/v0.1.0-alpha.25/batch-runner.txt) to inspect the 72 trials. To run the experiment in a checkout:
+Download [batch-bench.jsonl](https://github.com/Hardt-LLC/hum/releases/download/v0.1.0-alpha.26/batch-bench.jsonl) and [batch-runner.txt](https://github.com/Hardt-LLC/hum/releases/download/v0.1.0-alpha.26/batch-runner.txt) to inspect the 72 trials. To run the experiment in a checkout:
 
 ```sh
 ./hum build bench/batch/app
@@ -161,27 +161,27 @@ A smoke run checks evidence completeness but never gives a performance verdict, 
 
 ## Read service evidence {#service-results}
 
-**Throughput and tail latency picked different CRUD leaders.** With the [shared TLS 1.3 and SCRAM connector](#authenticated), Axum had the highest median CRUD throughput. Native Hum had the lowest CRUD p95 in all four rounds. It also served the most JSON lists and HTML boards per second in every round. The [alpha.25 release](https://github.com/Hardt-LLC/hum/releases/tag/v0.1.0-alpha.25) includes the raw trials, ranges and checksums from the [Linux run](https://github.com/Hardt-LLC/hum/actions/runs/51221315224).
+**Native Hum served the most requests per second in three of four CRUD rounds** with the [shared TLS 1.3 and SCRAM connector](#authenticated). Axum led the other round. Native Hum served the most HTML boards in every round, but Axum had the lowest median HTML p95. The [alpha.26 release](https://github.com/Hardt-LLC/hum/releases/tag/v0.1.0-alpha.26) includes raw trials, ranges and checksums from the [Linux run](https://github.com/Hardt-LLC/hum/actions/runs/51257394824).
 
 Each server shared one CPU with its connector and used one PostgreSQL writer and two readers. Eight clients sent requests over loopback. Rates and client p95s are medians of four rounds, not pooled results or production capacity estimates.
 
-- **CRUD:** Axum served 2,064 requests per second at 7.31 ms p95, native Hum 1,862 at 6.91 ms, Gin 1,789 at 8.11 ms and hosted Hum 1,680 at 9.91 ms. Native Hum ranged from 1,300 to 2,395 requests per second. A CRUD cycle took six requests.
-- **JSON list:** Native Hum served 3,076 requests per second at 3.95 ms p95, Axum 2,614 at 4.03 ms, Gin 2,373 at 4.30 ms and hosted Hum 2,032 at 5.59 ms.
-- **HTML board:** Native Hum served 3,221 requests per second at 3.79 ms p95, Axum 2,670 at 3.92 ms, Gin 2,406 at 4.52 ms and hosted Hum 1,945 at 5.69 ms.
+- **CRUD:** Native Hum served 2,286 requests per second at 7.22 ms p95, Axum 2,147 at 7.31 ms, Gin 2,029 at 7.85 ms and hosted Hum 1,689 at 10.57 ms. Native Hum ranged from 1,925 to 2,415 requests per second. A CRUD cycle took six requests.
+- **JSON list:** Native Hum served 3,025 requests per second at 3.95 ms p95, Axum 2,541 at 4.53 ms, Gin 2,329 at 4.53 ms and hosted Hum 1,979 at 5.90 ms.
+- **HTML board:** Native Hum served 3,171 requests per second at 3.86 ms p95, Axum 2,721 at 3.68 ms, Gin 2,444 at 4.17 ms and hosted Hum 1,917 at 5.84 ms.
 
-**Direct TCP control.** Axum served 2,830 CRUD requests per second at 5.80 ms p95, Gin 2,558 at 6.07 ms, native Hum 2,155 at 6.54 ms and hosted Hum 2,108 at 7.88 ms. Only native Hum used passwordless [isolated loopback](native.html#postgres-tcp). The two rotations do not isolate the cost of encryption.
+**Direct TCP control.** Gin served 2,619 CRUD requests per second at 6.21 ms p95, native Hum 2,372 at 6.40 ms, Axum 2,226 at 6.62 ms and hosted Hum 1,885 at 9.13 ms. Only native Hum used passwordless [isolated loopback](native.html#postgres-tcp). The two rotations do not isolate the cost of encryption.
 
-**No regression warnings against alpha.24.** None of the 27 metrics crossed the [warning threshold](#regression) in a majority of pairs. Native TCP CRUD throughput changed by −42.55%, +13.30% and +45.50% across its three pairs. A clean verdict does not mean every trial improved. See [regression.json](https://github.com/Hardt-LLC/hum/releases/download/v0.1.0-alpha.25/regression.json) for the individual samples.
+**Three CRUD warnings against alpha.25.** In the [separate revision comparison](#paired), single-session Unix throughput fell 19.48% and p95 rose 11.52%. Hosted p95 rose 10.67%. Each metric crossed the [warning threshold](#regression) in two of three pairs. Neither split pool triggered a warning. The four-server results above use a split TCP pool and cannot rule out a slowdown in another deployment. See [regression.json](https://github.com/Hardt-LLC/hum/releases/download/v0.1.0-alpha.26/regression.json) and [the investigation](https://github.com/Hardt-LLC/hum/issues/44).
 
-**Revisiting the four alpha.24 warnings.** In this comparison, single-session Unix JSON list p95 rose 0.27% and split TCP HTML p95 fell 0.13% in the median pair. JSON decode time fell 6.28% and encode time rose 0.40%. But even two launches of the same alpha.25 executable differed by as much as 33.73% on encode. The [independent controls](https://github.com/Hardt-LLC/hum/releases/download/v0.1.0-alpha.25/codec.txt) show why these samples cannot establish a codec speedup or explain the [earlier warnings](https://github.com/Hardt-LLC/hum/issues/39).
+**Where to look.** In the third hosted pair, update queue p95 rose from 8,213 to 20,204 microseconds while worker p95 went from 1,400 to 1,440. On the single-session listener, client p99 more than doubled in both slower pairs. In [separate diagnostic trials](#diagnostics), its median update SQL p95 went from 306 to 300 microseconds and commit p95 from 387 to 449. These are different samples. They do not establish a cause, and percentiles cannot be added to reconstruct request latency.
 
-**Where time went.** In [separate diagnostic trials](#diagnostics), the median TCP update p95 was 4,942 microseconds to acquire the writer, 456.5 for SQL, 859 for commit and 5.5 for application work. The single-session JSON list and split TCP HTML board reported application p95s of 4 and 7 microseconds respectively. These percentiles can come from different requests. Do not add them to estimate request p95.
+**Check the controls.** JSON encode time fell 9.06% in the median pair, but two launches of the same alpha.26 executable differed by as much as 17.11%. See [codec.txt](https://github.com/Hardt-LLC/hum/releases/download/v0.1.0-alpha.26/codec.txt) before attributing the difference to the codec.
 
-**Native PostgreSQL promotion.** Two native listeners acknowledged 223,060 writes in 450 seconds. After the primary stopped, both write probes returned `503`. The standby contained all pre-cutover receipts. After [promotion and an explicit restart](operations.html#native-failover), the listeners ran for another 450 seconds. The final audit matched all 461,051 acknowledged writes. Both database servers shared a Docker host, and load paused during cutover. This was not automatic failover. See `native-failover.jsonl`.
+**Native PostgreSQL promotion.** Two native listeners acknowledged 167,666 writes in 450 seconds. After the primary stopped, both write probes returned `503`. The standby contained all pre-cutover receipts. After [promotion and an explicit restart](operations.html#native-failover), the listeners ran for another 450 seconds. The final audit matched all 340,361 acknowledged writes. Both database servers shared a Docker host, and load paused during cutover. This was not automatic database failover. See `native-failover.jsonl`.
 
-**Hosted PostgreSQL restart.** In a separate [database crash drill](operations.html#postgres-drill), eight clients wrote 1,150,073 receipts and checked each through the opposite host over 900 seconds of load. Both hosts stayed live but refused writes during the outage. The interrupted insert ran once and left no receipt. The replacement committed writes during readiness withdrawal, after listener close and after the old host exited. An independent audit matched all 1,150,080 acknowledged receipt IDs including probes. See `postgres-recovery.jsonl`.
+**Hosted PostgreSQL restart.** In a separate [database crash drill](operations.html#postgres-drill), eight clients wrote 2,142,778 receipts and checked each through the opposite host over 900 seconds of load. Both hosts stayed live but refused writes during the outage. The interrupted insert ran once and left no receipt. The replacement committed writes during readiness withdrawal, after listener close and after the old host exited. An independent audit matched all 2,142,785 acknowledged receipt IDs including probes. See `postgres-recovery.jsonl`.
 
-**Hosted SQLite recovery.** A [900-second drill](operations.html#drill) completed 1,088,378 requests with eight clients. Recovery including a new write took 523 ms after worker loss and 2,357 ms after storage interruption. The final counters matched all 544,192 acknowledged writes. Neither interrupted request was replayed. See `recovery.jsonl`.
+**Hosted SQLite recovery.** A [900-second drill](operations.html#drill) completed 1,921,664 requests with eight clients. Recovery including a new write took 375 ms after worker loss and 2,124 ms after storage interruption. The final counters matched all 960,835 acknowledged writes. Neither interrupted request was replayed. See `recovery.jsonl`.
 
 Filter `service-bench.jsonl` by `type`. The four-server rotations use `authenticated` for the shared connector and `trial` for direct TCP (48 rows each in measure, 12 each in smoke). Use `pool` for writer scaling, `native-sql` for single-connection native and `native-split` for the split Unix pool. With a baseline, `timing` has 60 rows in measure and 15 in smoke: both revisions over single-session Unix and split TCP, plus the current split Unix listener. The `paired` rows compare the two revisions across four deployments (72 in measure, 24 in smoke).
 
@@ -256,7 +256,7 @@ Compare medians across rounds for the same framework and workload, keeping the i
 
 The [GitHub Actions benchmark](https://github.com/Hardt-LLC/hum/actions/workflows/benchmark.yml) runs on an x86-64 Ubuntu VM. It uses `bench/http/bench.sh run -warmup 4096 -requests 32768` for three rotating rounds. Download the `http-benchmark` artifact for the trial data and runner details.
 
-In the [alpha.25 release](https://github.com/Hardt-LLC/hum/releases/tag/v0.1.0-alpha.25), median throughput on this route was 47,866 requests per second for Axum, 47,519 for native Hum and 26,809 for Gin. Native Hum ranged from 47,404 to 47,605. The counter ran on a different VM from the [PostgreSQL comparison](#service-results). Compare servers within this run, not absolute rates across releases or workloads.
+In the [alpha.26 release](https://github.com/Hardt-LLC/hum/releases/tag/v0.1.0-alpha.26), median throughput on this route was 165,375 requests per second for Axum, 151,009 for native Hum and 108,207 for Gin. Native Hum ranged from 137,709 to 151,068. The counter ran on a different VM from the [PostgreSQL comparison](#service-results). Compare servers within this run, not absolute rates across releases or workloads.
 
 ## Limits of the native baseline {#limits}
 

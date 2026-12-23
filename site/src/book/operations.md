@@ -194,7 +194,7 @@ The numeric argument is **seconds per stage**, from 1 to 3600. Two clients issue
 
 **Pass condition:** require a zero exit status, two positive replica counts in each `load` record, and `audit` records for `fenced-standby` and `promoted-primary` with `invalidSlots: 0`. The last line must be `type: pass`, with equal `acknowledgedWrites` and `verifiedReceipts` covering both windows. If piping to `tee`, keep `pipefail` on so an aborted drill cannot appear successful.
 
-In the [alpha.25 results](benchmark.html#service-results), the standby held all 223,060 receipts before promotion. The promoted server held all 461,051 at the final audit. Download [native-failover.jsonl](https://github.com/Hardt-LLC/hum/releases/download/v0.1.0-alpha.25/native-failover.jsonl) to compare each listener’s count with both audits.
+In the [alpha.26 results](benchmark.html#service-results), the standby held all 167,666 receipts before promotion. The promoted server held all 340,361 at the final audit. Download [native-failover.jsonl](https://github.com/Hardt-LLC/hum/releases/download/v0.1.0-alpha.26/native-failover.jsonl) to compare each listener's count with both audits.
 
 This is a **controlled cutover**, not automatic HA. It pauses the load between windows, kills a known primary without restarting it, and changes the apps' socket mounts explicitly. The promoted database has no remaining synchronous standby. The drill does not test automatic election, network partitions, fencing a live machine, uninterrupted service, or arbitrary writes whose replies were lost. In production, establish that the old primary cannot accept writes before promotion, restore redundancy, and reconcile uncertain operations rather than retrying blindly.
 
