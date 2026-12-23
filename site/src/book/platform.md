@@ -4,12 +4,12 @@ Run On-call, a Rattle website and incident API, with SQLite on a private Linux h
 
 ## Start the prebuilt service {#run}
 
-On a trusted **x86-64-v3 Linux** machine, get `hum-linux-amd64.tar.gz` and `SHA256SUMS` from the same [Hum prerelease](https://github.com/Hardt-LLC/hum/releases). Use a new directory, a regular user and a local filesystem. Keep the applications, build cache and loopback network private. Rattle is experimental; do not expose this example to the Internet.
+On a trusted **x86-64-v3 Linux** machine, download the [Linux bundle](https://github.com/Hardt-LLC/hum/releases/download/v0.1.0-alpha.25/hum-linux-amd64.tar.gz) and [SHA256SUMS](https://github.com/Hardt-LLC/hum/releases/download/v0.1.0-alpha.25/SHA256SUMS) from [alpha.25](https://github.com/Hardt-LLC/hum/releases/tag/v0.1.0-alpha.25). Use a new directory, a regular user and a local filesystem. Keep the applications, build cache and loopback network private. Rattle is experimental; do not expose this example to the Internet.
 
 ```sh
 sha256sum --check --ignore-missing SHA256SUMS &&
-  tar -xzf hum-linux-amd64.tar.gz
-cd hum-linux-amd64
+  tar -xzf hum-linux-amd64.tar.gz &&
+  cd hum-linux-amd64
 ./hum --version
 cd incidents
 ../hum routes --json
