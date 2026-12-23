@@ -10,20 +10,26 @@ fn usage() -> io::Error { invalid("Expected serve [PORT], routes [--json], opena
 
 // Walk from the root so another user cannot replace an unchecked ancestor.
 // A sticky shared directory may contain trusted entries, but not the socket.
-pub(super) fn private_parent(path: &str) -> io::Result<()> {
+fn private_directory(path: &str) -> io::Result<fs::Metadata> {
     let unsafe_path = || invalid("Expected an absolute physical path in a caller-owned 0700 directory");
     if !path.starts_with('/') || path.bytes().any(|b| matches!(b, 0 | b'\r' | b'\n')) ||
        path[1..].split('/').any(|part| matches!(part, "" | "." | "..")) { return Err(unsafe_path()); }
-    let (parent, _) = path.rsplit_once('/').ok_or_else(unsafe_path)?;
-    if parent.is_empty() { return Err(unsafe_path()); }
     let uid = linux::geteuid();
     for (i, b) in path.bytes().enumerate() {
         if i == 0 || b != b'/' { continue; }
         let meta = fs::symlink_metadata(&path[..i])?;
         let owner = meta.uid() as isize;
-        if !meta.is_dir() || (owner != 0 && owner != uid) || (meta.mode() & 0o022 != 0 && meta.mode() & 0o1000 == 0) ||
-           (i == parent.len() && (owner != uid || meta.mode() & 0o7777 != 0o700)) { return Err(unsafe_path()); }
+        if !meta.is_dir() || (owner != 0 && owner != uid) || (meta.mode() & 0o022 != 0 && meta.mode() & 0o1000 == 0) { return Err(unsafe_path()); }
     }
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.is_dir() || meta.uid() as isize != uid || meta.mode() & 0o7777 != 0o700 { return Err(unsafe_path()); }
+    Ok(meta)
+}
+
+pub(super) fn private_parent(path: &str) -> io::Result<()> {
+    let Some((parent, name)) = path.rsplit_once('/') else { return Err(invalid("Expected an absolute file path")); };
+    if matches!(name, "" | "." | "..") || name.bytes().any(|b| matches!(b, 0 | b'\r' | b'\n')) { return Err(invalid("Invalid filename")); }
+    private_directory(parent)?;
     Ok(())
 }
 
@@ -36,6 +42,20 @@ pub(super) fn private_socket(path: &str) -> io::Result<()> {
     Ok(())
 }
 
+// Container arguments select fixed mounts. The public serve command resolves
+// custom locations here, before opening a key file or writing any state.
+pub(super) struct Directories<'a> {
+    pub(super) store: &'a str,
+    pub(super) sessions: &'a str,
+    pub(super) objects: &'a str,
+}
+
+pub(super) const MOUNTS: Directories<'static> = Directories { store: "/state", sessions: "/sessions", objects: "/objects" };
+
+fn inside(path: &str, dir: &str) -> bool {
+    path == dir || path.strip_prefix(dir).is_some_and(|rest| rest.starts_with('/'))
+}
+
 struct Settings(Vec<(String, String)>);
 
 impl Settings {
@@ -43,10 +63,32 @@ impl Settings {
         self.0.iter().find(|(name, _)| name.as_str() == key).map(|(_, value)| value.as_str())
     }
 
+    fn directories(&self) -> io::Result<Directories<'_>> {
+        let mut dirs = MOUNTS;
+        let mut selected = Vec::new();
+        for key in ["STORE", "SESSION_DIR", "UPLOAD_DIR"] {
+            let Some(path) = self.get(key) else { continue; };
+            let meta = private_directory(path)?;
+            let id = (meta.dev(), meta.ino());
+            for &(other, previous) in &selected {
+                if id == previous || inside(path, other) || inside(other, path) { return Err(invalid("Use separate native directories")); }
+            }
+            for option in ["KEYS", "PG_SOCKET", "SQLITE_SOCKET", "SQLITE"] {
+                if let Some(other) = self.get(option) {
+                    if inside(other, path) || (option == "SQLITE" && inside(path, other)) { return Err(invalid("Keep native stores separate from keys and database paths")); }
+                }
+            }
+            selected.push((path, id));
+            match key { "STORE" => dirs.store = path, "SESSION_DIR" => dirs.sessions = path, _ => dirs.objects = path }
+        }
+        Ok(dirs)
+    }
+
     fn set(&mut self, name: &[u8], bytes: &[u8], serve: bool) -> io::Result<()> {
         if !name.starts_with(b"HUM_") { return Ok(()); }
         let name = std::str::from_utf8(name).map_err(|_| invalid("Invalid Hum variable name"))?;
         if !serve && matches!(name, "HUM_NATIVE_KEYS" | "HUM_NATIVE_LOGIN" | "HUM_NATIVE_SESSION_TTL" | "HUM_NATIVE_RATE_LIMIT" |
+            "HUM_NATIVE_SESSION_DIR" | "HUM_NATIVE_UPLOAD_DIR" |
             "HUM_NATIVE_WORKERS" | "HUM_NATIVE_TIMING" | "HUM_NATIVE_PG_POOL" | "HUM_NATIVE_PG_READERS" | "HUM_NATIVE_PG_BURST") {
             return Ok(()); // An offline operation has no listeners, sessions, quotas or worker pool.
         }
@@ -59,7 +101,7 @@ impl Settings {
                 "HUM_INSTANCE_ID" | "HUM_VISITS")) { return Err(invalid("Hosted settings are not supported by native commands")); }
             return Ok(());
         };
-        if !matches!(key, "KEYS" | "SESSION_TTL" | "LOGIN" | "RATE_LIMIT" | "WORKERS" | "SQLITE" | "SQLITE_SOCKET" |
+        if !matches!(key, "KEYS" | "SESSION_TTL" | "SESSION_DIR" | "UPLOAD_DIR" | "STORE" | "LOGIN" | "RATE_LIMIT" | "WORKERS" | "SQLITE" | "SQLITE_SOCKET" |
             "PG_PORT" | "PG_SOCKET" | "PG_POOL" | "PG_READERS" | "PG_BURST" | "TIMING") { return Err(invalid("Unsupported HUM_NATIVE_ setting")); }
         let value = std::str::from_utf8(bytes).map_err(|_| invalid("Invalid native setting encoding"))?;
         if value.is_empty() || self.get(key).is_some() { return Err(invalid("Empty or repeated native setting")); }
@@ -71,6 +113,7 @@ impl Settings {
     // put environment values into flag positions; a malformed value must fail.
     fn launch(&self, serve: bool, arg: &[u8], socket: Option<&[u8]>) -> io::Result<Option<Native>> {
         let mut args: Vec<&[u8]> = Vec::new();
+        if !serve && self.get("STORE").is_some() { return Err(invalid("Snapshots do not support SQL migrations")); }
         if serve {
             args.push(b"--hum-local");
             args.push(arg);
@@ -91,7 +134,15 @@ impl Settings {
                 if login != "1" || self.get("SESSION_TTL").is_none() { return Err(invalid("HUM_NATIVE_LOGIN requires 1 and HUM_NATIVE_SESSION_TTL")); }
                 args.push(b"--login");
             }
+            if self.get("SESSION_DIR").is_some() {
+                if self.get("SESSION_TTL").is_none() { return Err(invalid("HUM_NATIVE_SESSION_DIR requires HUM_NATIVE_SESSION_TTL")); }
+                args.push(b"--persist-sessions");
+            }
             if let Some(rate) = self.get("RATE_LIMIT") { args.push(b"--rate-limit"); args.push(rate.as_bytes()); }
+            if self.get("UPLOAD_DIR").is_some() {
+                if self.get("KEYS").is_none() { return Err(invalid("HUM_NATIVE_UPLOAD_DIR requires HUM_NATIVE_KEYS")); }
+                args.push(b"--objects");
+            }
             if let Some(timing) = self.get("TIMING") {
                 if timing != "1" { return Err(invalid("HUM_NATIVE_TIMING must be 1")); }
                 args.push(b"--timing");
@@ -102,8 +153,8 @@ impl Settings {
         let pg = self.get("PG_SOCKET");
         let sqlite = self.get("SQLITE_SOCKET");
         let port = self.get("PG_PORT");
-        if [pg, sqlite, port, self.get("SQLITE")].iter().filter(|v| v.is_some()).count() > 1 {
-            return Err(invalid("Choose only one native database endpoint"));
+        if [pg, sqlite, port, self.get("SQLITE"), self.get("STORE")].iter().filter(|v| v.is_some()).count() > 1 {
+            return Err(invalid("Choose only one database endpoint or snapshot store"));
         }
         if socket.is_some() != self.get("SQLITE").is_some() {
             return Err(invalid("HUM_NATIVE_SQLITE requires the compiled hum supervisor"));
@@ -126,10 +177,11 @@ impl Settings {
             if let Some(path) = sqlite { private_socket(path)?; }
             if let Some(path) = socket.or_else(|| sqlite.map(|p| p.as_bytes())) {
                 args.push(b"--sqlite-socket"); args.push(path);
-            } else if !serve { return Err(invalid("Select a PostgreSQL or SQLite endpoint for migration")); }
+            } else if self.get("STORE").is_some() { args.push(b"--store"); }
+            else if !serve { return Err(invalid("Select a PostgreSQL or SQLite endpoint for migration")); }
         }
         let mut args = args.into_iter();
-        Native::parse(|| args.next())
+        Native::parse_at(|| args.next(), self.directories()?)
     }
 }
 
@@ -173,7 +225,7 @@ pub(super) fn run<'a>(first: &'a [u8], mut next: impl FnMut() -> Option<&'a [u8]
 #[cfg(test)]
 #[test]
 fn standalone_options_do_not_downgrade_to_anonymous_or_ignore_database_limits() {
-    for name in ["HUM_NATIVE_KEY", "HUM_NATIVE_STORE", "HUM_KEYS", "HUM_DATABASE", "HUM_MIGRATIONS_COMPAT"] {
+    for name in ["HUM_NATIVE_KEY", "HUM_NATIVE_STORES", "HUM_KEYS", "HUM_DATABASE", "HUM_MIGRATIONS_COMPAT"] {
         assert!(Settings(Vec::new()).set(name.as_bytes(), b"x", true).is_err());
     }
     let mut settings = Settings(Vec::new());

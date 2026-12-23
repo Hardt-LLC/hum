@@ -9,7 +9,7 @@ const MAX_BYTES: usize = 320;
 const KINDS: &[&str] = &["Note", "Decision", "Question"];
 const CHANNEL: &str = "relay.room";
 
-struct Entry { id: u32, kind: String, body: String }
+struct Entry { id: u32, kind: String, body: String, tag: Option<String> }
 struct Room { entries: VecDeque<Entry> }
 
 fn valid_body(body: &str) -> bool {
@@ -21,13 +21,22 @@ fn content(json: &Json) -> Option<(&str, &str)> {
     if !KINDS.contains(&kind) || !valid_body(body) { return None; }
     Some((kind, body))
 }
+fn valid_tag(tag: &str) -> bool {
+    tag.len() == 32 && tag.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
 impl Entry {
-    fn json(&self) -> Json {
-        Json::object(vec![("id", Json::u32(self.id)), ("kind", Json::string(&self.kind)), ("body", Json::string(&self.body))])
+    fn json(&self, stored: bool) -> Json {
+        let id = ("id", Json::u32(self.id));
+        let kind = ("kind", Json::string(&self.kind));
+        let body = ("body", Json::string(&self.body));
+        match (stored, &self.tag) {
+            (true, Some(tag)) => Json::object(vec![id, kind, body, ("tag", Json::string(tag))]),
+            _ => Json::object(vec![id, kind, body]),
+        }
     }
 }
 impl Snapshot for Room {
-    fn snapshot(&self) -> Json { Json::Array(self.entries.iter().map(Entry::json).collect()) }
+    fn snapshot(&self) -> Json { Json::Array(self.entries.iter().map(|e| e.json(true)).collect()) }
     fn restore(value: &Json) -> Option<Self> {
         let Json::Array(rows) = value else { return None; };
         if rows.len() > RETAIN { return None; }
@@ -37,7 +46,16 @@ impl Snapshot for Room {
             let id = row.get("id")?.as_u32()?;
             if id == 0 || previous.is_some_and(|n| n.checked_add(1) != Some(id)) { return None; }
             let (kind, body) = content(row)?;
-            entries.push_back(Entry { id, kind: kind.to_string(), body: body.to_string() });
+            // Older rooms did not persist correlation tags. Preserve their canonical shape.
+            let tag = match row.get("tag") {
+                None => None,
+                Some(value) => {
+                    let tag = value.as_str()?;
+                    if !valid_tag(tag) || entries.iter().any(|e: &Entry| e.tag.as_deref() == Some(tag)) { return None; }
+                    Some(tag.to_string())
+                },
+            };
+            entries.push_back(Entry { id, kind: kind.to_string(), body: body.to_string(), tag });
             previous = Some(id);
         }
         Some(Room { entries })
@@ -48,14 +66,12 @@ fn main() -> std::io::Result<()> {
     let native = Native::from_args()?;
     let mut app = Router::new(Room { entries: VecDeque::new() });
     app.read("/", home);
-    app.read("/history", |room, _| Response::json(200, room.snapshot()));
+    app.read("/history", |room, _| Response::json(200, Json::Array(room.entries.iter().map(|e| e.json(false)).collect())));
     app.read("/socket", |_, _| Response::websocket(CHANNEL));
+    app.read("/events", |_, _| Response::events(CHANNEL));
     app.try_post("/socket", submit);
     match native {
-        Some(native) => {
-            app.read("/events", |_, _| Response::events(CHANNEL));
-            native.script(include_str!("app.js")).stylesheet(include_str!("app.css")).serve_stored(app)
-        },
+        Some(native) => native.script(include_str!("app.js")).stylesheet(include_str!("app.css")).serve_stored(app),
         None => app.run_stored(),
     }
 }
@@ -66,15 +82,19 @@ fn submit(room: &mut Room, req: &Request) -> Result<Response, Response> {
     let Json::Object(fields) = &message else { return Err(invalid()); };
     if fields.len() != 3 { return Err(invalid()); }
     let (kind, body) = content(&message).ok_or_else(invalid)?;
-    // A disposable correlation tag lets the sender recognize its own echo even if two people
-    // post the same text. It is neither an identity nor an idempotency key.
-    let tag = message.get("tag").and_then(Json::as_str).filter(|s| {
-        s.len() == 32 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    }).ok_or_else(invalid)?;
+    let tag = message.get("tag").and_then(Json::as_str).filter(|s| valid_tag(s)).ok_or_else(invalid)?;
+    // A browser can transparently repeat a POST on a new connection after losing
+    // the response. Check under the same write lock that assigns the next ID.
+    if let Some(saved) = room.entries.iter().find(|e| e.tag.as_deref() == Some(tag)) {
+        if saved.kind != kind || saved.body != body {
+            return Err(Response::error(409, "This tag already identifies a different update."));
+        }
+        return Ok(Response::empty(204));
+    }
     let id = room.entries.back().map_or(0, |row| row.id).checked_add(1)
         .ok_or_else(|| Response::error(409, "This room has run out of update numbers."))?;
-    let entry = Entry { id, kind: kind.to_string(), body: body.to_string() };
-    let event = Json::object(vec![("tag", Json::string(tag)), ("entry", entry.json())]);
+    let entry = Entry { id, kind: kind.to_string(), body: body.to_string(), tag: Some(tag.to_string()) };
+    let event = Json::object(vec![("tag", Json::string(tag)), ("entry", entry.json(false))]);
     if room.entries.len() == RETAIN { room.entries.pop_front(); }
     room.entries.push_back(entry);
     Ok(Response::publish(CHANNEL, &event.encode()))

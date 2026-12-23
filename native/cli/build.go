@@ -13,17 +13,12 @@ import (
 	"syscall"
 )
 
-func build(check bool) error {
-	return checkedBuild(check, func(cmd *exec.Cmd) error {
-		cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stderr, os.Stderr
-		return cmd.Run()
-	}, publishApp)
+func runBazel(cmd *exec.Cmd) error {
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stderr, os.Stderr
+	return cmd.Run()
 }
 
-// Reuse exactly the CLI's toolchain, target selection and verdict checks. Dev
-// owns the command lifecycle and checks its source revision just before rename.
-func checkedBuild(check bool, run func(*exec.Cmd) error, publish func(string) error) error {
-	rattle := os.Getenv("HUM_LOCAL_RATTLE")
+func localToolchain(rattle string) error {
 	if runtime.GOOS != "linux" || runtime.GOARCH != "amd64" || !filepath.IsAbs(rattle) {
 		return errors.New("local builds require Linux x86-64, Bazel and HUM_LOCAL_RATTLE pointing to a trusted absolute Rattle checkout")
 	}
@@ -33,11 +28,19 @@ func checkedBuild(check bool, run func(*exec.Cmd) error, publish func(string) er
 	if st, err := os.Stat(filepath.Join(rattle, "build/checked")); err != nil || !st.IsDir() {
 		return errors.New("missing HUM_LOCAL_RATTLE/build/checked")
 	}
-	for _, f := range []string{filepath.Join(rattle, "MODULE.bazel"), "MODULE.bazel", "app/BUILD.bazel"} {
+	return nonemptyInputs(filepath.Join(rattle, "MODULE.bazel"))
+}
+
+func nonemptyInputs(names ...string) error {
+	for _, f := range names {
 		if st, err := os.Stat(f); err != nil || !st.Mode().IsRegular() || st.Size() == 0 {
 			return fmt.Errorf("expected nonempty build input: %s", f)
 		}
 	}
+	return nil
+}
+
+func unmanagedProject() error {
 	for _, f := range []string{"hum-packages.lock", "hum_packages"} {
 		if _, err := os.Lstat(f); !errors.Is(err, fs.ErrNotExist) {
 			if err != nil {
@@ -45,6 +48,22 @@ func checkedBuild(check bool, run func(*exec.Cmd) error, publish func(string) er
 			}
 			return errors.New("managed dependencies require verification with the existing project launcher")
 		}
+	}
+	return nil
+}
+
+// Dev owns the command lifecycle and checks its source revision just before
+// publication. Pack consumes the same checked candidate, not a previous build.
+func checkedBuild(check bool, run func(*exec.Cmd) error, publish func(string) error) error {
+	rattle := os.Getenv("HUM_LOCAL_RATTLE")
+	if err := localToolchain(rattle); err != nil {
+		return err
+	}
+	if err := nonemptyInputs("MODULE.bazel", "app/BUILD.bazel"); err != nil {
+		return err
+	}
+	if err := unmanagedProject(); err != nil {
+		return err
 	}
 	stage, err := os.MkdirTemp("", "hum-bazel-*")
 	if err != nil {
@@ -74,20 +93,29 @@ func publishApp(source string) error {
 	return publishCurrentApp(source, "", nil)
 }
 
-func publishCurrentApp(source, pin string, beforePublish func() error) (err error) {
+func openCheckedApp(source string) (*os.File, int64, error) {
 	if st, err := os.Stat(source + ".verdict"); err != nil || !st.Mode().IsRegular() || st.Size() == 0 {
-		return errors.New("missing or empty Rattle verdict; previous executable was not changed")
+		return nil, 0, errors.New("missing or empty Rattle verdict; previous executable was not changed")
 	}
 	// The private Bazel symlink prefix intentionally references the output base.
 	f, err := os.OpenFile(source, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
+		return nil, 0, err
+	}
+	st, err := f.Stat()
+	if err != nil || !st.Mode().IsRegular() || st.Mode().Perm()&0111 == 0 || st.Size() == 0 {
+		f.Close()
+		return nil, 0, errors.New("expected a nonempty executable from Bazel")
+	}
+	return f, st.Size(), nil
+}
+
+func publishCurrentApp(source, pin string, beforePublish func() error) (err error) {
+	f, size, err := openCheckedApp(source)
+	if err != nil {
 		return err
 	}
 	defer f.Close()
-	st, err := f.Stat()
-	if err != nil || !st.Mode().IsRegular() || st.Mode().Perm()&0111 == 0 || st.Size() == 0 {
-		return errors.New("expected a nonempty executable from Bazel")
-	}
 	r, err := os.OpenRoot(".")
 	if err != nil {
 		return err
@@ -113,7 +141,7 @@ func publishCurrentApp(source, pin string, beforePublish func() error) (err erro
 	}
 	defer r.Remove(name)
 	n, err := io.Copy(out, f)
-	if err == nil && n != st.Size() {
+	if err == nil && n != size {
 		err = errors.New("build output changed while copying")
 	}
 	if err == nil {

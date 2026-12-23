@@ -166,6 +166,47 @@ test('HTTP publishing isolates channels and frames multiline text as SSE data', 
   assert.deepEqual(data, ['data: first', 'data: event: still data', 'data: ']);
 });
 
+for (const [transport, payload, count] of [
+  ['WS', 'x'.repeat(16384), 8], ['SSE', '\n'.repeat(16384), 2], ['WS', '', 65], ['SSE', '', 65],
+]) test(`${transport} disconnects a stalled reader on ${payload ? 'framed bytes' : 'message count'}`, async t => {
+  let blocked;
+  const {origin, streams} = await listener(t, (req, res, streams) => {
+    if (req.headers.slow) blocked = req.socket;
+    return streams.reply(req, res, req.url === '/events' ? events : socketReply, {active: () => true});
+  });
+  if (transport === 'WS') await connect(t, origin, {slow: 'yes'});
+  else (await http(origin, '/events', {slow: 'yes'})).resume();
+  // Keep real writes outstanding without depending on OS TCP buffer sizes.
+  blocked.cork();
+  const disconnected = once(blocked, 'close', {signal: AbortSignal.timeout(1500)});
+  for (let n = 0; n < count; n++) await (await streams.publication(publish(payload), () => true))();
+  await disconnected;
+  const healthy = await connect(t, origin);
+  const next = once(healthy, 'message', {signal: signal()});
+  await (await streams.publication(publish('still live'), () => true))();
+  assert.equal((await next)[0].toString(), 'still live');
+});
+
+test('a queued publication cannot pass a WS credential check made before revocation', async t => {
+  let blocked, allowed = true;
+  const {origin, streams} = await listener(t, (req, res, streams) => {
+    blocked = req.socket;
+    return streams.reply(req, res, socketReply, {active: () => allowed});
+  });
+  const subscriber = await connect(t, origin), received = [];
+  subscriber.on('message', b => received.push(b.toString()));
+  const closed = once(subscriber, 'close', {signal: signal()});
+  const commit = async body => (await streams.publication(publish(body), () => true))();
+  blocked.cork();
+  await commit('before revocation');
+  await new Promise(resolve => setImmediate(resolve)); // Let the first, authorized write reach the cork.
+  await commit('not authorized for delivery');
+  allowed = false;
+  blocked.uncork();
+  assert.equal((await closed)[0], 1008);
+  assert.deepEqual(received, ['before revocation']);
+});
+
 test('a shared subscriber limit releases capacity after disconnect', async t => {
   let observeClose;
   const disconnected = new Promise(resolve => { observeClose = resolve; });

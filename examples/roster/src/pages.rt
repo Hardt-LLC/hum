@@ -115,8 +115,8 @@ fn header(ui: &mut Page, org: &Json, active: &str, title: &str, intro: &str) {
     });
     ui.el(Div).class("tabs-row").with(|ui| {
         ui.el(Nav).class("tabs").label("Organization sections").with(|ui| {
-            for (area,label) in [("","Overview"),("members","Members"),("invitations","Sent invitations"),("services","Services"),("audit","Audit log")] {
-                if area != "invitations" || txt(org,"role") == "owner" {
+            for (area,label) in [("","Overview"),("members","Members"),("invitations","Sent invitations"),("service-accounts","Service accounts"),("services","Services"),("audit","Audit log")] {
+                if !matches!(area,"invitations" | "service-accounts") || txt(org,"role") == "owner" {
                     let link = ui.el(A).href(&section_path(&base,area));
                     if area == active { link.attr(Attr::AriaCurrent,"page").text(label); } else { link.text(label); }
                 }
@@ -153,6 +153,7 @@ pub(super) fn register(req: &Request, org: &Json, section: Section, rows: &[Json
     let (area,title,intro) = match section {
         Section::Members => ("members","Member register","Check who can read or maintain this organization and when their access was last reviewed."),
         Section::Invitations => ("invitations","Sent invitations","Track offers of reviewer access. A pending invitation does not give the recipient access to this register."),
+        Section::Machines => ("service-accounts","Service accounts","Manage the machines allowed to read or maintain this organization's services. These grants do not give membership or access to audit records."),
         Section::Services => ("services","Service directory","Look up the team or contact channel responsible for each service."),
         Section::Audit => ("audit","Audit log","The permanent record of access decisions and service changes, newest first."),
     };
@@ -161,14 +162,16 @@ pub(super) fn register(req: &Request, org: &Json, section: Section, rows: &[Json
         header(ui,org,area,title,intro);
         ui.el(Div).class("spread").with(|ui| {
             ui.el(Section).with(|ui| {
-                kicker(ui,"01  /  Entries"); ui.el(H2).text(match section { Section::Members => "Active members",Section::Invitations => "Pending invitations",Section::Services => "Registered services",Section::Audit => "Recorded changes" });
+                kicker(ui,"01  /  Entries"); ui.el(H2).text(match section { Section::Members => "Active members",Section::Invitations => "Pending invitations",Section::Machines => "Active service accounts",Section::Services => "Registered services",Section::Audit => "Recorded changes" });
                 if rows.is_empty() { empty(ui,"No entries on this page.",match section {
                     Section::Invitations => "Send an invitation using your teammate's public account ID. Completed invitations appear in the audit log.",
+                    Section::Machines => "Grant a dedicated account access to this directory. Revoked grants remain in the audit log.",
                     Section::Services if editable(role) => "Add a service with the name of its team or support channel.",
                     Section::Services => "An editor or the owner can add a service and its contact.", _ => "Open the section again to see its newest entries.",
                 }); }
                 else { ui.el(Ol).class("list ledger").with(|ui| { for row in rows { ui.el(Li).with(|ui| match section {
                     Section::Members => member_row(ui,req,row,&path,role == "owner"),
+                    Section::Machines => machine_row(ui,row,&path),
                     Section::Invitations => { let target = txt(row,"account"); let rev = num(row,"revision");
                         kicker(ui,&format!("Invitation {:04}",rev)); ui.el(H3).text("Invited account"); account_id(ui,target);
                         ui.el(Div).class("decisions").with(|ui| { decision_form(ui,&format!("{}/{}/cancel",path,target),rev,"Cancel invitation",true); }); },
@@ -183,6 +186,8 @@ pub(super) fn register(req: &Request, org: &Json, section: Section, rows: &[Json
                     Section::Members if role == "owner" => { kicker(ui,"02  /  Access control"); ui.el(H2).text("Add a member");
                         ui.el(P).text("This direct grant gives reviewer access immediately, without acceptance. To let your teammate decide, send an invitation instead."); add_form(ui,&path,"");
                         ui.el(A).class("more").href(&format!("{}/invitations",org_path(num(org,"id")))).text("Manage invitations"); },
+                    Section::Machines => { kicker(ui,"02  /  Machine access"); ui.el(H2).text("Grant directory access");
+                        ui.el(P).text("Ask your operator for the public ID of a new machine-only account. Verify the ID and organization before granting access. Never paste a bearer key."); machine_form(ui,&path); },
                     Section::Invitations => { kicker(ui,"02  /  Offer access"); ui.el(H2).text("Invite a reviewer");
                         ui.el(P).text("Ask for the account ID, not a sign-in key. Your teammate can accept or decline in their directory."); invite_form(ui,&path); },
                     Section::Services if editable(role) => { kicker(ui,"02  /  Intake"); ui.el(H2).text("Register a service");
@@ -200,6 +205,30 @@ fn add_form(ui: &mut Page, path: &str, account: &str) {
 }
 fn invite_form(ui: &mut Page, path: &str) {
     ui.post(path).with(|ui| { field(ui,"account","Recipient account ID (starts with acct_)","","69"); ui.el(Button).text("Send invitation"); });
+}
+fn machine_form(ui: &mut Page, path: &str) {
+    ui.post(path).with(|ui| {
+        field(ui,"account","Service account ID (starts with acct_)","","69");
+        ui.el(Div).class("field").with(|ui| {
+            ui.el(Label).attr(Attr::For,"scope").text("Directory access");
+            ui.el(Select).attr(Attr::Id,"scope").attr(Attr::Name,"scope").with(|ui| {
+                ui.el(Choice).attr(Attr::Value,"read").text("Read services"); ui.el(Choice).attr(Attr::Value,"write").text("Read and write services");
+            });
+        });
+        ui.el(Button).text("Grant service access");
+    });
+}
+fn machine_row(ui: &mut Page, row: &Json, path: &str) {
+    let id = txt(row,"account"); let scope = txt(row,"scope"); let rev = num(row,"revision"); let base = format!("{}/{}",path,id);
+    kicker(ui,&format!("Access decision {:04}",rev)); ui.el(H3).text(if scope == "read" { "Read services" } else { "Read and write services" }); account_id(ui,id);
+    ui.disclosure("Change directory access",false,None,|ui| {
+        let (next,label) = if scope == "read" { ("write","Allow service writes") } else { ("read","Make read-only") };
+        ui.post(&format!("{}/scope",base)).with(|ui| { hidden(ui,"revision",&rev.to_string()); hidden(ui,"scope",next); ui.el(Button).class("outline").text(label); });
+        ui.disclosure("Remove this grant",false,None,|ui| {
+            ui.el(P).text("Revocation permanently stops directory access for this account ID. To grant access again, ask your operator for a new identity, not a rotated key.");
+            ui.post(&format!("{}/revoke",base)).with(|ui| { hidden(ui,"revision",&rev.to_string()); ui.el(Button).class("danger").text("Revoke service access"); });
+        });
+    });
 }
 fn member_row(ui: &mut Page, req: &Request, row: &Json, path: &str, manages: bool) {
     let id = txt(row,"account"); let role = txt(row,"role");
@@ -223,6 +252,7 @@ fn event_row(ui: &mut Page, row: &Json) {
     let event = txt(row,"event");
     ui.el(Div).class("entry-head").with(|ui| { kicker(ui,&format!("Entry {:04}",num(row,"revision"))); ui.el(Time).text(txt(row,"recorded")); });
     ui.el(H3).text(match event { "organization.created" => "Organization opened", "member.added" => "Member added", "member.role" => "Role changed", "member.reviewed" => "Access reviewed", "member.revoked" => "Access revoked", "service.added" => "Service registered", "service.edited" => "Service updated",
+        "machine.granted" => "Service account granted access", "machine.scope" => "Service account scope changed", "machine.revoked" => "Service account revoked",
         "invitation.sent" => "Invitation sent", "invitation.canceled" => "Invitation canceled", "invitation.accepted" => "Invitation accepted", "invitation.declined" => "Invitation declined", _ => event });
     ui.el(P).text(txt(row,"detail"));
     ui.disclosure("Record details",false,None,|ui| { ui.el(Dl).class("facts").with(|ui| {
@@ -253,7 +283,7 @@ fn return_path(req: &Request, code: u16) -> String {
     if matches!(code,401 | 403 | 404) { return "/".to_string(); }
     if req.path().starts_with("/invitations/") { return "/invitations".to_string(); }
     if let Some(org) = req.params().u32("org") {
-        let area = if req.path().contains("/members") { "members" } else if req.path().contains("/services") { "services" } else if req.path().contains("/invitations") { "invitations" } else { "" };
+        let area = if req.path().contains("/members") { "members" } else if req.path().contains("/services") { "services" } else if req.path().contains("/invitations") { "invitations" } else if req.path().contains("/service-accounts") { "service-accounts" } else { "" };
         return section_path(&org_path(org),area);
     }
     "/".to_string()
@@ -267,6 +297,7 @@ fn notice_body(ui: &mut Page, req: &Request, code: u16, message: &str) {
             if req.path() == "/orgs" { org_form(ui,draft("name")); }
             else if req.path().ends_with("/members") { add_form(ui,req.path(),""); }
             else if req.path().ends_with("/invitations") { invite_form(ui,req.path()); }
+            else if req.path().ends_with("/service-accounts") { machine_form(ui,req.path()); }
             else if req.path().contains("/services") { service_form(ui,req.path(),draft("name"),draft("contact"),req.form().and_then(|f| f.single("revision"))); }
         }
         ui.el(A).class("more").href(&return_path(req,code)).text("Return to register");

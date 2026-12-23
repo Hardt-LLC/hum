@@ -42,6 +42,10 @@ impl From<JoinKey> for JoinKeys {
 #[derive(Clone, Copy)]
 pub struct Relation { left: Table, right: Table, keys: JoinKeys, outer: bool }
 
+/// A child-to-parent relationship shared by a table declaration and its queries.
+#[derive(Clone, Copy)]
+pub struct ForeignKey { relation: Relation, cascade: bool }
+
 #[derive(Clone, Copy)]
 enum Constraint { Required, Optional, PrimaryKey }
 
@@ -53,6 +57,8 @@ pub enum Migration<'a> {
     History(&'a [(&'static str, &'static str)]),
     Sql(&'static str, &'static str),
     Create(&'static str, Table, &'a [Definition]),
+    /// Create a table with references to previously declared primary or unique keys.
+    CreateRelated(&'static str, Table, &'a [Definition], &'a [ForeignKey]),
     AddColumn(&'static str, Table, AddedColumn<'a>),
     Index(&'static str, &'static str, Table, &'a [Column]),
     /// Enforce uniqueness of a tuple (use required columns for a non-null key).
@@ -123,6 +129,11 @@ impl Table {
         Select::new(Source::Single(self, columns))
     }
 
+    /// Declare one or two child-to-parent equalities. Parent deletes are blocked by default.
+    pub fn references(self, parent: Table, keys: impl Into<JoinKeys>) -> ForeignKey {
+        ForeignKey { relation: self.inner_join(parent, keys), cascade: false }
+    }
+
     pub fn inner_join(self, right: Table, keys: impl Into<JoinKeys>) -> Relation {
         Relation { left: self, right, keys: keys.into(), outer: false }
     }
@@ -131,7 +142,7 @@ impl Table {
         Relation { left: self, right, keys: keys.into(), outer: true }
     }
 
-    pub(crate) fn create_sql(self, definitions: &[Definition]) -> Option<String> {
+    fn table_columns_sql(self, definitions: &[Definition]) -> Option<String> {
         if !self.columns(definitions, |d| d.column) { return None; }
         let mut sql = format!("CREATE TABLE {}(", self.name);
         let mut primary = false;
@@ -149,6 +160,30 @@ impl Table {
                     sql.push_str(" PRIMARY KEY NOT NULL");
                 }
             }
+        }
+        Some(sql)
+    }
+
+    pub(crate) fn create_sql(self, definitions: &[Definition]) -> Option<String> {
+        let mut sql = self.table_columns_sql(definitions)?;
+        sql.push(')');
+        Some(sql)
+    }
+
+    pub(crate) fn create_related_sql(self, definitions: &[Definition], refs: &[ForeignKey], previous: &[Migration<'_>]) -> Option<String> {
+        if refs.is_empty() || refs.len() > 64 { return None; }
+        let mut sql = self.table_columns_sql(definitions)?;
+        for (i, fk) in refs.iter().enumerate() {
+            let r = fk.relation;
+            if r.left.name != self.name || !r.valid() || !r.keys.all(|pair| definitions.iter().any(|d| model::same_column(d.column, pair.0))) ||
+                refs[..i].iter().any(|prior| r.keys.same_child_columns(prior.relation.keys)) || !fk.has_unique_parent(previous) { return None; }
+            sql.push_str(",FOREIGN KEY (");
+            r.keys.column_list(&mut sql, |pair| pair.0);
+            sql.push_str(") REFERENCES "); sql.push_str(r.right.name); sql.push('(');
+            r.keys.column_list(&mut sql, |pair| pair.1);
+            sql.push(')');
+            if fk.cascade { sql.push_str(" ON DELETE CASCADE"); }
+            if sql.len() >= 8192 { return None; }
         }
         sql.push(')');
         Some(sql)
@@ -374,6 +409,21 @@ impl JoinKey {
 impl JoinKeys {
     fn all(self, test: impl Fn(JoinKey) -> bool) -> bool { test(self.first) && self.second.map_or(true, test) }
 
+    fn reversed(self) -> Self {
+        let flip = |JoinKey(a, b)| JoinKey(b, a);
+        Self { first: flip(self.first), second: self.second.map(flip) }
+    }
+
+    fn same_child_columns(self, other: Self) -> bool {
+        self.second.is_some() == other.second.is_some() && self.all(|pair| pair.0.name == other.first.0.name ||
+            other.second.is_some_and(|p| pair.0.name == p.0.name))
+    }
+
+    fn column_list(self, sql: &mut String, column: impl Fn(JoinKey) -> Column) {
+        sql.push_str(column(self.first).name);
+        if let Some(pair) = self.second { sql.push(','); sql.push_str(column(pair).name); }
+    }
+
     fn valid(self, left: Table, right: Table) -> bool {
         left.valid() && right.valid() && left.name != right.name &&
             self.all(|pair| pair.0.belongs(left) && pair.1.belongs(right)) &&
@@ -388,6 +438,50 @@ impl JoinKeys {
     fn write(self, sql: &mut String) {
         self.first.write(sql);
         if let Some(pair) = self.second { sql.push_str(" AND "); pair.write(sql); }
+    }
+}
+
+impl ForeignKey {
+    pub fn on_delete_cascade(mut self) -> Self { self.cascade = true; self }
+
+    /// Inner join from the referencing row to its parent, using the migration's exact key.
+    pub fn join_parent(self) -> Relation { self.relation }
+
+    /// Start with the parent; retain parents without children. Both key components are reversed together.
+    pub fn left_join_children(self) -> Relation {
+        let r = self.relation;
+        r.right.left_join(r.left, r.keys.reversed())
+    }
+
+    // SQLite can accept an invalid foreign key at CREATE time and fail much later at DML time.
+    // Require portable evidence of uniqueness; raw SQL is not a schema description we can inspect.
+    fn has_unique_parent(self, previous: &[Migration<'_>]) -> bool {
+        let r = self.relation;
+        let keys = r.keys;
+        let mut unique = false;
+        for step in previous {
+            match step {
+                Migration::Create(_, table, defs) | Migration::CreateRelated(_, table, defs, _) if table.name == r.right.name => {
+                    for d in *defs {
+                        if !keys.agrees(d.column) { return false; }
+                        if keys.second.is_none() && model::same_column(d.column, keys.first.1) && matches!(d.constraint, Constraint::PrimaryKey) {
+                            unique = true;
+                        }
+                    }
+                }
+                Migration::AddColumn(_, table, added) if table.name == r.right.name && !keys.agrees(added.0) => return false,
+                Migration::UniqueIndex(_, _, table, columns) if table.name == r.right.name => {
+                    if !columns.iter().all(|&column| keys.agrees(column)) { return false; }
+                    unique |= match (*columns, keys.second) {
+                        ([a], None) => model::same_column(*a, keys.first.1),
+                        ([a, b], Some(pair)) => model::same_column(*a, keys.first.1) && model::same_column(*b, pair.1),
+                        _ => false,
+                    };
+                }
+                _ => (),
+            }
+        }
+        unique
     }
 }
 
@@ -800,6 +894,55 @@ mod tests {
         assert!(relation.select(&[(third.integer("id").column(), "third_id")]).inner_join(third, third_key).build().is_some());
         let wrong_kind = scope.matches(third.text("scope")).and(OTHER.text("local_id").matches(third.text("id")));
         assert!(relation.select(&fields).left_join(third, wrong_kind).build().is_none());
+    }
+
+    #[test]
+    fn related_tables_require_an_earlier_typed_unique_target_and_matching_child_definitions() {
+        let parent_id = OTHER.integer("id");
+        let scope = OTHER.text("scope");
+        let tenant = NOTES.text("tenant");
+        let local = NOTES.integer("local_id");
+        let defs = [ID.column().primary_key(), tenant.column().required(), local.column().required()];
+        let parent_defs = [parent_id.column().primary_key(), scope.column().required()];
+        let target = [scope.column(), parent_id.column()];
+        let keys = tenant.matches(scope).and(local.matches(parent_id));
+        let fk = NOTES.references(OTHER, keys).on_delete_cascade();
+        let single = NOTES.references(OTHER, ID.matches(parent_id));
+        let build = |defs: &[Definition], unique: &[Column], refs: &[ForeignKey]| crate::sql::migration_steps(&[
+            Migration::Create("parent", OTHER, &parent_defs), Migration::UniqueIndex("key", "other_scoped", OTHER, unique),
+            Migration::CreateRelated("child", NOTES, defs, refs),
+        ], false);
+        assert!(build(&defs, &target, &[single, fk]).unwrap().contains("FOREIGN KEY (id) REFERENCES other(id),FOREIGN KEY (tenant,local_id) REFERENCES other(scope,id) ON DELETE CASCADE"));
+        assert!(build(&defs, &target[..1], &[fk]).is_err());
+        assert!(build(&defs, &[parent_id.column(), scope.column()], &[fk]).is_err());
+        assert!(build(&defs[..2], &target, &[fk]).is_err());
+        assert!(build(&[tenant.column().required(), NOTES.text("local_id").column().required()], &target, &[fk]).is_err());
+        let wrong_kind = NOTES.references(OTHER, tenant.matches(OTHER.text("id")));
+        assert!(build(&defs, &[OTHER.text("id").column()], &[wrong_kind]).is_err());
+        let reversed = NOTES.references(OTHER, local.matches(parent_id).and(tenant.matches(scope)));
+        for bad in [fk, reversed, OTHER.references(NOTES, keys), NOTES.references(NOTES, keys),
+            NOTES.references(OTHER, tenant.matches(scope).and(tenant.matches(OTHER.text("extra")))),
+            NOTES.references(OTHER, local.matches(parent_id).and(ID.matches(parent_id))),
+            NOTES.references(OTHER, tenant.matches(scope).and(local.matches(Table::new("third").integer("id"))))] {
+            assert!(build(&defs, &target, &[fk, bad]).is_err());
+        }
+        assert!(crate::sql::migration_steps(&[Migration::CreateRelated("child", NOTES, &defs, &[single]),
+            Migration::Create("parent", OTHER, &parent_defs)], false).is_err());
+        assert!(build(&defs, &target, &[]).is_err());
+    }
+
+    #[test]
+    fn inverse_foreign_key_joins_keep_unmatched_parents_and_both_scoped_components() {
+        let scope = OTHER.text("scope");
+        let local = OTHER.integer("local_id");
+        let fk = NOTES.references(OTHER, BODY.matches(scope).and(ID.matches(local)));
+        let fields = [(scope.column(), "tenant"), (ID.column(), "matched")];
+        let stmt = fk.left_join_children().select(&fields).filter(scope.eq("north")).build().unwrap();
+        assert_eq!(stmt.sql, "SELECT other.scope AS tenant,notes.id AS matched FROM other LEFT JOIN notes ON other.scope = notes.body AND other.local_id = notes.id WHERE other.scope = ?");
+        assert_eq!(stmt.params, vec![Json::string("north")]);
+        let bad = NOTES.references(OTHER, BODY.matches(scope).and(local.matches(ID)));
+        assert!(bad.left_join_children().select(&fields).build().is_none());
+        assert!(bad.join_parent().select(&fields).build().is_none());
     }
 
     #[test]

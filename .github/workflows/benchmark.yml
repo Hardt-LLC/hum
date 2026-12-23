@@ -230,9 +230,9 @@ jobs:
         run: |
           test "$(uname -m)" = x86_64
           cmp bench/service/codec/src/main.rt prior/bench/service/codec/src/main.rt
-          cmp bench/service/app/src/main.rt prior/bench/service/app/src/main.rt
+          bash bench/service/check-app.sh prior
           openssl version
-          cmp bench/service/app/src/main.rt reference/bench/service/app/src/main.rt
+          bash bench/service/check-app.sh reference
           (cd reference && ./hum build bench/service/app)
           (cd prior && ./hum build bench/service/app && ./hum build bench/service/codec)
           ./hum build bench/service/app

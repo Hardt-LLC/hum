@@ -219,6 +219,8 @@ fn parse_roles(roles: &str) -> Option<&str> {
 }
 
 impl Entry {
+    fn machine_only(&self) -> bool { self.roles.split(',').any(|role| role == "machine-only") }
+
     fn new(user: &str, roles: &str, key: [u8; KEY_BYTES]) -> Self {
         let raw = std::str::from_utf8(&key).unwrap();
         let subject = digest::sha256(format!("hum-account-v1\0{}\0{}", user, raw).as_bytes());
@@ -285,7 +287,8 @@ fn same_key(stored: &[u8; KEY_BYTES], supplied: &[u8]) -> bool {
 
 impl Keys {
     #[unconfined]
-    pub(super) fn load(ttl: usize, rate: usize, login: bool, persistent: bool, path: &str) -> io::Result<Self> {
+    pub(super) fn load(ttl: usize, rate: usize, login: bool, sessions: Option<&str>, path: &str) -> io::Result<Self> {
+        let persistent = sessions.is_some();
         if ((login || persistent) && ttl == 0) || ttl > 3600 { return Err(invalid()); }
         let bytes = read_table(path).map_err(|_| invalid())?;
         let mut keys = Self::parse(std::str::from_utf8(&bytes).map_err(|_| invalid())?).ok_or_else(invalid)?;
@@ -294,7 +297,7 @@ impl Keys {
             // The last window is shared by the application's opt-in health probes.
             let windows = if rate != 0 { vec![(0, 0); keys.entries.len() + 1] } else { Vec::new() };
             let mut state = State { sessions: Vec::new(), serial: 0, windows, start: Instant::now(), failures: (0, 0), disk: None, failed: false };
-            if persistent { state.disk = Some(durable::Disk::open(&keys.entries, &mut state, ttl as u64, login)?); }
+            if let Some(dir) = sessions { state.disk = Some(durable::Disk::open(dir, &keys.entries, &mut state, ttl as u64, login)?); }
             keys.policy = Some(Policy { ttl: ttl as u64, rate, login, persistent, state: Mutex::new(state) });
         }
         Ok(keys)
@@ -397,6 +400,7 @@ impl Keys {
         if state.failures.1 >= FAILED_PER_MINUTE { return Err(429); }
         let Some(key) = self.machine(raw) else { state.failures.1 += 1; return Err(401); };
         state.charge(key, now, policy.rate)?;
+        if self.entries[key].machine_only() { return Err(403); }
         state.issue(key, now, policy.ttl, Some(head.host))
     }
 
@@ -497,7 +501,7 @@ impl Keys {
             if target != SESSION_PATH || length != 0 { return Err(400); }
             if method == "DELETE" { return Err(403); }
             if method != "POST" { return Ok(not_allowed("POST, DELETE")); }
-            if index.is_some() { return Err(403); }
+            if index.is_some() || self.entries[lease.key].machine_only() { return Err(403); }
             return Ok(state.issue(lease.key, now, policy.ttl, None).unwrap_or_else(|status| Admission::Control(Response::error(status, super::reason(status)), None)));
         }
         Ok(self.principal(lease))

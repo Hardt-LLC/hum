@@ -4,7 +4,7 @@ Run the On-call incident API or [Roster’s organization directory](roster.html)
 
 ## Start the prebuilt service {#run}
 
-On a trusted **x86-64-v3 Linux** machine, download the [Linux bundle](https://github.com/Hardt-LLC/hum/releases/download/v0.1.0-alpha.27/hum-linux-amd64.tar.gz) and [SHA256SUMS](https://github.com/Hardt-LLC/hum/releases/download/v0.1.0-alpha.27/SHA256SUMS) from [alpha.27](https://github.com/Hardt-LLC/hum/releases/tag/v0.1.0-alpha.27). Use a new directory, a regular user and a local filesystem. Keep the applications, build cache and loopback network private. Rattle is experimental; do not expose this example to the Internet.
+On a trusted **x86-64-v3 Linux** machine, download the [Linux bundle](https://github.com/Hardt-LLC/hum/releases/download/v0.1.0-alpha.28/hum-linux-amd64.tar.gz) and [SHA256SUMS](https://github.com/Hardt-LLC/hum/releases/download/v0.1.0-alpha.28/SHA256SUMS) from [alpha.28](https://github.com/Hardt-LLC/hum/releases/tag/v0.1.0-alpha.28). Use a new directory, a regular user and a local filesystem. Keep the applications, build cache and loopback network private. Rattle is experimental; do not expose this example to the Internet.
 
 ```sh
 sha256sum --check --ignore-missing SHA256SUMS &&
@@ -36,11 +36,36 @@ From the extracted `hum-linux-amd64` directory, keep `starters/` beside the CLI.
 ./hum new --native --oncall desk
 cd desk
 export HUM_LOCAL_RATTLE=/absolute/path/to/rattle
+../hum doctor
 ../hum check
 ../hum routes --json
 ```
 
-`check` builds the project and runs the Hum library tests. `build` skips those tests. Both publish the executable only after a successful build with a nonempty Rattle verdict. Use the project launcher for model generation, managed packages, container builds and redistribution with updated notices.
+`doctor` checks project inputs, local dependencies, Bazel, compiler files, license inputs and the permissions of configured key and SQLite paths. It does not run the app, connect to a database or print setting values. `check` builds the project and runs the Hum library tests. `build` skips those tests. Both publish the executable only after a successful build with a nonempty Rattle verdict. Use the project launcher for model generation, managed packages and container builds.
+
+## Test and pack a Linux executable {#pack}
+
+From `desk` above, create `tests/contract.test.sh`. This example uses Bash and `jq` on the build machine. The script checks the API exposed by the executable, not a saved copy of the schema.
+
+```sh tests/contract.test.sh
+set -euo pipefail
+"$HUM_TEST_APP" openapi | jq -e '
+  .paths["/api/incidents"].post.responses["201"] != null and
+  .paths["/api/incidents/{id}/transition"].post.responses["409"] != null
+' > /dev/null
+```
+
+`../hum test` runs the checked build, probes the router and runs regular `tests/*.test.sh` files in name order from the project root. The first failure stops the run. The checked app stays installed even if a script fails. Use `$HUM_TEST_APP` inside scripts: it pins this build for the entire test run. Only trusted projects should run with your environment. No scripts means no Bash step.
+
+```sh
+../hum test && ../hum pack ../desk.tar.gz
+mkdir -m 700 ../release
+cd ../release
+tar -xzf ../desk.tar.gz && sha256sum -c SHA256SUMS
+./app routes --json
+```
+
+Use an unchanged checkout and a new filename in an existing physical directory. `pack` runs its own checked build and command probe, **not** the project scripts. It will not overwrite a file. Only `app`, the project `LICENSE`, Rattle licenses and notices, and `SHA256SUMS` ship. The checksums detect damage, not a malicious replacement. Verify the archive’s source before extracting it. Provide credentials and data separately, then [run the app](#standalone) with `app=./app`. The archive does not include a SQLite driver, PostgreSQL helper or gateway.
 
 ## Rebuild on save {#dev}
 
@@ -67,6 +92,26 @@ export HUM_NATIVE_PG_PORT=5432
 ```
 
 No CLI, gateway or Go database process sits on this request path. The application parses options and owns HTTP, transactions and the wire connection. A memory-only app can use `serve` without a database setting. For a database requiring a password, use [the TLS helper](#pg-bridge) instead of this port. Rebuild older programs before using new commands. Keep the runtime licenses with any distributed executable.
+
+## Keep local data without a launcher {#local-storage}
+
+Stop the [prebuilt board](native.html#prebuilt). In its directory, start a fresh terminal with no SQL or hosted settings. The following commands create a private snapshot and session store, not a database. Keep the new key outside your project.
+
+```sh
+umask 077
+mkdir -m 700 "$HOME/board-data"
+root=$(cd "$HOME/board-data" && pwd -P)
+mkdir -m 700 "$root/keys" "$root/tasks" "$root/sessions"
+export HUM_NATIVE_KEYS="$root/keys/accounts"
+./app account add editor "$HUM_NATIVE_KEYS" > "$root/keys/editor"
+export HUM_NATIVE_STORE="$root/tasks"
+export HUM_NATIVE_SESSION_TTL=900 HUM_NATIVE_SESSION_DIR="$root/sessions"
+HUM_NATIVE_LOGIN=1 ./app serve 4317
+```
+
+Open `http://127.0.0.1:4317/_hum/native/login` and sign in with the editor key. Add a task, stop the process and repeat **only the last command** in the same terminal. The task remains, and the [session](native.html#native-sessions) remains usable until it expires or is revoked. The key never belongs in a URL. Omit the session settings and login flag for raw bearer access only.
+
+`HUM_NATIVE_STORE` needs a snapshot-capable app and cannot accompany a SQL endpoint. A keyed app with [binary object routes](native.html#objects) can also use `HUM_NATIVE_UPLOAD_DIR`. Use separate, non-nested, physical absolute directories owned by the process user, mode `0700`, on local storage. Keep credentials and socket paths outside them. Each directory has a single owner while serving. These settings apply to the app’s `serve` command; the container entry point still expects fixed mounts.
 
 ## Manage accounts with the app {#app-accounts}
 

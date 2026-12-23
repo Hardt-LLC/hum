@@ -28,9 +28,9 @@ fn mutate(db: &mut Database, req: &Request) -> Result<Response, Response> {
         let draft = req.bind_json::<Draft>()?;
         let body = Json::string(draft.body);
         if create {
-            db.execute("INSERT INTO notes(id,body) VALUES (?,?) ON CONFLICT (id) DO NOTHING", vec![id, body])?
+            db.execute_typed("INSERT INTO notes(id,body) VALUES (?,?) ON CONFLICT (id) DO NOTHING", vec![id, body])?
         } else {
-            db.execute("UPDATE notes SET body = ? WHERE id = ?", vec![body, id])?
+            db.execute_typed("UPDATE notes SET body = ? WHERE id = ?", vec![body, id])?
         }
     };
     if count == 1 { Ok(Response::empty(if create { 201 } else { 204 })) }

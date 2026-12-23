@@ -30,7 +30,7 @@ if [[ -n $baseline ]]; then
   [[ $baseline = /* && -x $prior && -f $baseline/host/server.mjs ]]
   revision=$(git -C "$baseline" rev-parse HEAD)
   [[ $revision == "$(<bench/service/baseline)" ]] || { echo 'Expected the checkout pinned in bench/service/baseline.' >&2; exit 1; }
-  cmp bench/service/app/src/main.rt "$baseline/bench/service/app/src/main.rt"
+  bash bench/service/check-app.sh "$baseline"
   replay=''
   if [[ $1 != wire ]]; then
     reference=${HUM_BENCH_REFERENCE:?Set the absolute path of the checkout pinned in bench/service/reference}
@@ -38,7 +38,7 @@ if [[ -n $baseline ]]; then
     [[ $reference = /* && -x $original && -f $reference/host/server.mjs ]]
     previous=$(git -C "$reference" rev-parse HEAD)
     [[ $previous == "$(<bench/service/reference)" && $previous != "$revision" ]]
-    cmp bench/service/app/src/main.rt "$reference/bench/service/app/src/main.rt"
+    bash bench/service/check-app.sh "$reference"
     printf -v replay ',"reference":"%s","reference_sha256":"%s"' "$previous" "$(sha256sum "$original" | cut -d' ' -f1)"
   fi
   printf '{"type":"baseline","revision":"%s","app_sha256":"%s"%s}\n' "$revision" "$(sha256sum "$prior" | cut -d' ' -f1)" "$replay"

@@ -69,10 +69,10 @@ pub struct Native {
     workers: usize,
     keys: Option<Keys>,
     keys_required: bool,
-    objects: bool,
+    objects: Option<objects::Store>,
     local_port: Option<u16>,
     launch: Launch,
-    store: bool,
+    store: Option<String>,
     sqlite: Option<String>,
     postgres: Option<postgres::Endpoint>,
     pg_pool: Option<usize>,
@@ -88,7 +88,7 @@ impl Native {
         if !(1..=MAX_WORKERS).contains(&workers) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "Expected 1 to 8 native workers"));
         }
-        Ok(Self { workers, keys: None, keys_required: false, objects: false, local_port: None, launch: Launch::Direct, store: false,
+        Ok(Self { workers, keys: None, keys_required: false, objects: None, local_port: None, launch: Launch::Direct, store: None,
                   sqlite: None, postgres: None, pg_pool: None, pg_readers: 0, pg_burst: 0, timing: false, stylesheet: None, script: None })
     }
 
@@ -115,7 +115,11 @@ impl Native {
         Self::parse(|| flag.take().or_else(|| args.next_bytes()))
     }
 
-    fn parse<'a>(mut next: impl FnMut() -> Option<&'a [u8]>) -> io::Result<Option<Self>> {
+    fn parse<'a>(next: impl FnMut() -> Option<&'a [u8]>) -> io::Result<Option<Self>> {
+        Self::parse_at(next, command::MOUNTS)
+    }
+
+    fn parse_at<'a>(mut next: impl FnMut() -> Option<&'a [u8]>, dirs: command::Directories<'_>) -> io::Result<Option<Self>> {
         let Some(flag) = next() else { return Ok(None); };
         if (flag == b"--hum-probe-native-keys" || flag == b"--hum-probe-native-auth" || flag == b"--hum-probe-native-local") && next().is_none() {
             let mut out = io::stdout().lock();
@@ -189,7 +193,7 @@ impl Native {
             _ => None,
         };
         let (mut ttl, mut rate) = (0, 0);
-        let (mut login, mut persistent) = (false, false);
+        let (mut login, mut sessions, mut uploads) = (false, None, false);
         if key_file.is_some() {
             let bounded = |value: Option<&[u8]>, max: usize| -> io::Result<usize> {
                 let s = value.ok_or_else(invalid)?;
@@ -202,17 +206,17 @@ impl Native {
                 ttl = bounded(next(), 3600)?;
                 storage = next();
                 if storage == Some(b"--login".as_slice()) { login = true; storage = next(); }
-                if storage == Some(b"--persist-sessions".as_slice()) { persistent = true; storage = next(); }
+                if storage == Some(b"--persist-sessions".as_slice()) { sessions = Some(dirs.sessions); storage = next(); }
             }
             if storage == Some(b"--rate-limit".as_slice()) { rate = bounded(next(), 10000)?; storage = next(); }
-            if storage == Some(b"--objects".as_slice()) { native.objects = true; storage = next(); }
+            if storage == Some(b"--objects".as_slice()) { uploads = true; storage = next(); }
         }
         if storage == Some(b"--timing".as_slice()) {
             native.timing = true;
             storage = next();
         }
         if let Some(flag) = storage {
-            if flag == b"--store" { native.store = true; }
+            if flag == b"--store" { native.store = Some(dirs.store.to_string()); }
             else if flag == b"--sqlite" { native.sqlite = Some("/tmp/hum-sqlite.sock".to_string()); }
             else if flag == b"--sqlite-socket" && local_port.is_some() { native.sqlite = Some(socket(next())?); }
             else if flag == b"--postgres" || flag == b"--postgres-tcp" || (flag == b"--postgres-socket" && local_port.is_some()) {
@@ -243,12 +247,13 @@ impl Native {
         }
         if native.timing && native.postgres.is_none() { return Err(invalid()); }
         // Authenticate the configuration before opening a store or migrating a database.
-        if let Some(path) = key_file { native.keys = Some(Keys::load(ttl, rate, login, persistent, path)?); }
+        if let Some(path) = key_file { native.keys = Some(Keys::load(ttl, rate, login, sessions, path)?); }
+        if uploads { native.objects = Some(objects::Store::open(dirs.objects)?); }
         Ok(Some(native))
     }
 
-    /// True when the launcher requested a Snapshot in its private /state mount.
-    pub fn is_stored(&self) -> bool { self.store }
+    /// True when the listener will persist a Snapshot to its own directory.
+    pub fn is_stored(&self) -> bool { self.store.is_some() }
 
     /// Reject anonymous startup before opening a snapshot, migrating SQL or listening.
     pub fn require_keys(mut self) -> Self {
@@ -865,14 +870,13 @@ impl<S> Router<S> {
     #[unconfined]
     pub fn run_native(mut self) -> io::Result<()> {
         Native::new(1)?.mount(&mut self)?;
-        self.serve_local(Assets { styled: false, scripted: false }, None, None, false)
+        self.serve_local(Assets { styled: false, scripted: false }, None, None, None)
     }
 
     #[unconfined]
-    fn serve_local(mut self, assets: Assets, keys: Option<&Keys>, local_port: Option<u16>, objects: bool) -> io::Result<()> {
-        let objects = objects::Store::configured(objects)?;
+    fn serve_local(mut self, assets: Assets, keys: Option<&Keys>, local_port: Option<u16>, objects: Option<&objects::Store>) -> io::Result<()> {
         let listener = bind(keys, local_port)?;
-        serve(&listener, Site { app: &mut self, assets, keys, objects: objects.as_ref(), hub: &live::Hub::new() }, MAX_CLIENTS, &AtomicBool::new(false), None)
+        serve(&listener, Site { app: &mut self, assets, keys, objects, hub: &live::Hub::new() }, MAX_CLIENTS, &AtomicBool::new(false), None)
     }
 }
 
@@ -976,9 +980,9 @@ impl Native {
     /// Serve one router and its optional embedded stylesheet. All workers share the same state.
     #[unconfined]
     pub fn serve<S: Send + Sync>(self, mut app: Router<S>) -> io::Result<()> {
-        if self.store || self.sqlite.is_some() || self.postgres.is_some() { return Err(io::Error::new(io::ErrorKind::InvalidInput, "This application does not support a native store")); }
+        if self.is_stored() || self.sqlite.is_some() || self.postgres.is_some() { return Err(io::Error::new(io::ErrorKind::InvalidInput, "This application does not support a native store")); }
         self.mount(&mut app)?;
-        if self.workers == 1 { return app.serve_local(self.assets(), self.keys.as_ref(), self.local_port, self.objects); }
+        if self.workers == 1 { return app.serve_local(self.assets(), self.keys.as_ref(), self.local_port, self.objects.as_ref()); }
         let (state, routes) = app.into_parts();
         self.workers(vec![(&routes, &RwLock::new(state)); self.workers])
     }
@@ -986,12 +990,12 @@ impl Native {
     /// Serve in memory by default. With --store, validate and lock the snapshot before listening.
     #[unconfined]
     pub fn serve_stored<S: Snapshot + Send + Sync>(self, mut app: Router<S>) -> io::Result<()> {
-        if !self.store { return self.serve(app); }
+        if !self.is_stored() { return self.serve(app); }
         if !app.reads_only() {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "Stored routers must register GET handlers with read"));
         }
         self.mount(&mut app)?;
-        let store = persistence::Stored::open(app)?;
+        let store = persistence::Stored::open(app, self.store.as_deref().unwrap())?;
         self.workers(vec![&store; self.workers])
     }
 
@@ -1011,8 +1015,7 @@ impl Native {
         let assets = self.assets();
         let hub = &live::Hub::new();
         let keys = self.keys.as_ref();
-        let store = objects::Store::configured(self.objects)?;
-        let objects = store.as_ref();
+        let objects = self.objects.as_ref();
         let listener = bind(keys, self.local_port)?;
         let stopping = AtomicBool::new(false);
         if workers == 1 && tick.is_none() { return serve(&listener, Site { app: apps.pop().unwrap(), assets, keys, objects, hub }, MAX_CLIENTS, &stopping, None); }

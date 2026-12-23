@@ -28,11 +28,14 @@ key=$tools/secure/keys
 "${cli[@]}" account add operator "$key" --roles files,ops > secure/operator
 [[ $("${cli[@]}" account list "$key") == 'operator files,ops' ]]
 owner=$("${cli[@]}" account id operator "$key")
+"${cli[@]}" account add sync "$key" --roles machine-only,ops > secure/robot
 if [[ -n ${HUM_BROWSER:-} ]]; then "${cli[@]}" account add responder "$key" > /dev/null; fi
 config=$tools/secure/edge.json
 cat > "$config" <<JSON
 {"port":15417,"backendPort":15418,"keyFile":"$key","probeUser":"operator","identity":{"directory":"$tools/accounts"},"objects":{"directory":"$tools/files"}}
 JSON
+if "${edge[@]}" invite "$config" sync > secure/forbidden; then exit 1; fi
+test ! -s secure/forbidden
 "${edge[@]}" invite "$config" operator > secure/invite
 cd incidents
 # Offline inspection must work before the runtime directories exist.
@@ -134,6 +137,10 @@ if "${local_db[@]}" HUM_NATIVE_SQLITE="$tools/isolated" "$tools/hum" backup "$to
  test ! -e "$tools/backups/busy"
  printf 'Authorization: Bearer %s\n' "$(cat "$tools/secure/operator")" > "$tools/secure/header"
  [[ $("${http[@]}" -H "@$tools/secure/header" "$backend/edge/subject") == "$owner" ]]
+ printf 'Authorization: Bearer %s\n' "$(cat "$tools/secure/robot")" > "$tools/secure/robot-header"
+ for probe in identity subject ready deployment; do
+     [[ $("${http[@]}" -H "@$tools/secure/robot-header" -o /dev/null -w '%{http_code}' "$backend/edge/$probe") == 403 ]]
+ done
  [[ $("${http[@]}" -H "@$tools/secure/header" -o /dev/null -w '%{http_code}' "$backend/edge/deployment") == 503 ]]
  "${edge[@]}" serve "$config" & gateway=$!
  "${http[@]}" -f --retry 5 --retry-delay 1 --retry-connrefused "$base/readyz"

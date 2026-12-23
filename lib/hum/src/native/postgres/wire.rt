@@ -320,11 +320,11 @@ impl Preparation {
     }
 }
 
-fn signature<'a>(params: &[Json], buffer: &'a mut [u8; 64]) -> Option<&'a [u8]> {
+fn signature<'a>(params: &[Json], text_oid: u8, buffer: &'a mut [u8; 64]) -> Option<&'a [u8]> {
     if params.len() > buffer.len() { return None; }
     for (index, value) in params.iter().enumerate() {
         buffer[index] = match value {
-            Json::String(text) if text.len() <= LIMIT && !text.contains('\0') => 0,
+            Json::String(text) if text.len() <= LIMIT && !text.contains('\0') => text_oid,
             Json::Null => 0,
             Json::Number(_) => {
                 let n = value.as_i64()?;
@@ -400,14 +400,17 @@ impl Binding {
 }
 
 fn packet(out: &mut Vec<u8>, sql: &str, params: &[Json]) -> Option<()> {
-    parse(out, "", sql, signature(params, &mut [0; 64])?)?;
+    parse(out, "", sql, signature(params, 0, &mut [0; 64])?)?;
     bind(out, "", params, true)
 }
 
 fn prepare(out: &mut Vec<u8>, plans: &mut Plans, earlier: &[Preparation], op: &str, sql: &str, params: &[Json]) -> Option<Preparation> {
-    let query = match op { "query" => true, "execute" => false, _ => return None };
+    // Only typed mutations promise TEXT (OID 25). NULL has no type witness.
+    let (query, text_oid) = match op {
+        "query" => (true, 0), "execute" => (false, 0), "execute_typed" => (false, 25), _ => return None,
+    };
     let mut buffer = [0; 64];
-    let types = signature(params, &mut buffer)?;
+    let types = signature(params, text_oid, &mut buffer)?;
     // OID zero is inferred at Parse. Reusing it after DDL can silently bind
     // "007" as integer 7 even when the destination is now text.
     let mut name = String::new();
@@ -433,7 +436,7 @@ fn prepare(out: &mut Vec<u8>, plans: &mut Plans, earlier: &[Preparation], op: &s
         let next = plans.next_name + pending.count();
         if next < 64 && !sql.contains('\'') { name = next.to_string(); }
     }
-    let program = super::statement(op, sql, params.len())?;
+    let program = super::statement(if query { "query" } else { "execute" }, sql, params.len())?;
     let cache_parse = inferred && plans.unnamed.len() < 16 && sql.len() <= 1024;
     let mut prefix = Vec::new();
     if cache_parse { parse(&mut prefix, "", &program, types)?; }
@@ -932,6 +935,34 @@ fn prepared_names_never_cross_parameter_types_or_bypass_checks() {
 
 #[cfg(test)]
 #[test]
+fn explicit_text_reuses_its_plan_without_leaking_types_or_values_to_inferred_writes() {
+    let sql = "UPDATE notes SET body = ? WHERE id = ?";
+    let mut plans = Plans::new();
+    let mut out = Vec::new();
+    let mut params = [Json::string("007"), Json::u32(42)];
+    let Preparation::New(plan) = prepare(&mut out, &mut plans, &[], "execute_typed", sql, &params).unwrap() else { panic!("expected a typed plan"); };
+    let mut expected = Vec::new();
+    parse(&mut expected, "0", "UPDATE notes SET body = $1 WHERE id = $2", &[25, 23]).unwrap();
+    assert!(out.starts_with(&expected));
+    plans.active.push(plan);
+    plans.next_name = 1;
+    params[0] = Json::string("edited");
+    out.clear();
+    assert!(matches!(prepare(&mut out, &mut plans, &[], "execute_typed", sql, &params), Some(Preparation::Reuse)));
+    assert_eq!(frontend_exchanges(&out), vec![(b'B', "0"), (b'E', "")]);
+    assert!(out.windows(6).any(|w| w == b"edited"));
+    assert!(!out.windows(3).any(|w| w == b"007"));
+    out.clear();
+    assert!(matches!(prepare(&mut out, &mut plans, &[], "execute", sql, &params), Some(Preparation::Unnamed)));
+    assert_eq!(out[0], b'P');
+    params[0] = Json::Null;
+    assert!(matches!(prepare(&mut out, &mut plans, &[], "execute_typed", sql, &params), Some(Preparation::Unnamed)));
+    params[0] = Json::string("x\0y");
+    assert!(prepare(&mut out, &mut plans, &[], "execute_typed", sql, &params).is_none());
+}
+
+#[cfg(test)]
+#[test]
 fn cached_bind_preserves_internal_inference_null_and_variable_lengths() {
     let mut plans = Plans::new();
     let sql = "UPDATE logs SET note = ? WHERE id = ? AND label = ?";
@@ -970,7 +1001,7 @@ fn rotating_writers_keep_plans_on_the_backend_that_prepared_them() {
     let (cold, mut cold_backend) = batch_session();
     replies(&mut warm_backend, &[(b'1', b""), (b'2', b""), (b'C', b"BEGIN\0"),
         (b'1', b""), (b'2', b""), (b'C', b"DELETE 1\0"), (b'Z', b"T"), (b'C', b"COMMIT\0"), (b'Z', b"I")]);
-    assert_eq!(warm.execute(sql, &[Json::u32(1)]), Some(1));
+    assert_eq!(warm.execute(sql, &[Json::u32(1)], false), Some(1));
     warm.control(Control::Commit).unwrap();
     let mut available = Available::new([2, 0, 0], 2);
     available.give(Group::Primary, Some(Box::new(warm)));
@@ -982,8 +1013,8 @@ fn rotating_writers_keep_plans_on_the_backend_that_prepared_them() {
     replies(&mut warm_backend, &[(b'2', b""), (b'C', b"BEGIN\0"), (b'2', b""), (b'C', b"DELETE 2\0"), (b'Z', b"T")]);
     replies(&mut cold_backend, &[(b'1', b""), (b'2', b""), (b'C', b"BEGIN\0"),
         (b'1', b""), (b'2', b""), (b'C', b"DELETE 0\0"), (b'Z', b"T")]);
-    assert_eq!(first.execute(sql, &[Json::u32(2)]), Some(2));
-    assert_eq!(second.execute(sql, &[Json::u32(3)]), Some(0));
+    assert_eq!(first.execute(sql, &[Json::u32(2)], false), Some(2));
+    assert_eq!(second.execute(sql, &[Json::u32(3)], false), Some(0));
 }
 
 #[cfg(test)]
@@ -1057,7 +1088,7 @@ fn typed_write_keeps_the_affected_count_and_requires_an_open_transaction() {
         let (mut conn, mut backend) = batch_session();
         replies(&mut backend, &[(b'1', b""), (b'2', b""), (b'C', b"BEGIN\0"),
             (b'1', b""), (b'2', b""), (b'C', b"DELETE 0\0"), (b'Z', &[status])]);
-        assert_eq!(conn.execute("DELETE FROM notes WHERE id = ?", &[Json::u32(7)]), count);
+        assert_eq!(conn.execute("DELETE FROM notes WHERE id = ?", &[Json::u32(7)], false), count);
         if status != b'T' { assert_eq!(conn.state, 0); }
     }
 }

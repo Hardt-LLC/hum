@@ -169,7 +169,14 @@ fn sse_frame(text: &str) -> Vec<u8> {
 }
 
 type Packet = Arc<Vec<u8>>;
-struct Inbox { pending: VecDeque<Packet>, bytes: usize, overflow: bool, notify: UnixDatagram }
+struct Inbox { pending: VecDeque<Packet>, bytes: usize, control: usize, overflow: bool, notify: UnixDatagram }
+
+impl Inbox {
+    fn fits(&self, bytes: usize) -> bool {
+        let frames = self.pending.len() + if self.control == 0 { 0 } else { 1 };
+        frames < MAX_QUEUED && bytes <= MAX_QUEUED_BYTES - self.bytes - self.control
+    }
+}
 struct Member { channel: String, ws: bool, inbox: Weak<Mutex<Inbox>> }
 pub(super) struct Hub { members: Mutex<Vec<Member>>, pub(super) publishing: Mutex<()> }
 
@@ -183,7 +190,7 @@ impl Hub {
         let (notify, wake) = UnixDatagram::pair().map_err(|_| 503u16)?;
         notify.set_nonblocking(true).map_err(|_| 503u16)?;
         wake.set_nonblocking(true).map_err(|_| 503u16)?;
-        let inbox = Arc::new(Mutex::new(Inbox { pending:VecDeque::new(), bytes:0, overflow:false, notify }));
+        let inbox = Arc::new(Mutex::new(Inbox { pending:VecDeque::new(), bytes:0, control:0, overflow:false, notify }));
         members.push(Member { channel:channel.to_string(), ws, inbox:Arc::downgrade(&inbox) });
         Ok((inbox,wake))
     }
@@ -203,7 +210,7 @@ impl Hub {
                 if !q.overflow {
                     let frame = if member.ws { ws.get_or_insert_with(|| Arc::new(ws_frame(1,response.body().as_bytes()))) }
                                 else { sse.get_or_insert_with(|| Arc::new(sse_frame(response.body()))) };
-                    if q.pending.len() >= MAX_QUEUED || frame.len() > MAX_QUEUED_BYTES - q.bytes {
+                    if !q.fits(frame.len()) {
                         q.overflow = true; q.pending.clear(); q.bytes = 0;
                     } else {
                         // One nonblocking local signal while nonempty, including the gap before select.
@@ -299,7 +306,7 @@ pub(super) enum Outcome { Http(Response), Live(Stream) }
 pub(super) struct Stream {
     ws: bool, lease: Option<Lease>, target: String, origin: String,
     inbox: Arc<Mutex<Inbox>>, wake: UnixDatagram, input: Input,
-    output: Option<Packet>, sent: usize, writing: Instant,
+    output: Option<Packet>, publication: bool, sent: usize, writing: Instant,
     established: bool, closing: bool, draining: Option<Instant>,
     heartbeat: Instant, require_pong: bool, auth_time: Instant,
 }
@@ -323,7 +330,7 @@ pub(super) fn open(hub: &Hub, head: &Head<'_>, response: Response, extra: &[u8])
         ws, wake, lease:head.lease, target:if ws { head.target.to_string() } else { String::new() },
         origin:if ws { head.origin.ok_or(403u16)?.to_string() } else { String::new() }, inbox,
         input:Input { bytes:extra.to_vec(), start:0, message:Vec::new(), fragments:0, since:now },
-        output:Some(Arc::new(header.into_bytes())), sent:0, writing:now, established:false, closing:false, draining:None,
+        output:Some(Arc::new(header.into_bytes())), publication:false, sent:0, writing:now, established:false, closing:false, draining:None,
         heartbeat:now, require_pong:false, auth_time:now,
     }))
 }
@@ -356,10 +363,22 @@ impl Stream {
     fn queue(&mut self, packet: Packet, now: Instant) {
         self.output = Some(packet); self.sent = 0; self.writing = now;
     }
+    // A pong, ping or SSE heartbeat occupies the writer instead of borrowing
+    // the first publication. Charge that extra slot until its final byte.
+    fn control(&mut self, packet: Packet, now: Instant) -> Turn {
+        {
+            let mut q = self.inbox.lock().unwrap();
+            if self.closing { q.control = 0; } // Replaces any unsent heartbeat.
+            if q.overflow || !q.fits(packet.len()) { return Turn::Done; }
+            q.control = packet.len();
+        }
+        self.queue(packet,now);
+        Turn::Progress
+    }
     fn close_code(&mut self, code: u16, now: Instant) -> Turn {
         // Never insert a close frame inside an unfinished frame or before the 101.
         if !self.ws || !self.established || self.sent != 0 { return Turn::Done; }
-        self.closing = true; self.queue(Arc::new(ws_frame(8,&code.to_be_bytes())),now); Turn::Progress
+        self.closing = true; self.publication = false; self.control(Arc::new(ws_frame(8,&code.to_be_bytes())),now)
     }
     #[unconfined]
     pub(super) fn tick<A: Handler>(&mut self, socket: &mut TcpStream, scratch: &mut [u8], now: Instant, site: &mut Site<'_,A>) -> Turn {
@@ -367,6 +386,9 @@ impl Stream {
             if now.duration_since(since) >= Duration::from_millis(DRAIN_MILLIS) { return Turn::Done; }
             return match socket.read(scratch) { Ok(0) => Turn::Done, Ok(_) => Turn::Progress, Err(e) if retry(&e) => Turn::Wait, Err(_) => Turn::Done };
         }
+        // Overflow invalidates the stream, including a partially written publication.
+        // Do not wait for writability, or accept more posts on behalf of this reader.
+        if self.inbox.lock().unwrap().overflow { return Turn::Done; }
         // Recheck immediately before every write (including partial writes). Idle sessions
         // are checked too, without spending quota and without storing the machine secret.
         if !self.closing && (self.output.is_some() || now.duration_since(self.auth_time) >= Duration::from_millis(250)) {
@@ -381,6 +403,14 @@ impl Stream {
                 Err(e) if retry(&e) => return Turn::Wait, Err(_) => return Turn::Done,
             }
             if self.sent == out.len() {
+                if self.publication {
+                    let mut q = self.inbox.lock().unwrap();
+                    if q.overflow { return Turn::Done; }
+                    q.pending.pop_front(); q.bytes -= out.len(); self.publication = false;
+                    if q.pending.is_empty() && self.wake.recv(&mut [0]).is_err() { return Turn::Done; }
+                } else if self.established && !self.closing {
+                    self.inbox.lock().unwrap().control = 0;
+                }
                 self.output = None; self.sent = 0; self.established = true;
                 if self.closing {
                     if socket.shutdown(Shutdown::Write).is_err() { return Turn::Done; }
@@ -399,8 +429,8 @@ impl Stream {
                     need_read = false; progress = true;
                     match action {
                         Action::Text(s) => if let Err(code) = site.live_post(self.lease.as_ref(),&self.target,&self.origin,s) { return self.close_code(code,Instant::now()); },
-                        Action::Ping(b) => { let packet = Arc::new(ws_frame(10,b)); self.queue(packet,now); },
-                        Action::Close(b) => { let packet = Arc::new(ws_frame(8,b)); self.closing = true; self.queue(packet,now); return Turn::Progress; },
+                        Action::Ping(b) => { let packet = Arc::new(ws_frame(10,b)); return self.control(packet,now); },
+                        Action::Close(b) => { let packet = Arc::new(ws_frame(8,b)); self.closing = true; return self.control(packet,now); },
                         Action::Pong => self.require_pong = false,
                         Action::Fragment => {},
                     }
@@ -414,23 +444,19 @@ impl Stream {
                 Err(e) if retry(&e) => {}, Err(_) => return Turn::Done,
             }
         }
-        if self.output.is_none() && now.duration_since(self.heartbeat) >= Duration::from_secs(HEARTBEAT) {
+        if now.duration_since(self.heartbeat) >= Duration::from_secs(HEARTBEAT) {
             if self.require_pong { return Turn::Done; }
             self.heartbeat = now; self.require_pong = self.ws;
-            self.queue(Arc::new(if self.ws { ws_frame(9,&[]) } else { b": keep-alive\n\n".to_vec() }),now);
+            let packet = if self.ws { ws_frame(9,&[]) } else { b": keep-alive\n\n".to_vec() };
+            return self.control(Arc::new(packet),now);
         }
         let next = {
-            let mut q = self.inbox.lock().unwrap();
+            let q = self.inbox.lock().unwrap();
             if q.overflow { return Turn::Done; }
-            if self.output.is_some() { return Turn::Progress; }
-            let packet = q.pending.pop_front();
-            if let Some(p) = &packet {
-                q.bytes -= p.len();
-                if q.pending.is_empty() && self.wake.recv(&mut [0]).is_err() { return Turn::Done; }
-            }
-            packet
+            // The writer borrows a shared frame; retire it only after the final byte.
+            q.pending.front().cloned()
         };
-        if let Some(p) = next { self.queue(p,Instant::now()); return Turn::Progress; }
+        if let Some(p) = next { self.publication = true; self.queue(p,Instant::now()); return Turn::Progress; }
         if progress { Turn::Progress } else { Turn::Wait }
     }
 }
@@ -469,6 +495,51 @@ mod tests {
             input.append(prefix, now);
             assert!(matches!(input.next(late),Err(1008)));
         }
+    }
+    #[test]
+    fn a_selected_but_unwritten_frame_still_counts_toward_the_wire_limit() {
+        let hub = Hub::new();
+        let mut router = crate::Router::new(());
+        let mut site = Site { app:&mut router, assets:super::super::Assets { styled:false, scripted:false }, objects:None, keys:None, hub:&hub };
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let _reader = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut socket,_) = listener.accept().unwrap();
+        socket.set_nonblocking(true).unwrap();
+        for ws in [false,true] {
+            let request = if ws { "GET /socket HTTP/1.1\r\nHost: localhost\r\nOrigin: http://localhost\r\nConnection: upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n" }
+                          else { "GET /events HTTP/1.1\r\nHost: localhost\r\n\r\n" };
+            let head = super::super::parse_head(request,None).unwrap();
+            let subscription = if ws { Response::websocket("room") } else { Response::events("room") };
+            let Outcome::Live(mut stream) = open(&hub,&head,subscription,&[]).unwrap() else { panic!("expected stream"); };
+            let mut scratch = [0;64];
+            assert!(matches!(stream.tick(&mut socket,&mut scratch,Instant::now(),&mut site),Turn::Progress)); // Greeting.
+            let frame = Response::publish("room", &if ws { "x".repeat(MAX_TEXT) } else { "\n".repeat(MAX_TEXT) });
+            hub.publish(&frame);
+            assert!(matches!(stream.tick(&mut socket,&mut scratch,Instant::now(),&mut site),Turn::Progress)); // Select frame.
+            for _ in 1..(if ws { 8 } else { 2 }) { hub.publish(&frame); }
+            // WS headers push 8 frames over 128 KiB; even 2 expanded SSE frames do not fit.
+            // Do not write the selected frame after overflow, even when the socket is writable.
+            assert!(matches!(stream.tick(&mut socket,&mut scratch,Instant::now(),&mut site),Turn::Done));
+        }
+    }
+    #[test]
+    fn an_unwritten_heartbeat_shares_the_subscriber_frame_budget() {
+        let hub = Hub::new();
+        let head = super::super::parse_head("GET /events HTTP/1.1\r\nHost: localhost\r\n\r\n",None).unwrap();
+        let Outcome::Live(mut stream) = open(&hub,&head,Response::events("room"),&[]).unwrap() else { panic!("expected stream"); };
+        let mut router = crate::Router::new(());
+        let mut site = Site { app:&mut router, assets:super::super::Assets { styled:false, scripted:false }, objects:None, keys:None, hub:&hub };
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let _reader = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut socket,_) = listener.accept().unwrap();
+        socket.set_nonblocking(true).unwrap();
+        let mut scratch = [0;64];
+        let now = Instant::now();
+        assert!(matches!(stream.tick(&mut socket,&mut scratch,now,&mut site),Turn::Progress));
+        let due = now + Duration::from_secs(HEARTBEAT);
+        assert!(matches!(stream.tick(&mut socket,&mut scratch,due,&mut site),Turn::Progress));
+        for _ in 0..MAX_QUEUED { hub.publish(&Response::publish("room","x")); }
+        assert!(matches!(stream.tick(&mut socket,&mut scratch,due,&mut site),Turn::Done));
     }
     #[test]
     fn queue_overrun_disconnects_only_the_lagging_channel_member() {

@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdir, mkdtemp, readFile, rm, rmdir, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { request } from 'node:http';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -10,6 +10,7 @@ import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
+import { promisify } from 'node:util';
 import { WebSocket } from 'ws';
 
 const host = '127.0.0.1';
@@ -126,15 +127,24 @@ test('native workers deliver only committed HTTP and fragmented WS messages to b
   sender.send(bytes.subarray(split), {fin:true});
   const entry = {id:1,kind:draft.kind,body:draft.body};
   for (const m of await accepted) assert.deepEqual(m, {entry,tag:draft.tag});
-  assert.deepEqual(JSON.parse(await readFile(join(store,'snapshot.json'),'utf8')), [entry]);
+  const saved = await readFile(join(store,'snapshot.json'),'utf8');
+  assert.deepEqual(JSON.parse(saved), [{...entry,tag:draft.tag}]);
   assert.equal((await post(base,note('   '))).status, 422);
+  // Inject and remove the obstruction on the listener's filesystem. Docker Desktop
+  // can still see a host-deleted entry during the very next exclusive create.
+  const run = promisify(execFile);
+  const {stdout} = await run('docker', ['ps', '--filter', 'volume=/state', '--format', '{{.ID}}\t{{.Ports}}']);
+  const rows = stdout.trim().split('\n').filter(row => row.split('\t')[1]?.split(', ').includes(`${new URL(base).host}->4317/tcp`));
+  assert.equal(rows.length, 1, `expected one snapshot mount for ${base}`);
+  const stage = command => run('docker', ['exec', rows[0].split('\t')[0], command, '/state/snapshot.tmp']);
   const next = note('From plain HTTP'), second = watch();
-  // Fail creation of the next snapshot stage without modifying the committed file.
-  // Nobody may receive this candidate, and its ID must remain available.
-  const stage = join(store, 'snapshot.tmp');
-  await mkdir(stage);
-  try { assert.equal((await post(base,note('Storage refused this update'))).status, 500); }
-  finally { await rmdir(stage); }
+  assert.equal((await post(base,draft)).status, 204); // A replay must not reach any of the waiting peers.
+  await stage('mkdir');
+  try {
+    assert.equal((await post(base,next)).status, 500);
+    assert.equal(await readFile(join(store,'snapshot.json'),'utf8'), saved);
+    assert.deepEqual(await (await fetch(base + '/history')).json(), [entry]);
+  } finally { await stage('rmdir'); }
   assert.equal((await post(base,next)).status, 204);
   for (const m of await second) assert.deepEqual(m, {tag:next.tag,entry:{id:2,kind:'Note',body:next.body}});
   for (const [ws, send, code] of [
@@ -144,6 +154,7 @@ test('native workers deliver only committed HTTP and fragmented WS messages to b
     [peers[4], w => w.send('x'.repeat(16385)), 1009],
     [peers[5], w => w.send(JSON.stringify(note('   '))), 1008],
     [peers[6], w => w.close(1000,'bye'), 1000],
+    [peers[7], w => w.send(JSON.stringify(next)), 1008],
   ]) {
     const closed = event(ws,'close'); send(ws);
     assert.equal((await closed)[0], code);
@@ -154,6 +165,24 @@ test('native workers deliver only committed HTTP and fragmented WS messages to b
   const messages = Promise.all(sent.map(draft => post(base,draft)));
   for (let id = 3; id < 3 + sent.length; id++) assert.equal((await observer.message()).entry.id, id);
   for (const res of await messages) assert.equal(res.status,204);
+});
+
+test('native Relay restores untagged history and remembers new sends across restarts', {timeout:30000}, async t => {
+  const store = await mkdtemp(join(tmpdir(), 'hum-relay-upgrade-'));
+  t.after(() => rm(store, {recursive:true, force:true}));
+  const legacy = {id:1,kind:'Note',body:'Before upgrade'};
+  await writeFile(join(store,'snapshot.json'), JSON.stringify([legacy]), {mode:0o600});
+  const sent = note('During upgrade');
+  await t.test('commit to the existing room', async t => {
+    const base = await relay(t, {HUM_NATIVE_STORE:store});
+    assert.equal((await post(base,sent)).status, 204);
+  });
+  const base = await relay(t, {HUM_NATIVE_STORE:store});
+  assert.equal((await post(base,sent)).status, 204);
+  assert.equal((await post(base,{...sent,body:'Changed'})).status, 409);
+  assert.equal((await post(base,note(sent.body))).status, 204);
+  assert.deepEqual(await (await fetch(base + '/history')).json(), [legacy,
+    {id:2,kind:'Note',body:sent.body}, {id:3,kind:'Note',body:sent.body}]);
 });
 
 test('revoking a native session stops WS and SSE delivery while the issuer can still publish', {timeout:30000}, async t => {
@@ -199,10 +228,16 @@ test('native Relay runs the supplied client and delivers a browser post to anoth
   const browser = await chromium.launch({channel:process.env.HUM_BROWSER});
   t.after(() => browser.close());
   const a = await browser.newPage(), b = await browser.newPage();
+  // A browser without WebSockets must still be able to catch up, write and
+  // receive committed updates from a full-duplex peer on the native server.
+  await a.addInitScript(() => { delete window.WebSocket; });
   for (const page of [a,b]) { page.setDefaultTimeout(5000); await page.goto(base); await page.getByText('Live',{exact:true}).waitFor(); }
   await a.getByLabel('Message').fill('Reached another tab.');
   await a.getByRole('button',{name:'Post update'}).click();
   await b.getByText('Reached another tab.',{exact:true}).waitFor();
-  await a.getByText('Posted update #1.',{exact:true}).waitFor();
+  await a.getByRole('listitem').filter({hasText:'Reached another tab.'}).waitFor();
   assert.equal(await a.getByLabel('Message').inputValue(),'');
+  await b.getByLabel('Message').fill('Back over SSE.');
+  await b.getByRole('button',{name:'Post update'}).click();
+  await a.getByRole('listitem').filter({hasText:'Back over SSE.'}).waitFor();
 });

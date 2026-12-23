@@ -8,9 +8,6 @@ use std::os::linux;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
-const DIR: &str = "/sessions";
-const PATH: &str = "/sessions/sessions.v1";
-const TMP: &str = "/sessions/sessions.tmp";
 const MAGIC: &str = "hum-sessions-v1 ";
 const LIMIT: u64 = 32768;
 const NOFOLLOW: i32 = 0o400000;
@@ -39,12 +36,12 @@ fn timestamp(s: &str) -> io::Result<u64> {
     s.parse::<u64>().map_err(|_| invalid())
 }
 
-pub(super) struct Disk { directory: File, principals: Vec<[u8; 64]> }
+pub(super) struct Disk { directory: File, path: String, stage: String, principals: Vec<[u8; 64]> }
 
 impl Disk {
     #[unconfined]
-    pub(super) fn open(entries: &[Entry], state: &mut State, ttl: u64, login: bool) -> io::Result<Self> {
-        let directory = OpenOptions::new().read(true).custom_flags(DIRECTORY | NOFOLLOW).open(DIR)?;
+    pub(super) fn open(dir: &str, entries: &[Entry], state: &mut State, ttl: u64, login: bool) -> io::Result<Self> {
+        let directory = OpenOptions::new().read(true).custom_flags(DIRECTORY | NOFOLLOW).open(dir)?;
         let meta = directory.metadata()?;
         if meta.mode() & 0o7777 != 0o700 || meta.uid() as isize != linux::geteuid() { return Err(invalid()); }
         match directory.try_lock() {
@@ -67,28 +64,30 @@ impl Disk {
             if principals.contains(&id) { return Err(invalid()); }
             principals.push(id);
         }
-        let disk = Self { directory, principals };
+        let disk = Self { directory, path: format!("{}/sessions.v1", dir), stage: format!("{}/sessions.tmp", dir), principals };
         let mut present = false;
         let mut staged = false;
-        for item in fs::read_dir(DIR)? {
+        for item in fs::read_dir(dir)? {
             let name = item?.file_name();
             if name.as_os_str().as_bytes() == b"sessions.v1" { present = true; }
             else if name.as_os_str().as_bytes() == b"sessions.tmp" { staged = true; }
             else { return Err(invalid()); }
         }
         if present {
-            if !private(&fs::symlink_metadata(PATH)?) { return Err(invalid()); }
-            let file = OpenOptions::new().read(true).custom_flags(NOFOLLOW | NONBLOCK).open(PATH)?;
+            if !private(&fs::symlink_metadata(disk.path.as_str())?) { return Err(invalid()); }
+            let file = OpenOptions::new().read(true).custom_flags(NOFOLLOW | NONBLOCK).open(disk.path.as_str())?;
             let meta = file.metadata()?;
             if !private(&meta) || meta.len() == 0 || meta.len() > LIMIT { return Err(invalid()); }
             let mut bytes = Vec::with_capacity(meta.len() as usize);
             file.take(LIMIT + 1).read_to_end(&mut bytes)?;
             if bytes.len() as u64 != meta.len() { return Err(invalid()); }
             disk.restore(std::str::from_utf8(&bytes).map_err(|_| invalid())?, state, ttl, login)?;
+            // Releases before this role was reserved could issue either kind of session.
+            state.sessions.retain(|s| !entries[s.lease.key].machine_only());
         }
         if staged {
-            if !private(&fs::symlink_metadata(TMP)?) { return Err(invalid()); }
-            fs::remove_file(TMP)?;
+            if !private(&fs::symlink_metadata(disk.stage.as_str())?) { return Err(invalid()); }
+            fs::remove_file(disk.stage.as_str())?;
         }
         // Invalidated mappings/disabled login/expired sessions cannot reappear if
         // the old configuration is later restored. This also checks writability.
@@ -140,7 +139,7 @@ impl Disk {
             writeln!(body, "{} {} {} {} {}", owner, handle, s.issued, s.expires, authority).unwrap();
         }
         let checksum = sha256(body.as_bytes());
-        let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(TMP)?;
+        let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(self.stage.as_str())?;
         if !private(&file.metadata()?) { return Err(invalid()); }
         file.write_all(MAGIC.as_bytes())?;
         file.write_all(&checksum)?;
@@ -148,7 +147,7 @@ impl Disk {
         file.write_all(body.as_bytes())?;
         file.sync_all()?;
         file.close()?;
-        fs::rename(TMP, PATH)?;
+        fs::rename(self.stage.as_str(), self.path.as_str())?;
         self.directory.sync_all()
     }
 }

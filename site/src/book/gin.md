@@ -143,6 +143,38 @@ fn transition(db: &mut Database, req: &Request, key: Key, change: Change<'_>) ->
 
 Export the contract with `./hum openapi` and compare the path, status codes and response bodies. Rehearse the [conflicting write](#api) on an isolated database. Never shadow a live POST to both services: one transition must create one event.
 
+## Rehearse a cutover without replaying writes {#cutover}
+
+Take the existing Gin `POST /api/incidents/:id/transition` or Axum `post(advance)` contract. Before changing the client, check which failures happen **before** your handler. In Gin, `ShouldBindJSON` returns an error to the handler; return immediately after writing a rejection. Axum extracts `Path` before the final `Json` argument. Hum binds the member key before the action body. Use a bad ID **and** an invalid body in one test so the order is observable.
+
+Run this Bash block with `curl` and `jq` against a disposable, anonymous [On-call service](#native). It creates one incident. If comparing an existing implementation, use a different empty database for each run and map the base URL to that service. Never point it at live traffic.
+
+```sh
+(
+  set -euo pipefail
+  api=http://127.0.0.1:4317/api/incidents
+  id=$(curl -fsS --json '{"title":"Cutover check","service":"Payments"}' "$api" | jq -er .id)
+  turn="$api/$id/transition"
+  expect() {
+    local want=$1 got
+    shift
+    got=$(curl -sS -o /dev/null -w '%{http_code}' "$@")
+    if [[ $got != "$want" ]]; then echo "Expected $want, got $got" >&2; return 1; fi
+  }
+  expect 400 --json '{}' "$api/0/transition"
+  expect 415 -d 'action=acknowledge&revision=1' "$turn"
+  expect 422 --json '{"action":"acknowledge","revision":1,"actor":"other"}' "$turn"
+  body='{"action":"acknowledge","revision":1}'
+  expect 200 --json "$body" "$turn"
+  expect 409 --json "$body" "$turn"
+  curl -fsS "$api/$id" | jq -e '
+    .incident.status == "acknowledged" and .incident.revision == 2 and
+    [.timeline[].revision] == [2, 1]'
+)
+```
+
+The last read matters more than the `409` alone: it rules out a second event and confirms that rejected requests did not advance the record. Compare the response fields your client consumes as well as its error handling. [Check the exported OpenAPI contract](platform.html#pack) in the build. If a response is lost during cutover, read the current revision before deciding whether to send a new command.
+
 ## Keep the write and its history together {#transactions}
 
 `app.run_sql(MIGRATIONS)` gives each request a transaction. Opening a report increments a sequence, inserts the incident and records the first event. Acknowledgement and resolution condition the update on **ID, current status and revision**. The handler checks the affected count before appending a timeline entry. A missing incident yields `404`; an existing incident with an unavailable transition yields `409`.

@@ -664,6 +664,8 @@ impl Router<crate::Database> {
     pub fn edge_probes(&mut self, ready: fn(&crate::Database) -> bool) {
         self.group("/edge", |edge| {
             edge.require(Policy::User);
+            // Never validate a stale gateway mapping for a noninteractive key.
+            edge.guard(|_, req| if req.has_role("machine-only") { Some(Response::error(403, "Interactive account required")) } else { None });
             edge.add(0, "/ready", Action::Read(ReadAction::Ready(ready)));
             edge.read("/identity", |_, req| Response::text(200, req.user().unwrap()));
             edge.read("/subject", |_, req| match req.subject() {

@@ -2,7 +2,7 @@
 #![dialect(Rust)]
 
 use hum::{Bind, Database, Fields, Invalid, Json, Request, Response, Router};
-use hum::query::{Aggregate, Assignment, Integer, Keyset, Migration, Model, Order, Predicate, Select, Table, Text};
+use hum::query::{Aggregate, Assignment, ForeignKey, Integer, Keyset, Migration, Model, Order, Predicate, Select, Table, Text};
 
 const ITEMS: Table = Table::new("catalog_items");
 const ID: Integer = ITEMS.integer("id");
@@ -21,11 +21,20 @@ const NOTES: Table = Table::new("catalog_feature_notes");
 const NOTE_BRAND: Integer = NOTES.integer("brand_id");
 const NOTE_ITEM: Integer = NOTES.integer("item_id");
 const NOTE_BODY: Text = NOTES.text("note");
+const BOOKMARKS: Table = Table::new("catalog_bookmarks");
+const READER: Integer = BOOKMARKS.integer("reader_id");
+const SAVED_BRAND: Integer = BOOKMARKS.integer("brand_id");
+const SAVED_ITEM: Integer = BOOKMARKS.integer("item_id");
+
+fn bookmark_note() -> ForeignKey {
+    BOOKMARKS.references(NOTES, SAVED_BRAND.matches(NOTE_BRAND).and(SAVED_ITEM.matches(NOTE_ITEM))).on_delete_cascade()
+}
 
 hum::model! { struct Item(ITEMS) { id: i64 => ID, name: String => NAME, rank: i64 => RANK, brand_id: Option<i64> => ITEM_BRAND } }
 hum::model! { struct Brand(BRANDS) { id: i64 => BRAND_ID, name: String => BRAND_NAME, imprint: String => IMPRINT } }
 hum::model! { struct FeatureLink(FEATURES) { brand: i64 => FEATURE_BRAND, item: i64 => FEATURE_ITEM } }
 hum::model! { struct Annotation(NOTES) { brand: i64 => NOTE_BRAND, item: i64 => NOTE_ITEM, note: String => NOTE_BODY } }
+hum::model! { struct Bookmark(BOOKMARKS) { reader: i64 => READER, brand: i64 => SAVED_BRAND, item: i64 => SAVED_ITEM } }
 
 impl Brand {
     fn json(self) -> Json {
@@ -302,6 +311,26 @@ fn annotate_feature(db: &mut Database, req: &Request) -> Response {
     }))
 }
 
+impl<'a> Bind<'a> for Bookmark {
+    fn bind(f: Fields<'a>) -> Result<Self, Invalid> {
+        f.only(&["reader_id", "brand_id", "item_id"])?;
+        Ok(Self { reader: i64::from(f.u32("reader_id", 1, u32::MAX)?), brand: i64::from(f.u32("brand_id", 1, u32::MAX)?),
+            item: i64::from(f.u32("item_id", 1, u32::MAX)?) })
+    }
+}
+
+fn bookmark(db: &mut Database, req: &Request) -> Response {
+    let row = match req.bind_json::<Bookmark>() { Ok(v) => v, Err(e) => return e };
+    Response::from(db.insert_model(&row).map(|_| Response::empty(201)))
+}
+
+fn bookmarks(db: &Database, req: &Request) -> Response {
+    let args = match req.bind_query::<BrandPage>() { Ok(v) => v, Err(e) => return e };
+    let fields = [(READER.column(), "reader_id"), (NOTE_BRAND.column(), "brand_id"), (NOTE_ITEM.column(), "item_id"), (NOTE_BODY.column(), "note")];
+    let page = bookmark_note().join_parent().select(&fields).page(Keyset::Id(READER, args.after), Order::Asc, args.size);
+    match db.select(page) { Ok(rows) => Response::json(200, Json::Array(rows)), Err(e) => e }
+}
+
 struct Board<'a> { term: Option<&'a str>, min: Option<i64>, size: u32 }
 impl<'a> Bind<'a> for Board<'a> {
     fn bind(f: Fields<'a>) -> Result<Self, Invalid> {
@@ -390,6 +419,8 @@ fn main() -> std::io::Result<()> {
     app.read("/brands/feature-board", feature_board);
     app.read("/brands/feature-notes", feature_notes);
     app.post("/brands/feature-notes", annotate_feature);
+    app.read("/brands/bookmarks", bookmarks);
+    app.post("/brands/bookmarks", bookmark);
     app.read("/brands/feature-stats", stats);
     app.post("/brands", add_brand);
     app.post("/brands/featured", feature);
@@ -406,5 +437,8 @@ fn main() -> std::io::Result<()> {
         Migration::IndexNotNull("published-name-index", "catalog_published_name", ITEMS, &[ITEM_BRAND.column(), NAME.column()], ITEM_BRAND.column()),
         Migration::Sql("feature-notes", "CREATE TABLE catalog_feature_notes(brand_id BIGINT NOT NULL,item_id BIGINT NOT NULL,note TEXT NOT NULL,FOREIGN KEY (brand_id,item_id) REFERENCES catalog_features(brand_id,item_id) ON DELETE CASCADE)"),
         Migration::UniqueIndex("feature-note-key", "catalog_feature_note_key", NOTES, &[NOTE_BRAND.column(), NOTE_ITEM.column()]),
+        Migration::CreateRelated("bookmarks", BOOKMARKS, &[READER.column().primary_key(), SAVED_BRAND.column().required(),
+            SAVED_ITEM.column().required()], &[BOOKMARKS.references(BRANDS, READER.matches(BRAND_ID)), bookmark_note()]),
+        Migration::Index("bookmark-note-index", "catalog_bookmark_note", BOOKMARKS, &[SAVED_BRAND.column(), SAVED_ITEM.column()]),
     ])
 }

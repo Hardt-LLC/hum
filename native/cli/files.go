@@ -61,14 +61,23 @@ func physicalDir(name string) (*os.Root, error) {
 }
 
 func regular(parent *os.Root, name string) (*os.File, error) {
-	f, err := parent.OpenFile(name, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	// Root resolves in-root symlinks itself. Reject a linked leaf and bind
+	// the opened descriptor to the regular inode we actually inspected.
+	before, err := parent.Lstat(name)
+	if err != nil {
+		return nil, err
+	}
+	if !before.Mode().IsRegular() {
+		return nil, fmt.Errorf("expected a regular file: %s", name)
+	}
+	f, err := parent.OpenFile(name, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, err
 	}
 	st, err := f.Stat()
-	if err != nil || !st.Mode().IsRegular() {
+	if err != nil || !os.SameFile(before, st) {
 		f.Close()
-		return nil, fmt.Errorf("expected a regular file: %s", name)
+		return nil, fmt.Errorf("file changed: %s", name)
 	}
 	return f, nil
 }
