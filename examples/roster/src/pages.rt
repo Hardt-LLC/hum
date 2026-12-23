@@ -50,7 +50,8 @@ pub(super) fn directory(req: &Request, who: &str, rows: &[Json], cursor: Option<
                 ui.el(P).class("lede").text("Review who has access, what they can change and how to reach the people behind each service."); });
             ui.el(Aside).class("identity").label("Your account details").with(|ui| {
                 kicker(ui,"Account card"); ui.el(H2).text(req.user().unwrap_or("Native account"));
-                ui.el(P).text("Share this account ID to be added to an organization. Never share your sign-in key."); account_id(ui,who);
+                ui.el(P).text("Share this account ID with an organization owner. Never share your sign-in key."); account_id(ui,who);
+                ui.el(A).class("more").href("/invitations").text("Your invitations");
             });
         });
         ui.el(Div).class("spread").with(|ui| {
@@ -72,6 +73,35 @@ pub(super) fn directory(req: &Request, who: &str, rows: &[Json], cursor: Option<
         });
     })
 }
+pub(super) fn inbox(req: &Request, rows: &[Json], cursor: Option<u32>) -> Response {
+    page(req,200,"Your invitations",|ui| {
+        ui.el(Nav).class("crumb").label("Breadcrumb").with(|ui| { ui.el(A).href("/").text("Your directory"); });
+        ui.el(Header).class("hero").with(|ui| {
+            kicker(ui,"Account card  /  Inbox"); ui.el(H1).text("Your invitations");
+            ui.el(P).class("lede").text("Accept to join as a read-only reviewer, or decline without joining. If you do not recognize an organization, check its number with the owner first.");
+        });
+        ui.el(Section).with(|ui| {
+            ui.el(H2).text("Awaiting your decision");
+            if rows.is_empty() { empty(ui,"No pending invitations on this page.","An owner can invite you using the account ID in your directory."); }
+            else { ui.el(Ol).class("list ledger").with(|ui| { for row in rows {
+                let org = num(row,"org_id"); let base = format!("/invitations/{}",org); let rev = num(row,"revision");
+                ui.el(Li).with(|ui| {
+                    kicker(ui,&format!("Organization {:04}",org)); ui.el(H3).text(txt(row,"name"));
+                    ui.el(Div).class("decisions").with(|ui| {
+                        decision_form(ui,&format!("{}/accept",base),rev,"Accept invitation",false);
+                        decision_form(ui,&format!("{}/decline",base),rev,"Decline invitation",true);
+                    });
+                });
+            }}); }
+            more(ui,"/invitations",cursor,"More invitations");
+        });
+    })
+}
+fn decision_form(ui: &mut Page, path: &str, rev: u32, label: &str, secondary: bool) {
+    ui.post(path).with(|ui| { hidden(ui,"revision",&rev.to_string());
+        if secondary { ui.el(Button).class("outline").text(label); } else { ui.el(Button).text(label); }
+    });
+}
 fn section_path(base: &str, area: &str) -> String { if area.is_empty() { base.to_string() } else { format!("{}/{}",base,area) } }
 fn header(ui: &mut Page, org: &Json, active: &str, title: &str, intro: &str) {
     let id = num(org,"id"); let base = org_path(id);
@@ -85,9 +115,11 @@ fn header(ui: &mut Page, org: &Json, active: &str, title: &str, intro: &str) {
     });
     ui.el(Div).class("tabs-row").with(|ui| {
         ui.el(Nav).class("tabs").label("Organization sections").with(|ui| {
-            for (area,label) in [("","Overview"),("members","Members"),("services","Services"),("audit","Audit log")] {
-                let link = ui.el(A).href(&section_path(&base,area));
-                if area == active { link.attr(Attr::AriaCurrent,"page").text(label); } else { link.text(label); }
+            for (area,label) in [("","Overview"),("members","Members"),("invitations","Sent invitations"),("services","Services"),("audit","Audit log")] {
+                if area != "invitations" || txt(org,"role") == "owner" {
+                    let link = ui.el(A).href(&section_path(&base,area));
+                    if area == active { link.attr(Attr::AriaCurrent,"page").text(label); } else { link.text(label); }
+                }
             }
         });
         ui.el(Div).class("my-role").with(|ui| { ui.el(Span).text("Your access"); badge(ui,txt(org,"role")); });
@@ -120,6 +152,7 @@ pub(super) fn overview(req: &Request, org: &Json, totals: &Json) -> Response {
 pub(super) fn register(req: &Request, org: &Json, section: Section, rows: &[Json], cursor: Option<u32>) -> Response {
     let (area,title,intro) = match section {
         Section::Members => ("members","Member register","Check who can read or maintain this organization and when their access was last reviewed."),
+        Section::Invitations => ("invitations","Sent invitations","Track offers of reviewer access. A pending invitation does not give the recipient access to this register."),
         Section::Services => ("services","Service directory","Look up the team or contact channel responsible for each service."),
         Section::Audit => ("audit","Audit log","The permanent record of access decisions and service changes, newest first."),
     };
@@ -128,13 +161,17 @@ pub(super) fn register(req: &Request, org: &Json, section: Section, rows: &[Json
         header(ui,org,area,title,intro);
         ui.el(Div).class("spread").with(|ui| {
             ui.el(Section).with(|ui| {
-                kicker(ui,"01  /  Entries"); ui.el(H2).text(match section { Section::Members => "Active members",Section::Services => "Registered services",Section::Audit => "Recorded changes" });
+                kicker(ui,"01  /  Entries"); ui.el(H2).text(match section { Section::Members => "Active members",Section::Invitations => "Pending invitations",Section::Services => "Registered services",Section::Audit => "Recorded changes" });
                 if rows.is_empty() { empty(ui,"No entries on this page.",match section {
+                    Section::Invitations => "Send an invitation using your teammate's public account ID. Completed invitations appear in the audit log.",
                     Section::Services if editable(role) => "Add a service with the name of its team or support channel.",
                     Section::Services => "An editor or the owner can add a service and its contact.", _ => "Open the section again to see its newest entries.",
                 }); }
                 else { ui.el(Ol).class("list ledger").with(|ui| { for row in rows { ui.el(Li).with(|ui| match section {
                     Section::Members => member_row(ui,req,row,&path,role == "owner"),
+                    Section::Invitations => { let target = txt(row,"account"); let rev = num(row,"revision");
+                        kicker(ui,&format!("Invitation {:04}",rev)); ui.el(H3).text("Invited account"); account_id(ui,target);
+                        ui.el(Div).class("decisions").with(|ui| { decision_form(ui,&format!("{}/{}/cancel",path,target),rev,"Cancel invitation",true); }); },
                     Section::Services => { let id = num(row,"id"); kicker(ui,&format!("Service {:04}",id));
                         ui.el(A).class("record-name").href(&format!("{}/{}",path,id)).text(txt(row,"name")); ui.el(P).text(txt(row,"contact")); },
                     Section::Audit => event_row(ui,row),
@@ -144,7 +181,10 @@ pub(super) fn register(req: &Request, org: &Json, section: Section, rows: &[Json
             ui.el(Aside).class("panel").with(|ui| {
                 match section {
                     Section::Members if role == "owner" => { kicker(ui,"02  /  Access control"); ui.el(H2).text("Add a member");
-                        ui.el(P).text("Ask for their account ID, not their sign-in key. New members start with read-only reviewer access."); add_form(ui,&path,""); },
+                        ui.el(P).text("This direct grant gives reviewer access immediately, without acceptance. To let your teammate decide, send an invitation instead."); add_form(ui,&path,"");
+                        ui.el(A).class("more").href(&format!("{}/invitations",org_path(num(org,"id")))).text("Manage invitations"); },
+                    Section::Invitations => { kicker(ui,"02  /  Offer access"); ui.el(H2).text("Invite a reviewer");
+                        ui.el(P).text("Ask for the account ID, not a sign-in key. Your teammate can accept or decline in their directory."); invite_form(ui,&path); },
                     Section::Services if editable(role) => { kicker(ui,"02  /  Intake"); ui.el(H2).text("Register a service");
                         ui.el(P).text("Give teammates a clear route to the people responsible."); service_form(ui,&path,"","",None); },
                     Section::Audit => { kicker(ui,"02  /  How to read"); ui.el(H2).text("Follow a decision"); ui.el(P).text("Each number is one committed change. Actor IDs identify the same account after a key rotation, even if the member is later removed."); },
@@ -157,6 +197,9 @@ pub(super) fn register(req: &Request, org: &Json, section: Section, rows: &[Json
 }
 fn add_form(ui: &mut Page, path: &str, account: &str) {
     ui.post(path).with(|ui| { field(ui,"account","Member account ID (starts with acct_)",account,"69"); ui.el(Button).text("Add as reviewer"); });
+}
+fn invite_form(ui: &mut Page, path: &str) {
+    ui.post(path).with(|ui| { field(ui,"account","Recipient account ID (starts with acct_)","","69"); ui.el(Button).text("Send invitation"); });
 }
 fn member_row(ui: &mut Page, req: &Request, row: &Json, path: &str, manages: bool) {
     let id = txt(row,"account"); let role = txt(row,"role");
@@ -179,7 +222,8 @@ fn member_row(ui: &mut Page, req: &Request, row: &Json, path: &str, manages: boo
 fn event_row(ui: &mut Page, row: &Json) {
     let event = txt(row,"event");
     ui.el(Div).class("entry-head").with(|ui| { kicker(ui,&format!("Entry {:04}",num(row,"revision"))); ui.el(Time).text(txt(row,"recorded")); });
-    ui.el(H3).text(match event { "organization.created" => "Organization opened", "member.added" => "Member added", "member.role" => "Role changed", "member.reviewed" => "Access reviewed", "member.revoked" => "Access revoked", "service.added" => "Service registered", "service.edited" => "Service updated", _ => event });
+    ui.el(H3).text(match event { "organization.created" => "Organization opened", "member.added" => "Member added", "member.role" => "Role changed", "member.reviewed" => "Access reviewed", "member.revoked" => "Access revoked", "service.added" => "Service registered", "service.edited" => "Service updated",
+        "invitation.sent" => "Invitation sent", "invitation.canceled" => "Invitation canceled", "invitation.accepted" => "Invitation accepted", "invitation.declined" => "Invitation declined", _ => event });
     ui.el(P).text(txt(row,"detail"));
     ui.disclosure("Record details",false,None,|ui| { ui.el(Dl).class("facts").with(|ui| {
         ui.el(Dt).text("Actor account ID"); ui.el(Dd).with(|ui| account_id(ui,txt(row,"actor")));
@@ -207,8 +251,9 @@ pub(super) fn service(req: &Request, org: &Json, row: &Json) -> Response {
 }
 fn return_path(req: &Request, code: u16) -> String {
     if matches!(code,401 | 403 | 404) { return "/".to_string(); }
+    if req.path().starts_with("/invitations/") { return "/invitations".to_string(); }
     if let Some(org) = req.params().u32("org") {
-        let area = if req.path().contains("/members") { "members" } else if req.path().contains("/services") { "services" } else { "" };
+        let area = if req.path().contains("/members") { "members" } else if req.path().contains("/services") { "services" } else if req.path().contains("/invitations") { "invitations" } else { "" };
         return section_path(&org_path(org),area);
     }
     "/".to_string()
@@ -221,6 +266,7 @@ fn notice_body(ui: &mut Page, req: &Request, code: u16, message: &str) {
             let draft = |key| req.form().and_then(|f| f.single(key)).unwrap_or("");
             if req.path() == "/orgs" { org_form(ui,draft("name")); }
             else if req.path().ends_with("/members") { add_form(ui,req.path(),""); }
+            else if req.path().ends_with("/invitations") { invite_form(ui,req.path()); }
             else if req.path().contains("/services") { service_form(ui,req.path(),draft("name"),draft("contact"),req.form().and_then(|f| f.single("revision"))); }
         }
         ui.el(A).class("more").href(&return_path(req,code)).text("Return to register");

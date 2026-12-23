@@ -42,7 +42,7 @@ func run(args []string) error {
 		if len(args) != 0 {
 			return errors.New(usage)
 		}
-		fmt.Println("v0.1.0-alpha.26")
+		fmt.Println("v0.1.0-alpha.27")
 		return nil
 	case "--help", "help":
 		if len(args) != 0 {

@@ -14,8 +14,13 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"os/signal"
+	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
@@ -28,6 +33,7 @@ const nativeOptions = "-c search_path=public -c standard_conforming_strings=on -
 
 var dnsLabel = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$`)
 var errUnreachable = errors.New("upstream TCP connection unavailable")
+var identifier = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]{0,62}$`)
 
 type upstreams struct {
 	primary, fallback *pgconn.Config
@@ -60,7 +66,57 @@ func dialWithin(budget time.Duration) pgconn.DialFunc {
 	}
 }
 
-func configure() (*upstreams, error) {
+// Check every directory, including ancestors of the private leaf. A root- or
+// caller-owned sticky directory (e.g. /tmp) can contain trusted owned entries.
+func validateParent(path string, private bool) error {
+	if !filepath.IsAbs(path) || filepath.Clean(path) != path || path == "/" || strings.ContainsAny(path, "\x00\r\n") {
+		return errors.New("expected a clean absolute file path")
+	}
+	for dir := filepath.Dir(path); ; dir = filepath.Dir(dir) {
+		fi, err := os.Lstat(dir)
+		if err != nil || !fi.IsDir() {
+			return errors.New("path must use physical directories")
+		}
+		owner := int(fi.Sys().(*syscall.Stat_t).Uid)
+		if private && (owner != os.Geteuid() || fi.Mode() != os.ModeDir|0700) {
+			return errors.New("socket directory must be caller-owned and mode 0700")
+		}
+		if (owner != 0 && owner != os.Geteuid()) || (fi.Mode().Perm()&0022 != 0 && fi.Mode()&os.ModeSticky == 0) {
+			return errors.New("untrusted directory in path")
+		}
+		if dir == "/" {
+			return nil
+		}
+		private = false
+	}
+}
+
+func validateFile(path string, secret bool) error {
+	if err := validateParent(path, false); err != nil {
+		return err
+	}
+	fi, err := os.Lstat(path)
+	if err != nil || !fi.Mode().IsRegular() {
+		return errors.New("expected a physical regular file")
+	}
+	stat := fi.Sys().(*syscall.Stat_t)
+	owner, mode := int(stat.Uid), fi.Mode().Perm()
+	if secret && (owner != os.Geteuid() || (fi.Mode() != 0400 && fi.Mode() != 0600) || stat.Nlink != 1) {
+		return errors.New("secret must be caller-owned, single-link and mode 0400 or 0600")
+	}
+	if (owner != 0 && owner != os.Geteuid()) || mode&0022 != 0 {
+		return errors.New("untrusted certificate file owner or permissions")
+	}
+	return nil
+}
+
+// The container accepts the same startup names as the native wire client.
+// The standalone command uses the launcher's narrower identifier syntax.
+func validName(name string, standalone bool) bool {
+	return name != "" && len(name) <= 63 && !strings.ContainsRune(name, 0) && (!standalone || identifier.MatchString(name))
+}
+
+func configure(standalone bool) (*upstreams, error) {
 	host := os.Getenv("HUM_PG_HOST")
 	fallback, hasFallback := os.LookupEnv("HUM_PG_FALLBACK_HOST")
 	if !validHost(host) || (hasFallback && !validHost(fallback)) {
@@ -69,20 +125,51 @@ func configure() (*upstreams, error) {
 	if hasFallback && strings.EqualFold(strings.TrimSuffix(host, "."), strings.TrimSuffix(fallback, ".")) {
 		return nil, errors.New("specify a distinct fallback endpoint")
 	}
-	// The launcher passes only non-secret settings, never an operator-supplied DSN.
-	u := url.URL{Scheme: "postgres", Host: net.JoinHostPort(host, os.Getenv("HUM_PG_PORT")),
-		User: url.User(os.Getenv("HUM_PG_USER")), Path: "/" + os.Getenv("HUM_PG_DATABASE"),
-		RawQuery: "sslmode=verify-full&sslrootcert=/run/ca.crt&sslcertmode=disable&require_auth=scram-sha-256&channel_binding=require"}
+	port, user, database := os.Getenv("HUM_PG_PORT"), os.Getenv("HUM_PG_USER"), os.Getenv("HUM_PG_DATABASE")
+	n, err := strconv.ParseUint(port, 10, 16)
+	if err != nil || n == 0 || strconv.FormatUint(n, 10) != port || !validName(user, standalone) || !validName(database, standalone) {
+		return nil, errors.New("specify a TCP port (1–65535) and valid role and database names")
+	}
+	ca, passwordFile := "/run/ca.crt", "/run/password"
+	if standalone {
+		ca, passwordFile = os.Getenv("HUM_PG_CA_FILE"), os.Getenv("HUM_PG_PASSWORD_FILE")
+		if err := validateFile(ca, false); err != nil {
+			return nil, fmt.Errorf("HUM_PG_CA_FILE: %w", err)
+		}
+		if err := validateFile(passwordFile, true); err != nil {
+			return nil, fmt.Errorf("HUM_PG_PASSWORD_FILE: %w", err)
+		}
+	}
+	// ParseConfig merges libpq environment settings (including service files).
+	// This process is a dedicated connector: discard them before pgconn can
+	// interpret them and disable implicit credential files in the user's home.
+	for _, entry := range os.Environ() {
+		key, _, _ := strings.Cut(entry, "=")
+		if strings.HasPrefix(key, "PG") {
+			os.Unsetenv(key)
+		}
+	}
+	u := url.URL{Scheme: "postgres", Host: net.JoinHostPort(host, port), User: url.User(user), Path: "/" + database,
+		RawQuery: "sslmode=verify-full&sslrootcert=" + url.QueryEscape(ca) + "&sslcertmode=disable&passfile=/dev/null&require_auth=scram-sha-256&channel_binding=require"}
 	cfg, err := pgconn.ParseConfig(u.String())
-	if err != nil || cfg.TLSConfig == nil || cfg.TLSConfig.InsecureSkipVerify || len(cfg.Fallbacks) != 0 {
+	if err != nil || cfg.User != user || cfg.Database != database || cfg.TLSConfig == nil || cfg.TLSConfig.InsecureSkipVerify || len(cfg.Fallbacks) != 0 {
 		return nil, errors.New("invalid upstream TLS configuration or CA")
 	}
+	cfg.TLSConfig.MinVersion = tls.VersionTLS12
 	cert, hasCert := os.LookupEnv("HUM_PG_CLIENT_CERT_FILE")
 	key, hasKey := os.LookupEnv("HUM_PG_CLIENT_KEY_FILE")
 	if hasCert != hasKey {
 		return nil, errors.New("both client certificate and key files are required")
 	}
 	if hasCert {
+		if standalone {
+			if err := validateFile(cert, false); err != nil {
+				return nil, fmt.Errorf("HUM_PG_CLIENT_CERT_FILE: %w", err)
+			}
+			if err := validateFile(key, true); err != nil {
+				return nil, fmt.Errorf("HUM_PG_CLIENT_KEY_FILE: %w", err)
+			}
+		}
 		pair, err := tls.LoadX509KeyPair(cert, key)
 		if err != nil {
 			return nil, errors.New("cannot load mounted client certificate and key pair")
@@ -90,7 +177,7 @@ func configure() (*upstreams, error) {
 		cfg.TLSConfig.Certificates = []tls.Certificate{pair}
 		cfg.SSLCertMode = "require" // No success if the server never requests this certificate.
 	}
-	f, err := os.Open("/run/password")
+	f, err := os.Open(passwordFile)
 	if err != nil {
 		return nil, errors.New("cannot read mounted password")
 	}
@@ -148,8 +235,8 @@ func startup(c net.Conn, cfg *pgconn.Config) string {
 	return p["application_name"]
 }
 
-func (up *upstreams) connect(name string) (*pgconn.HijackedConn, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+func (up *upstreams) connect(parent context.Context, name string) (*pgconn.HijackedConn, error) {
+	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
 	for _, cfg := range [2]*pgconn.Config{up.primary, up.fallback} {
 		if cfg == nil || ctx.Err() != nil {
@@ -185,7 +272,7 @@ func serve(local net.Conn, up *upstreams) {
 	if name == "" {
 		return
 	}
-	remote, err := up.connect(name)
+	remote, err := up.connect(context.Background(), name)
 	if err != nil {
 		log.Print(err)
 		return
@@ -210,42 +297,118 @@ func serve(local net.Conn, up *upstreams) {
 	io.Copy(local, remote.Conn)
 }
 
-func run() error {
-	up, err := configure()
+type socketListener struct {
+	*net.UnixListener
+	path  string
+	inode os.FileInfo
+}
+
+func (l *socketListener) Close() error {
+	// The operator owns the private directory and must not move or reuse the
+	// path during shutdown. Skip cleanup if the name already changed hands.
+	fi, err := os.Lstat(l.path)
+	if err == nil && os.SameFile(l.inode, fi) {
+		err = os.Remove(l.path)
+	}
+	if os.IsNotExist(err) {
+		err = nil
+	}
+	return errors.Join(err, l.UnixListener.Close())
+}
+
+func listenSocket(path string, standalone bool) (*socketListener, error) {
+	if standalone {
+		if err := validateParent(path, true); err != nil {
+			return nil, err
+		}
+	} else {
+		// Only the container can write its per-instance volume. Docker restart
+		// can leave a stale socket, unlike a caller-supplied standalone path.
+		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+			return nil, err
+		}
+	}
+	// bind(2) refuses existing entries. Never remove one in standalone mode.
+	l, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
+	if err != nil {
+		return nil, err
+	}
+	fi, err := os.Lstat(path)
+	if err != nil {
+		l.Close()
+		return nil, err
+	}
+	l.SetUnlinkOnClose(false)
+	bound := &socketListener{l, path, fi}
+	if err = os.Chmod(path, 0600); err != nil {
+		bound.Close()
+		return nil, err
+	}
+	return bound, nil
+}
+
+func run(ctx context.Context, standalone bool) (runErr error) {
+	path := socket
+	if standalone {
+		path = os.Getenv("HUM_NATIVE_PG_SOCKET")
+		if err := validateParent(path, true); err != nil {
+			return fmt.Errorf("HUM_NATIVE_PG_SOCKET: %w", err)
+		}
+		if _, err := os.Lstat(path); err == nil {
+			return errors.New("HUM_NATIVE_PG_SOCKET already exists")
+		} else if !os.IsNotExist(err) {
+			return err
+		}
+	}
+	up, err := configure(standalone)
 	if err != nil {
 		return err
 	}
 	// Do not advertise a socket until a real verified login succeeds.
-	probe, err := up.connect(up.primary.RuntimeParams["application_name"])
+	probe, err := up.connect(ctx, up.primary.RuntimeParams["application_name"])
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil
+		}
 		return err
 	}
 	probe.Conn.Close()
-	// Only this container has write access to this per-instance volume. SIGKILL or
-	// docker restart can leave a socket inode even though the old process is gone.
-	if err := os.Remove(socket); err != nil && !os.IsNotExist(err) {
-		return err
+	if ctx.Err() != nil {
+		return nil
 	}
-	listener, err := net.Listen("unix", socket)
+	listener, err := listenSocket(path, standalone)
 	if err != nil {
 		return err
 	}
-	defer listener.Close()
-	if err = os.Chmod(socket, 0600); err != nil {
-		return err
-	}
+	var sessions sync.WaitGroup
+	defer func() {
+		runErr = errors.Join(runErr, listener.Close())
+		// Stop admitting sessions and let active requests finish, but never
+		// hang shutdown on an idle database connection.
+		done := make(chan struct{})
+		go func() { sessions.Wait(); close(done) }()
+		select {
+		case <-done:
+		case <-time.After(timeout):
+		}
+	}()
+	stop := context.AfterFunc(ctx, func() { listener.SetDeadline(time.Now()) })
+	defer stop()
 	slots := make(chan struct{}, 8) // At most one session per native worker.
 	for {
 		local, err := listener.Accept()
 		if err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
 			return err
 		}
 		select {
 		case slots <- struct{}{}:
-			go func() {
+			sessions.Go(func() {
 				defer func() { <-slots }()
 				serve(local, up)
-			}()
+			})
 		default:
 			local.Close()
 		}
@@ -262,11 +425,15 @@ func main() {
 		}
 		log.Fatal("local socket not ready")
 	}
-	if len(os.Args) != 1 {
-		fmt.Fprintln(os.Stderr, "usage: pg-tunnel [wait]")
+	standalone := len(os.Args) == 2 && os.Args[1] == "listen"
+	if len(os.Args) != 1 && !standalone {
+		fmt.Fprintln(os.Stderr, "usage: hum-pg listen (container: pg-tunnel [wait])")
 		os.Exit(2)
 	}
-	if err := run(); err != nil {
+	syscall.Umask(0177) // Socket mode is private even at bind, before chmod.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := run(ctx, standalone); err != nil {
 		log.Fatal(err)
 	}
 }

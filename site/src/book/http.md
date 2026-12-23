@@ -354,6 +354,22 @@ app.guarded_group("/api/tasks", require_user, |tasks| {
 });
 ```
 
+Use `layers!` when several groups need the same middleware. A bundle is a value: name it, include it at a chosen position in another bundle, or mount it more than once. For example, both groups below charge the same verified-user quota, but only editors can reach the second group's handlers:
+
+```rt Share a quota between route modules
+use hum::{Policy, layers};
+use hum::middleware::RateLimit;
+
+let signed_in = layers!(require(Policy::User), rate_limit(RateLimit::new(20, 60, 128)));
+let editors = layers!(include(&signed_in), require(Policy::AnyRole(&["editor"])));
+app.group_layers("/account", &signed_in, account_routes);
+app.group_layers("/edits", &editors, edit_routes);
+```
+
+`layers!` accepts `require`, `rate_limit`, `guard`, `provide`, `middleware(before, after)`, `after`, `on_error`, `audit` and `include`. Its arguments are evaluated when the bundle is built. Including it copies the registrations, not the quota counters; construct a new `RateLimit` for a separate budget. Context values are derived anew on each request. `after` runs only if entry reached its position; an `audit` observes matched dispatches even when an earlier layer denies entry. Nothing from a group leaks into sibling routes. Use `r.include(&bundle)` to insert it in an existing scope, or `app.include(&bundle)` at the root to cover all routes. Write `Layers<Database>` or `Layers<MyState>` when returning a bundle from a function; the state need not implement `Clone`.
+
+`scope` and the group methods return the registration callback's result. For a typed API, return `api_routes!(...)` directly and pass the resulting operations to `app.openapi` at the root. See the [runnable Gin migration](gin.html#group-layers).
+
 For a module that already has a registration function, `group_with(prefix, configure, register)` runs **both** callbacks in one group, in that order. For example, `app.group_with("/records", |r| r.require(Policy::User), routes)` mounts the [records API](sql.html#records) for authenticated callers only. Import `hum::Policy`. Use a named `configure` function when several modules share the same checks or error format. Neither the policy nor the prefix affects later siblings.
 
 The guard applies to every registration inside the callback, including nested groups. This pair of functions requires an identity and avoids disclosing which record was missing when used together as middleware:
@@ -374,7 +390,7 @@ fn hide_missing(_: &Board, _: &Request, response: Response) -> Response {
 
 Root middleware applies to all routes. Inside a group, register middleware before the routes or nested groups that should inherit it. Leaving a group restores the previous prefix and policy. Entry checks run outside in, in registration order. The first `Some(response)` skips the handler. Response functions run in reverse order for entered layers only, including the layer that stopped dispatch.
 
-Use `on_error(map)` when only failures need a response hook. It receives `(&State, &Request, &Response)` if the status **at its turn during unwind** is `400`–`599`. Return `None` to keep the fault, or `Some(response)` to replace it with another error. A `2xx` or `3xx` replacement leaves the original failure intact; this hook cannot make a failed SQL write look successful. Ordinary `middleware` retains its existing ability to change status. Register `on_error` **before** a policy if you want to see its denials. Inner hooks run before outer ones, so the outer hook sees the result of any inner conversion. The [typed task example](#binding) keeps API errors as JSON and turns a duplicate form submission into an HTML page without cloning the response.
+Use `on_error(map)` when only failures need a response hook. It receives `(&State, &Request, &Response)` if the status **at its turn during unwind** is `400`–`599`. Return `None` to keep the fault, or `Some(response)` to replace it with another error. A `2xx` or `3xx` replacement leaves the original failure intact; this hook cannot make a failed SQL write look successful. `after` and `middleware` can change status, but cannot turn a failed mutable handler into a success or redirect. Such a replacement yields a generic error with the prior error status so the SQL transaction rolls back. Use `on_error` to keep the original details. Register `on_error` **before** a policy if you want to see its denials. Inner hooks run before outer ones, so the outer hook sees the result of any inner conversion. The [typed task example](#binding) keeps API errors as JSON and turns a duplicate form submission into an HTML page without cloning the response.
 
 Automatic OPTIONS, routing failures and malformed bodies bypass this chain, as do transport errors and transaction failures detected after dispatch. Authentication does not grant access to any particular record. Check permissions before reading or changing it.
 

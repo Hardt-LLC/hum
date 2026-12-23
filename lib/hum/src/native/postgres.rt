@@ -219,26 +219,30 @@ fn migrate(conn: &mut Connection, steps: &[(&str, &str)], apply: bool) -> Option
     Some(if apply { steps.len() } else { history.rows.len() })
 }
 
-#[derive(Clone, Copy)]
-pub(super) enum Endpoint { Unix, Loopback(u16) }
+pub(super) enum Endpoint { Unix, Loopback(u16), Private(String) }
 
-#[derive(Clone, Copy)]
 struct Config {
     endpoint: Endpoint,
-    user: &'static str, database: &'static str, steps: &'static [(&'static str, &'static str)], application: &'static str,
+    user: &'static str, database: &'static str, steps: &'static [(&'static str, &'static str)], split: bool,
 }
 
 impl Config {
     // Only a pointer travels through the FIFO and request cell. The protocol
     // buffers, metadata and prepared statements stay on the same allocation.
-    fn connect(&self) -> Option<Box<Connection>> {
-        let mut conn = Connection::open(self.endpoint, self.user, self.database, self.application)?;
+    fn connect(&self, group: Group) -> Option<Box<Connection>> {
+        let application = match group {
+            Group::Primary if self.split => "hum-native-writer",
+            Group::Primary => "hum-native",
+            Group::Reader => "hum-native-reader",
+            Group::Flex => "hum-native-flex",
+        };
+        let mut conn = Connection::open(&self.endpoint, self.user, self.database, application)?;
         migrate(&mut conn, self.steps, true)?;
         Some(Box::new(conn))
     }
 
-    fn startup(&self) -> io::Result<Box<Connection>> {
-        self.connect().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "PostgreSQL connection or migration failed"))
+    fn startup(&self, group: Group) -> io::Result<Box<Connection>> {
+        self.connect(group).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "PostgreSQL connection or migration failed"))
     }
 }
 
@@ -246,16 +250,6 @@ impl Config {
 // Primary serves both methods in an unsplit pool, only writes in a split pool.
 #[derive(Clone, Copy, PartialEq)]
 enum Group { Primary, Reader, Flex }
-
-impl Group {
-    fn config(self, base: Config) -> Config {
-        match self {
-            Self::Primary => base,
-            Self::Reader => Config { application: "hum-native-reader", ..base },
-            Self::Flex => Config { application: "hum-native-flex", ..base },
-        }
-    }
-}
 
 type Slot = Option<Box<Connection>>;
 struct Available {
@@ -301,22 +295,21 @@ impl Available {
 }
 
 struct Pool {
-    config: Config,
-    split: bool,
+    config: Arc<Config>,
     available: Mutex<Available>,
     changed: Vec<Condvar>,
 }
 
 impl Pool {
-    fn open(config: Config, size: usize, native: &Native, clients: usize) -> io::Result<Arc<Self>> {
+    fn open(config: Arc<Config>, size: usize, native: &Native, clients: usize) -> io::Result<Arc<Self>> {
         let sizes = [size - native.pg_readers, native.pg_readers - native.pg_burst, native.pg_burst];
         let mut state = Available::new(sizes, clients);
         for group in [Group::Primary, Group::Reader, Group::Flex] {
             let index = group as usize;
-            for _ in 0..sizes[index] { state.slots[index].push_back(group.config(config).startup()?); }
+            for _ in 0..sizes[index] { state.slots[index].push_back(config.startup(group)?); }
         }
         let changed = (0..clients).map(|_| Condvar::new()).collect();
-        Ok(Arc::new(Self { config, split: native.pg_readers != 0, changed, available: Mutex::new(state) }))
+        Ok(Arc::new(Self { config, changed, available: Mutex::new(state) }))
     }
 
     fn take(&self, worker: usize, group: Group) -> Option<(Group, Slot)> {
@@ -337,23 +330,24 @@ impl Pool {
     }
 
     fn checkout(&self, worker: usize, read: bool) -> Option<(Group, Box<Connection>)> {
-        let wanted = if read && self.split { Group::Reader } else { Group::Primary };
+        let wanted = if read && self.config.split { Group::Reader } else { Group::Primary };
         let (group, slot) = self.take(worker, wanted)?;
         if let Some(conn) = slot { return Some((group, conn)); }
         // Reopening owns the same permit, without holding the queue lock.
-        let fresh = group.config(self.config).connect();
+        let fresh = self.config.connect(group);
         if fresh.is_none() { self.release(group, None); }
         fresh.map(|conn| (group, conn))
     }
 }
 
-enum Session { Ready(Group, Box<Connection>), Reconnect(Config), Checkout(Arc<Pool>, usize, bool) }
+// A healthy dedicated lane never copies connection settings or touches their refcount.
+enum Session { Ready(Group, Box<Connection>), Reconnect(Arc<Config>, Group), Checkout(Arc<Pool>, usize, bool) }
 
 impl Session {
     fn connection(self) -> Option<(Group, Box<Connection>)> {
         match self {
             Self::Ready(group, conn) => Some((group, conn)),
-            Self::Reconnect(config) => config.connect().map(|conn| (Group::Primary, conn)),
+            Self::Reconnect(config, group) => config.connect(group).map(|conn| (group, conn)),
             Self::Checkout(pool, worker, read) => pool.checkout(worker, read),
         }
     }
@@ -409,12 +403,15 @@ impl Lease {
     }
 }
 
-enum Supply { Dedicated(Config, Option<Box<Connection>>), Shared(Arc<Pool>, usize) }
+enum Supply { Dedicated(Arc<Config>, Group, Option<Box<Connection>>), Shared(Arc<Pool>, usize) }
 
 impl Supply {
     fn session(&mut self, read: bool) -> Session {
         match self {
-            Self::Dedicated(config, idle) => idle.take().map(|conn| Session::Ready(Group::Primary, conn)).unwrap_or(Session::Reconnect(*config)),
+            Self::Dedicated(config, group, idle) => match idle.take() {
+                Some(conn) => Session::Ready(*group, conn),
+                None => Session::Reconnect(config.clone(), *group),
+            },
             Self::Shared(pool, worker) => Session::Checkout(pool.clone(), *worker, read),
         }
     }
@@ -422,7 +419,7 @@ impl Supply {
     fn release(&mut self, group: Group, conn: Box<Connection>) {
         let idle = if conn.state == b'I' { Some(conn) } else { drop(conn); None };
         match self {
-            Self::Dedicated(_, slot) => *slot = idle,
+            Self::Dedicated(_, _, slot) => *slot = idle,
             Self::Shared(pool, _) => pool.release(group, idle),
         }
     }
@@ -454,7 +451,7 @@ impl Supply {
         guard.set(true);
         match lease.session.take() {
             None => Response::error(503, "PostgreSQL unavailable"),
-            Some(Session::Reconnect(_) | Session::Checkout(_, _, _)) => {
+            Some(Session::Reconnect(_, _) | Session::Checkout(_, _, _)) => {
                 if dispatch::sql_status(response.status(), failed) != response.status() { Response::error(500, "Database operation failed") }
                 else { hub.committed(response) }
             },
@@ -477,6 +474,8 @@ impl Supply {
 }
 
 impl Handler for Lane<'_> {
+    fn prefer_idle_worker() -> bool { true }
+
     fn response(&mut self, head: &Head<'_>, body: &str, timing: &mut Option<Timing>, hub: &super::live::Hub) -> Response {
         let routes = self.routes;
         self.supply.transaction(Some(head), self.timed, timing, hub, |db| {
@@ -491,7 +490,7 @@ impl Native {
         self.postgres_service(app, user, database, steps, None)
     }
 
-    pub(super) fn postgres_service(self, mut app: Router<Database>, user: &'static str, database: &'static str, steps: &'static [(&'static str, &'static str)], jobs: Option<JobHandler>) -> io::Result<()> {
+    pub(super) fn postgres_service(mut self, mut app: Router<Database>, user: &'static str, database: &'static str, steps: &'static [(&'static str, &'static str)], jobs: Option<JobHandler>) -> io::Result<()> {
         let manifest = crate::sql::migration_steps(&[Migration::History(steps)], jobs.is_some())?;
         if let Launch::Migrate(mode) = self.launch {
             if matches!(mode, MigrationMode::Manifest) {
@@ -499,18 +498,18 @@ impl Native {
                 return Ok(());
             }
             let invalid = || io::Error::new(io::ErrorKind::InvalidData, "Could not verify PostgreSQL migration history");
-            let mut conn = Connection::open(self.postgres.ok_or_else(invalid)?, user, database, "hum-native").ok_or_else(invalid)?;
+            let mut conn = Connection::open(self.postgres.as_ref().ok_or_else(invalid)?, user, database, "hum-native").ok_or_else(invalid)?;
             let applied = migrate(&mut conn, steps, matches!(mode, MigrationMode::Apply)).ok_or_else(invalid)?;
             return mode.report(steps, applied);
         }
         self.mount(&mut app)?;
-        let endpoint = self.postgres.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput,
+        let endpoint = self.postgres.take().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput,
             "Native SQL requires a PostgreSQL endpoint or the SQLite companion with Native::serve_sql"))?;
         if !app.reads_only() {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "Native SQL requires read-only GET handlers"));
         }
         let (_, routes) = app.into_parts();
-        let config = Config { endpoint, user, database, steps, application: if self.pg_readers == 0 { "hum-native" } else { "hum-native-writer" } };
+        let config = Arc::new(Config { endpoint, user, database, steps, split: self.pg_readers != 0 });
         let mut lanes = Vec::with_capacity(self.workers);
         if jobs.is_some() || self.pg_pool.is_some() {
             // The timer is another FIFO writer, not an extra connection. Keep
@@ -525,13 +524,16 @@ impl Native {
                     // One FIFO checkout spans both commits. Losing a second
                     // checkout must never exhaust a one-attempt job unseen.
                     let Some((group, conn)) = pool.checkout(self.workers, false) else { return; };
-                    let mut supply = Supply::Dedicated(group.config(config), Some(conn));
+                    let mut supply = Supply::Dedicated(pool.config.clone(), group, Some(conn));
                     dispatcher.poll(|jobs| supply.transaction(None, false, &mut None, hub, |db| jobs.native_tick(db)));
-                    if let Supply::Dedicated(_, idle) = supply { pool.release(group, idle); }
+                    if let Supply::Dedicated(_, _, idle) = supply { pool.release(group, idle); }
                 });
             }
         } else {
-            for _ in 0..self.workers { lanes.push(Lane { routes: &routes, timed: self.timing, supply: Supply::Dedicated(config, Some(config.startup()?)) }); }
+            for _ in 0..self.workers {
+                let supply = Supply::Dedicated(config.clone(), Group::Primary, Some(config.startup(Group::Primary)?));
+                lanes.push(Lane { routes: &routes, timed: self.timing, supply });
+            }
         }
         self.workers(lanes)
     }

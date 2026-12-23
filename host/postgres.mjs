@@ -190,6 +190,7 @@ class Statement extends Query {
   constructor(config, opening) {
     super(config);
     this.opening = opening;
+    this.completed = 0;
   }
   prepare(connection) {
     if (this.opening) {
@@ -199,22 +200,28 @@ class Statement extends Query {
     this.send(connection);
   }
   send(connection) { super.prepare(connection); }
-  run(client) {
-    return new Promise((resolve, reject) => {
-      this.once('error', reject);
-      this.once('end', result => {
-        if (client.getTransactionStatus() !== 'T') return reject(invalid());
-        if (this.opening && (!Array.isArray(result) || result[0].command !== 'BEGIN')) return reject(invalid());
-        if (this.batch) {
-          const commands = Array.isArray(result) ? result : [result];
-          const offset = this.opening ? 1 : 0;
-          if (commands.length !== this.batch.length + offset) return reject(invalid());
-          resolve(commands);
-        } else if (this.opening && result.length !== 2) reject(invalid());
-        else resolve(this.opening ? result[1] : result);
-      });
+  // pg's default multi-command handler retains a Result (including empty row
+  // and field arrays) per completion. We need only BEGIN and the application
+  // tags, in order. Never throw on the socket or resolve before ReadyForQuery.
+  handleCommandComplete({text}) {
+    if (this.failed) return;
+    if (this.opening) {
+      this.failed = text !== 'BEGIN';
+      this.opening = undefined;
+    } else if (++this.completed > (this.batch?.length ?? 1)) this.failed = true;
+    else {
+      try { this.complete(text); }
+      catch { this.failed = true; }
+    }
+  }
+  async run(client) {
+    await new Promise((resolve, reject) => {
+      this.once('error', reject).once('end', resolve);
       client.query(this);
     });
+    if (this.failed || this.opening || this.completed !== (this.batch?.length ?? 1) ||
+        client.getTransactionStatus() !== 'T') throw invalid();
+    return this.result();
   }
 }
 
@@ -239,20 +246,13 @@ class Mutation extends Statement {
   }
   handleRowDescription() { this.failed = true; }
   handleDataRow() { this.failed = true; }
-  count(result) {
-    if (this.failed || !['INSERT','UPDATE','DELETE'].includes(result.command)) throw invalid();
-    return changes(result.rowCount);
+  complete(tag) {
+    const match = /^(?:INSERT 0|UPDATE|DELETE) (\d+)$/.exec(tag);
+    if (!match) throw invalid();
+    const count = changes(Number(match[1]));
+    this.counts = this.completed === 1 ? count : this.counts + ',' + count;
   }
-  async run(client) {
-    const result = await super.run(client);
-    if (!this.batch) return this.count(result);
-    let counts = '[';
-    for (let i = this.opening ? 1 : 0; i < result.length; i++) {
-      if (counts.length > 1) counts += ',';
-      counts += this.count(result[i]);
-    }
-    return counts + ']';
-  }
+  result() { return this.batch ? '[' + this.counts + ']' : this.counts; }
 }
 
 // pg's protocol decoder already gives us positional UTF-8 strings or null.
@@ -270,9 +270,9 @@ class Select extends Statement {
     try { this.encoder.add(message.fields); }
     catch { this.failed = true; }
   }
-  async run(client) {
-    const result = await super.run(client);
-    if (this.failed || !this.encoder || result.command !== 'SELECT') throw invalid();
+  complete(tag) { if (!/^SELECT \d+$/.test(tag)) throw invalid(); }
+  result() {
+    if (!this.encoder) throw invalid();
     return this.encoder.result();
   }
 }

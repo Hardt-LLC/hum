@@ -58,6 +58,8 @@ For SQL, choose [SQLite](#sqlite) or [PostgreSQL](#postgres) before `dev` or `se
 
 ## Build with a local Linux compiler {#local-rattle}
 
+**Apple Silicon and ARM64.** The [upstream toolchain](https://github.com/anthropics/rattle/tree/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle) targets x86-64 Linux. On a Mac use a Linux/amd64 Docker environment with AVX2 support or a separate Linux build host. This produces a Linux ELF, not a native macOS program. The [Darwin Stage 0 work](https://github.com/anthropics/rattle/pull/3) and [scalar AArch64 experiment](https://github.com/anthropics/rattle/pull/228) do not establish support for Hum’s Linux sockets, threads, filesystem calls or checked backend. See the [upstream platform discussion](https://github.com/anthropics/rattle/issues/48).
+
 The native starter CLI runs in Bash without Node. Docker is the default compiler environment. On **x86-64 Linux** you can instead set `HUM_LOCAL_RATTLE` to an absolute path to a trusted, built Rattle checkout. It needs `build/rattle`, `build/checked`, the build notices and upstream license files, plus `bazel` and `timeout` on `PATH`. The compiler and build rules run with your user privileges; do not use an untrusted checkout or build cache.
 
 Use the [pinned upstream revision](https://github.com/anthropics/rattle/tree/3237c1496bb7566637d2bacf51c67d8c984d4e56). After bootstrapping, run `bootstrap/pack-checked.sh` from the upstream `rattle/` directory and extract `build/checked.tar.gz` into `build/`. For redistribution, run `bootstrap/notices.sh` as well. If Cargo rejects the yanked `serde_core` version, apply [Hum’s notice collector patch](https://github.com/Hardt-LLC/hum/blob/main/deploy/rattle/notices.patch) from the upstream repository root with `patch -p1 < /path/to/hum/deploy/rattle/notices.patch`, then rerun the collector. It restores the original AnTT lock file for each scratch manifest, without changing the dependencies used by the compiler. The [default image](https://github.com/martinshane/rattle-toolchain) already includes notices.
@@ -234,7 +236,7 @@ Use an absolute path to a regular file owned by the launching user, mode `0400` 
 
 ## Manage native accounts {#accounts}
 
-Run these commands inside a generated app. Use a private `0700` directory owned by your user on one machine. Keep credentials outside the source tree. Only `add` and `rotate` print a key. Send their output to the intended client through a private channel.
+Run these commands inside a generated app. On Linux you can replace `./hum` with [the Rattle executable](platform.html#app-accounts) to manage accounts without a launcher. Use a private `0700` directory owned by your user on one machine. Keep credentials outside the source tree. Only `add` and `rotate` print a key. Send their output to the intended client through a private channel.
 
 ```sh
 private=$(mktemp -d)

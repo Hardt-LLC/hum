@@ -680,6 +680,97 @@ fn empty_all_roles_cannot_accidentally_authorize_every_user() {
 }
 
 #[test]
+fn response_hooks_cannot_commit_a_failed_write() {
+    let mut app = Router::new(0u32);
+    app.after(|_, _, _| Response::redirect("/done"));
+    app.middleware(ok, |_, _, _| Response::text(200, "saved"));
+    app.post("/conflict", |_, _| Response::error(409, "duplicate"));
+    app.post("/saved", |_, _| Response::empty(204));
+    assert_eq!(app.receive("POST\t/conflict\t\t\t").unwrap().status(), 409);
+    assert_eq!(app.handle("POST", "/saved", "", "").status(), 303);
+    let (_, routes) = app.into_parts();
+    let state = std::sync::RwLock::new(0u32);
+    let caller = crate::http::Caller { user: "", roles: "", subject: "", session: None };
+    let mut committed = false;
+    let reply = routes.handle_native(&state, "POST", "/conflict", "", "", caller, |r| {
+        committed = r.status() < 400;
+        r
+    });
+    assert!(!committed);
+    assert_eq!(reply.status(), 409);
+    assert!(!reply.body().contains("saved"));
+}
+
+#[test]
+fn composed_bundles_preserve_entry_unwind_audit_and_shared_quota_across_mounts() {
+    use crate::{Layers, layers};
+    use crate::middleware::{AuditEvent, RateLimit};
+    use std::sync::Mutex;
+    static EVENTS: Mutex<Vec<(String, u16, bool)>> = Mutex::new(Vec::new());
+    fn audit(event: AuditEvent<'_>) {
+        EVENTS.lock().unwrap().push((event.pattern.to_string(), event.status, event.denied));
+    }
+    fn record(state: &mut u32, req: &Request) -> crate::HttpResult {
+        let value = req.context().u32("value").unwrap();
+        *state += value;
+        Ok(Response::text(201, &value.to_string()))
+    }
+    let budget = layers!(rate_limit(RateLimit::new(2, 3600, 4)));
+    let staff: Layers<u32> = layers!(after(outer), require(Policy::User), include(&budget),
+        provide("value", |s, _| Ok(ContextValue::U32(*s + 1))), audit(audit));
+    let edits = layers!(middleware(|_, req| {
+        if req.query().single("allow") == Some("yes") { None }
+        else { Some(Response::text(403, &req.context().u32("value").unwrap().to_string())) }
+    }, inner));
+    let mut app = Router::new(0u32);
+    app.group_layers("/staff", &staff, |staff| {
+        staff.group_layers("/edits", &edits, |r| r.try_post("/", record));
+        staff.try_post("/direct", record);
+    });
+    app.group_layers("/other", &budget, |r| r.read("/", count));
+    app.read("/free", |s, req| {
+        assert!(req.context().get("value").is_none());
+        Response::text(200, &s.to_string())
+    });
+    let anonymous = app.handle("POST", "/staff/edits?allow=yes", "", "");
+    assert_eq!(anonymous.status(), 401);
+    assert!(anonymous.body().starts_with("outer({"));
+    let denied = app.receive("POST\t/staff/edits\tlee\t\t").unwrap();
+    assert_eq!((denied.status(), denied.body()), (403, "outer(inner(1))"));
+    let accepted = app.receive("POST\t/staff/direct\tlee\t\t").unwrap();
+    assert_eq!((accepted.status(), accepted.body()), (201, "outer(1)"));
+    assert_eq!(app.receive("HEAD\t/other\tlee\t\t").unwrap().status(), 429);
+    for _ in 0..2 { assert_eq!(app.handle("GET", "/other", "", "").body(), "1"); }
+    assert_eq!(app.handle("GET", "/other", "", "").status(), 429);
+    let nested = app.receive("POST\t/staff/edits?allow=yes\tsam\t\t").unwrap();
+    assert_eq!((nested.status(), nested.body()), (201, "outer(inner(2))"));
+    assert_eq!(app.receive("GET\t/free\tlee\t\t").unwrap().body(), "3");
+    assert_eq!(&*EVENTS.lock().unwrap(), &vec![("/staff/edits".to_string(), 401, true),
+        ("/staff/edits".to_string(), 403, true), ("/staff/direct".to_string(), 201, false),
+        ("/staff/edits".to_string(), 201, false)]);
+}
+
+#[test]
+fn database_group_returns_typed_operations_without_leaking_its_policy_to_docs() {
+    use crate::{Database, Layers, api_routes, layers};
+    fn slot(_: &Database, req: &Request, key: Slot) -> Result<u32, Response> {
+        Ok(key.slot + req.context().u32("offset").unwrap())
+    }
+    let private: Layers<Database> = layers!(require(Policy::User), provide("offset", |_, _| Ok(ContextValue::U32(2))));
+    let mut app = Router::new(Database::new());
+    let operations = app.group_layers("/api", &private, |r| api_routes!(r;
+        (read, "/slots/:slot", "Read slot", request, path: Slot => 200, u32, slot),
+    ));
+    app.openapi("Slots", "1", operations);
+    assert_eq!(app.handle("GET", "/api/slots/invalid", "", "").status(), 401);
+    assert_eq!(app.receive("GET\t/api/slots/invalid\tlee\t\t").unwrap().status(), 400);
+    assert_eq!(app.receive("HEAD\t/api/slots/3\tlee\t\t").unwrap().body(), "5");
+    let spec = app.handle("GET", "/openapi.json", "", "");
+    assert_eq!(spec.status(), 200);
+    assert!(crate::Json::parse(spec.body()).unwrap().get("paths").unwrap().get("/api/slots/{slot}").is_some());
+}
+
+#[test]
 fn rate_windows_share_across_routes_but_never_evict_an_active_identity() {
     use crate::middleware::RateLimit;
     let mut app = Router::new(());

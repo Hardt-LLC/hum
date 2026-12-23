@@ -125,25 +125,28 @@ jq -r 'select((.type == "native-split" or .type == "trial") and .scenario == "po
 Each round runs the listeners again on fresh databases with [native timing](native.html#timing) enabled. These `timing` rows are **not** part of the four-server rotation or the paired comparison. The driver requires checkout, SQL, commit and application timings on every measured response from both revisions. For example, inspect the update in each CRUD cycle:
 
 ```sh
-jq -r 'select(.type == "timing" and .scenario == "postgres-crud") | .operations.update as $u | [.framework, (.revision // "candidate"), .round, $u.p95_us, ($u.server_timing | .pool.p95_us, .sql.p95_us, .commit.p95_us, (.app.p95_us // "n/a"))] | @tsv' .hum/service-bench.jsonl
+jq -r 'select(.type == "timing" and .scenario == "postgres-crud") | .operations.update as $u | [.framework, (.revision // "candidate"), .round, $u.p95_us, ($u.server_timing | .pool.p95_us, .sql.p95_us, .commit.p95_us, (.app.p95_us // "n/a"), (.outside.p95_us // "n/a"))] | @tsv' .hum/service-bench.jsonl
 ```
 
-The columns are deployment, revision, round, then five p95s in microseconds: client, checkout, SQL, commit and application. A worker holding a connection through a slow commit can make other workers wait. The percentiles can come from different requests: do not sum or subtract them to estimate another phase. Application time covers dispatch outside checkout and SQL, including response construction but not commit or network writes. Hum measures it per request before rounding.
+The columns are deployment, revision, round, then six p95s in microseconds: client, checkout, SQL, commit, application and time outside dispatch. A slow commit can keep other workers waiting. Application time covers dispatch outside checkout and SQL, including response construction but not commit or network writes. Before sorting, the driver subtracts the four server intervals from the client interval **for the same request**. The remainder includes waiting for the listener, HTTP transport and client validation. It is not a pure queue measurement. Do not subtract or add percentiles: they can describe different requests.
 
 With a baseline, both revisions of the single-session Unix listener (`hum-native`) and split TCP listener (`hum-tcp`) alternate first position over four rounds. Inspect `operations.list.server_timing` for JSON and `operations.render.server_timing` for HTML. The split Unix listener (`hum-split`) runs once per round on the candidate, with no `revision` field. When reading archived data from before alpha.25, a missing `app` phase means it was not measured, not that it took zero time.
 
 ## Compare two Hum revisions {#paired}
 
-The benchmark workflow reads the commit from [bench/service/baseline](https://github.com/Hardt-LLC/hum/blob/main/bench/service/baseline), currently the shipped [alpha.25 revision](https://github.com/Hardt-LLC/hum/tree/25623d09195f5bd84b003730b3e2bdadd25adc1f), and builds the same SQL app and codec probe at both revisions. It measures both versions on the same machine and PostgreSQL cluster with fresh databases, switching which revision goes first by round. Each pair uses the same client, workload, installed dependencies, CPU placement and durability checks.
+The workflow reads [bench/service/baseline](https://github.com/Hardt-LLC/hum/blob/main/bench/service/baseline), the shipped [alpha.26 revision](https://github.com/Hardt-LLC/hum/tree/107c917721d26c12dafd7745a775c7be1b1c5eeb), and builds the same SQL app and codec probe at both revisions. It measures both versions on the same machine and PostgreSQL cluster with fresh databases, switching which revision goes first by round. Each pair uses the same client, workload, installed dependencies, CPU placement and durability checks.
 
 Compare like deployments: hosted, one-worker single-connection Unix (`hum-native`), eight-worker split Unix (`hum-split`) or eight-worker split TCP (`hum-tcp`). Each split revision starts on a fresh `native` database. The driver checks for exactly two named readers and one named writer on the expected transport. TCP trials also verify those roles under contention.
 
 The four-server TCP rotation spans four rounds so each contender occupies every position once. Revision pairs stay in the first three rounds to preserve the two-of-three regression rule. Both split transports track throughput and p95 for CRUD, list and SSR. These rows are not additional Gin or Axum trials, and the baseline is not a set of old timings from another VM.
 
-To reproduce, check out the revision named by `cat bench/service/baseline` in a separate trusted directory, build `bench/service/app` in both checkouts and pass the absolute path of the older checkout in `HUM_BENCH_BASELINE` when running the current script. The `baseline` record identifies its commit and executable digest. The `paired` rows record the version, transport, position, throughput and latency for each of CRUD, the JSON list and the HTML board.
+To investigate [the earlier CRUD warnings](https://github.com/Hardt-LLC/hum/issues/44), two additional series run the hosted and single-session services. `replay` compares the [alpha.25 reference](https://github.com/Hardt-LLC/hum/blob/main/bench/service/reference) against alpha.26. `control` compares two separate launches of the **same alpha.26 binary**. Each half uses a new database, server and client. Order alternates across three rounds. Both series report paired CRUD throughput, p95 and p99 changes separately from the release verdict. Look at the hosted queue and worker times separately; neither series proves what caused a delay in an earlier run.
+
+To reproduce, make separate trusted checkouts of the commits in `bench/service/baseline` and `bench/service/reference`. Build `bench/service/app` in all three checkouts. The `baseline` record identifies both historical commits and binaries. Only `paired` rows measure the candidate against the baseline.
 
 ```
-HUM_BENCH_BASELINE="$HOME/hum-prior" bench/service/bench.sh run > .hum/paired.jsonl
+HUM_BENCH_BASELINE="$HOME/hum-prior" HUM_BENCH_REFERENCE="$HOME/hum-reference" \
+  bench/service/bench.sh run > .hum/paired.jsonl
 jq -r 'select(.type == "paired") | [.framework,.scenario,.round,.revision,.requests_per_second,.p95_us] | @tsv' .hum/paired.jsonl
 ```
 

@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -238,13 +239,24 @@ func TestStatementDeadline(t *testing.T) {
 	}
 }
 
-func TestSupervisor(t *testing.T) {
-	// The Unix socket path must also fit Darwin's 104-byte sockaddr_un.
-	dir, err := os.MkdirTemp("", "hum-sock-")
+func socketTestDir(t *testing.T) string {
+	t.Helper()
+	// Keep paths short enough for Darwin's 104-byte sockaddr_un and resolve
+	// /tmp itself: native private-directory checks reject symbolic links.
+	dir, err := os.MkdirTemp("/tmp", "hum-sock-")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer os.RemoveAll(dir)
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	physical, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return physical
+}
+
+func TestSupervisor(t *testing.T) {
+	dir := socketTestDir(t)
 	sock := filepath.Join(dir, "s")
 	state := filepath.Join(dir, "no-state")
 	for _, tc := range []struct {
@@ -260,8 +272,134 @@ func TestSupervisor(t *testing.T) {
 		}
 	}
 	for _, p := range []string{state, sock} {
-		if _, err = os.Lstat(p); !os.IsNotExist(err) {
+		if _, err := os.Lstat(p); !os.IsNotExist(err) {
 			t.Errorf("unexpected file %s", p)
+		}
+	}
+}
+
+// A replacement entry belongs to whoever published it, not the old listener.
+func TestSupervisorSocketReplacement(t *testing.T) {
+	dir := socketTestDir(t)
+	socket := filepath.Join(dir, "s")
+	code, err := run([]string{"/bin/sh", "-c", `mv "$1" "$1.old" && printf replacement > "$1"`, "child", socket}, socket, dir)
+	if err != nil || code != 0 {
+		t.Fatalf("child exit %d: %v", code, err)
+	}
+	if b, err := os.ReadFile(socket); err != nil || string(b) != "replacement" {
+		t.Fatalf("replacement lost: %q, %v", b, err)
+	}
+}
+
+func TestListen(t *testing.T) {
+	root := socketTestDir(t)
+	dir := filepath.Join(root, "state")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	socket := filepath.Join(root, "s")
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	var listenErr error
+	go func() { defer close(done); listenErr = Listen(ctx, dir, socket) }()
+	stop := func() {
+		cancel()
+		select {
+		case <-done:
+			if listenErr != nil {
+				t.Fatal(listenErr)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("driver failed to stop")
+		}
+	}
+	t.Cleanup(stop)
+	dial := func() *client {
+		t.Helper()
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			conn, err := net.Dial("unix", socket)
+			if err == nil {
+				t.Cleanup(func() { conn.Close() })
+				return &client{t: t, c: conn, r: bufio.NewReader(conn)}
+			}
+			select {
+			case <-done:
+				t.Fatalf("driver exited: %v", listenErr)
+			default:
+			}
+			if time.Now().After(deadline) {
+				t.Fatal(err)
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+	first := dial()
+	first.check(`[]`, `null`)
+	first.check(`["status",[]]`, `0`)
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
+		t.Fatalf("unexpected initial state: %v, %v", entries, err)
+	}
+	if info, err := os.Lstat(socket); err != nil || info.Mode() != os.ModeSocket|0600 {
+		t.Fatalf("nonprivate socket: %v, %v", info, err)
+	}
+	if lock, err := lockDirectory(dir, syscall.LOCK_EX); err == nil {
+		lock.Close()
+		t.Fatal("snapshot lock was not held")
+	}
+	contender, stopContender := context.WithTimeout(ctx, 2*time.Second)
+	defer stopContender()
+	if err := Listen(contender, dir, socket); err == nil {
+		t.Fatal("replaced live listener")
+	}
+	first.check(openNotes, `true`)
+	first.check(`["begin",false]`, `true`)
+	first.check(insert, `1`)
+	second := dial()
+	first.c.Close()
+	second.check(`["commit"]`, `null`)
+	second.check(openNotes, `true`)
+	second.check(`["begin",false]`, `true`)
+	second.check(queryNotes, `[]`)
+	second.check(insert, `1`)
+	stop() // cancellation must close a connected client and roll back its write
+	if _, err := os.Lstat(socket); !os.IsNotExist(err) {
+		t.Fatalf("socket not removed: %v", err)
+	}
+	lock, err := lockDirectory(dir, syscall.LOCK_EX)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lock.Close()
+	check := connect(t, dir)
+	check.check(openNotes, `true`)
+	check.check(`["begin",true]`, `true`)
+	check.check(queryNotes, `[]`)
+}
+
+func TestListenUnsafePaths(t *testing.T) {
+	root := socketTestDir(t)
+	unsafeParent := filepath.Join(root, "unsafe")
+	leaf := filepath.Join(unsafeParent, "leaf")
+	if err := os.MkdirAll(leaf, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(unsafeParent, 0777); err != nil {
+		t.Fatal(err)
+	}
+	alias := filepath.Join(root, "alias")
+	if err := os.Symlink(root, alias); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	for _, paths := range [][2]string{
+		{leaf, root + "/s"}, {root, leaf + "/s"}, {root, alias + "/s"}, {root, root + "/./s"},
+		{root, "relative"}, {alias, root + "/s"}, {root, root + "/app.sqlite"},
+		{root, root + "/s\r"}, {root, root + "/s\n"},
+	} {
+		if err := Listen(ctx, paths[0], paths[1]); err == nil {
+			t.Fatalf("accepted unsafe configuration: %q", paths)
 		}
 	}
 }

@@ -211,10 +211,18 @@ jobs:
           revision=$(<bench/service/baseline)
           [[ $revision =~ ^[0-9a-f]{40}$ ]] || exit 1
           echo "revision=$revision" >> "$GITHUB_OUTPUT"
+          reference=$(<bench/service/reference)
+          [[ $reference =~ ^[0-9a-f]{40}$ && $reference != "$revision" ]] || exit 1
+          echo "reference=$reference" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ steps.baseline.outputs.revision }}
           path: prior
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.baseline.outputs.reference }}
+          path: reference
           persist-credentials: false
       - name: Test service evidence checks and the paired regression detector
         run: node --test bench/service/client.test.mjs bench/service/regression.test.mjs
@@ -224,6 +232,8 @@ jobs:
           cmp bench/service/codec/src/main.rt prior/bench/service/codec/src/main.rt
           cmp bench/service/app/src/main.rt prior/bench/service/app/src/main.rt
           openssl version
+          cmp bench/service/app/src/main.rt reference/bench/service/app/src/main.rt
+          (cd reference && ./hum build bench/service/app)
           (cd prior && ./hum build bench/service/app && ./hum build bench/service/codec)
           ./hum build bench/service/app
           ./hum build bench/service/codec
@@ -261,7 +271,7 @@ jobs:
             done
           } > results/codec.txt
           cat results/codec.txt
-          HUM_BENCH_BASELINE="$PWD/prior" bench/service/bench.sh "$mode" > results/service-bench.jsonl
+          HUM_BENCH_BASELINE="$PWD/prior" HUM_BENCH_REFERENCE="$PWD/reference" bench/service/bench.sh "$mode" > results/service-bench.jsonl
           cat results/service-bench.jsonl
       - name: Compare matched service measurements
         if: ${{ !cancelled() }}
