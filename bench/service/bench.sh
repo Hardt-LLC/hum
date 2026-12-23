@@ -212,22 +212,25 @@ run_round() {
     # Never add clocks, extra bytes or client parsing to one half of a pair.
     # Run the timed binary separately against another fresh database.
     if [[ $series == trial && ( $name == hum-tcp || $name == hum ) ]]; then
-      "${sql[@]}" -c 'ALTER DATABASE native RENAME TO before_timing' -c 'CREATE DATABASE native OWNER bench' >&2
+      timed() {
+        local mode=$1 db_url=$2
+        shift 2
+        "${sql[@]}" -c "ALTER DATABASE native RENAME TO before_${mode//-/_}_${2:-0}" -c 'CREATE DATABASE native OWNER bench' >&2
+        measure "$db_url" '' "$mode" "$@"
+      }
+      timed_pair() {
+        local j versions=(baseline candidate)
+        for ((j=0; j<2; j++)); do timed "$1" "$2" "${versions[(j+r)%2]}" "$((j+1))"; done
+      }
       if [[ $name == hum-tcp ]]; then
         args=(/bench/app --hum-native 8 --timing --postgres-tcp 127.0.0.1:5432 3 --readers 2)
-        measure "$url" '' timing
+        if [[ -n $baseline ]]; then timed_pair timing "$url"; else timed timing "$url"; fi
       else
         args=(/bench/app --hum-native 8 --timing --postgres 3 --readers 2)
-        measure "${dsn/service/native}" '' timing-split
+        timed timing-split "${dsn/service/native}"
         if [[ -n $baseline ]]; then
-          # The one-session listener has no pool. Compare statement and COMMIT
-          # latency there directly, balancing first position over four rounds.
-          versions=(baseline candidate)
           args=(/bench/app --hum-native 1 --timing --postgres)
-          for ((j=0; j<2; j++)); do
-            "${sql[@]}" -c "ALTER DATABASE native RENAME TO before_single_$j" -c 'CREATE DATABASE native OWNER bench' >&2
-            measure "${dsn/service/native}" '' timing-single "${versions[(j+r)%2]}" "$((j+1))"
-          done
+          timed_pair timing-single "${dsn/service/native}"
         fi
       fi
     fi

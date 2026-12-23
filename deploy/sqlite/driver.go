@@ -1,4 +1,4 @@
-package main
+package sqlite
 
 /*
 #cgo !bundled LDFLAGS: -lsqlite3

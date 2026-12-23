@@ -82,7 +82,7 @@ const EXAMPLES: &[Example] = &[
         guide: "dispatch-app.html", command: "hum new --sql shift", archive: Some("sql"), demo: true },
     Example { app: "oncall", name: "On-call", topic: "SQL · Incident desk",
         task: "Report an incident in the browser, acknowledge it over JSON and follow its timeline. Try a stale edit to see the conflict.",
-        guide: "gin.html", command: "hum new --oncall incidents", archive: Some("oncall"), demo: false },
+        guide: "gin.html#native", command: "hum new --native --oncall incidents", archive: Some("native-oncall"), demo: false },
     Example { app: "triage", name: "Triage", topic: "SaaS · Issue inbox",
         task: "Invite a teammate, assign issues and discuss them in a private workspace. Track plan usage and record external payments.",
         guide: "triage.html", command: "hum new --triage inbox", archive: Some("triage"), demo: false },

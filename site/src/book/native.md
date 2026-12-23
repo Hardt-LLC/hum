@@ -4,6 +4,8 @@ Run a website and JSON API directly over TCP. The compiled Rattle process accept
 
 ## Run the prebuilt board {#prebuilt}
 
+Need a database instead of an in-memory board? The [Linux CLI bundle](platform.html#run) includes the On-call incident desk, SQLite and an optional browser gateway. It runs without a shell or a separate driver installation.
+
 On a trusted **x86-64-v3 Linux** machine, download the [board executable and licenses](https://github.com/Hardt-LLC/hum/releases/download/v0.1.0-alpha.24/hum-board-linux-amd64.tar.gz) and [SHA256SUMS](https://github.com/Hardt-LLC/hum/releases/download/v0.1.0-alpha.24/SHA256SUMS) into an empty directory. This is the [archive tested on Linux](https://github.com/Hardt-LLC/hum/actions/runs/51126191861), not the [editable starter](../hum-native-server.tar.gz). As an unprivileged user, check the archive before extracting it:
 
 ```sh
@@ -47,10 +49,11 @@ Stop with Ctrl-C. Run `./hum watch` to check changes under `app` and `lib`, then
 - `--api` — [versioned records](../hum-native-api.tar.gz), a SQL JSON API.
 - `--sql` — [Dispatch](../hum-native-sql.tar.gz), a shift handoff board.
 - `--jobs` — [reports](../hum-native-jobs.tar.gz), a [SQL queue and scheduler](jobs.html#native).
+- `--oncall` — [incident desk](../hum-native-oncall.tar.gz), a shared [queue, timeline and API](gin.html#native).
 - `--triage` — [private inbox](../hum-native-triage.tar.gz) with [required keys and workspace isolation](triage.html#native).
 - `--relay` — [Relay starter](../hum-native-relay.tar.gz), a [live room with WebSocket and SSE subscriptions](streams.html#native-relay).
 
-For SQL, choose [SQLite](#sqlite) or [PostgreSQL](#postgres) before `dev` or `serve`. Do not add `--postgres`: that installs a hosted adapter. Native projects use the libraries under `lib`, not the hosted package manager. Hosted account signup, live visits and browser export still use the hosted toolchain.
+For SQL, choose [SQLite](#sqlite) or [PostgreSQL](#postgres) before `dev` or `serve`. Do not add `--postgres`: that installs a hosted adapter. Native projects use the libraries under `lib`, not the hosted package manager. For invitation signup, OpenID Connect and private files, see the [native browser gateway](platform.html#invite). Live visits and browser export use the hosted toolchain.
 
 ## Build with a local Linux compiler {#local-rattle}
 
@@ -363,7 +366,7 @@ A saved file is durable before a SQL or snapshot commit. A confirmed rejection r
 
 ## Store SQL data in SQLite {#sqlite}
 
-Use a native SQL starter (`--sql`, `--api`, `--jobs`, `--triage` or a [generated resource](#resource)). The Docker launcher runs the Rattle app with a separate compiled SQLite companion. They communicate over a private Unix socket; neither process uses Node. This is **not** SQLite embedded in the application executable. The standalone `pack` archive and scratch application image do not include the companion.
+Use a native SQL starter (`--sql`, `--api`, `--jobs`, `--triage`, `--oncall` or a [generated resource](#resource)). For a container-free alternative, use the [compiled Linux CLI](platform.html#run). The Docker launcher runs the Rattle app with a separate compiled SQLite companion. They communicate over a private Unix socket; neither process uses Node. This is **not** SQLite embedded in the application executable. The standalone `pack` archive and scratch application image do not include the companion.
 
 ```sh
 ./hum new --native --sql ../shift
@@ -517,6 +520,7 @@ In another terminal, use `curl -i http://127.0.0.1:4317/records/first`. Look for
 - `pool` measures getting a session, including any reconnect and migration check. An already connected dedicated session reports zero.
 - `sql` sums statement calls, including the initial transaction start, wire time and result decoding. It is not PostgreSQL execution time alone.
 - `commit` or `rollback` measures the final command **attempt**, not proof of success. A checkout timeout has neither. Check the HTTP status and stored state separately.
+- `app` measures time in dispatch outside checkout and SQL, including request binding, user code and rendering the response body. It excludes finalization, HTTP headers and socket writes. It is elapsed time, not a CPU measurement.
 
 No SQL text, parameters or keys appear in the header. Every admitted caller can see these times, so leave the setting off unless needed. The launcher accepts only `1` with native PostgreSQL. In a standalone image put `--timing` immediately before the database flag. See the [separate diagnostic runs](benchmark.html#diagnostics) for how to compare distributions.
 

@@ -104,19 +104,21 @@ export function serverTiming(headers) {
   }
   return {queue:distribution(queue), worker:distribution(worker)};
 }
-export function nativeTiming(headers) {
+export function nativeTiming(headers, revision = 'candidate') {
+  assert.ok(headers.length && ['baseline','candidate'].includes(revision), 'Missing native timing samples or invalid revision');
   const samples = {pool:[], sql:[], commit:[]};
+  if (revision === 'candidate') samples.app = [];
+  const stages = Object.values(samples);
   for (const header of headers) {
-    const match = /^pool;dur=(\d+\.\d{3}), sql;dur=(\d+\.\d{3}), commit;dur=(\d+\.\d{3})$/.exec(header);
-    assert.ok(match, 'Expected acquisition, statements and commit in native Server-Timing');
-    let i = 1;
-    for (const values of Object.values(samples)) {
-      const us = Math.round(Number(match[i++]) * 1000);
+    const match = /^pool;dur=(\d+\.\d{3}), sql;dur=(\d+\.\d{3}), commit;dur=(\d+\.\d{3})(?:, app;dur=(\d+\.\d{3}))?$/.exec(header);
+    assert.ok(match && (match[4] !== undefined) === (revision === 'candidate'), `Invalid native Server-Timing for ${revision}`);
+    for (let i = 0; i < stages.length; i++) {
+      const us = Number(match[i+1].replace('.', ''));
       assert.ok(Number.isSafeInteger(us), 'Invalid native timing duration');
-      values.push(us);
+      stages[i].push(us);
     }
   }
-  return {pool:distribution(samples.pool), sql:distribution(samples.sql), commit:distribution(samples.commit)};
+  return Object.fromEntries(Object.entries(samples).map(([name, values]) => [name, distribution(values)]));
 }
 async function batch(scenario, units, clients, measure, offset = 0, captureTiming = false, untimed = false) {
   const agents = Array.from({length: clients}, agent), byOperation = new Map();
@@ -318,7 +320,7 @@ async function trial() {
       const scenario = scenarios[(round - 1 + i) % scenarios.length];
       const untimed = !diagnostic && (native || split || nativeTcp);
       await batch(scenario, warm, clients, false, 0, false, untimed); await verify();
-      const capture = diagnostic ? nativeTiming : framework === 'hum' && scenario === 'postgres-crud' && serverTiming;
+      const capture = diagnostic ? values => nativeTiming(values, revision || 'candidate') : framework === 'hum' && scenario === 'postgres-crud' && serverTiming;
       const m = await batch(scenario, units, clients, true, 0, capture, untimed); await verify();
       const budget = native ? await singleBudget() : split ? splitBudget(await sessions()) : audit ? {...tcp, authentication:await audit()} : tcp;
       if (tcp) {

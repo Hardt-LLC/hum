@@ -1,0 +1,125 @@
+# Linux CLI and browser sign-in
+
+Run On-call, a Rattle website and incident API, with SQLite on a private Linux host. Add a browser gateway for invitations, OpenID Connect and private files. The application still decides who can use each route.
+
+## Start the prebuilt service {#run}
+
+On a trusted **x86-64-v3 Linux** machine, get `hum-linux-amd64.tar.gz` and `SHA256SUMS` from the same [Hum prerelease](https://github.com/Hardt-LLC/hum/releases). Use a new directory, a regular user and a local filesystem. Keep the applications, build cache and loopback network private. Rattle is experimental; do not expose this example to the Internet.
+
+```sh
+sha256sum --check --ignore-missing SHA256SUMS &&
+  tar -xzf hum-linux-amd64.tar.gz
+cd hum-linux-amd64
+./hum --version
+cd incidents
+../hum routes --json
+../hum openapi > oncall.json
+mkdir -m 700 ../state
+export HUM_NATIVE_SQLITE="$(cd ../state && pwd -P)"
+../hum migrate --status
+../hum migrate
+../hum migrate --check
+../hum serve 4317
+```
+
+Visit `http://127.0.0.1:4317/` and [open an incident](gin.html#api). This first launch is anonymous. Stop it before enabling accounts. Use the same state directory after restarting. `--check` exits 2 for pending changes. Inspect `--manifest` offline before applying changes; [back up a stopped database](native.html#sqlite) before upgrades.
+
+**Which executable?** `../hum` is the compiled CLI. It links the SQLite driver and starts one Rattle process over a private Unix socket. No separate driver installation, Bash, Python, Node, Docker or compiler is needed for these commands. The shell snippets set paths and run utilities, not the application. The project's own `./hum` is the portable Bash launcher. Keep the release licenses and `incidents/rattle-licenses.tar.gz` with the binaries.
+
+## Create and build a project {#build}
+
+From the extracted `hum-linux-amd64` directory, keep `starters/` beside the CLI. Preview or create a project offline. To compile changes, install the [pinned Rattle compiler and Bazel](native.html#local-rattle) on Linux, including their build dependencies. Only run trusted projects.
+
+```sh
+./hum new --list
+./hum new --native --oncall --dry-run desk
+./hum new --native --oncall desk
+cd desk
+export HUM_LOCAL_RATTLE=/absolute/path/to/rattle
+../hum check
+../hum routes --json
+```
+
+`check` builds the project and runs the Hum library tests. `build` skips those tests. Both publish the executable only after a successful build with a nonempty Rattle verdict. Other commands use the last build; they do not compile edits. Use the project launcher for `watch`, model generation, managed packages, container builds and redistribution with updated notices.
+
+Choose one of the [native starters](native.html#project). For PostgreSQL, unset `HUM_NATIVE_SQLITE` and set `HUM_NATIVE_PG_PORT` for an isolated [loopback database](native.html#local-rattle). The compiled CLI accepts worker, pool, reader, burst and [timing](native.html#timing) settings. The direct connection does not negotiate passwords or TLS. Do not grant trust to other local users. SQLite owns one database exclusively; use PostgreSQL for overlapping deployments.
+
+## Invite an operator {#invite}
+
+Stop the anonymous listener. From `hum-linux-amd64`, use a fresh private directory for credentials, a separate one for password records and another for files. These commands assume the example paths contain no JSON escapes. Keep this directory tree out of source control.
+
+```sh
+umask 077
+root=$(pwd -P)
+mkdir -m 700 secure accounts files
+./hum account add operator "$root/secure/keys" --roles files,ops > /dev/null
+cat > secure/edge.json <<JSON
+{
+  "port": 4317, "backendPort": 4318,
+  "keyFile": "$root/secure/keys", "probeUser": "operator",
+  "identity": {"directory": "$root/accounts", "ttl": 1800},
+  "objects": {"directory": "$root/files"}
+}
+JSON
+./hum-edge invite "$root/secure/edge.json" operator > secure/invitation
+cd incidents
+HUM_NATIVE_SQLITE="$root/state" HUM_NATIVE_KEYS="$root/secure/keys" ../hum serve 4318
+```
+
+In another terminal, from `hum-linux-amd64`, start the gateway **after** the keyed app is ready:
+
+```sh
+./hum-edge serve "$(pwd -P)/secure/edge.json"
+```
+
+Go to `http://127.0.0.1:4317/`, choose **Use an invitation**, enter `operator`, the secret in `secure/invitation` and a new password. Then sign in. Send the invitation privately and remove the saved copy after enrollment. Issuing another invitation invalidates the previous code for an unenrolled account. Passwords use Argon2id and must be at least 12 characters and at most 1,024 bytes. An invitation is single-use, not a password reset.
+
+Visit `/_hum/edge/account` to sign out, revoke all your browser sessions or change a local password. A password change signs out all sessions. Cookies are HTTP-only and SameSite Strict. Sessions last up to 3,600 seconds by default and disappear when the gateway stops. One gateway supports 256 sessions, one simultaneous password operation and 30 authentication attempts per minute across all users. Run one gateway per identity directory. Browser cookies are not isolated by port: use a dedicated host without untrusted loopback services.
+
+Keep exactly one [native key](native.html#accounts) per user. The gateway supplies a bearer key to Rattle, never a caller's cookie or role headers. All signed-in operators share the incident queue. Only `files` can transfer personal files and only `ops` can read gateway metrics. Neither role grants access to another user's files.
+
+Stop both processes before changing keys or roles. Use the **compiled CLI** for rotation: `./hum account rotate operator "$root/secure/keys" > /dev/null`. This keeps the account ID, password and private files. Back up the entire private key directory, including the `.owner` files. Hand-editing a credential or rotating with the Bash launcher does not preserve this binding. Removing and re-adding a username creates a new account ID, without deleting the old records. Avoid reusing names: the application timeline records usernames, not account IDs.
+
+## Sign in with OpenID Connect {#oidc}
+
+Register a confidential OAuth client with an HTTPS OpenID Connect issuer. For the example port, register exactly `http://127.0.0.1:4317/_hum/edge/callback`. Add an `oidc` object under `identity` in the private configuration, using these fields:
+
+`issuer`, `clientId`, `clientSecret`
+: Use the exact issuer URL and credentials from your provider. Discovery, authorization, token and key endpoints must use HTTPS. The provider must support authorization code flow with PKCE S256 and the loopback callback.
+`subjects`
+: Run `./hum account id operator "$root/secure/keys"`. Map each exact, stable `sub` claim to the corresponding **64-character account ID** from this command, not the username or key. Remove stale mappings before starting the gateway. Do not use an email address or trust a role claim. The local key file controls access. No local password or invitation is needed for this flow.
+
+Restart the gateway. Choose **Sign in with OpenID Connect** and then **Continue to application**. Hum binds a five-minute flow to the initiating browser, checks state, nonce, issuer, signature, audience and expiration, and limits pending flows to 64. Do not log callback URLs, authorization codes, configuration files or cookies. Signing out of Hum does not sign out of the provider.
+
+## Transfer private files {#files}
+
+After signing in with `files`, POST a raw body or one multipart field named `file` to `/_hum/edge/files`. For example, from the browser console on this application's origin:
+
+```js
+const data = new FormData();
+data.set('file', new Blob(['Payments recovered\n'], {type: 'text/plain'}), 'report.txt');
+const reply = await fetch('/_hum/edge/files', {method: 'POST', body: data});
+if (!reply.ok) throw new Error(`Upload failed: ${reply.status}`);
+const file = await reply.json();
+const download = await fetch('/_hum/edge/files/' + file.id);
+if (!download.ok) throw new Error(`Download failed: ${download.status}`);
+console.log(file.name, file.size, await download.text());
+```
+
+`201` returns `id`, `name`, `content_type` and `size`. Save the ID. GET and HEAD check the role and current owner, then return a binary attachment. No public links or listing. The file store is separate from the incident timeline; a database rollback cannot undo an upload. Omit `objects` to disable these endpoints.
+
+Each upload accepts up to 32 MiB plus 16 KiB of multipart overhead. Four transfers can run at once. Excess transfers get `429`; oversize payloads get `413`. Local storage stages the body before publishing without replacement. Set disk quotas and retention rules separately. The transfer limit is not a storage quota.
+
+**S3-compatible storage.** Replace `objects.directory` with `objects.s3`. Set `endpoint` to the service origin without a path, `bucket` to an existing private bucket, `region`, `accessKeyId`, `secretAccessKey` and optionally `sessionToken`. Use HTTPS except for a disposable server on `http://127.0.0.1`. Explicit credentials need object reads and conditional writes under `hum-edge/v1/`. The backend must support path-style requests, Signature Version 4, object metadata and `If-None-Match: *`. Hum does not create buckets or change ACLs. A signed upload spools to a private temporary file while hashing, then sends a single PUT; reserve local space even with S3. Switching backends does not migrate files.
+
+## Switch listeners without replaying writes {#switch}
+
+`GET /livez` checks the gateway. `GET /readyz` requires the app to reject an anonymous probe with `401` and answer a keyed database check with `204`. An operator with `ops` can inspect `/_hum/edge/metrics` for the active port, requests, active and draining counts, backend failures, accepted switches and rejected switches. A metrics request itself counts as active.
+
+For a rolling update, run two compatible On-call builds against the **same PostgreSQL database** and key file. Check the migration history first. Do not run two listeners on one SQLite directory. Start the next build on a new private loopback port and test it directly. In `secure/edge.json` change **only** `backendPort`, preserve its private mode, then send `SIGHUP` to the gateway process.
+
+The gateway probes the candidate before routing new requests. It checks readiness and requires `GET /edge/identity` to return the exact username as plain text for every configured key. Review roles and schema compatibility separately. A failed check leaves the old listener active. Existing requests finish on their original listener; wait for the expected `backendPort` and `draining: 0` before stopping it. To switch back, restore the previous port and signal again while the previous build and schema are compatible. This changes routing, not database contents. Never reuse a port for an untrusted process.
+
+With `HUM_NATIVE_RATE_LIMIT` enabled, On-call uses `Native::probe_paths` to give the two startup and readiness paths a shared allowance of 240 requests per minute per process. This applies only to bodyless, exact machine-key GETs, without a query or upgrade. File and metrics policy checks use the normal per-key allowance. Poll `/livez` for process checks without touching storage.
+
+The gateway does not retry uncertain writes or automatically fail over. After a lost response, read the incident and timeline before resubmitting. A backend restart on the same port preserves gateway sessions. A gateway restart does not. For your own app, implement the keyed GET policies `/edge/ready`, `/edge/identity`, `/edge/files` and `/edge/metrics` as in [On-call](https://github.com/Hardt-LLC/hum/blob/main/examples/oncall/src/main.rt). The gateway handles ordinary HTTP requests with explicit lengths up to 64 KiB, not WebSocket upgrades or long-lived streams. Use the [native listener](streams.html#native-relay) directly for Relay.

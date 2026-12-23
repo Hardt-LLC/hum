@@ -194,14 +194,34 @@ const fn delimiters() -> [bool; 256] {
 }
 const DELIMITER: [bool; 256] = delimiters();
 
+// Find a control, quote or backslash eight bytes at a time. Subtraction can
+// borrow into a later byte, but never changes the first matching low byte.
+// Little-endian order and trailing_zeros therefore give the exact first cut.
+fn string_end(bytes: &[u8]) -> usize {
+    const ONES: u64 = 0x0101010101010101;
+    let mut i = 0;
+    while bytes.len() - i >= 8 {
+        let b = &bytes[i..];
+        let word = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+        let hits = (word.wrapping_sub(32 * ONES) | (word ^ (34 * ONES)).wrapping_sub(ONES) |
+                    (word ^ (92 * ONES)).wrapping_sub(ONES)) & !word & 0x8080808080808080;
+        if hits != 0 { return i + hits.trailing_zeros() as usize / 8; }
+        i += 8;
+    }
+    while i < bytes.len() && !DELIMITER[bytes[i] as usize] { i += 1; }
+    i
+}
+
 pub(crate) fn write_string(out: &mut String, value: &str) {
     let hex = b"0123456789abcdef";
     out.push('"');
     // Only ASCII bytes need escaping, so each cut is a UTF-8 boundary.
     let mut start = 0;
-    for (i, byte) in value.bytes().enumerate() {
-        if !DELIMITER[byte as usize] { continue; }
+    while start < value.len() {
+        let i = start + string_end(&value.as_bytes()[start..]);
         if start != i { out.push_str(&value[start..i]); }
+        if i == value.len() { break; }
+        let byte = value.as_bytes()[i];
         start = i + 1;
         match byte {
             b'"' => out.push_str("\\\""),
@@ -218,7 +238,6 @@ pub(crate) fn write_string(out: &mut String, value: &str) {
             }
         }
     }
-    if start != value.len() { out.push_str(&value[start..]); }
     out.push('"');
 }
 
@@ -324,9 +343,10 @@ impl<'a> Reader<'a> {
     fn string_run(&mut self) -> Option<(&'a str, u8)> {
         // Every delimiter is ASCII, so both cuts are UTF-8 boundaries.
         let text = self.rest;
-        let end = text.bytes().position(|byte| DELIMITER[byte as usize])?;
+        let end = string_end(text.as_bytes());
+        let delimiter = *text.as_bytes().get(end)?;
         self.rest = &text[end + 1..];
-        Some((&text[..end], text.as_bytes()[end]))
+        Some((&text[..end], delimiter))
     }
 
     fn array(&mut self, depth: usize) -> Option<Json> {
@@ -390,6 +410,18 @@ mod tests {
                         r#""\u123""#, r#""\u+041""#, r#""\u0é00""#, r#""\猫""#, r#""\x00""#,
                         "\"unfinished\\", "\"a\0b\"", "\"a\nb\""] {
             assert!(Json::parse(invalid).is_none(), "{:?}", invalid);
+        }
+    }
+
+    #[test]
+    fn string_boundaries_survive_packed_scans() {
+        for width in 0..24 {
+            let prefix = "x".repeat(width);
+            let text = format!("{}猫\"\u{1f}\\é\n{}", prefix, prefix);
+            let encoded = format!("\"{}猫\\\"\\u001f\\\\é\\n{}\"", prefix, prefix);
+            assert_eq!(Json::string(&text).encode(), encoded);
+            assert_eq!(Json::parse(&encoded).unwrap().as_str(), Some(text.as_str()));
+            assert!(Json::parse(&format!("\"{}\u{1f}猫more text\"", prefix)).is_none());
         }
     }
 

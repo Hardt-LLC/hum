@@ -799,6 +799,7 @@ test('native PostgreSQL binds text, rolls back refused moves and checks history 
     const missed = await batch([2, 3, 99]);
     assert.equal(missed.status, 409);
     metric(missed, 'rollback');
+    metric(missed, 'app');
     assert.deepEqual(JSON.parse((await exchange(port, 'GET', '', '', '/api/notes')).body), baseline);
     await db("ALTER TABLE notes ADD CONSTRAINT keep_3 CHECK(id <> 3 OR status = 'open')");
     const rejectedBatch = await batch([2, 3, 4]);
@@ -809,6 +810,7 @@ test('native PostgreSQL binds text, rolls back refused moves and checks history 
     const changedBatch = await batch([3, 2]);
     assert.equal(changedBatch.status, 204);
     metric(changedBatch, 'commit');
+    metric(changedBatch, 'app');
     assert.equal(await db("SELECT count(*) FROM notes WHERE status = 'resolved'"), '3');
     await db("UPDATE notes SET status='open' WHERE id IN (2,3)");
     // Exercise short, coalesced rows on both sides of a row larger than a socket read buffer.

@@ -16,7 +16,7 @@ const KEY_BYTES: usize = 64; // 32 random bytes in lowercase hex, compared as is
 const MAX_KEYS: usize = 64;
 
 struct Entry { user: String, roles: String, key: [u8; KEY_BYTES] }
-pub(super) struct Keys { entries: Vec<Entry>, policy: Option<Policy> }
+pub(super) struct Keys { entries: Vec<Entry>, policy: Option<Policy>, pub(super) probes: &'static [&'static str] }
 
 const MAX_SESSIONS: usize = 128;
 const PER_KEY: usize = 8;
@@ -211,7 +211,8 @@ impl Keys {
         if bytes.len() as u64 != meta.len() { return Err(invalid()); }
         let mut keys = Self::parse(std::str::from_utf8(&bytes).map_err(|_| invalid())?).ok_or_else(invalid)?;
         if ttl != 0 || rate != 0 {
-            let windows = if rate != 0 { vec![(0, 0); keys.entries.len()] } else { Vec::new() };
+            // The last window is shared by the application's opt-in health probes.
+            let windows = if rate != 0 { vec![(0, 0); keys.entries.len() + 1] } else { Vec::new() };
             let mut state = State { sessions: Vec::new(), serial: 0, windows, start: Instant::now(), failures: (0, 0), disk: None, failed: false };
             if persistent { state.disk = Some(durable::Disk::open(&keys.entries, &mut state, ttl as u64, login)?); }
             keys.policy = Some(Policy { ttl: ttl as u64, rate, login, persistent, state: Mutex::new(state) });
@@ -249,7 +250,7 @@ impl Keys {
             key.copy_from_slice(raw.as_bytes());
             entries.push(Entry { user: user.to_string(), roles: roles.to_string(), key });
         }
-        Some(Self { entries, policy: None })
+        Some(Self { entries, policy: None, probes: &[] })
     }
 
     pub(super) fn login_enabled(&self) -> bool {
@@ -408,7 +409,10 @@ impl Keys {
                 return Ok(Admission::Control(Response::empty(204), None));
             }
         }
-        if let Err(status) = state.charge(lease.key, now, policy.rate) {
+        let probe = policy.rate != 0 && machine.is_some() && method == "GET" && length == 0 &&
+            head.ws_key.is_none() && self.probes.contains(&target);
+        let (window, rate) = if probe { (self.entries.len(), 240) } else { (lease.key, policy.rate) };
+        if let Err(status) = state.charge(window, now, rate) {
             // A subsequent pipelined self-revocation may still proceed.
             return Ok(Admission::Control(Response::error(status, super::reason(status)), None));
         }

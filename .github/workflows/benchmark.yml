@@ -243,9 +243,21 @@ jobs:
           } > results/runner.txt
           mode=run; if [[ $PROFILE == smoke ]]; then mode=smoke; fi
           {
+            codec=.hum/bin/bench/service/codec/codec
+            sha256sum "prior/$codec" "./$codec"
+            run_codec() { (cd "$1" && ./hum worker bench/service/codec); }
             for version in prior . . prior prior .; do
-              printf '%s ' "$version"
-              (cd "$version" && ./hum worker bench/service/codec)
+              printf '%s ' "$version"; run_codec "$version"
+            done
+            # Independent process launches, not new labels on detector samples.
+            for round in 1 2 3; do
+              versions=(prior .); lanes=(A B)
+              if ((round % 2 == 0)); then versions=(. prior); lanes=(B A); fi
+              for version in "${versions[@]}"; do
+                for lane in "${lanes[@]}"; do
+                  printf 'control %d %s %s ' "$round" "$lane" "$version"; run_codec "$version"
+                done
+              done
             done
           } > results/codec.txt
           cat results/codec.txt

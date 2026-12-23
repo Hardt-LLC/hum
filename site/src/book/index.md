@@ -15,7 +15,7 @@ cd board
 
 Open `http://127.0.0.1:4317/`, submit a task, then fetch `http://127.0.0.1:4317/api/tasks`. The board resets on restart unless you enable [snapshots](native.html#store). [Pack the Linux executable](native.html#pack) to run it without Docker. For other native examples, try [Dispatch on SQLite](native.html#sqlite), [key-based browser login](native.html#login) or [Relay with WebSocket and SSE](streams.html#native-relay). Choose the [hosted board](http.html#start) for account registration and live visits.
 
-Coming from Go? [Port a Gin handler](gin.html#binding) or run the [On-call incident desk](gin.html#start). Open a report in the browser, change it over HTTP and check what happens when a second operator submits an older revision.
+Run the [prebuilt incident desk with SQLite](platform.html#run) or [create it from source](gin.html#native). Open a report in the browser, change it over HTTP and check what happens when a second operator submits an older revision. Coming from another framework? Port a [Gin handler](gin.html#binding) or an [Axum route](gin.html#axum).
 
 [Try Dispatch](https://hardt-llc.github.io/hum/try/dispatch/) in this tab or [run it as a service](dispatch-app.html#start) on SQLite or PostgreSQL. The [catalog](sql.html#relations) joins tables and pages through tied results, the [SQL ledger](sql.html#ledger) demonstrates rollback, and the [reports example](jobs.html) runs background jobs. The [gateway](files.html#send) shows how to upload files, [send live updates](streams.html) and [trace a request](operations.html).
 

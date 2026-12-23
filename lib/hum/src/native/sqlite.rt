@@ -14,8 +14,8 @@ use std::time::Duration;
 struct Connection { socket: BufReader<UnixStream>, active: bool }
 
 impl Connection {
-    fn open() -> io::Result<Self> {
-        let socket = UnixStream::connect("/tmp/hum-sqlite.sock")?;
+    fn open(path: &str) -> io::Result<Self> {
+        let socket = UnixStream::connect(path)?;
         // The first exchange can apply the entire migration suffix (five-minute driver budget).
         socket.set_read_timeout(Some(Duration::from_secs(330)))?;
         socket.set_write_timeout(Some(Duration::from_secs(2)))?;
@@ -127,17 +127,17 @@ impl Native {
     }
 
     fn sql_service(self, mut app: Router<Database>, user: &'static str, database: &'static str, steps: &'static [(&'static str, &'static str)], jobs: Option<JobHandler>) -> io::Result<()> {
-        if !self.sqlite { return self.postgres_service(app, user, database, steps, jobs); }
+        let Some(socket) = self.sqlite.as_deref() else { return self.postgres_service(app, user, database, steps, jobs); };
         if !app.reads_only() { return Err(io::Error::new(io::ErrorKind::InvalidInput, "Native SQL requires read-only GET handlers")); }
         let manifest = crate::sql::migration_steps(&[crate::query::Migration::History(steps)], jobs.is_some())?;
         let invalid = || io::Error::new(io::ErrorKind::InvalidData, "Could not open or migrate SQLite database");
         if let Launch::Migrate(mode) = self.launch {
             let action = if matches!(mode, MigrationMode::Apply) { "migrate" } else { "status" };
-            let reply = Connection::open()?.exchange(&format!("[\"{}\",{}]\n", action, manifest)).ok_or_else(invalid)?;
+            let reply = Connection::open(socket)?.exchange(&format!("[\"{}\",{}]\n", action, manifest)).ok_or_else(invalid)?;
             return mode.report(steps, reply.as_u32().ok_or_else(invalid)? as usize);
         }
         self.mount(&mut app)?;
-        let mut conn = Connection::open()?;
+        let mut conn = Connection::open(socket)?;
         if !matches!(conn.exchange(&format!("[\"open\",{}]\n", manifest)), Some(Json::Bool(true))) { return Err(invalid()); }
         conn.socket.get_mut().set_read_timeout(Some(Duration::from_secs(10)))?;
         let (_, routes) = app.into_parts();
