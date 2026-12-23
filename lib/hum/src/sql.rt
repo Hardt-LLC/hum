@@ -74,10 +74,10 @@ impl Database {
         Some(rows)
     }
 
-    fn write_rows(&mut self, sql: &str, params: Vec<Json>) -> Result<u32, Response> {
+    fn write_rows(&mut self, sql: &str, params: Vec<Json>, typed: bool) -> Result<u32, Response> {
         self.charge(true, sql, &params).ok_or_else(sql_error)?;
         let count = if let Backend::Postgres(lease) = &self.backend {
-            lease.with(|conn| conn.execute(sql, &params))
+            lease.with(|conn| conn.execute(sql, &params, typed))
         } else { self.call("execute", sql, params).and_then(|value| value.as_u32()) };
         let count = count.ok_or_else(sql_error)?;
         self.blocked.set(false);
@@ -91,7 +91,13 @@ impl Database {
 
     /// Run one static INSERT, UPDATE or DELETE, returning directly changed rows.
     pub fn execute(&mut self, sql: &'static str, params: Vec<Json>) -> Result<u32, Response> {
-        self.write_rows(sql, params)
+        self.write_rows(sql, params, false)
+    }
+
+    /// Bind strings as TEXT on native PostgreSQL so repeated writes can reuse
+    /// a plan. Use execute instead when strings need server-side type inference.
+    pub fn execute_typed(&mut self, sql: &'static str, params: Vec<Json>) -> Result<u32, Response> {
+        self.write_rows(sql, params, true)
     }
 
     /// Pipeline 1–16 static mutations. Each counts toward the request limit.
@@ -164,7 +170,7 @@ impl Database {
 
     fn change(&mut self, statement: Option<Statement>) -> Result<u32, Response> {
         let stmt = self.checked(statement)?;
-        self.write_rows(&stmt.sql, stmt.params)
+        self.write_rows(&stmt.sql, stmt.params, true)
     }
 
     pub fn insert(&mut self, table: Table, values: Vec<Assignment<'_>>) -> Result<u32, Response> {
@@ -212,12 +218,17 @@ pub(crate) fn migration_steps(migrations: &[Migration<'_>], jobs: bool) -> io::R
         }
         Ok(())
     };
-    for migration in migrations {
+    for (i, migration) in migrations.iter().enumerate() {
         match migration {
             Migration::History(history) => { for &(id, sql) in *history { append(id, sql)?; } }
             Migration::Sql(id, sql) => append(id, sql)?,
             Migration::Create(id, table, definitions) => {
                 let sql = table.create_sql(definitions).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Invalid table definition"))?;
+                append(id, &sql)?;
+            }
+            Migration::CreateRelated(id, table, definitions, refs) => {
+                let sql = table.create_related_sql(definitions, refs, &migrations[..i])
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Invalid table definition or foreign key: expected a matching earlier typed primary key or unique index"))?;
                 append(id, &sql)?;
             }
             Migration::AddColumn(id, table, column) => {

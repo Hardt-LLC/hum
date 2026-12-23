@@ -66,6 +66,23 @@ func edgeConfig(t *testing.T, port int) config {
 	return c
 }
 
+func TestMachineOnlyCannotSignInOrProbe(t *testing.T) {
+	c := edgeConfig(t, 4317)
+	data := "operator machine-only-reader " + strings.Repeat("a", 64) + "\n" +
+		"robot ops,machine-only,files " + strings.Repeat("b", 64) + "\n"
+	if err := os.WriteFile(c.KeyFile, []byte(data), 0600); err != nil {
+		t.Fatal(err)
+	}
+	users, err := c.accounts()
+	if err != nil || users["operator"].key == "" || users["robot"].key != "" {
+		t.Fatalf("gateway did not isolate the exact machine role: %v", err)
+	}
+	c.ProbeUser = "robot"
+	if _, err := c.accounts(); err == nil {
+		t.Fatal("machine-only key admitted as gateway health principal")
+	}
+}
+
 func start(t *testing.T, port int) (*gateway, *http.Cookie) {
 	t.Helper()
 	return signedGateway(t, edgeConfig(t, port))

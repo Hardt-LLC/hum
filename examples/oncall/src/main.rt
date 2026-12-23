@@ -170,7 +170,7 @@ fn advance(db: &mut Database, req: &Request, id: u32, input: Change<'_>) -> Resu
         _ => return Err(DeskError::Notice(ApiFault::new(422, "Use acknowledge or resolve."))),
     };
     if !(1..=3).contains(&input.revision) { return Err(DeskError::Notice(ApiFault::new(422, "Use an incident revision between 1 and 3."))); }
-    let changed = db.execute("UPDATE oncall_incidents SET status = ?, revision = revision + 1 WHERE id = ? AND status = ? AND revision = ?",
+    let changed = db.execute_typed("UPDATE oncall_incidents SET status = ?, revision = revision + 1 WHERE id = ? AND status = ? AND revision = ?",
         vec![Json::string(to), Json::u32(id), Json::string(from), Json::u32(input.revision)])?;
     if changed == 0 {
         found(db.query("SELECT id FROM oncall_incidents WHERE id = ?", vec![Json::u32(id)])?)?;

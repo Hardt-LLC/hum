@@ -3,7 +3,15 @@ import { createRequire } from 'node:module';
 import { error } from './worker.mjs';
 
 const require = createRequire(import.meta.url);
-const subscribers = 32, maxText = 16 * 1024, maxBuffered = 64 * 1024;
+const subscribers = 32, maxText = 16 * 1024, maxFrames = 64, maxBuffered = 128 * 1024;
+const writeTimeout = 2000, heartbeatMs = 15000;
+// Charge the SSE data and HTTP chunk envelope, even on a close-delimited response.
+function chunk(text) {
+  const data = Buffer.from(text);
+  return {data, bytes: data.length + data.length.toString(16).length + 4};
+}
+const greeting = chunk(': connected\n\n'), keepAlive = chunk(': keep-alive\n\n');
+const ping = {control: 'ping', data: '', bytes: 2};
 const invalid = () => error(500, 'Invalid channel response.');
 const unavailable = () => error(503, 'Channels unavailable.');
 const deny = () => error(403, 'Channel access denied.');
@@ -40,7 +48,7 @@ export function createStreams() {
       if (err.code !== 'MODULE_NOT_FOUND') throw err;
       throw error(503, 'Install the optional ws package to use WebSockets.');
     }
-    wss = new WebSocketServer({noServer: true, clientTracking: false, perMessageDeflate: false,
+    wss = new WebSocketServer({noServer: true, clientTracking: false, perMessageDeflate: false, autoPong: false,
       handleProtocols: () => false, maxPayload: maxText, maxFragments: 128, maxBufferedChunks: 256, closeTimeout: 1000});
     wss.on('wsClientError', (_err, socket) => {
       pending.get(socket).writeHead(400, {'Content-Type': 'text/plain; charset=utf-8'}).end('Invalid WebSocket handshake.');
@@ -77,49 +85,86 @@ export function createStreams() {
     dispatch(req, res);
   }
 
+  function discard(c) {
+    c.stopped = true;
+    c.frames.length = 0;
+    clearTimeout(c.deadline);
+    clearTimeout(c.pongDeadline);
+  }
+  function drop(c) {
+    discard(c);
+    if (c.ws) c.ws.terminate(); else c.res.destroy();
+  }
   function add(client, transport) {
+    client.frames = [];
+    client.bytes = 0;
     clients.add(client);
     transport.once('close', () => {
+      discard(client);
       clients.delete(client);
       if (!clients.size) { clearInterval(heartbeat); heartbeat = undefined; }
     });
     heartbeat ??= setInterval(() => {
-      clients.forEach(async c => {
-        if (!await current(c)) return;
-        if (c.ws) {
-          if (!c.pong) { c.ws.terminate(); return; }
-          c.pong = false;
-          c.ws.ping();
-        } else if (c.res.writableNeedDrain) c.res.destroy();
-        else c.res.write(': keep-alive\n\n');
-      });
-    }, 15000).unref();
+      for (const c of clients) {
+        if (!c.ws) enqueue(c, keepAlive);
+        else if (!c.pinging) {
+          c.pinging = true;
+          enqueue(c, ping);
+        }
+      }
+    }, heartbeatMs).unref();
+    return client;
   }
 
   async function current(c) {
     const active = await authorized(c.active);
-    if (closed || (c.ws ? c.ws.readyState !== c.ws.OPEN : c.res.destroyed || c.res.writableEnded)) return false;
+    if (closed || c.stopped || (c.ws ? c.ws.readyState !== c.ws.OPEN : c.res.destroyed || c.res.writableEnded)) return false;
     if (active) return true;
+    discard(c);
     if (c.ws) c.ws.close(1008, 'Access expired.');
     else if (c.res.writableNeedDrain) c.res.destroy();
     else c.res.end();
     return false;
   }
 
-  async function broadcast({title, body}, bytes) {
-    let frame;
-    await Promise.all(Array.from(clients, async c => {
-      if (c.channel !== title || !await current(c)) return;
-      if (c.ws) {
-        if (c.ws.bufferedAmount + bytes > maxBuffered) c.ws.terminate();
-        else c.ws.send(body);
-      } else if (c.res.writableNeedDrain) c.res.destroy();
-      else {
-        // Each line, including a trailing empty one, is data, not an SSE field.
-        frame ??= `data: ${body.replace(/\r\n|[\r\n]/g, '\ndata: ')}\n\n`;
-        c.res.write(frame);
-      }
-    }));
+  // One authorized write at a time per reader. Keep it charged until the
+  // socket's write callback, not just until ws.send/res.write returns.
+  async function flush(c) {
+    c.deadline = setTimeout(() => drop(c), writeTimeout).unref();
+    if (!await current(c) || c.stopped) return;
+    const frame = c.frames[0];
+    const done = err => {
+      if (c.stopped) return;
+      if (err) return drop(c);
+      clearTimeout(c.deadline);
+      c.frames.shift();
+      c.bytes -= frame.bytes;
+      if (c.frames.length) flush(c);
+    };
+    try {
+      if (!c.ws) c.res.write(frame.data, done);
+      else if (frame.control === 'ping') {
+        // Time the peer from dispatch, not the heartbeat that queued the ping.
+        c.pongDeadline = setTimeout(() => drop(c), heartbeatMs).unref();
+        c.ws.ping('', done);
+      } else if (frame.control === 'pong') c.ws.pong(frame.data, done);
+      else c.ws.send(frame.data, done);
+    } catch { drop(c); }
+  }
+  function enqueue(c, frame) {
+    if (c.stopped) return;
+    if (c.frames.length >= maxFrames || c.bytes + frame.bytes > maxBuffered) return drop(c);
+    c.bytes += frame.bytes;
+    if (c.frames.push(frame) === 1) flush(c);
+  }
+  function broadcast({title, body}, bytes) {
+    let ws, sse;
+    for (const c of clients) {
+      if (c.channel !== title || c.stopped) continue;
+      if (c.ws) enqueue(c, ws ??= {data: body, bytes: bytes + (bytes < 126 ? 2 : 4)});
+      // Each line, including a trailing empty one, is data, not an SSE field.
+      else enqueue(c, sse ??= chunk(`data: ${body.replace(/\r\n|[\r\n]/g, '\ndata: ')}\n\n`));
+    }
   }
 
   // Publishing is a normal authorized write, not a cross-origin subscription.
@@ -128,7 +173,7 @@ export function createStreams() {
     if (!await authorized(active)) throw deny();
     if (closed) throw unavailable();
     const bytes = validate(reply);
-    return () => broadcast(reply, bytes);
+    return async () => broadcast(reply, bytes);
   }
 
   function accept(req, res, channel, active, submit) {
@@ -138,10 +183,16 @@ export function createStreams() {
       heads.set(res, null); // Keep the upgrade marker, release the initial packet.
       res.detachSocket(socket);
       res.statusCode = 101;
-      const client = {channel, ws, active, pong: true};
+      const client = {channel, ws, active, pinging: false};
       add(client, ws);
       ws.on('error', () => ws.terminate());
-      ws.on('pong', () => { client.pong = true; });
+      ws.on('pong', () => {
+        if (!client.pongDeadline) return;
+        clearTimeout(client.pongDeadline);
+        client.pongDeadline = undefined;
+        client.pinging = false;
+      });
+      ws.on('ping', data => enqueue(client, {control: 'pong', data, bytes: data.length + 2}));
       let busy = false;
       ws.on('message', async (data, binary) => {
         if (binary) { ws.close(1003, 'Text messages only.'); return; }
@@ -172,8 +223,7 @@ export function createStreams() {
     if (clients.size >= subscribers) throw error(503, 'Channel subscriber limit reached.');
     if (isUpgrade) { accept(req, res, reply.title, active, submit); return; }
     res.writeHead(200, sseHeaders);
-    add({channel: reply.title, res, active}, res);
-    res.write(': connected\n\n');
+    enqueue(add({channel: reply.title, res, active}, res), greeting);
   }
 
   function close() {
@@ -181,10 +231,7 @@ export function createStreams() {
     closed = true;
     clearInterval(heartbeat);
     for (const socket of pending.keys()) socket.destroy();
-    for (const c of clients) {
-      if (c.ws) c.ws.terminate();
-      else c.res.destroy();
-    }
+    for (const c of clients) drop(c);
     wss?.close();
   }
   return {upgrade, isUpgrade: res => heads.has(res), publication, reply, close};

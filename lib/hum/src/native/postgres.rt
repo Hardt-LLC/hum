@@ -124,9 +124,9 @@ impl Connection {
         }
     }
 
-    pub(crate) fn execute(&mut self, sql: &str, params: &[Json]) -> Option<u32> {
+    pub(crate) fn execute(&mut self, sql: &str, params: &[Json], typed: bool) -> Option<u32> {
         if !fits("execute", sql, params) { return None; }
-        let reply = self.statement(false, "execute", sql, params)?;
+        let reply = self.statement(false, if typed { "execute_typed" } else { "execute" }, sql, params)?;
         match reply.command { Command::Changed(n) if !reply.columns => Some(n), _ => None }
     }
 

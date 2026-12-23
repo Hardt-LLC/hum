@@ -4,7 +4,7 @@ Build an app, check its behavior, and run a single instance on a private network
 
 ## Install the project generator {#install}
 
-On macOS or Linux, use Python 3.8+ to install the generator under your home directory. Save `install-hum.py` and `hum-cli.tar.gz.sha256` from [v0.1.0-alpha.27](https://github.com/Hardt-LLC/hum/releases/tag/v0.1.0-alpha.27) in a new directory. Inspect the installer before running it. The checksum file must come from the trusted release, not from the copy of the archive you want to check.
+On macOS or Linux, use Python 3.8+ to install the generator under your home directory. Save `install-hum.py` and `hum-cli.tar.gz.sha256` from [v0.1.0-alpha.28](https://github.com/Hardt-LLC/hum/releases/tag/v0.1.0-alpha.28) in a new directory. Inspect the installer before running it. The checksum file must come from the trusted release, not from the copy of the archive you want to check.
 
 ```
 python3 install-hum.py --sha256 "$(awk '{print $1}' hum-cli.tar.gz.sha256)"
@@ -28,7 +28,7 @@ For an offline install, save the same release archive alongside its trusted chec
 node --test tests/new.test.mjs
 ```
 
-Use `--prefix "$HOME/tools"` to choose a different prefix, and put that prefix's `bin` on PATH. Install directories must belong to you and must not be symlinks or writable by group or others. The installer refuses to replace an existing `bin/hum` or version directory. To uninstall, check the target with `readlink "$HOME/.local/bin/hum"`. If it points to this installation, remove just that link and `~/.local/share/hum/v0.1.0-alpha.27`. Substitute your prefix if you used one.
+Use `--prefix "$HOME/tools"` to choose a different prefix, and put that prefix's `bin` on PATH. Install directories must belong to you and must not be symlinks or writable by group or others. The installer refuses to replace an existing `bin/hum` or version directory. To uninstall, check the target with `readlink "$HOME/.local/bin/hum"`. If it points to this installation, remove just that link and `~/.local/share/hum/v0.1.0-alpha.28`. Substitute your prefix if you used one.
 
 Installing a new generator does not upgrade existing projects. Each project owns its launcher, host and Rattle sources. Before using [batched writes](sql.html#pipeline), update the host and library together and rebuild the worker. Check [generic handler error types](http.html#api-route) when recompiling. For Triage, [check the starting version](triage.html#persistence) before switching hosts. An alpha.19 inbox needs the comments migration. An alpha.20 inbox already has the alpha.21 schema.
 

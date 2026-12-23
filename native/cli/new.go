@@ -56,7 +56,7 @@ func newProject(tools string, args []string) error {
 	return createProject(name, dry, f, os.Stdout)
 }
 
-func createProject(dest string, dry bool, source io.Reader, out io.Writer) error {
+func destinationPath(dest string) (string, error) {
 	// Leading ../ is useful when creating a sibling. Never clean a sequence
 	// such as symlink/../project into a different physical destination.
 	rel := strings.TrimPrefix(dest, "/")
@@ -64,14 +64,22 @@ func createProject(dest string, dry bool, source io.Reader, out io.Writer) error
 		rel = rel[3:]
 	}
 	if dest == "" || filepath.Base(dest) == "." || filepath.Base(dest) == ".." || strings.HasSuffix(dest, "/") || slices.Contains(strings.Split(rel, "/"), "..") || strings.IndexFunc(dest, unicode.IsControl) >= 0 {
-		return errors.New("invalid destination name")
+		return "", errors.New("invalid destination name")
 	}
 	if !filepath.IsAbs(dest) {
 		cwd, err := physicalCWD()
 		if err != nil {
-			return err
+			return "", err
 		}
 		dest = filepath.Join(cwd, dest)
+	}
+	return dest, nil
+}
+
+func createProject(dest string, dry bool, source io.Reader, out io.Writer) error {
+	dest, err := destinationPath(dest)
+	if err != nil {
+		return err
 	}
 	parent, err := physicalDir(filepath.Dir(dest))
 	if err != nil {

@@ -18,12 +18,16 @@ const MIGRATIONS: &[(&str, &str)] = &[
     ("invitations", "CREATE TABLE roster_invitations(org_id INTEGER NOT NULL REFERENCES roster_orgs(id), account TEXT NOT NULL CHECK(LENGTH(account) = 69), revision INTEGER NOT NULL, pending INTEGER NOT NULL CHECK(pending IN (0,1)), PRIMARY KEY(org_id,account))"),
     ("sent-invitations", "CREATE INDEX roster_pending_sent ON roster_invitations(org_id,revision) WHERE pending = 1"),
     ("received-invitations", "CREATE INDEX roster_pending_received ON roster_invitations(account,org_id) WHERE pending = 1"),
+    ("service-accounts", "CREATE TABLE roster_service_accounts(account TEXT PRIMARY KEY NOT NULL CHECK(LENGTH(account) = 69), org_id INTEGER NOT NULL REFERENCES roster_orgs(id), scope TEXT NOT NULL CHECK(scope IN ('read','write','revoked')), revision INTEGER NOT NULL CHECK(revision BETWEEN 1 AND 2147483646))"),
+    ("active-service-accounts", "CREATE INDEX roster_active_service_accounts ON roster_service_accounts(org_id,revision) WHERE scope <> 'revoked'"),
 ];
 
 type Reply = Result<Response, Response>;
 #[derive(ApiInput)] struct OrgName<'a> { #[max_chars(64)] name: &'a str }
 #[derive(ApiInput)] struct Recipient<'a> { #[max_chars(69)] account: &'a str }
 #[derive(ApiInput)] struct Version { revision: u32 }
+#[derive(ApiInput)] struct MachineGrant<'a> { #[max_chars(69)] account: &'a str, #[max_chars(5)] scope: &'a str }
+#[derive(ApiInput)] struct ScopeEdit<'a> { #[max_chars(5)] scope: &'a str, revision: u32 }
 #[derive(ApiInput)] struct NewRole<'a> { #[max_chars(8)] role: &'a str, revision: u32 }
 #[derive(ApiInput)] struct ServiceInput<'a> { #[max_chars(80)] name: &'a str, #[max_chars(120)] contact: &'a str }
 #[derive(ApiInput)] struct ServiceEdit<'a> { #[max_chars(80)] name: &'a str, #[max_chars(120)] contact: &'a str, revision: u32 }
@@ -32,6 +36,22 @@ type Reply = Result<Response, Response>;
 fn main() -> std::io::Result<()> {
     let native = Native::from_args()?.ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "Roster requires the native launcher and native account keys."))?;
     let mut app = Router::new(Database::new());
+    for root in ["/orgs", "/api/orgs"] {
+        app.group(root, |r| {
+            r.try_read("/:org/services", |db, req| register(db, req, Section::Services));
+            r.try_read("/:org/services/:service", show_service);
+            r.post("/:org/services", |db, req| submit(req, save_service(db, req, false)));
+            r.post("/:org/services/:service", |db, req| submit(req, save_service(db, req, true)));
+        });
+    }
+    app.scope(personal_routes);
+    native.require_keys().edge_probes().stylesheet(include_str!("app.css")).serve_sql(app, "hum", "hum", MIGRATIONS)
+}
+
+fn personal_routes(app: &mut Router<Database>) {
+    // Only the explicit service routes above can admit machine keys. A membership
+    // or a second transport role must never turn a machine into a person.
+    app.guard(|_, req| if req.has_role("machine-only") { Some(error(req,403,"This action requires a personal account.")) } else { None });
     app.try_read("/", directory);
     app.try_read("/api/orgs", directory);
     for root in ["/invitations", "/api/invitations"] {
@@ -49,21 +69,20 @@ fn main() -> std::io::Result<()> {
             r.try_read("/:org/invitations", |db, req| register(db, req, Section::Invitations));
             r.post("/:org/invitations", |db, req| submit(req, send_invitation(db, req)));
             r.post("/:org/invitations/:recipient/cancel", |db, req| submit(req, resolve_invitation(db, req, Decision::Cancel)));
-            r.try_read("/:org/services", |db, req| register(db, req, Section::Services));
+            r.try_read("/:org/service-accounts", |db, req| register(db, req, Section::Machines));
+            r.post("/:org/service-accounts", |db, req| submit(req, grant_machine(db, req)));
+            r.post("/:org/service-accounts/:machine/scope", |db, req| submit(req, change_machine(db, req, false)));
+            r.post("/:org/service-accounts/:machine/revoke", |db, req| submit(req, change_machine(db, req, true)));
             r.try_read("/:org/audit", |db, req| register(db, req, Section::Audit));
-            r.try_read("/:org/services/:service", show_service);
             r.post("/:org/members", |db, req| submit(req, add_member(db, req)));
             r.post("/:org/members/:member/role", |db, req| submit(req, change_member(db, req, Action::Role)));
             r.post("/:org/members/:member/review", |db, req| submit(req, change_member(db, req, Action::Review)));
             r.post("/:org/members/:member/revoke", |db, req| submit(req, change_member(db, req, Action::Revoke)));
-            r.post("/:org/services", |db, req| submit(req, save_service(db, req, false)));
-            r.post("/:org/services/:service", |db, req| submit(req, save_service(db, req, true)));
         });
     }
     app.edge_probes(|db| matches!(db.query("SELECT last_id FROM roster_sequence", vec![]), Ok(rows) if rows.len() == 1));
     app.read("/edge/metrics", |_, req| if req.has_role("ops") { Response::empty(204) } else { Response::error(403, "Operations access required.") });
     app.openapi("Roster", "1.0", operations());
-    native.require_keys().edge_probes().stylesheet(include_str!("app.css")).serve_sql(app, "hum", "hum", MIGRATIONS)
 }
 
 fn operations() -> Vec<ApiOperation> {
@@ -72,6 +91,7 @@ fn operations() -> Vec<ApiOperation> {
     let member = || ApiSchema::object(vec![("account",Text,true),("role",Text,true),("joined",U32,true),("revision",U32,true),("reviewed",ApiSchema::nullable(Text),true)]);
     let service = || ApiSchema::object(vec![("id",U32,true),("name",Text,true),("contact",Text,true),("revision",U32,true)]);
     let sent = || ApiSchema::object(vec![("account",Text,true),("revision",U32,true)]);
+    let machine = || ApiSchema::object(vec![("account",Text,true),("scope",Text,true),("revision",U32,true)]);
     let received = ApiSchema::object(vec![("org_id",U32,true),("name",Text,true),("revision",U32,true)]);
     let event = ApiSchema::object(vec![("revision",U32,true),("actor",Text,true),("event",Text,true),("target",Text,true),("detail",Text,true),("recorded",Text,true)]);
     let page = |key, schema| ApiSchema::object(vec![(key,ApiSchema::array(schema),true),("next_before",ApiSchema::nullable(U32),true)]);
@@ -86,6 +106,7 @@ fn operations() -> Vec<ApiOperation> {
         if path.contains(":member") { op = op.path("member",Text,"Member's public account ID from GET /api/orgs, starting with acct_"); }
         if path.contains(":recipient") { op = op.path("recipient",Text,"Invited account's public ID"); }
         if path.contains(":service") { op = op.path("service",ApiSchema::Integer(1,i64::from(MAX - 1)),"Service number within this organization"); }
+        if path.contains(":machine") { op = op.path("machine",Text,"Provisioned service account's public acct_ ID, never its key"); }
         op
     };
     let mut ops = Vec::new();
@@ -95,12 +116,13 @@ fn operations() -> Vec<ApiOperation> {
         ("/api/orgs/:org/members", "List members, permissions and last review times", true, page("members",member())),
         ("/api/invitations", "List your pending invitations by descending organization number", true, page("invitations",received)),
         ("/api/orgs/:org/invitations", "List pending invitations as organization owner, newest first", true, page("invitations",sent())),
-        ("/api/orgs/:org/services", "List services and their team contacts", true, page("services",service())),
+        ("/api/orgs/:org/service-accounts", "List active service accounts and scopes as organization owner", true, page("service_accounts",machine())),
+        ("/api/orgs/:org/services", "List services as a member or with a bound read or write machine key", true, page("services",service())),
         ("/api/orgs/:org/services/:service", "Read a service and its current revision", false, service()),
         ("/api/orgs/:org/audit", "Read the access and service audit log, newest first", true, page("events",event)),
     ] {
         let mut op = route(ApiMethod::Get, path, summary).json_response(200, output, "Current register data");
-        if path == "/api/orgs/:org/invitations" { op = op.error_response(403,"Owner access required"); }
+        op = op.error_response(403,"This identity or scope cannot access this register");
         ops.push(if paged { op.query("before", ApiSchema::Integer(1, i64::from(MAX)), false, "Exclusive cursor from next_before; omit for the first page") } else { op });
     }
     for (path, summary, body, code, output) in [
@@ -113,12 +135,15 @@ fn operations() -> Vec<ApiOperation> {
         ("/api/orgs/:org/members/:member/role", "Set an editor or reviewer role; clear the last review", NewRole::api_schema(), 200, Some(member())),
         ("/api/orgs/:org/members/:member/review", "Confirm that this member still needs their current access", Version::api_schema(), 200, Some(member())),
         ("/api/orgs/:org/members/:member/revoke", "Revoke the current membership", Version::api_schema(), 204, None),
+        ("/api/orgs/:org/service-accounts", "Bind a provisioned machine-only public account ID to this organization with read or write scope", MachineGrant::api_schema(), 201, Some(machine())),
+        ("/api/orgs/:org/service-accounts/:machine/scope", "Change the service directory scope to read or write at the observed revision", ScopeEdit::api_schema(), 200, Some(machine())),
+        ("/api/orgs/:org/service-accounts/:machine/revoke", "Permanently revoke this identity at the observed revision; future grants require a fresh account ID", Version::api_schema(), 204, None),
         ("/api/orgs/:org/services", "Register a service and a support contact", ServiceInput::api_schema(), 201, Some(service())),
         ("/api/orgs/:org/services/:service", "Update a service at its observed revision", ServiceEdit::api_schema(), 200, Some(service())),
     ] {
         let mut op = route(ApiMethod::Post, path, summary).json_body(body, "Only the declared fields are accepted")
             .error_response(409, "Stale or conflicting change").error_response(415, "JSON required").error_response(422, "Invalid input");
-        if path.starts_with("/api/orgs/:org") { op = op.error_response(403,"Your organization role cannot perform this action"); }
+        op = op.error_response(403,"This identity or scope cannot perform this action");
         ops.push(match output { Some(schema) => op.json_response(code,schema,"Committed change"), None => op.response(204,"Committed change; no response body") });
     }
     ops
@@ -155,7 +180,8 @@ fn input<'a, T: Bind<'a>>(req: &'a Request) -> Result<T, Response> {
         let field = info.as_ref().and_then(|j| j.get("field")).and_then(Json::as_str).unwrap_or("");
         error(req, e.status(), match field {
             "name" => "Enter a name within the length shown on the form.", "contact" => "Enter a contact of 1 to 120 characters.",
-            "account" => "Paste the account ID starting with acct_ from your teammate's directory.",
+            "account" => "Paste the public account ID starting with acct_, not a sign-in key.",
+            "scope" => "Choose read or write access to the service directory.",
             "revision" => STALE, _ => "Check the submitted fields and try again.",
         })
     }) }
@@ -172,6 +198,11 @@ fn org_path(org: u32) -> String { format!("/orgs/{}", org) }
 fn organization(db: &Database, req: &Request) -> Result<Json, Response> {
     db.query("SELECT o.id,o.name,o.revision,m.role FROM roster_orgs o JOIN roster_members m ON m.org_id = o.id WHERE o.id = ? AND m.account = ?", vec![Json::u32(id(req,"org")?), Json::String(account(req)?)])?.pop()
         .ok_or_else(|| error(req, 404, "Organization not found."))
+}
+fn service_org(db: &Database, req: &Request) -> Result<Json, Response> {
+    if !req.has_role("machine-only") { return organization(db,req); }
+    if !api(req) || req.has_session() { return Err(error(req,403,"Service accounts require an API request with their provisioned bearer key.")); }
+    db.query("SELECT o.id,o.revision,a.scope AS role FROM roster_service_accounts a JOIN roster_orgs o ON o.id = a.org_id WHERE a.org_id = ? AND a.account = ? AND a.scope IN ('read','write')",vec![Json::u32(id(req,"org")?),Json::String(account(req)?)])?.pop().ok_or_else(|| error(req,404,"Organization not found."))
 }
 fn directory(db: &Database, req: &Request) -> Reply {
     let who = account(req)?;
@@ -192,16 +223,18 @@ fn inbox(db: &Database, req: &Request) -> Reply {
     if api(req) { Ok(Response::json(200,Json::object(vec![("invitations",Json::Array(rows)),("next_before",next_json(after))]))) }
     else { Ok(pages::inbox(req,&rows,after)) }
 }
-#[derive(Clone, Copy)] enum Section { Members, Invitations, Services, Audit }
+#[derive(Clone, Copy)] enum Section { Members, Invitations, Machines, Services, Audit }
 fn register(db: &Database, req: &Request, section: Section) -> Reply {
-    let org = if matches!(section,Section::Invitations) { owner_org(db,req)? } else { organization(db,req)? };
+    let org = match section {
+        Section::Invitations | Section::Machines => owner_org(db,req)?, Section::Services => service_org(db,req)?, _ => organization(db,req)?,
+    };
     let (field, key, sql) = match section {
         Section::Invitations => ("invitations", "revision", "SELECT account,revision FROM roster_invitations WHERE org_id = ? AND pending = 1 AND revision < ? ORDER BY revision DESC LIMIT 13"),
         Section::Members => ("members", "joined", "SELECT account,role,joined,revision,reviewed FROM roster_members WHERE org_id = ? AND joined < ? ORDER BY joined DESC LIMIT 13"),
+        Section::Machines => ("service_accounts", "revision", "SELECT account,scope,revision FROM roster_service_accounts WHERE org_id = ? AND scope <> 'revoked' AND revision < ? ORDER BY revision DESC LIMIT 13"),
         Section::Services => ("services", "id", "SELECT id,name,contact,revision FROM roster_services WHERE org_id = ? AND id < ? ORDER BY id DESC LIMIT 13"),
-        // Only an acceptance is a membership change. Filter before pagination
-        // so a page of private offers cannot hide older public events.
-        Section::Audit if txt(&org,"role") != "owner" => ("events", "revision", "SELECT revision,actor,event,target,detail,recorded FROM roster_events WHERE org_id = ? AND revision < ? AND event NOT IN ('invitation.sent','invitation.canceled','invitation.declined') ORDER BY revision DESC LIMIT 13"),
+        // Filter private access decisions before pagination; service changes remain visible.
+        Section::Audit if txt(&org,"role") != "owner" => ("events", "revision", "SELECT revision,actor,event,target,detail,recorded FROM roster_events WHERE org_id = ? AND revision < ? AND event NOT IN ('invitation.sent','invitation.canceled','invitation.declined','machine.granted','machine.scope','machine.revoked') ORDER BY revision DESC LIMIT 13"),
         Section::Audit => ("events", "revision", "SELECT revision,actor,event,target,detail,recorded FROM roster_events WHERE org_id = ? AND revision < ? ORDER BY revision DESC LIMIT 13"),
     };
     let mut rows = db.query(sql,vec![Json::u32(num(&org,"id")),Json::u32(cursor(req)?)])?;
@@ -213,7 +246,7 @@ fn service(db: &Database, req: &Request, org: u32, key: u32) -> Result<Json,Resp
     db.query("SELECT id,name,contact,revision FROM roster_services WHERE org_id = ? AND id = ?",vec![Json::u32(org),Json::u32(key)])?.pop().ok_or_else(|| error(req,404,"Service not found."))
 }
 fn show_service(db: &Database, req: &Request) -> Reply {
-    let org = organization(db,req)?;
+    let org = service_org(db,req)?;
     let row = service(db,req,num(&org,"id"),id(req,"service")?)?;
     if api(req) { Ok(Response::json(200,row)) } else { Ok(pages::service(req,&org,&row)) }
 }
@@ -331,10 +364,44 @@ fn change_member(db: &mut Database, req: &Request, action: Action) -> Reply {
     changed(req,count)?; record(db,req,key,rev,event,target,&detail)?;
     member_receipt(db,req,key,target,if matches!(action,Action::Revoke) {204} else {200})
 }
+fn check_scope(req: &Request, scope: &str) -> Result<(),Response> {
+    if matches!(scope,"read" | "write") { Ok(()) } else { Err(error(req,422,"Choose read or write access to the service directory.")) }
+}
+fn machine_receipt(req: &Request, org: u32, account: &str, scope: &str, rev: u32, code: u16) -> Reply {
+    if !api(req) { Ok(Response::redirect(&format!("{}/service-accounts",org_path(org)))) }
+    else if code == 204 { Ok(Response::empty(204)) }
+    else { Ok(Response::json(code,Json::object(vec![("account",Json::string(account)),("scope",Json::string(scope)),("revision",Json::u32(rev))]))) }
+}
+fn grant_machine(db: &mut Database, req: &Request) -> Reply {
+    let org = owner_org(db,req)?; let key = num(&org,"id"); let grant = input::<MachineGrant>(req)?;
+    if !valid_account(grant.account) { return Err(error(req,422,"Paste the provisioned public account ID starting with acct_, not a name or sign-in key.")); }
+    check_scope(req,grant.scope)?;
+    let rev = advance(db,req,&org)?;
+    // Keep the global ID even after revocation: neither a competing tenant nor a
+    // delayed copy of the original grant may claim or reactivate the identity.
+    let count = db.execute("INSERT INTO roster_service_accounts(account,org_id,scope,revision) VALUES(?,?,?,?) ON CONFLICT(account) DO NOTHING",vec![Json::string(grant.account),Json::u32(key),Json::string(grant.scope),Json::u32(rev)])?;
+    if count != 1 { return Err(error(req,409,"This account cannot be registered here.")); }
+    record(db,req,key,rev,"machine.granted",grant.account,grant.scope)?;
+    machine_receipt(req,key,grant.account,grant.scope,rev,201)
+}
+fn change_machine(db: &mut Database, req: &Request, revoke: bool) -> Reply {
+    let org = owner_org(db,req)?; let key = num(&org,"id");
+    let target = req.params().single("machine").filter(|s| valid_account(s)).ok_or_else(|| error(req,400,"Invalid service account ID."))?;
+    let row = db.query("SELECT scope,revision FROM roster_service_accounts WHERE org_id = ? AND account = ?",vec![Json::u32(key),Json::string(target)])?.pop().ok_or_else(|| error(req,404,"Service account not found."))?;
+    let (scope,expected) = if revoke { ("revoked",input::<Version>(req)?.revision) }
+        else { let edit = input::<ScopeEdit>(req)?; check_scope(req,edit.scope)?; (edit.scope,edit.revision) };
+    let old = txt(&row,"scope");
+    if expected != num(&row,"revision") || old == "revoked" { return Err(error(req,409,STALE)); }
+    if old == scope { return Err(error(req,409,"This service account already has that scope.")); }
+    let rev = advance(db,req,&org)?;
+    changed(req,db.execute("UPDATE roster_service_accounts SET scope = ?,revision = ? WHERE org_id = ? AND account = ? AND revision = ? AND scope <> 'revoked'",vec![Json::string(scope),Json::u32(rev),Json::u32(key),Json::string(target),Json::u32(expected)])?)?;
+    record(db,req,key,rev,if revoke { "machine.revoked" } else { "machine.scope" },target,&format!("{} to {}",old,scope))?;
+    machine_receipt(req,key,target,scope,rev,if revoke {204} else {200})
+}
 fn editable(role: &str) -> bool { matches!(role,"owner" | "editor") }
 fn save_service(db: &mut Database, req: &Request, edit: bool) -> Reply {
-    let org = organization(db,req)?; let key = num(&org,"id");
-    if !editable(txt(&org,"role")) { return Err(error(req,403,"An editor or owner can maintain the service directory.")); }
+    let org = service_org(db,req)?; let key = num(&org,"id"); let role = txt(&org,"role");
+    if !editable(role) && role != "write" { return Err(error(req,403,"An editor, owner or write-scoped service account can maintain the service directory.")); }
     let (name,contact,update) = if edit {
         let sid = id(req,"service")?; let row = service(db,req,key,sid)?; let form = input::<ServiceEdit>(req)?;
         if form.revision != num(&row,"revision") { return Err(error(req,409,STALE)); }

@@ -15,7 +15,7 @@ import (
 	"hum/sqlite"
 )
 
-const usage = "usage: hum new --native [--STARTER] [--dry-run] NAME | new --list | build | check | dev [PORT] | serve [PORT] | routes [--json] | openapi | migrate [--manifest|--plan|--status|--check] | backup FILE | restore FILE | account ... | --version"
+const usage = "usage: hum new --native [--STARTER] [--dry-run] NAME | new --list | doctor | build | check | test | pack DEST | dev [PORT] | serve [PORT] | routes [--json] | openapi | migrate [--manifest|--plan|--status|--check] | backup FILE | restore FILE | account ... | --version"
 
 func main() {
 	if err := run(os.Args[1:]); err != nil {
@@ -42,7 +42,7 @@ func run(args []string) error {
 		if len(args) != 0 {
 			return errors.New(usage)
 		}
-		fmt.Println("v0.1.0-alpha.27")
+		fmt.Println("v0.1.0-alpha.28")
 		return nil
 	case "--help", "help":
 		if len(args) != 0 {
@@ -52,11 +52,23 @@ func run(args []string) error {
 		return nil
 	case "account":
 		return account(args)
-	case "build", "check":
+	case "doctor", "build", "check", "test":
 		if len(args) != 0 {
 			return errors.New(usage)
 		}
-		return build(cmd == "check")
+		switch cmd {
+		case "doctor":
+			return doctor(os.Stdout)
+		case "test":
+			return checkedBuild(true, runBazel, testProject)
+		default:
+			return checkedBuild(cmd == "check", runBazel, publishApp)
+		}
+	case "pack":
+		if len(args) != 1 || args[0] == "" {
+			return errors.New(usage)
+		}
+		return pack(args[0])
 	case "backup", "restore":
 		if len(args) != 1 || args[0] == "" {
 			return errors.New(usage)

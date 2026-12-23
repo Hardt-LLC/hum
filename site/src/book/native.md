@@ -6,7 +6,7 @@ Run a website and JSON API directly over TCP. The compiled Rattle process accept
 
 Need a database instead of an in-memory board? The [Linux CLI bundle](platform.html#run) includes the On-call incident desk, SQLite and an optional browser gateway. It runs without a shell or a separate driver installation.
 
-On a trusted **x86-64-v3 Linux** machine, download the [board executable and licenses](https://github.com/Hardt-LLC/hum/releases/download/v0.1.0-alpha.27/hum-board-linux-amd64.tar.gz) and [SHA256SUMS](https://github.com/Hardt-LLC/hum/releases/download/v0.1.0-alpha.27/SHA256SUMS) into an empty directory. This is the prebuilt archive, not the [editable starter](../hum-native-server.tar.gz). As an unprivileged user, check the archive before extracting it:
+On a trusted **x86-64-v3 Linux** machine, download the [board executable and licenses](https://github.com/Hardt-LLC/hum/releases/download/v0.1.0-alpha.28/hum-board-linux-amd64.tar.gz) and [SHA256SUMS](https://github.com/Hardt-LLC/hum/releases/download/v0.1.0-alpha.28/SHA256SUMS) into an empty directory. This is the prebuilt archive, not the [editable starter](../hum-native-server.tar.gz). As an unprivileged user, check the archive before extracting it:
 
 ```sh
 sha256sum --check --ignore-missing SHA256SUMS &&
@@ -15,6 +15,8 @@ sha256sum --check --ignore-missing SHA256SUMS &&
 ```
 
 Open `http://127.0.0.1:4317/` and add a task. Visit `/api/tasks/3` to read it as JSON or `/docs` to browse the API. The board accepts anonymous requests on loopback and forgets changes when you stop it with Ctrl-C. Keep the license files with `app`. You do not need Node, Docker or the compiler to run it.
+
+To keep the tasks or sign in across restarts, [give the executable private directories](platform.html#local-storage). No bind mounts or launcher are needed.
 
 ## Build a site without Node.js {#project}
 
@@ -236,6 +238,8 @@ Use an absolute path to a regular file owned by the launching user, mode `0400` 
 
 ## Manage native accounts {#accounts}
 
+The exact role `machine-only` reserves a raw API key for noninteractive use. It cannot issue bearer sessions, sign in through the native login form or be a browser gateway principal. Rebuild the app and gateway together before using it. **The role does not scope your application routes automatically.** Check membership and permitted operations inside the application, as in [Roster](roster.html#isolation). Other roles on that key still apply.
+
 Run these commands inside a generated app. On Linux you can replace `./hum` with [the Rattle executable](platform.html#app-accounts) to manage accounts without a launcher. Use a private `0700` directory owned by your user on one machine. Keep credentials outside the source tree. Only `add` and `rotate` print a key. Send their output to the intended client through a private channel.
 
 ```sh
@@ -444,7 +448,7 @@ Loss of synchronization discards the connection and returns `503`. Only a **late
 
 Hum sends `BEGIN` and the first bound statement together, followed by one `Sync`. A failed `BEGIN` skips that statement. Each session prepares the two transaction starts separately from application SQL. Mutations without a result set skip `Describe`; queries still describe their portal on every execution. Only fixed, standalone transaction commands such as `COMMIT` use PostgreSQL’s simple query protocol. Hum still waits for the command result and `ReadyForQuery` before releasing a session.
 
-Each PostgreSQL session keeps up to 64 named application statements. A plan belongs to one operation, SQL text and parameter type sequence: a 32-bit integer and a larger integer do not share a slot. Every execution validates and binds fresh values. Statements with text or null bindings are parsed afresh so PostgreSQL infers parameter types from the current schema. Extra shapes and SQL with quoted literals such as `'now'` also use unnamed statements. If PostgreSQL rejects a cached result type after a schema change, that request fails without replay. A later request can prepare the statement again. Reconnecting starts with an empty cache. The cache never stores rows or changes transaction boundaries.
+Each PostgreSQL session keeps up to 64 named application statements. A plan belongs to one operation, SQL text and parameter type sequence: a 32-bit integer and a larger integer do not share a slot. Every execution validates and binds fresh values. Nulls and ordinary string bindings require a fresh parse for type inference. [Use `execute_typed`](sql.html#typed-writes) to bind strings explicitly as PostgreSQL `TEXT` on repeated writes. Extra shapes and SQL with quoted literals such as `'now'` also use unnamed statements. If PostgreSQL rejects a cached result type after a schema change, that request fails without replay. A later request can prepare the statement again. Reconnecting starts with an empty cache. The cache never stores rows or changes transaction boundaries.
 
 `execute` and `execute_batch` share this cache. A repeated write can reuse a statement even within its first batch. Only PostgreSQL’s acknowledgement adds a plan to the session cache. When a statement fails in the middle of a batch, statements skipped by PostgreSQL are not treated as prepared.
 

@@ -12,6 +12,8 @@ import (
 	"os"
 	"os/signal"
 	"reflect"
+	"slices"
+	"strings"
 	"syscall"
 	"time"
 
@@ -68,9 +70,15 @@ func (c config) accounts() (map[string]principal, error) {
 		return nil, err
 	}
 	users := make(map[string]principal, len(entries))
+	seen := make(map[string]bool, len(entries))
 	for _, e := range entries {
-		if users[e.User].key != "" {
+		if seen[e.User] {
 			return nil, errors.New("the gateway requires one key per user")
+		}
+		seen[e.User] = true
+		// Only interactive principals can be invited, mapped by OIDC, or proxied.
+		if slices.Contains(strings.Split(e.Roles, ","), "machine-only") {
+			continue
 		}
 		owner, err := keys.Owner(c.KeyFile, e)
 		if err != nil {
@@ -79,7 +87,7 @@ func (c config) accounts() (map[string]principal, error) {
 		users[e.User] = principal{e.Key, owner}
 	}
 	if users[c.ProbeUser].key == "" {
-		return nil, errors.New("probeUser must have a native key")
+		return nil, errors.New("probeUser must have an interactive native key")
 	}
 	return users, nil
 }

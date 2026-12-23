@@ -125,7 +125,7 @@ const FIELDS: &[Column] = &[ID.column(), BODY.column()];
 const NOTES_V1: &[Definition] = &[ID.column().primary_key(), BODY.column().required()];
 ```
 
-For a **new** table, register `Migration::Create`. Definitions produce `BIGINT` or `TEXT`; choose `primary_key()`, `required()` or `optional()` on each column. A primary key is non-null. Supply its value on insert: this schema does not generate IDs. Use a static migration for engine-specific types, composite keys, constraints or index forms not covered by the builder.
+For a **new** table, register `Migration::Create`, or [`Migration::CreateRelated`](#foreign-keys) when the table references another. Definitions produce `BIGINT` or `TEXT`; choose `primary_key()`, `required()` or `optional()` on each column. A primary key is non-null. Supply its value on insert: this schema does not generate IDs. Use a static migration for engine-specific types, composite primary keys or constraints not covered by the builder.
 
 ```rt Inside main, after registering routes
 app.run_schema(&[
@@ -183,6 +183,46 @@ Migration::UniqueIndex("feature-note-key", "catalog_feature_note_key", NOTES,
 ```
 
 Supply 1–32 distinct columns from the indexed table, in lookup order. Use non-null columns for identifiers: SQLite and PostgreSQL both permit multiple tuples containing nulls in a unique index. Adding this index to an existing table fails the migration transaction if duplicate non-null tuples already exist. Resolve duplicates before deploying; the migration does not discard them. A unique index constrains future writes, so it is not eligible for older binaries' reviewed additive-schema compatibility mode.
+
+## Declare and query a foreign key {#foreign-keys}
+
+The catalog lets each reader brand bookmark one feature note. The note is identified by **both** the brand that wrote it and the item it describes. Define that relationship once, with child columns on the left:
+
+```rt Using the catalog declarations
+use hum::query::ForeignKey;
+
+fn bookmark_note() -> ForeignKey {
+    BOOKMARKS.references(NOTES, SAVED_BRAND.matches(NOTE_BRAND).and(SAVED_ITEM.matches(NOTE_ITEM)))
+        .on_delete_cascade()
+}
+```
+
+The bookmarked note must exist, as must the reader. Register both foreign keys when creating the child table, **after** declaring their targets. Here `BRAND_ID` is an earlier typed primary key and `feature-note-key` is the existing typed unique index on `(NOTE_BRAND, NOTE_ITEM)`.
+
+```rt Inside the catalog migration sequence
+Migration::CreateRelated("bookmarks", BOOKMARKS,
+    &[READER.column().primary_key(), SAVED_BRAND.column().required(), SAVED_ITEM.column().required()],
+    &[BOOKMARKS.references(BRANDS, READER.matches(BRAND_ID)), bookmark_note()]),
+Migration::Index("bookmark-note-index", "catalog_bookmark_note", BOOKMARKS,
+    &[SAVED_BRAND.column(), SAVED_ITEM.column()]),
+```
+
+Without `on_delete_cascade()`, deleting a referenced parent fails while children remain. With it, the database deletes just the matching child rows in the same transaction. Index the child columns for lookups and cascades. Use `required()` for every component of a mandatory reference: with the default SQL null semantics, **any** null component exempts that row from the foreign key and it will not match an equality join.
+
+A reference takes one typed equality or two `.and(...)` equalities between the same two distinct tables. Column kinds must match within each equality; a pair can combine a text tenant with an integer local ID. The child definition must declare the referenced child columns with those types. `CreateRelated` takes 1–64 references. Repeating a column on either side of a pair, or declaring two references with the same set of child columns, is rejected. An earlier `Create`/`CreateRelated` primary key or `UniqueIndex` must cover exactly the referenced parent columns **in order**, with matching types. A non-unique index, a unique index on a wider tuple, or a declaration later in the list is not sufficient.
+
+Hum checks typed migration declarations, not a live schema. It cannot discover constraints in `History` or `Sql`, or infer later changes made by raw SQL. For a legacy parent, keep its history intact and append an appropriate typed unique index or use a static child migration. Keep declared types and text collations consistent with the database. Creating a foreign key does not retrofit constraints onto existing child tables: use a separately reviewed migration to upgrade one.
+
+`bookmark_note().join_parent()` is an inner join from bookmarks to their notes. `bookmark_note().left_join_children()` starts at notes and keeps notes with no bookmarks. Both reuse the full key and work with aliased projections or `models`; reversing the direction never drops the tenant component.
+
+After [adding a note](#tenant-joins), save it and page through bookmarks:
+
+```sh
+curl -i --json '{"reader_id":1,"brand_id":1,"item_id":17}' "$base/brands/bookmarks"
+curl "$base/brands/bookmarks?size=8"
+```
+
+`POST` returns `201`. Like a direct `insert_model`, a duplicate reader, unknown reader, or missing note pair fails the request with `500` and inserts nothing. `GET` returns `reader_id`, `brand_id`, `item_id` and `note`, ordered by reader; pass the last `reader_id` as `after_id`. Replacing a feature removes its note and the bookmarks on that note, not bookmarks on the same item in other brands. These demo routes have no access control.
 
 ## Query with typed columns {#queries}
 
@@ -483,6 +523,17 @@ Ok(Response::empty(204))
 Pass one value per anonymous `?` in SQL order. Values can be JSON null, text without NUL, or integer literals between −9,007,199,254,740,991 and 9,007,199,254,740,991 inclusive. For a flag bind `0` or `1`; for exact currency bind integer minor units. Arrays, objects, booleans, fractional and exponent-form numbers are not parameter types. A query can return null, text, safe integers or finite SQLite real numbers; convert blobs or larger integers explicitly in SQL before returning them.
 
 Keep SQL in the application source. Do not format request data into statements. Placeholders represent values, not column names, sort directions or table names. Choose between fixed statements for those. Use plain identifier names: double quotes, brackets and backticks are not accepted. The dialect excludes scripts, comments, temporary schemas, named or numbered parameters, `WITH`, `RETURNING` on writes and transaction control. Single-quoted SQL string literals and one optional trailing semicolon are allowed.
+
+## Reuse a write with text parameters {#typed-writes}
+
+For a repeated write to a `TEXT` column, tell native PostgreSQL that strings are text rather than asking it to infer a type on each call. For example, [On-call](gin.html#cutover) advances an incident only if the client saw its current status and revision:
+
+```rt Inside advance
+let changed = db.execute_typed("UPDATE oncall_incidents SET status = ?, revision = revision + 1 WHERE id = ? AND status = ? AND revision = ?",
+    vec![Json::string(to), Json::u32(id), Json::string(from), Json::u32(input.revision)])?;
+```
+
+`execute_typed` keeps the same row count, validation, transaction and error handling as `execute`. It allows [per-session plan reuse](native.html#postgres) when the bind types are known. A null still requires inference. Use ordinary `execute` if you need the server to infer a different type from a string, for example a date. Hosted drivers and SQLite use their ordinary execution path. No request is retried, and a result of zero still requires an application decision.
 
 ## Send several writes together {#pipeline}
 

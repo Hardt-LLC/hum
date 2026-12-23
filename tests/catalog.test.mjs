@@ -29,7 +29,7 @@ for (const driver of ['SQLite', 'PostgreSQL']) {
       let ours = false;
       t.after(async () => {
         try {
-          if (ours) await admin.query('DROP TABLE IF EXISTS public.catalog_feature_notes, public.catalog_features, public.catalog_items, public.catalog_brands, public.hum_migrations');
+          if (ours) await admin.query('DROP TABLE IF EXISTS public.catalog_bookmarks, public.catalog_feature_notes, public.catalog_features, public.catalog_items, public.catalog_brands, public.hum_migrations');
         } finally { await admin.end(); }
       });
       const existing = await admin.query("SELECT 1 FROM pg_class WHERE relnamespace = 'public'::regnamespace LIMIT 1");
@@ -49,6 +49,8 @@ for (const driver of ['SQLite', 'PostgreSQL']) {
       ['brand-item-index', 'CREATE INDEX catalog_brand_item ON catalog_items(brand_id,id)'],
       ['featured-items', 'CREATE TABLE catalog_features(brand_id BIGINT NOT NULL REFERENCES catalog_brands(id),item_id BIGINT NOT NULL REFERENCES catalog_items(id),PRIMARY KEY (brand_id,item_id))'],
       ['published-name-index', 'CREATE INDEX catalog_published_name ON catalog_items(brand_id,name) WHERE brand_id IS NOT NULL'],
+      ['feature-notes', 'CREATE TABLE catalog_feature_notes(brand_id BIGINT NOT NULL,item_id BIGINT NOT NULL,note TEXT NOT NULL,FOREIGN KEY (brand_id,item_id) REFERENCES catalog_features(brand_id,item_id) ON DELETE CASCADE)'],
+      ['feature-note-key', 'CREATE UNIQUE INDEX catalog_feature_note_key ON catalog_feature_notes(brand_id,item_id)'],
     ].map(([id, sql]) => ({id, sql}))]);
     await prior.close();
     await t.test('import, join, and seek', async t => {
@@ -139,10 +141,20 @@ for (const driver of ['SQLite', 'PostgreSQL']) {
       const notes = '/brands/feature-notes?brand_id=';
       const featureNote = (brand_id, item_id, note) => ({brand_id, item_id, note});
       assert.equal((await annotate(7, 2, 'Archive only')).status, 201);
+      const bookmark = (reader_id, brand_id, item_id) => fetch(base + '/brands/bookmarks', {method:'POST',
+        headers:{'Content-Type':'application/json'}, body:JSON.stringify({reader_id, brand_id, item_id})});
+      assert.equal((await bookmark(8, 1, 2)).status, 500, 'a note in another brand does not satisfy the composite reference');
+      assert.equal((await bookmark(99, 7, 2)).status, 500, 'the reader must also be an existing brand');
+      assert.equal((await bookmark(8, 7, 2)).status, 201);
       assert.deepEqual(await list(notes + '1'), [featureNote(1, 2, null), featureNote(1, 4, null)],
         'an item annotated by another brand is still an unmatched left join');
       const text = "Field's ?; 雪";
       assert.equal((await annotate(1, 2, text)).status, 201);
+      assert.equal((await bookmark(1, 1, 2)).status, 201);
+      assert.equal((await bookmark(8, 1, 2)).status, 500, 'one bookmark per reader; never silently replace the original');
+      const saved = {reader_id:1, brand_id:1, item_id:2, note:text};
+      assert.deepEqual(await list('/brands/bookmarks'), [saved, {reader_id:8, brand_id:7, item_id:2, note:'Archive only'}]);
+      assert.deepEqual(await list('/brands/bookmarks?after_id=1&size=1'), [{reader_id:8, brand_id:7, item_id:2, note:'Archive only'}]);
       assert.deepEqual(await list(matching + '?feature_note=Archive%20only'), [],
         'a feature note from another brand on the very same item must not qualify its publisher');
       const annotated = matching + '?feature_note=' + encodeURIComponent(text);
@@ -195,6 +207,7 @@ for (const driver of ['SQLite', 'PostgreSQL']) {
       assert.deepEqual(await list('/brands/featured?after_id=1&size=1'), [{brand:archive, items:[c]}]);
       assert.equal((await feature(7, 17, 2)).status, 201);
       assert.equal((await feature(7, 2, 17)).status, 201);
+      assert.deepEqual(await list('/brands/bookmarks'), [saved], 'cascade removes only bookmarks on the replaced feature’s note');
       assert.deepEqual(await list(notes + '7'), [featureNote(7, 2, null)], 're-featuring an item does not revive its old note');
       assert.deepEqual(await list(notes + '1&size=1'), [featureNote(1, 2, text)], 'removing a feature did not delete another brand’s note');
       assert.equal((await feature(7, 17, 2)).status, 201);

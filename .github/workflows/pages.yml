@@ -102,6 +102,8 @@ jobs:
         run: |
           ./hum release --native examples/native hum-counter:native
           HUM_TEST_NATIVE_IMAGE=hum-counter:native node --test --test-name-pattern='standalone native release' tests/release.test.mjs
+      - name: Persist snapshots, sessions and binary objects with the Rattle executables alone
+        run: bash tests/native-state.sh
       - name: Serve the Rattle counter without the Node host
         run: |
           HUM_NATIVE_WORKERS=2 ./hum native examples/native 4322 &
