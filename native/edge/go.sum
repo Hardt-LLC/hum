@@ -1,0 +1,14 @@
+github.com/aws/aws-sdk-go-v2 v1.51.2 h1:qctFgj+9zkrTcCOqHm5ZlrXToyVXLPUYF2uFSO4ZGfY=
+github.com/aws/aws-sdk-go-v2 v1.51.2/go.mod h1:w2QxbADxvPZZyTa2RUgI+/pPbAHdp6q9fi5tDcNVIEE=
+github.com/aws/smithy-go v1.32.0 h1:5NA31XJg0zfhyeKUWhP+oaLjXOI+B1VbDdej8dVGiFw=
+github.com/aws/smithy-go v1.32.0/go.mod h1:ETKfyR6YQKD5kMM7NCLBFaL1TuQ+X9hLTHdy8IM7JTg=
+github.com/coreos/go-oidc/v3 v3.22.0 h1:y8M77qLxyngarwgF2GyM8BNksxlcvofh5o/47cZNA+s=
+github.com/coreos/go-oidc/v3 v3.22.0/go.mod h1:hXahH/nlbP1Mi2E5FvVsIQVa6ZM2UlLSDizduhbtoDw=
+github.com/go-jose/go-jose/v4 v4.1.8 h1:k38WifTutpGuqt6Imq9xW1OgCvnWFri0Nz7FnfiACM8=
+github.com/go-jose/go-jose/v4 v4.1.8/go.mod h1:x4oUasVrzR7071A4TnHLGSPpNOm2a21K9Kf04k1rs08=
+golang.org/x/crypto v0.55.0 h1:+KWHjbgOaAQ66dh/YlkZKHlz9ZUlq61AFirAR9ntP8M=
+golang.org/x/crypto v0.55.0/go.mod h1:uq0V9dE/fzQuJtbnL+2EhWOE63vo164FY8xqEnV9xis=
+golang.org/x/oauth2 v0.36.0 h1:peZ/1z27fi9hUOFCAZaHyrpWG5lwe0RJEEEeH0ThlIs=
+golang.org/x/oauth2 v0.36.0/go.mod h1:YDBUJMTkDnJS+A4BP4eZBjCqtokkg1hODuPjwiGPO7Q=
+golang.org/x/sys v0.47.0 h1:o7XGOvZQCADBQQ4Y7VNq2dRWQR7JmOUW8Kxx4ZsNgWs=
+golang.org/x/sys v0.47.0/go.mod h1:4GL1E5IUh+htKOUEOaiffhrAeqysfVGipDYzABqnCmw=

@@ -77,15 +77,24 @@ test('measured hosted timing preserves zero and converts fractional milliseconds
     assert.throws(() => serverTiming([...headers, value]));
   }
 });
-test('native operation timing separates queueing, statements and confirmed commits', () => {
+test('native stage sets distinguish shipped baseline from current service and batch responses', () => {
   const valid = 'pool;dur=0.000, sql;dur=1.245, commit;dur=3.004';
-  assert.deepEqual(nativeTiming([valid, 'pool;dur=3.021, sql;dur=0.304, commit;dur=0.125']), {
+  assert.deepEqual(nativeTiming([valid, 'pool;dur=3.021, sql;dur=0.304, commit;dur=0.125'], 'baseline'), {
     pool:{p50_us:0,p95_us:3021,p99_us:3021}, sql:{p50_us:304,p95_us:1245,p99_us:1245},
     commit:{p50_us:125,p95_us:3004,p99_us:3004},
   });
+  const current = valid + ', app;dur=0.123';
+  assert.deepEqual(nativeTiming([current]).app, {p50_us:123,p95_us:123,p99_us:123});
+  assert.throws(() => nativeTiming([current], 'baseline'));
+  assert.throws(() => nativeTiming([current, valid], 'candidate'));
+  assert.throws(() => nativeTiming([], 'candidate'));
   for (const value of [undefined, valid.replace('commit', 'rollback'), valid.replace('1.245', '-1.245'),
     valid.replace('0.000', '0.0001'), valid.replace('sql', 'pool'), valid + ', commit;dur=1.999']) {
-    assert.throws(() => nativeTiming([valid, value]));
+    assert.throws(() => nativeTiming([valid, value], 'baseline'));
+  }
+  for (const value of [current.replace('0.123', '0.12'), current.replace('0.123', '-0.123'), current + ', app;dur=0.123',
+    current.replace('commit;dur=3.004, app;dur=0.123', 'app;dur=0.123, commit;dur=3.004')]) {
+    assert.throws(() => nativeTiming([value]));
   }
 });
 

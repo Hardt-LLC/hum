@@ -579,8 +579,15 @@ impl Connection {
                 },
                 b'D' if step == 3 && result.columns => {
                     if result.rows.len() >= 256 { return None; }
-                    if !result.rows.is_empty() { budget.bytes += 1; }
-                    result.rows.push(row(frame, &self.metadata.as_ref()?.1, &mut budget)?);
+                    let width = frame.bytes.len() + 5;
+                    let value = row(frame, &self.metadata.as_ref()?.1, &mut budget)?;
+                    if result.rows.is_empty() {
+                        // Estimate only from bytes already here. Don't preallocate
+                        // for the full row limit on point reads or empty results.
+                        let buffered = self.input.socket.buffer().len() - self.input.consumed;
+                        result.rows.reserve(1 + (buffered / width).min(63));
+                    } else { budget.bytes += 1; }
+                    result.rows.push(value);
                     if !budget.fits(&result.rows) { return None; }
                 },
                 b'C' if step == 3 && opening.is_some() => {

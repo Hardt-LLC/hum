@@ -33,7 +33,8 @@ function evidence(profile = 'measure') {
       rows.push({type, framework, scenario, round, position, ...extra, ...load, requests, seconds: requests / 100,
         requests_per_second: 100, ...latency, operations: Object.fromEntries(ops.map(k => [k, {requests: load.measured_units, ...latency,
           ...(framework === 'hum' && scenario === 'postgres-crud' && {server_timing:{queue:{...latency,p50_us:0}, worker:{...latency}}}),
-          ...(type === 'timing' && {server_timing:{pool:{...latency,p50_us:0},sql:{...latency},commit:{...latency}}})}])),
+          ...(type === 'timing' && {server_timing:{pool:{...latency,p50_us:0},sql:{...latency},commit:{...latency},
+            ...(extra.revision !== 'baseline' && {app:{...latency}})}})}])),
         database: {version: '17.12', fsync: 'on', synchronous_commit: 'on'}});
     }
     for (let i = 0; i < 3; i++) {
@@ -43,7 +44,10 @@ function evidence(profile = 'measure') {
         const budget = {...pos, writer_connections: 1, reader_connections: 2, database_transport: 'tcp',
           ...(name === 'hum-tcp' && {locked_reader_role:'hum-native-reader', locked_writer_role:'hum-native-writer'})};
         trial('trial', name, scenario, j + 1, budget);
-        if (name === 'hum-tcp') trial('timing', name, scenario, 'diagnostic', budget);
+        if (name === 'hum-tcp') {
+          trial('timing', name, scenario, round % 2 ? 1 : 2, {...budget, revision:'baseline'});
+          trial('timing', name, scenario, round % 2 ? 2 : 1, {...budget, revision:'candidate'});
+        }
         trial('authenticated', name, scenario, j + 1, {...budget, authentication: {hba_method:'scram-sha-256',
           system_user:'scram-sha-256:bench', tls_version:'TLSv1.3', verified_sessions:3}});
       }
@@ -63,8 +67,13 @@ function evidence(profile = 'measure') {
     }
     for (const w of [1,4]) trial('pool', 'hum', 'postgres-write', (round % 2 === 1) === (w === 1) ? 1 : 2, {writer_connections: w});
   }
-  const codec = ['prior', '.', '.', 'prior', 'prior', '.'].map(v => `${v} 16 rows, 879 bytes: 100 ns/decode, 100 ns/encode (median)`).join('\n');
-  return {rows, codec, profile, runner: `Revision: ${'a'.repeat(40)}\nProfile: ${profile}\n`};
+  const sample = '16 rows, 879 bytes: 100 ns/decode, 100 ns/encode (median)';
+  const codec = [`${digest}  prior/.hum/bin/bench/service/codec/codec`, `${'c'.repeat(64)}  ./.hum/bin/bench/service/codec/codec`,
+    ...['prior', '.', '.', 'prior', 'prior', '.'].map(v => `${v} ${sample}`)];
+  for (let round = 1; round <= 3; round++) for (const v of round % 2 ? ['prior','.'] : ['.','prior']) {
+    for (const lane of round % 2 ? ['A','B'] : ['B','A']) codec.push(`control ${round} ${lane} ${v} ${sample}`);
+  }
+  return {rows, codec:codec.join('\n'), profile, runner: `Revision: ${'a'.repeat(40)}\nProfile: ${profile}\n`};
 }
 function run(t, e, ...flags) {
   const dir = mkdtempSync(join(tmpdir(), 'hum-perf-'));
@@ -166,7 +175,8 @@ test('all diagnostic deployments need every phase and cannot change the regressi
   const result = run(t, complete, '--enforce');
   assert.equal(result.status, 0, result.log);
   assert.equal(result.json.metrics.length, 27);
-  assert.match(result.markdown, /hum-tcp.*update.*100/);
+  assert.match(result.markdown, /hum-tcp baseline.*update.*100/);
+  assert.match(result.markdown, /hum-tcp candidate.*update.*100/);
   assert.match(result.markdown, /hum-native baseline.*list.*100/);
   assert.match(result.markdown, /hum-native candidate.*list.*100/);
   for (const damage of [
@@ -180,6 +190,20 @@ test('all diagnostic deployments need every phase and cannot change the regressi
       damage(e.rows, e.rows.find(r => r.type === 'timing' && r.framework === framework && r.scenario === 'postgres-crud'));
       assert.equal(run(t,e).status,2);
     }
+  }
+});
+
+test('TCP timing pairs require revision-specific stages, session budget, lock roles and alternation', t => {
+  for (const [revision, damage] of [
+    ['baseline', r => { r.operations.render.server_timing.app = r.operations.render.server_timing.sql; }],
+    ['candidate', r => { delete r.operations.render.server_timing.app; }],
+    ['candidate', r => { r.operations.render.server_timing.app.p99_us = 0; }],
+    ['candidate', r => { r.position = 1; }], ['baseline', r => { delete r.revision; }],
+    ['candidate', r => { r.reader_connections = 1; }], ['baseline', r => { delete r.locked_reader_role; }],
+  ]) {
+    const e = evidence('smoke');
+    damage(e.rows.find(r => r.type === 'timing' && r.framework === 'hum-tcp' && r.scenario === 'postgres-ssr' && r.revision === revision));
+    assert.equal(run(t, e).status, 2, String(damage));
   }
 });
 
@@ -197,13 +221,36 @@ test('every hosted CRUD operation requires nonnegative ordered worker and queue 
 
 test('codec order reverses for the middle pair; SQLite needs six of ten over threshold', t => {
   const e = evidence();
-  e.codec = e.codec.split('\n').map((s,i) => s.replace('100 ns/encode', `${[100,120,100,50,120,120][i]} ns/encode`)).join('\n');
+  const values = [100,120,100,50,120,120];
+  e.codec = e.codec.split('\n').map(s => /^(prior|\.) /.test(s) ? s.replace('100 ns/encode', `${values.shift()} ns/encode`) : s).join('\n');
   const sqlite = e.rows.find(r => r.type === 'adapter' && r.revision === 'candidate').ns_per_query;
   sqlite.fill(1300, 0, 5);
   const first = run(t, e).json;
   assert.deepEqual(first.metrics.filter(m => m.regression).map(m => m.metric), ['ns_per_encode']);
   sqlite[5] = 1100;
   assert.deepEqual(run(t, e).json.metrics.filter(m => m.regression).map(m => m.metric).sort(), ['ns_per_encode','ns_per_query']);
+});
+
+test('independent codec controls compare B to A for each binary, without triggering enforcement', t => {
+  const e = evidence();
+  e.codec = e.codec.replace(/(control \d B prior .*?: )100 ns\/decode/g, '$1900 ns/decode');
+  const {status, json, markdown, log} = run(t, e, '--enforce');
+  assert.equal(status, 0, log);
+  assert.equal(json.metrics.length, 27);
+  assert.deepEqual(json.codec_sha256, {baseline:digest, candidate:'c'.repeat(64)});
+  const control = json.codec_controls.find(c => c.revision === 'baseline' && c.metric === 'ns_per_decode');
+  assert.deepEqual(control.a, [100,100,100]); assert.deepEqual(control.b, [900,900,900]);
+  assert.deepEqual(control.delta_pct, [800,800,800]);
+  assert.match(markdown, /same-binary controls/i);
+  for (const damage of [s => s.replace(digest, 'invalid'), s => s.replace('./.hum/', 'prior/.hum/'),
+    s => s.replace('control 3 A .', 'control 3 A prior'), s => s.replace('control 2 B prior', 'control 2 A prior'),
+    s => s.replace(/control 1 B prior[^\n]*\n/, ''), s => s.replace(/(control 3 B \. .*?: )100/, '$10'),
+    s => s + '\n' + s.split('\n').at(-1)]) {
+    const damaged = evidence('smoke'); damaged.codec = damage(damaged.codec);
+    const invalid = run(t, damaged);
+    assert.equal(invalid.status, 2, String(damage));
+    assert.deepEqual(invalid.json.codec_controls, []);
+  }
 });
 
 test('complete smoke validates the actual one-round workload without issuing a performance verdict', t => {

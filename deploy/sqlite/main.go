@@ -1,13 +1,15 @@
-package main
+// Package sqlite supervises one Rattle application and its private SQLite handle.
+package sqlite
 
 import (
 	"context"
 	"errors"
-	"fmt"
 	"net"
 	"os"
 	"os/exec"
 	"os/signal"
+	"path/filepath"
+	"runtime"
 	"syscall"
 )
 
@@ -27,7 +29,11 @@ func run(args []string, socket, dir string) (int, error) {
 	}
 	cmd := exec.Command(args[0], args[1:]...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	// Linux delivers the parent-death signal on termination of the thread
+	// which created the child, not just on termination of this process.
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	cmd.SysProcAttr = childProcess()
 	sig := make(chan os.Signal, 4)
 	signal.Notify(sig, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP, syscall.SIGQUIT)
 	defer signal.Stop(sig)
@@ -68,11 +74,27 @@ func run(args []string, socket, dir string) (int, error) {
 		}
 	}
 }
-func main() {
-	syscall.Umask(0077)
-	code, err := run(os.Args[1:], socketPath, "/state")
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "hum-sqlite:", err)
+
+func Container(args []string) (int, error) {
+	return run(args, socketPath, "/state")
+}
+
+// Local is linked into the Linux CLI. A random 0700 socket directory keeps
+// independent projects separate without a global /tmp name or Docker mount.
+func Local(dir string, args []string) (int, error) {
+	resolved, err := filepath.EvalSymlinks(dir)
+	if err != nil || resolved != dir || !filepath.IsAbs(dir) || len(args) == 0 || !filepath.IsAbs(args[0]) {
+		return 2, errors.New("expected absolute, physical SQLite and application paths")
 	}
-	os.Exit(code)
+	info, err := os.Lstat(dir)
+	if err != nil || info.Mode() != os.ModeDir|0700 || !owned(info) {
+		return 2, errors.New("expected a private caller-owned SQLite directory")
+	}
+	tmp, err := os.MkdirTemp("/tmp", "hum-db-")
+	if err != nil {
+		return 1, err
+	}
+	defer os.Remove(tmp)
+	socket := filepath.Join(tmp, "s")
+	return run(append(args, "--sqlite-socket", socket), socket, dir)
 }

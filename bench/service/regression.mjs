@@ -13,7 +13,7 @@ if (!['measure','smoke'].includes(profile) || !directory || flags.some(f => f !=
   process.exit(2);
 }
 const report = {schema_version: 1, profile, baseline: BASELINE, candidate: null, enforce: flags.includes('--enforce'),
-  threshold_pct: THRESHOLD, status: 'invalid', metrics: [], warnings: [], errors: []};
+  threshold_pct: THRESHOLD, status: 'invalid', metrics: [], codec_sha256: null, codec_controls: [], native_diagnostics: [], warnings: [], errors: []};
 const check = (ok, message) => { if (!ok) throw new Error(message); };
 const positive = x => Number.isFinite(x) && x > 0;
 const digest = x => typeof x === 'string' && /^[a-f0-9]{64}$/.test(x);
@@ -102,12 +102,14 @@ function service(text) {
     if (framework === 'hum' && scenario === 'postgres-crud') check(ops.every(op =>
       ['queue','worker'].every(stage => duration(r.operations[op].server_timing?.[stage]))), `Missing or invalid Server-Timing for ${context}.`);
     if (type === 'timing') for (const op of ops) {
-      const t = r.operations[op].server_timing;
-      check(t && Object.keys(t).length === 3 && ['pool','sql','commit'].every(stage => duration(t[stage])),
-        `Missing or invalid native timing for ${context} ${op}.`);
-      const key = `${framework}${revision ? ' ' + revision : ''} | ${op}`;
-      if (!diagnostics.has(key)) diagnostics.set(key, []);
-      diagnostics.get(key).push(t);
+      const t = r.operations[op].server_timing, stages = revision === 'baseline' ? ['pool','sql','commit'] : ['pool','sql','commit','app'];
+      check(t && Object.keys(t).length === stages.length && stages.every(stage => duration(t[stage]) &&
+        ['p50_us','p95_us','p99_us'].every(q => Number.isSafeInteger(t[stage][q]))), `Missing or invalid native timing for ${context} ${op}.`);
+      if (!smoke) {
+        const key = `${framework}/${revision || 'candidate'}/${op}`;
+        if (!diagnostics.has(key)) diagnostics.set(key, {framework, revision:revision || 'candidate', operation:op, samples:[]});
+        diagnostics.get(key).samples.push({round, client_p95_us:r.operations[op].p95_us, server_timing:t});
+      }
     }
     if (type !== 'timing' && framework.startsWith('hum-')) check(ops.every(op => r.operations[op].server_timing === undefined),
       `Unexpected instrumentation for ${context}.`);
@@ -142,9 +144,11 @@ function service(text) {
     for (let r = 1; r <= rounds; r++) {
       trial('native-sql', 'hum-native', scenario, r, 'after-pool');
       trial('native-split', 'hum-split', scenario, r, 'after-native');
-      for (const name of ['hum-split', 'hum-tcp']) trial('timing', name, scenario, r, 'diagnostic');
-      trial('timing', 'hum-native', scenario, r, r % 2 ? 1 : 2, 'baseline');
-      trial('timing', 'hum-native', scenario, r, r % 2 ? 2 : 1, 'candidate');
+      trial('timing', 'hum-split', scenario, r, 'diagnostic');
+      for (const name of ['hum-native', 'hum-tcp']) {
+        trial('timing', name, scenario, r, r % 2 ? 1 : 2, 'baseline');
+        trial('timing', name, scenario, r, r % 2 ? 2 : 1, 'candidate');
+      }
       for (const [i,framework] of ['hum','gin','axum','hum-tcp'].entries()) {
         trial('trial', framework, scenario, r, positionOf(i, r, 4));
         trial('authenticated', framework, scenario, r, positionOf(i, r, 4));
@@ -165,15 +169,35 @@ function service(text) {
   data.finish();
 }
 function codec(text) {
-  const lines = text.trimEnd().split(/\r?\n/), order = ['prior','.','.','prior','prior','.'];
-  check(lines.length === order.length, 'Expected three complete codec pairs.');
-  const groups = {prior: [], '.': []};
-  for (const [i,label] of order.entries()) {
-    const m = /^(prior|\.) 16 rows, 879 bytes: (\d+) ns\/decode, (\d+) ns\/encode \(median\)$/.exec(lines[i]);
-    check(m && m[1] === label && [+m[2],+m[3]].every(n => Number.isSafeInteger(n) && n > 0), `Invalid codec measurement or order on line ${i+1}.`);
-    groups[label].push({ns_per_decode: +m[2], ns_per_encode: +m[3]});
+  const lines = text.replace(/\r?\n$/, '').split(/\r?\n/), labels = {prior:'baseline', '.':'candidate'};
+  const hashes = {}, groups = {prior: [], '.': []}, controls = {prior:{A:[],B:[]}, '.':{A:[],B:[]}};
+  let i = 0;
+  for (const [label, revision] of Object.entries(labels)) {
+    const line = lines[i++], hash = line?.slice(0, 64);
+    check(digest(hash) && line.slice(64) === `  ${label}/.hum/bin/bench/service/codec/codec`, `Missing or incorrect ${revision} codec identity.`);
+    hashes[revision] = hash;
   }
-  for (const metric of ['ns_per_decode','ns_per_encode']) compare('codec', metric, groups.prior.map(r => r[metric]), groups['.'].map(r => r[metric]));
+  function sample(label) {
+    const line = lines[i++], prefix = label + ' ';
+    const m = line?.startsWith(prefix) && /^16 rows, 879 bytes: (\d+) ns\/decode, (\d+) ns\/encode \(median\)$/.exec(line.slice(prefix.length));
+    check(m && [+m[1],+m[2]].every(n => Number.isSafeInteger(n) && n > 0), `Invalid codec measurement or order on line ${i}; expected ${label}.`);
+    return {ns_per_decode:+m[1], ns_per_encode:+m[2]};
+  }
+  for (const label of ['prior','.','.','prior','prior','.']) groups[label].push(sample(label));
+  for (let round = 1; round <= 3; round++) for (const label of round % 2 ? ['prior','.'] : ['.','prior']) {
+    for (const lane of round % 2 ? ['A','B'] : ['B','A']) controls[label][lane].push(sample(`control ${round} ${lane} ${label}`));
+  }
+  check(i === lines.length, 'Unexpected extra codec evidence.');
+  report.codec_sha256 = hashes;
+  for (const metric of ['ns_per_decode','ns_per_encode']) {
+    compare('codec', metric, groups.prior.map(r => r[metric]), groups['.'].map(r => r[metric]));
+    if (profile === 'smoke') continue;
+    for (const [label, {A,B}] of Object.entries(controls)) {
+      const a = A.map(r => r[metric]), b = B.map(r => r[metric]);
+      const delta_pct = a.map((v,j) => (b[j] - v) / v * 100);
+      report.codec_controls.push({revision:labels[label], metric, a, b, delta_pct, median_delta_pct:median(delta_pct)});
+    }
+  }
 }
 const pct = n => `${n > 0 ? '+' : ''}${n.toFixed(2)}%`;
 function markdown() {
@@ -186,11 +210,15 @@ function markdown() {
       '| Workload | Metric | Baseline median | Candidate median | Median paired Δ | Pairs at or beyond limit | Result |', '|---|---|---:|---:|---:|---:|---|');
     for (const m of report.metrics) out.push(`| ${m.workload} | ${m.metric} | ${median(m.baseline).toFixed(2)} | ${median(m.candidate).toFixed(2)} | ${pct(m.median_delta_pct)} | ${m.breaches}/${m.baseline.length} | ${m.regression ? '**regression**' : '—'} |`);
     out.push('', 'See `regression.json` for individual paired deltas; raw timings and runner details are in `service-benchmark`.');
-    out.push('', '### Native PostgreSQL diagnostics', '', 'Separate instrumented runs. Median of four p95s (µs) per phase. Do not add percentiles.', '',
-      '| Deployment | Operation | Acquire | SQL | Commit |', '|---|---|---:|---:|---:|');
-    for (const [key, samples] of diagnostics) {
-      const phases = ['pool','sql','commit'].map(stage => median(samples.map(s => s[stage].p95_us)));
-      out.push(`| ${key} | ${phases.join(' | ')} |`);
+    out.push('', '### Codec same-binary controls', '', `Baseline SHA-256: \`${report.codec_sha256.baseline}\` · Candidate SHA-256: \`${report.codec_sha256.candidate}\``, '',
+      'A and B are independent runs of the same executable. Order alternates by round. These deltas do not affect the verdict.', '',
+      '| Binary | Metric | Round 1 Δ (B vs A) | Round 2 Δ | Round 3 Δ | Median paired Δ |', '|---|---|---:|---:|---:|---:|');
+    for (const c of report.codec_controls) out.push(`| ${c.revision} | ${c.metric} | ${c.delta_pct.map(pct).join(' | ')} | ${pct(c.median_delta_pct)} |`);
+    out.push('', '### Native PostgreSQL diagnostics', '', 'Separate instrumented runs, outside the verdict. Median of four p95s (µs). Do not add percentiles. Split Unix is candidate-only; alpha.24 did not emit app duration.', '',
+      '| Deployment and revision | Operation | Client | Acquire | SQL | Commit | App |', '|---|---|---:|---:|---:|---:|---:|');
+    for (const {framework, revision, operation, samples} of report.native_diagnostics) {
+      const phases = ['pool','sql','commit','app'].map(stage => stage === 'app' && revision === 'baseline' ? '—' : median(samples.map(s => s.server_timing[stage].p95_us)));
+      out.push(`| ${framework} ${revision} | ${operation} | ${median(samples.map(s => s.client_p95_us)).toFixed(2)} | ${phases.join(' | ')} |`);
     }
   }
   return out.join('\n') + '\n';
@@ -211,10 +239,12 @@ try {
   check(revisions.length === 1 && profiles.length === 1 && profiles[0][1] === profile, 'Missing revision or incorrect profile in runner.txt.');
   report.candidate = revisions[0][1];
   service(trials); codec(timings);
+  report.native_diagnostics = [...diagnostics.values()];
   for (const m of report.metrics.filter(m => m.regression)) report.warnings.push(`${m.workload} ${m.metric}: ${pct(m.median_delta_pct)} median paired change; ${m.breaches}/${m.baseline.length} pairs regressed.`);
   report.status = profile === 'smoke' ? 'smoke' : report.warnings.length ? 'regression' : 'ok';
 } catch (err) {
   report.metrics = []; // Partial timings must not look publishable.
+  report.native_diagnostics = []; report.codec_controls = []; report.codec_sha256 = null;
   report.errors.push(err.message);
 }
 writeFileSync(join(directory, 'regression.json'), JSON.stringify(report, null, 2) + '\n');

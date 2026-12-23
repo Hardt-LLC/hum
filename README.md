@@ -2,7 +2,7 @@
 
 **Hum for Rattle** is an experimental web framework for [Rattle](https://github.com/anthropics/rattle). Serve HTML pages and JSON APIs from one `.rt` program. Or build a message-driven interface that runs on the server or in a browser tab.
 
-[Try Dispatch](https://hardt-llc.github.io/hum/try/dispatch/) · [Build a server](https://hardt-llc.github.io/hum/docs/http.html) · [From Gin to Hum](https://hardt-llc.github.io/hum/docs/gin.html) · [Explore 14 examples](https://hardt-llc.github.io/hum/#examples) · [Read the guide](https://hardt-llc.github.io/hum/docs/)
+[Try Dispatch](https://hardt-llc.github.io/hum/try/dispatch/) · [Build a server](https://hardt-llc.github.io/hum/docs/http.html) · [From Gin and Axum](https://hardt-llc.github.io/hum/docs/gin.html) · [Explore 14 examples](https://hardt-llc.github.io/hum/#examples) · [Read the guide](https://hardt-llc.github.io/hum/docs/)
 
 ```rust
 let native = Native::from_args()?;
@@ -31,6 +31,8 @@ In the [task server](examples/server/src/main.rt), the HTML form and JSON API sh
 
 ## Serve a website and API
 
+**Run the incident desk on Linux.** The [compiled CLI bundle](https://hardt-llc.github.io/hum/docs/platform.html#run) includes a prebuilt Rattle service, SQLite and eight native starters. Create a project, inspect routes, migrate and serve without Bash, Python, Node or Docker. Rebuilding still requires Rattle and Bazel. The optional `hum-edge` gateway adds [invitation signup and OpenID Connect](https://hardt-llc.github.io/hum/docs/platform.html#invite), [private local or S3 attachments](https://hardt-llc.github.io/hum/docs/platform.html#files) and checked backend switches on loopback. The CLI and gateway are Go binaries; Rattle handles the application routes and permissions.
+
 **Run the demo without building.** On x86-64-v3 Linux, [verify and unpack the task board](https://hardt-llc.github.io/hum/docs/native.html#prebuilt) and run `./app --hum-local 4317 2`. The executable serves HTML, CSS and JSON on loopback without Node, Docker or a database.
 
 **Build your own app without Node.js or npm.** Use Bash, `tar` and Docker Engine 28+ with `linux/amd64`, AVX2 and at least 8 GiB of memory on your build machine. The first build downloads the pinned toolchain and Bazel dependencies. Or [download the native board source](https://hardt-llc.github.io/hum/hum-native-server.tar.gz) and start at `./hum doctor` in the unpacked directory.
@@ -45,14 +47,14 @@ cd board
 
 Use the [installed generator](https://hardt-llc.github.io/hum/docs/deployment.html#install) with `hum new --native --server board` for the same project. `--native` alone creates a counter. Add `--ci` for GitHub Actions checks. Run `./hum watch` to rebuild on save. A trusted [local Rattle toolchain](https://hardt-llc.github.io/hum/docs/native.html#local-rattle) on x86-64 Linux can build the server without Docker.
 
-- **SQL:** add `--api` for versioned records, `--sql` for Dispatch or `--triage` for a [private team inbox](https://hardt-llc.github.io/hum/docs/triage.html#native). Choose [SQLite](https://hardt-llc.github.io/hum/docs/native.html#sqlite) via a separate compiled companion or PostgreSQL directly from Rattle. Triage requires machine keys.
+- **SQL:** add `--api` for versioned records, `--sql` for Dispatch, `--oncall` for the [incident desk](https://hardt-llc.github.io/hum/docs/gin.html#native) or `--triage` for a [private team inbox](https://hardt-llc.github.io/hum/docs/triage.html#native). Choose [SQLite](https://hardt-llc.github.io/hum/docs/native.html#sqlite) via a separate compiled companion or PostgreSQL directly from Rattle. Triage requires machine keys.
 - **Generate your own API:** `hum generate resource tickets title:text priority:integer active:bool --native` creates a [typed model, migrations, CRUD routes and OpenAPI](https://hardt-llc.github.io/hum/docs/native.html#resource). Inspect pending steps with `./hum migrate --status` after building and selecting a database.
 - **Related records:** `hum generate models office models.json --native --admin` creates [typed joins, database constraints and a form-based dashboard](https://hardt-llc.github.io/hum/docs/native.html#models). Preview additions with `--native --update --plan-json` before editing source or running migrations.
 - **Access:** [manage native accounts](https://hardt-llc.github.io/hum/docs/native.html#accounts) with `./hum account`. Set `HUM_NATIVE_SESSION_DIR` to retain short-lived sessions and revocations across restarts.
 - **Background work and files:** run [SQL jobs](https://hardt-llc.github.io/hum/docs/jobs.html#native) with `hum new --native --jobs reports`. The counter includes [operator-only file routes](https://hardt-llc.github.io/hum/docs/native.html#objects) backed by a private mounted directory.
 - **Live updates:** use `hum new --native --relay room` for [WebSocket and server-sent events](https://hardt-llc.github.io/hum/docs/streams.html#native-relay). The room includes its own browser client.
 
-**Hosted alternative:** omit `--native` for account signup, live visits, distributed Redis jobs and the hosted package manager. Use Node 24.16+ LTS or 26.1+ for these projects, individual browser exports and the full framework test suite.
+**Hosted alternative:** omit `--native` for the hosted account system, live visits, distributed Redis jobs and the hosted package manager. Use Node 24.16+ LTS or 26.1+ for these projects, individual browser exports and the full framework test suite.
 
 For a [shared incident desk](https://hardt-llc.github.io/hum/docs/gin.html#start), run `hum new --oncall incidents` or [download the starter](https://hardt-llc.github.io/hum/hum-oncall.tar.gz). The browser and API share a transaction that changes the report and appends a timeline entry. Try acknowledging the same revision in two tabs. A stale action gets `409`. Both this example and the [task server](https://hardt-llc.github.io/hum/hum-server.tar.gz) support optional [region visits](https://hardt-llc.github.io/hum/docs/views.html#visits) with `HUM_VISITS=1 ./hum dev`. A live region can [preserve selected unsent fields](https://hardt-llc.github.io/hum/docs/views.html#live-drafts) while the server updates the surrounding rows.
 

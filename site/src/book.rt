@@ -43,6 +43,7 @@ pub fn chapters() -> Vec<Chapter> {
         chapter("streams", server, include_str!("book/streams.md")),
         chapter("operations", server, include_str!("book/operations.md")),
         chapter("native", server, include_str!("book/native.md")),
+        chapter("platform", server, include_str!("book/platform.md")),
         chapter("benchmark", server, include_str!("book/benchmark.md")),
         chapter("model", build, include_str!("book/model.md")),
         chapter("views", build, include_str!("book/views.md")),

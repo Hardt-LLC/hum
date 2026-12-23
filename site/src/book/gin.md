@@ -1,6 +1,23 @@
-# From Gin to Hum
+# From Gin and Axum to Hum
 
 Port one route at a time. On-call is a small incident desk where a browser and an API client can change the same record. Start with the HTTP contract, then move validation, storage and rendering into Rattle.
+
+## Run On-call without Node {#native}
+
+On x86-64-v3 Linux, [start the prebuilt application with SQLite](platform.html#run). For the editable project on a [supported build machine](native.html#project), use the installed generator or unpack the [native incident desk](../hum-native-oncall.tar.gz) and skip the first two commands:
+
+```sh
+hum new --native --oncall incidents
+cd incidents
+mkdir -m 700 ../incident-state
+export HUM_NATIVE_SQLITE="$(cd ../incident-state && pwd -P)"
+./hum check
+./hum migrate --status
+./hum migrate
+./hum serve
+```
+
+Open `http://127.0.0.1:4317/` and try [the HTTP workflow](#api). Native HTML forms and JSON share the routes, migrations and revision checks with the hosted app. Stop the listener before changing storage. For a private desk, [invite an operator](platform.html#invite). Native `serve_sql` also accepts [PostgreSQL](native.html#postgres). Only the hosted version below enables partial navigation.
 
 ## Run the incident desk {#start}
 
@@ -74,6 +91,25 @@ Check compatibility before switching traffic. `json:` requires a JSON body, not 
 : Choose `query:`, `json:`, `form:` or `body:`. The last accepts both JSON and URL-encoded fields. Use [api_route!](openapi.html#api-route) when success is JSON; choose `typed!` or explicit request binding when success can be a page or redirect.
 `c.HTML` and `c.Redirect`
 : Return a `Response::page` built with a [layout and components](views.html#parts), or `Response::redirect` for a `303` to a GET after a successful form submission. Use `ui.text` for user data, never a string of interpolated HTML.
+
+## Port an Axum route {#axum}
+
+In [Axum 0.8](https://docs.rs/axum/0.8/axum/), a transition endpoint might use `.route("/api/incidents/{id}/transition", post(advance))` with `State(pool)`, `Path(id)` and `Json(change)` extractors. The body-consuming extractor comes last. In Hum, the [resource declaration above](#binding) registers `action "transition" request` and calls this handler:
+
+```rt app/src/main.rt
+fn transition(db: &mut Database, req: &Request, key: Key, change: Change<'_>) -> Result<Incident, DeskError>
+```
+
+`State` and `Extension`
+: Supply `Database::new()` to `Router::new`. Hum lends the handler a database for one transaction, not a pool to retain or clone. The optional `request` argument carries the authenticated actor. Put values checked by earlier layers in [request context](http.html#context).
+`Path`, `Query` and `Json`
+: For ordinary routes spell a capture `:id`, not `{id}`. Here `id: Key` binds the ID once for member routes. `Key` implements `Bind` to restrict the range. `query: Filter<'_>` on the list and `json: Change<'_>` on the action select separate sources. Borrowed request strings cannot escape into a background task; store the validated data needed by the job.
+`IntoResponse` and rejections
+: A typed action returns its `ApiObject` with `200`, a create returns `201`. Convert a domain error to `Response` and declare faults on the route for OpenAPI. Do not assume extraction errors match Axum's response bodies. Exercise a malformed ID, wrong media type, unknown JSON field and stale revision before moving clients.
+`Router::nest`, Tower layers and async work
+: A [route group](http.html#guards) scopes membership checks. Return the denial from the layer; in Gin, aborting the chain does not by itself return from your current handler. Hum handlers run synchronously. Put long-running work in [SQL jobs](jobs.html#native), not in a request holding the writer.
+
+Export the contract with `./hum openapi` and compare the path, status codes and response bodies. Rehearse the [conflicting write](#api) on an isolated database. Never shadow a live POST to both services: one transition must create one event.
 
 ## Keep the write and its history together {#transactions}
 

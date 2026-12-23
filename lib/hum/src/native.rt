@@ -67,7 +67,7 @@ pub struct Native {
     local_port: Option<u16>,
     launch: Launch,
     store: bool,
-    sqlite: bool,
+    sqlite: Option<String>,
     postgres: Option<postgres::Endpoint>,
     pg_pool: Option<usize>,
     pg_readers: usize,
@@ -83,7 +83,7 @@ impl Native {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "Expected 1 to 8 native workers"));
         }
         Ok(Self { workers, keys: None, keys_required: false, objects: false, local_port: None, launch: Launch::Direct, store: false,
-                  sqlite: false, postgres: None, pg_pool: None, pg_readers: 0, pg_burst: 0, timing: false, stylesheet: None, script: None })
+                  sqlite: None, postgres: None, pg_pool: None, pg_readers: 0, pg_burst: 0, timing: false, stylesheet: None, script: None })
     }
 
     /// No arguments selects the hosted worker. Native keys and storage require an explicit worker count.
@@ -113,6 +113,11 @@ impl Native {
             if value.starts_with('0') || !value.bytes().all(|b| b.is_ascii_digit()) { return Err(invalid()); }
             value.parse::<u16>().map_err(|_| invalid())
         };
+        let socket = |value: Option<&[u8]>| -> io::Result<String> {
+            let path = std::str::from_utf8(value.ok_or_else(invalid)?).map_err(|_| invalid())?;
+            if !path.starts_with('/') || path.len() > 107 || path.contains('\0') { return Err(invalid()); }
+            Ok(path.to_string())
+        };
         if flag == b"--hum-migrate" {
             let mut native = Self::new(1)?;
             let mode = match next().ok_or_else(invalid)? {
@@ -123,7 +128,8 @@ impl Native {
             native.launch = Launch::Migrate(mode);
             if !matches!(mode, MigrationMode::Manifest) {
                 match next().ok_or_else(invalid)? {
-                    b"--sqlite" => native.sqlite = true,
+                    b"--sqlite" => native.sqlite = Some("/tmp/hum-sqlite.sock".to_string()),
+                    b"--sqlite-socket" => native.sqlite = Some(socket(next())?),
                     b"--postgres" => native.postgres = Some(postgres::Endpoint::Unix),
                     b"--postgres-tcp" => native.postgres = Some(postgres::Endpoint::Loopback(port(next().ok_or_else(invalid)?.strip_prefix(b"127.0.0.1:").ok_or_else(invalid)?)?)),
                     _ => return Err(invalid()),
@@ -184,7 +190,8 @@ impl Native {
         }
         if let Some(flag) = storage {
             if flag == b"--store" { native.store = true; }
-            else if flag == b"--sqlite" { native.sqlite = true; }
+            else if flag == b"--sqlite" { native.sqlite = Some("/tmp/hum-sqlite.sock".to_string()); }
+            else if flag == b"--sqlite-socket" && local_port.is_some() { native.sqlite = Some(socket(next())?); }
             else if flag == b"--postgres" || flag == b"--postgres-tcp" {
                 native.postgres = Some(if flag == b"--postgres" { postgres::Endpoint::Unix } else {
                     let address = std::str::from_utf8(next().ok_or_else(invalid)?).map_err(|_| invalid())?;
@@ -222,6 +229,13 @@ impl Native {
     /// Reject anonymous startup before opening a snapshot, migrating SQL or listening.
     pub fn require_keys(mut self) -> Self {
         self.keys_required = true;
+        self
+    }
+
+    /// Give exact, bodyless machine-key GET probes a shared 240/minute allowance
+    /// when rate limiting is enabled. Routing and authorization are unchanged.
+    pub fn probe_paths(mut self, paths: &'static [&'static str]) -> Self {
+        if let Some(keys) = &mut self.keys { keys.probes = paths; }
         self
     }
 
@@ -935,7 +949,7 @@ impl Native {
     /// Serve one router and its optional embedded stylesheet. All workers share the same state.
     #[unconfined]
     pub fn serve<S: Send + Sync>(self, mut app: Router<S>) -> io::Result<()> {
-        if self.store || self.sqlite || self.postgres.is_some() { return Err(io::Error::new(io::ErrorKind::InvalidInput, "This application does not support a native store")); }
+        if self.store || self.sqlite.is_some() || self.postgres.is_some() { return Err(io::Error::new(io::ErrorKind::InvalidInput, "This application does not support a native store")); }
         self.mount(&mut app)?;
         if self.workers == 1 { return app.serve_local(self.assets(), self.keys.as_ref(), self.local_port, self.objects); }
         let (state, routes) = app.into_parts();
@@ -1036,8 +1050,16 @@ mod tests {
         assert_eq!(parse(&["--hum-native"]).unwrap().unwrap().workers, 1);
         assert_eq!(parse(&["--hum-native", "8"]).unwrap().unwrap().workers, 8);
         assert!(parse(&["--hum-native", "1", "--store"]).unwrap().unwrap().is_stored());
-        assert!(parse(&["--hum-native", "2", "--sqlite"]).unwrap().unwrap().sqlite);
-        assert!(parse(&["--hum-migrate", "check", "--sqlite"]).unwrap().unwrap().sqlite);
+        assert_eq!(parse(&["--hum-native", "2", "--sqlite"]).unwrap().unwrap().sqlite.as_deref(), Some("/tmp/hum-sqlite.sock"));
+        assert_eq!(parse(&["--hum-migrate", "check", "--sqlite"]).unwrap().unwrap().sqlite.as_deref(), Some("/tmp/hum-sqlite.sock"));
+        for args in [["--hum-local", "4317", "2", "--sqlite-socket", "/tmp/private/s"].as_slice(),
+                     &["--hum-migrate", "apply", "--sqlite-socket", "/tmp/private/s"]] {
+            assert_eq!(parse(args).unwrap().unwrap().sqlite.as_deref(), Some("/tmp/private/s"));
+        }
+        for args in [&["--hum-native", "2", "--sqlite-socket", "/tmp/s"][..], &["--hum-local", "4317", "1", "--sqlite-socket", "relative"],
+                     &["--hum-migrate", "status", "--sqlite-socket", "/tmp/s", "--postgres"], &["--hum-migrate", "apply", "--sqlite-socket"]] {
+            assert!(parse(args).is_err());
+        }
         for args in [&["--hum-migrate", "apply"][..], &["--hum-migrate", "manifest", "--sqlite"],
                      &["--hum-native", "1", "--sqlite", "--store"], &["--hum-native", "1", "--timing", "--sqlite"],
                      &["--hum-native", "1", "--keys", "--login"], &["--hum-native", "1", "--login"],

@@ -133,7 +133,7 @@ impl Connection {
             let result = if commit { self.control("COMMIT", Command::Commit, b'I') }
                 else { self.control("ROLLBACK", Command::Rollback, b'I') };
             if let (Some(t), Some(at)) = (timing.as_mut(), start) {
-                t.end = Some((if commit { "commit" } else { "rollback" }, micros(at)));
+                t.end = Some((if commit { "commit" } else { "rollback" }, nanos(at)));
             }
             if result.is_none() {
                 // A deferred constraint can reject COMMIT, then confirm an idle
@@ -355,21 +355,27 @@ impl Session {
     }
 }
 
-fn micros(start: Instant) -> u64 { (start.elapsed().as_nanos() / 1000) as u64 }
+fn nanos(start: Instant) -> u64 { start.elapsed().as_nanos() as u64 }
 
 #[derive(Clone, Copy)]
 pub(super) struct Timing {
     pool: u64,
     sql: u64,
+    app: u64,
     end: Option<(&'static str, u64)>,
 }
 
 impl Timing {
     pub(super) fn write(&self, out: &mut String) {
+        // Truncate to microseconds only after accumulating all statements.
+        let (pool, sql, app) = (self.pool / 1000, self.sql / 1000, self.app / 1000);
         write!(out, "Server-Timing: pool;dur={}.{:03}, sql;dur={}.{:03}",
-            self.pool / 1000, self.pool % 1000, self.sql / 1000, self.sql % 1000).unwrap();
-        if let Some((action, us)) = self.end { write!(out, ", {};dur={}.{:03}", action, us / 1000, us % 1000).unwrap(); }
-        out.push_str("\r\n");
+            pool / 1000, pool % 1000, sql / 1000, sql % 1000).unwrap();
+        if let Some((action, ns)) = self.end {
+            let us = ns / 1000;
+            write!(out, ", {};dur={}.{:03}", action, us / 1000, us % 1000).unwrap();
+        }
+        write!(out, ", app;dur={}.{:03}\r\n", app / 1000, app % 1000).unwrap();
     }
 }
 
@@ -385,13 +391,13 @@ impl Lease {
         let start = if self.timed && !matches!(session, Session::Ready(_, _)) { Some(Instant::now()) } else { None };
         let connection = session.connection();
         if self.timed && self.timing.get().is_none() {
-            self.timing.set(Some(Timing { pool: start.map(micros).unwrap_or(0), sql: 0, end: None }));
+            self.timing.set(Some(Timing { pool: start.map(nanos).unwrap_or(0), sql: 0, app: 0, end: None }));
         }
         let (group, mut connection) = connection?;
         let start = if self.timed { Some(Instant::now()) } else { None };
         let result = run(&mut connection);
         if let (Some(at), Some(mut t)) = (start, self.timing.get()) {
-            t.sql += micros(at);
+            t.sql += nanos(at);
             self.timing.set(Some(t));
         }
         self.session.set(Some(Session::Ready(group, connection)));
@@ -432,10 +438,16 @@ impl Supply {
         let lease = Rc::new(Lease { session: Cell::new(Some(self.session(read))), timed, timing: Cell::new(None) });
         let guard = Rc::new(Cell::new(false));
         let mut db = Database { blocked: guard.clone(), read_only: read, calls: Cell::new(0), backend: crate::sql::Backend::Postgres(lease.clone()) };
+        let started = if timed { Some(Instant::now()) } else { None };
         let response = run(&mut db);
+        *timing = lease.timing.get();
+        // All SQL and checkout intervals are nested inside this same dispatch.
+        // Exclude finalization, header generation and socket writes.
+        if let (Some(at), Some(t)) = (started, timing.as_mut()) {
+            t.app = nanos(at).saturating_sub(t.pool + t.sql);
+        }
         let failed = guard.get() || db.blocked.get();
         guard.set(true);
-        *timing = lease.timing.get();
         match lease.session.take() {
             None => Response::error(503, "PostgreSQL unavailable"),
             Some(Session::Reconnect(_) | Session::Checkout(_, _, _)) => {

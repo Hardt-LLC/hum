@@ -1,4 +1,4 @@
-package main
+package sqlite
 
 import (
 	"bufio"
@@ -266,6 +266,36 @@ func TestSupervisor(t *testing.T) {
 	}
 }
 
+func TestLocalDriver(t *testing.T) {
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	app := filepath.Join(dir, "app")
+	if err := os.WriteFile(app, []byte("#!/bin/sh\n[ \"$3\" = --sqlite-socket ] && [ -S \"$4\" ] || exit 8\nexit 23\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if code, err := Local(dir, []string{app, "--hum-migrate", "status"}); err != nil || code != 23 {
+		t.Fatalf("local launch: %d %v", code, err)
+	}
+	if err := os.Symlink(dir, dir+".alias"); err != nil {
+		t.Fatal(err)
+	}
+	for _, root := range []string{dir + ".alias", "relative", dir + "/../" + filepath.Base(dir)} {
+		if _, err := Local(root, []string{app, "--hum-migrate", "apply"}); err == nil {
+			t.Fatal("accepted aliased state")
+		}
+	}
+	if err := os.Chmod(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Local(dir, []string{app, "--hum-migrate", "status"}); err == nil {
+		t.Fatal("accepted nonprivate state")
+	}
+}
 func TestRejectUnownedStorage(t *testing.T) {
 	dir := t.TempDir()
 	other := filepath.Join(t.TempDir(), "valuable")

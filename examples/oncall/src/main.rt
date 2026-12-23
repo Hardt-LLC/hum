@@ -2,7 +2,7 @@
 #![dialect(Rust)]
 
 use hum::{api_routes, ApiError, ApiFault, ApiInput, ApiObject, ApiSchema, ApiValue, Bind, Fields, Invalid};
-use hum::{Attr, Component, Database, Json, Layout, Page, Request, Response, Router, Tag::*, View};
+use hum::{Attr, Component, Database, Json, Layout, Native, Page, Request, Response, Router, Tag::*, View};
 
 const MAX: u32 = 2147483647;
 const MISSING: ApiFault = ApiFault::new(404, "Incident not found.");
@@ -64,7 +64,30 @@ fn main() -> std::io::Result<()> {
             errors [MISSING, STALE],
     );
     app.openapi("On-call", "1.0", operations);
-    app.run_sql(MIGRATIONS)
+    match Native::from_args()? {
+        Some(native) => {
+            app.read("/edge/ready", |db, req| {
+                if req.user().is_none() { return Response::error(401, "Sign in first."); }
+                match db.query("SELECT last_id FROM oncall_sequence", vec![]) {
+                    Ok(rows) if rows.len() == 1 => Response::empty(204),
+                    _ => Response::error(503, "Incident history unavailable."),
+                }
+            });
+            app.read("/edge/identity", |_, req| match req.user() {
+                Some(user) => Response::text(200, user),
+                None => Response::error(401, "Sign in first."),
+            });
+            app.read("/edge/metrics", |_, req| {
+                if req.has_role("ops") { Response::empty(204) } else { Response::error(403, "Operations access required.") }
+            });
+            app.read("/edge/files", |_, req| {
+                if req.has_role("files") { Response::empty(204) } else { Response::error(403, "File access required.") }
+            });
+            native.probe_paths(&["/edge/ready", "/edge/identity"])
+                .stylesheet(include_str!("app.css")).serve_sql(app, "hum", "hum", MIGRATIONS)
+        },
+        None => app.run_sql(MIGRATIONS),
+    }
 }
 
 fn path(id: u32) -> String { format!("/incidents/{}", id) }

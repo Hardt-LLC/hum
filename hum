@@ -59,7 +59,7 @@ usage() {
     echo 'Hosted export: ./hum export [package]' >&2
     if [[ -f host/new.mjs ]]; then
         echo 'Choose a starter: ./hum new --list | ./hum new [--server|--api|--sql|--jobs|--fieldnotes|--relay|--triage|--oncall] [--postgres] [--ci] [--dry-run] <destination>' >&2
-        echo 'Without Node: ./hum new --native [--server|--api|--sql|--jobs|--triage|--relay] [--ci] [--dry-run] <destination>' >&2
+        echo 'Without Node: ./hum new --native [--server|--api|--sql|--jobs|--triage|--relay|--oncall] [--ci] [--dry-run] <destination>' >&2
         echo 'Generate a resource API: ./hum generate resource <name> <field>:<text|integer|bool>... [--native] [--ci] [--dry-run]' >&2
         echo 'Generate related APIs: ./hum generate models <name> <schema.json> [--native] [--admin] [--ci] [--dry-run]' >&2
         echo 'Plan model changes: ./hum generate models <name> <schema.json> --update [--native | --previous old.json] [--check] [--plan-json]' >&2

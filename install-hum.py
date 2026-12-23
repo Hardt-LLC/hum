@@ -13,7 +13,7 @@ import tarfile
 import tempfile
 from urllib.request import build_opener, HTTPRedirectHandler
 
-VERSION = 'v0.1.0-alpha.24'
+VERSION = 'v0.1.0-alpha.25'
 URL = 'https://github.com/Hardt-LLC/hum/releases/download/' + VERSION + '/hum-cli.tar.gz'
 MIB = 1024 * 1024
 
@@ -113,7 +113,7 @@ def install(args):
 case "${{1:-}}" in
   new|generate|doctor|account) exec {shlex.quote(str(payload / 'hum'))} "$@" ;;
   --version) echo {VERSION} ;;
-  --help|-h|'') echo 'Usage: hum new --list | hum new --native [--server|--api|--sql|--jobs|--triage|--relay] [--ci] [--dry-run] <destination> | hum new [--server|--api|--sql|--jobs|--fieldnotes|--relay|--triage|--oncall] [--postgres] [--ci] [--dry-run] <destination> | hum generate resource <name> <field>:<text|integer|bool>... [--native] [--ci] [--dry-run] | hum generate models <name> <schema.json> [--native] [--admin] [--ci] [--dry-run] | hum generate models <name> <schema.json> [--native] --update [--previous old.json] [--check] [--plan-json] | hum generate models <name> <schema.json> [--native] --update [--previous old.json] --apply | hum account list FILE | hum account {{add|rotate|roles|remove}} USER FILE [--roles LIST] | hum doctor [--native] | hum --version' ;;
+  --help|-h|'') echo 'Usage: hum new --list | hum new --native [--server|--api|--sql|--jobs|--triage|--relay|--oncall] [--ci] [--dry-run] <destination> | hum new [--server|--api|--sql|--jobs|--fieldnotes|--relay|--triage|--oncall] [--postgres] [--ci] [--dry-run] <destination> | hum generate resource <name> <field>:<text|integer|bool>... [--native] [--ci] [--dry-run] | hum generate models <name> <schema.json> [--native] [--admin] [--ci] [--dry-run] | hum generate models <name> <schema.json> [--native] --update [--previous old.json] [--check] [--plan-json] | hum generate models <name> <schema.json> [--native] --update [--previous old.json] --apply | hum account list FILE | hum account {{add|rotate|roles|remove}} USER FILE [--roles LIST] | hum doctor [--native] | hum --version' ;;
   *) echo 'Use hum new or hum generate to create a project, then run ./hum inside it.' >&2; exit 2 ;;
 esac
 ''')
