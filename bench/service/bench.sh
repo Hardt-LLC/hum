@@ -31,7 +31,17 @@ if [[ -n $baseline ]]; then
   revision=$(git -C "$baseline" rev-parse HEAD)
   [[ $revision == "$(<bench/service/baseline)" ]] || { echo 'Expected the checkout pinned in bench/service/baseline.' >&2; exit 1; }
   cmp bench/service/app/src/main.rt "$baseline/bench/service/app/src/main.rt"
-  printf '{"type":"baseline","revision":"%s","app_sha256":"%s"}\n' "$revision" "$(sha256sum "$prior" | cut -d' ' -f1)"
+  replay=''
+  if [[ $1 != wire ]]; then
+    reference=${HUM_BENCH_REFERENCE:?Set the absolute path of the checkout pinned in bench/service/reference}
+    original=$reference/.hum/bin/bench/service/app/app
+    [[ $reference = /* && -x $original && -f $reference/host/server.mjs ]]
+    previous=$(git -C "$reference" rev-parse HEAD)
+    [[ $previous == "$(<bench/service/reference)" && $previous != "$revision" ]]
+    cmp bench/service/app/src/main.rt "$reference/bench/service/app/src/main.rt"
+    printf -v replay ',"reference":"%s","reference_sha256":"%s"' "$previous" "$(sha256sum "$original" | cut -d' ' -f1)"
+  fi
+  printf '{"type":"baseline","revision":"%s","app_sha256":"%s"%s}\n' "$revision" "$(sha256sum "$prior" | cut -d' ' -f1)" "$replay"
 fi
 id=$(docker image inspect --format '{{.Id}}' "$image")
 rounds=4 clients=8 warm=256 units=2048
@@ -122,7 +132,7 @@ run_round() {
       args=("/bench/$name")
     fi
     measure() {
-      local url=$1 writers=$2 position=$3 revision=${4:-} pair=${5:-} worker=$app
+      local url=$1 writers=$2 position=$3 revision=${4:-} pair=${5:-} comparison=${6:-} worker=$app hash=''
       local shared=("${common[@]}" --network "container:$pg")
       local driver=(-e HUM_DATABASE="$url")
       if [[ $series == authenticated ]]; then
@@ -140,13 +150,17 @@ run_round() {
         label=hum-native
         if [[ $position == *-split ]]; then label=hum-split; fi
       fi
-      if [[ $revision = baseline ]]; then
+      if [[ $revision == reference ]]; then
+        worker=$original
+        runtime+=(-v "$reference/host:/bench/host:ro")
+      elif [[ $revision == baseline || $comparison == control ]]; then
         worker=$prior
         runtime+=(-v "$baseline/host:/bench/host:ro")
       fi
+      if [[ -n $comparison ]]; then hash=$(sha256sum "$worker" | cut -d' ' -f1); fi
       server=$(docker run -d "${shared[@]}" --cpuset-cpus 0 -v "$worker:/bench/app:ro" "${runtime[@]}" "$id" "${args[@]}")
       if ! docker run --rm "${shared[@]}" --cpuset-cpus 1 "${driver[@]}" "$id" node client.mjs \
-        "$label" "$((r+1))" "$position" "$clients" "$warm" "$units" "$writers" "$revision" "$pair"; then
+        "$label" "$((r+1))" "$position" "$clients" "$warm" "$units" "$writers" "$revision" "$pair" "$comparison" "$hash"; then
         if [[ -n $connector ]]; then docker logs "$connector" >&2; fi
         docker logs "$server" >&2; docker logs "$pg" >&2; exit 1
       fi
@@ -205,6 +219,27 @@ run_round() {
               args=(node host/server.mjs --port 4317 -- /bench/app)
               measure "${dsn/service/paired$j}" '' hosted "$version" "$((j+1))"
             fi
+          done
+        done
+        # Replay #44, then measure the same shipped build twice. Fresh databases,
+        # sessions and servers for each half, with the original scenario rotation.
+        for comparison in replay control; do
+          versions=(reference baseline)
+          if [[ $comparison == control ]]; then versions=(A B); fi
+          for transport in hosted native; do
+            for ((j=0; j<2; j++)); do
+              version=${versions[(j+r)%2]}
+              db=${comparison}_$j
+              if [[ $transport == hosted ]]; then
+                "${sql[@]}" -c "CREATE DATABASE $db OWNER bench" >&2
+                args=(node host/server.mjs --port 4317 -- /bench/app)
+              else
+                "${sql[@]}" -c "ALTER DATABASE native RENAME TO before_native_$db" -c 'CREATE DATABASE native OWNER bench' >&2
+                db=native
+                args=(/bench/app --hum-native 1 --postgres)
+              fi
+              measure "${dsn/service/$db}" '' "$transport" "$version" "$((j+1))" "$comparison"
+            done
           done
         done
       fi

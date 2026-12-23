@@ -104,7 +104,7 @@ export function serverTiming(headers) {
   }
   return {queue:distribution(queue), worker:distribution(worker)};
 }
-export function nativeTiming(headers) {
+export function nativeTiming(headers, elapsed) {
   assert.ok(headers.length, 'Missing native timing samples');
   const samples = {pool:[], sql:[], commit:[], app:[]};
   const stages = Object.values(samples);
@@ -116,6 +116,16 @@ export function nativeTiming(headers) {
       assert.ok(Number.isSafeInteger(us), 'Invalid native timing duration');
       stages[i].push(us);
     }
+  }
+  if (elapsed) {
+    assert.equal(elapsed.length, headers.length);
+    // Match each response before distribution() sorts any of these arrays.
+    // This includes listener wait, transport, and client-side validation.
+    samples.outside = elapsed.map((us, i) => {
+      const rest = Math.round(us) - samples.pool[i] - samples.sql[i] - samples.commit[i] - samples.app[i];
+      assert.ok(Number.isSafeInteger(rest) && rest >= -2, 'Server time exceeds the request interval');
+      return Math.max(0, rest); // Four phases rounded independently to microseconds.
+    });
   }
   return Object.fromEntries(Object.entries(samples).map(([name, values]) => [name, distribution(values)]));
 }
@@ -161,9 +171,11 @@ async function batch(scenario, units, clients, measure, offset = 0, captureTimin
     }));
     if (!measure) return;
     const seconds = (performance.now() - started) / 1000;
-    const operations = Object.fromEntries([...byOperation].map(([op, us]) => [op, {requests: us.length, ...distribution(us)}]));
     // Header parsing and percentile sorting are outside the measured batch.
-    if (captureTiming) for (const [op, values] of headers) operations[op].server_timing = captureTiming(values);
+    const operations = Object.fromEntries([...byOperation].map(([op, us]) => {
+      const server_timing = captureTiming ? captureTiming(headers.get(op), us) : undefined;
+      return [op, {requests: us.length, ...distribution(us), server_timing}];
+    }));
     if (byOperation.size === 1) {
       const [one] = Object.values(operations);
       return {...one, seconds, requests_per_second: one.requests / seconds, operations};
@@ -251,7 +263,7 @@ export function authenticationEvidence(sessions, receipts, rules) {
 
 async function trial() {
   const {Client} = await import('pg');
-  const [framework, roundText, positionText, clientsText, warmText, unitsText, writerText, revision, pair] = process.argv.slice(2);
+  const [framework, roundText, positionText, clientsText, warmText, unitsText, writerText, revision, pair, comparison, app_sha256] = process.argv.slice(2);
   const [round, clients, warm, units] = [roundText, clientsText, warmText, unitsText].map(Number);
   const native = framework === 'hum-native', split = framework === 'hum-split';
   const diagnostic = ['timing', 'timing-split', 'timing-single'].includes(positionText);
@@ -313,7 +325,7 @@ async function trial() {
         WHERE type IS DISTINCT FROM 'local' OR error IS NOT NULL`);
       return authenticationEvidence(open, readFileSync('/audit/receipts','utf8').trimEnd().split('\n').map(s => JSON.parse(s)), rules);
     });
-    const tcp = nativeTcp || (!revision && !native && !split) ? await tcpBudget(db, nativeTcp, audit) : undefined;
+    const tcp = native || split ? undefined : await tcpBudget(db, nativeTcp, audit);
     const scenarios = ['postgres-crud', 'postgres-list', 'postgres-ssr'];
     for (let i = 0; i < scenarios.length; i++) {
       const scenario = scenarios[(round - 1 + i) % scenarios.length];
@@ -328,8 +340,8 @@ async function trial() {
         assert.ok(open.length > 0 && open.length <= tcp.reader_connections + tcp.writer_connections && open.every(s => !s.local),
           'Unexpected session count or transport in TCP comparison');
       }
-      const type = diagnostic ? 'timing' : authenticated ? 'authenticated' : revision ? 'paired' : split ? 'native-split' : native ? 'native-sql' : 'trial';
-      console.log(JSON.stringify({type, revision: revision || undefined,
+      const type = diagnostic ? 'timing' : authenticated ? 'authenticated' : revision ? comparison || 'paired' : split ? 'native-split' : native ? 'native-sql' : 'trial';
+      console.log(JSON.stringify({type, revision: revision || undefined, app_sha256:app_sha256 || undefined,
         framework, scenario, round, position, scenario_position: i + 1, ...budget,
         database, clients, warmup_units: warm, measured_units: units, ...m}));
     }

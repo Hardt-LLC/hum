@@ -84,6 +84,7 @@ main { min-height: 65vh; padding-bottom: clamp(3.3rem, 7vw, 7rem); }
 .guide-row { display: grid; grid-template-columns: 1fr 2fr; gap: 1rem; align-items: baseline; }
 .guide-row p { margin: 0; }
 .entry-head { justify-content: space-between; }
+.decisions { display: flex; flex-wrap: wrap; gap: .65rem; margin-top: 1rem; }
 .entry-head .kicker { margin: 0; }
 .ledger li > h3 { margin-top: .45rem; }
 .ledger .review-note { color: #6a470c; font-weight: 650; }

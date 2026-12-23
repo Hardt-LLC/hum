@@ -142,6 +142,8 @@ jobs:
           docker exec "$pg" timeout 30 sh -c 'until pg_isready -qh 127.0.0.1 -U hum; do sleep .2; done'
           export HUM_TEST_ROSTER_PORT=$(docker port "$pg" 5432/tcp | cut -d: -f2)
           export HUM_ROSTER_TOOLS="$RUNNER_TEMP/platform/hum-linux-amd64"
+          (cd deploy/pg-tunnel && go test -mod=readonly -race -count=1 .)
+          PATH="$(pg_config --bindir):$PATH" bash tests/native-pg-bridge.sh "$HUM_ROSTER_TOOLS"
           node --test tests/roster.test.mjs
           bash tests/native-failover.sh "$HUM_ROSTER_TOOLS" "$HUM_TEST_ROSTER_PORT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

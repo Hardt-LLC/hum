@@ -96,9 +96,36 @@ test('PostgreSQL router on a dedicated disposable database', {skip:!target && 's
         assert.equal(await list(db), null);
         assert.equal(await db.finish(true), false);
       }
+      await t.test('malformed completion tags poison the write even at ReadyForQuery', async t => {
+        const {Query} = await import('pg');
+        // Corrupt just the next command acknowledgement on this submission.
+        // The server really performs the write; only ROLLBACK can undo it.
+        function corruptNextTag() {
+          const submit = Query.prototype.submit;
+          t.mock.method(Query.prototype, 'submit', function (connection) {
+            connection.prependOnceListener('commandComplete', message => { message.text += ' 7'; });
+            return submit.call(this, connection);
+          }, {times:1});
+        }
+        for (const opening of [true, false]) {
+          db.begin(false);
+          if (!opening) assert.deepEqual(await list(db), [{id:1,body:'first'}, {id:2,body:memo}]);
+          corruptNextTag(); // BEGIN, or INSERT after a valid BEGIN/SELECT
+          assert.equal(await write(db, 3, 'unacknowledged'), null);
+          assert.equal(await db.finish(true), false);
+          observer.begin(true);
+          assert.deepEqual(await list(observer), [{id:1,body:'first'}, {id:2,body:memo}]);
+          assert.equal(await observer.finish(true), true);
+        }
+      });
       const batch = statements => db.request(JSON.stringify(['batch', statements])).then(JSON.parse);
       const add = ['INSERT INTO notes VALUES (?,?)', [3, 'third']];
       const remove = ['DELETE FROM notes WHERE id = ?', [3]];
+      await db.begin(false);
+      assert.deepEqual(await batch([add]), [1]);
+      assert.deepEqual(await batch([remove]), [1]);
+      assert.deepEqual(await batch([remove]), [0]);
+      assert.equal(await db.finish(false), false);
       await db.begin(false);
       assert.deepEqual(await batch([remove, add, ['UPDATE notes SET body = ? WHERE id = ?', [memo + '3', 3]]]), [0,1,1]);
       assert.equal((await list(db))[2].body, memo + '3');

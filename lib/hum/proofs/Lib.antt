@@ -1,5 +1,9 @@
-from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
-from std.Path use ◌≡◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.std.specs.System.CStrings use IsTerminated
+from Rattle.std.specs.System.Linux use ends_at_first_zero
+from std.Bool use true
+from std.List use List, [], ◌∷◌
+from std.Path use refl, ◌≡◌
 pub from Rattle.core.specs.Lemmas.Auto use with_elements as default_tactic
 
 pub rank_child_order : (parent bit lower : ℕ) → lower < parent →
@@ -38,3 +42,14 @@ pub payment_partition : (authorized captured refunded : ℕ) → refunded ≤ ca
 payment_partition authorized captured refunded backed covered = omega
 
 pub ruleset dispatch-payment_totals-default_tactic = (default_tactic, payment_partition)
+
+-- CString's trailing zero is also the first zero in the Linux filename.
+-- The checked size in rename_new supplies the remaining syscall precondition.
+pub filename_terminated : (bytes : List ℕ) → IsTerminated bytes → ends_at_first_zero bytes ≡ true
+filename_terminated [] h = absurd (grind only h)
+filename_terminated [ zero ] _ = refl
+filename_terminated [ suc _ ] h = absurd (grind only h)
+filename_terminated (zero ∷ _ ∷ _) h = absurd (grind only h)
+filename_terminated (suc _ ∷ next ∷ rest) h = filename_terminated (next ∷ rest) (grind only h)
+
+pub ruleset native-auth-account-rename_new-default_tactic = (default_tactic, filename_terminated)

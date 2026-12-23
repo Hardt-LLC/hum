@@ -50,8 +50,16 @@ async function fixture(t, postgres) {
     }
     throw Error(`Roster did not start: ${log}`);
   }
+  // The SQLite supervisor owns the database exclusively; change fault-injection indexes offline.
+  async function changeIndex(sql) {
+    assert.equal(postgres, false);
+    await stop();
+    const disk = new DatabaseSync(join(state, 'app.sqlite'));
+    try { disk.exec(sql); } finally { disk.close(); }
+    await start();
+  }
   await start();
-  return {http, start, stop, account, owner, reader, outsider, state};
+  return {http, start, stop, changeIndex, account, owner, reader, outsider};
 }
 
 async function expectStatus(promise, status) {
@@ -62,10 +70,128 @@ async function expectStatus(promise, status) {
 async function json(promise, status = 200) { return (await expectStatus(promise, status)).json(); }
 const orgs = '/api/orgs';
 for (const postgres of [false, true]) {
+  test(`targeted invitations, consent and revocation (${postgres ? 'PostgreSQL' : 'SQLite'})`, {
+    skip: !tools || (postgres && !pg), timeout:60000,
+  }, async t => {
+    const {http, owner, reader, outsider, account, changeIndex} = await fixture(t, postgres);
+    const oid = 'acct_' + await account('id', 'director'), rid = 'acct_' + await account('id', 'analyst');
+    const {id} = await json(http(owner, orgs, {name:'Harbor & Coast'}), 201);
+    const other = await json(http(outsider, orgs, {name:'Other office'}), 201);
+    const api = `${orgs}/${id}`, sent = `${api}/invitations`, cancel = `${sent}/${rid}/cancel`;
+    const inbox = '/api/invitations', response = `${inbox}/${id}`, members = `${api}/members`;
+    const invite = () => json(http(owner, sent, {account:rid}), 201);
+    await expectStatus(http(owner, sent, {account:oid}), 409);
+    await expectStatus(http(owner, sent, {account:rid,role:'editor'}), 422);
+    await expectStatus(http(owner, sent, {account:reader}), 422);
+    await expectStatus(http(outsider, sent, {account:rid}), 404);
+    const first = await invite();
+    assert.equal(first.account, rid);
+    const version = {revision:first.revision};
+    await expectStatus(http(owner, sent, {account:rid}), 409);
+    assert.deepEqual((await json(http(owner, sent))).invitations.map(i => i.account), [rid]);
+    assert.deepEqual((await json(http(outsider, inbox))).invitations, []);
+    assert.deepEqual((await json(http(reader, inbox))).invitations, [{org_id:id,name:'Harbor & Coast',revision:first.revision}]);
+    assert.deepEqual((await json(http(reader, orgs))).organizations, []);
+    await expectStatus(http(reader, api + '/audit'), 404);
+    await expectStatus(http(reader, sent), 404);
+    await expectStatus(http(reader, cancel, version), 404);
+    await expectStatus(http(outsider, response + '/accept', version), 404);
+    await expectStatus(http(owner, response + '/decline', version), 404);
+    await expectStatus(http(reader, `${inbox}/${other.id}/accept`, version), 404);
+    await expectStatus(http(outsider, `${orgs}/${other.id}/invitations/${rid}/cancel`, version), 404);
+    await expectStatus(http(reader, response + '/accept', {...version,account:oid}), 422);
+    const receipt = await expectStatus(http(owner, `/orgs/${id}/invitations/${rid}/cancel`, version, true), 303);
+    assert.equal(receipt.headers.get('location'), `/orgs/${id}/invitations`);
+    await expectStatus(http(reader, response + '/accept', version), 409);
+    await expectStatus(http(owner, cancel, version), 409);
+    const second = await invite();
+    await expectStatus(http(reader, response + '/decline', version), 409);
+    await expectStatus(http(owner, cancel, version), 409);
+    await expectStatus(http(reader, response + '/decline', {revision:second.revision}), 204);
+    await expectStatus(http(reader, response + '/accept', {revision:second.revision}), 409);
+    assert.deepEqual((await json(http(reader, inbox))).invitations, []);
+    assert.deepEqual((await json(http(reader, orgs))).organizations, []);
+    const third = await invite();
+    if (!postgres) {
+      await changeIndex(`CREATE UNIQUE INDEX deny_accept_event ON roster_events(org_id) WHERE revision >= ${third.revision}`);
+      const failed = await http(reader, response + '/accept', {revision:third.revision});
+      assert.ok([409,500].includes(failed.status));
+      assert.deepEqual((await json(http(reader, orgs))).organizations, []);
+      assert.equal((await json(http(reader, inbox))).invitations[0].revision, third.revision);
+      await changeIndex('DROP INDEX deny_accept_event');
+    }
+    const answers = await Promise.all([0,1].map(() => http(reader, response + '/accept', {revision:third.revision})));
+    assert.deepEqual(answers.map(r => r.status).sort(), [201,409]);
+    const joined = await answers.find(r => r.status === 201).json();
+    assert.equal(joined.account, rid); assert.equal(joined.role, 'reviewer');
+    await expectStatus(http(reader, sent), 403);
+    await expectStatus(http(reader, sent, {account:oid}), 403);
+    await expectStatus(http(reader, cancel, {revision:third.revision}), 403);
+    await expectStatus(http(owner, sent, {account:rid}), 409);
+    await expectStatus(http(reader, api + '/services', {name:'No',contact:'Write'}), 403);
+    const revoke = `${members}/${rid}/revoke`;
+    await expectStatus(http(owner, revoke, {revision:joined.revision}), 204);
+    await expectStatus(http(reader, response + '/accept', {revision:third.revision}), 409);
+    const fourth = await invite();
+    const direct = await json(http(owner, members, {account:rid}), 201);
+    assert.deepEqual((await json(http(reader, inbox))).invitations, []);
+    await expectStatus(http(owner, revoke, {revision:direct.revision}), 204);
+    await expectStatus(http(reader, response + '/accept', {revision:fourth.revision}), 409);
+    await expectStatus(http(reader, api), 404);
+    const events = (await json(http(owner, api + '/audit'))).events.reverse();
+    assert.deepEqual(events.slice(1).map(e => [e.event,e.actor,e.target]), [
+      ['invitation.sent',oid,rid], ['invitation.canceled',oid,rid], ['invitation.sent',oid,rid],
+      ['invitation.declined',rid,rid], ['invitation.sent',oid,rid], ['invitation.accepted',rid,rid],
+      ['member.revoked',oid,rid], ['invitation.sent',oid,rid], ['member.added',oid,rid], ['member.revoked',oid,rid],
+    ]);
+    assert.match(events.at(-2).detail, /pending invitation/);
+    assert.deepEqual(events.map(e => e.revision), [1,2,3,4,5,6,7,8,9,10,11]);
+    assert.deepEqual((await json(http(outsider, `${orgs}/${other.id}/audit`))).events.map(e => e.event), ['organization.created']);
+  });
+
+  test(`invitation pages keep recipient and organization cursors separate (${postgres ? 'PostgreSQL' : 'SQLite'})`, {
+    skip: !tools || (postgres && !pg), timeout:60000,
+  }, async t => {
+    const {http, owner, reader, outsider, account} = await fixture(t, postgres);
+    const rid = 'acct_' + await account('id', 'analyst');
+    const ids = [];
+    for (let n = 0; n < 13; n++) {
+      const {id} = await json(http(owner, orgs, {name:`Office ${n}`}), 201);
+      ids.unshift(id);
+      await expectStatus(http(owner, `${orgs}/${id}/invitations`, {account:rid}), 201);
+    }
+    const inbox = '/api/invitations';
+    const page = await json(http(reader, inbox));
+    const tail = await json(http(reader, `${inbox}?before=${page.next_before}`));
+    assert.deepEqual([...page.invitations,...tail.invitations].map(i => i.org_id), ids);
+    assert.equal(tail.next_before,null);
+    assert.deepEqual((await json(http(outsider, `${inbox}?before=${page.next_before}`))).invitations, []);
+    const sent = `${orgs}/${ids[0]}/invitations`;
+    const accounts = [rid];
+    for (let n = 1; n <= 12; n++) {
+      const account = 'acct_' + n.toString(16).padStart(64, '0');
+      accounts.unshift(account);
+      await expectStatus(http(owner, sent, {account}), 201);
+    }
+    const queue = await json(http(owner, sent));
+    const last = await json(http(owner, `${sent}?before=${queue.next_before}`));
+    assert.deepEqual([...queue.invitations,...last.invitations].map(i => i.account), accounts);
+    assert.equal(last.next_before,null);
+    const org = `${orgs}/${ids[0]}`;
+    const member = 'acct_' + await account('id', 'visitor');
+    await expectStatus(http(owner, org + '/members', {account:member}), 201);
+    assert.equal((await json(http(owner, org + '/audit'))).events[1].target, accounts[0]);
+    const visible = await json(http(outsider, org + '/audit'));
+    assert.deepEqual(visible.events.map(e => e.event), ['member.added','organization.created']);
+    assert.equal(visible.next_before, null);
+    const html = await (await expectStatus(http(outsider, `/orgs/${ids[0]}/audit`), 200)).text();
+    assert.ok(!html.includes(accounts[0]) && !html.includes('Invitation sent'));
+  });
+
   test(`private directory, access reviews and service stewardship (${postgres ? 'PostgreSQL' : 'SQLite'})`, {
     skip: !tools || (postgres && !pg), timeout:60000,
   }, async t => {
-    const {http, owner, reader, outsider, account, stop, start, state} = await fixture(t, postgres);
+    const {http, owner, reader, outsider, account, stop, start, changeIndex} = await fixture(t, postgres);
     const oid = 'acct_' + await account('id', 'director'), rid = 'acct_' + await account('id', 'analyst');
     const directory = await json(http(owner, orgs));
     assert.equal(directory.account, oid); assert.match(oid, /^acct_[0-9a-f]{64}$/);
@@ -117,14 +243,7 @@ for (const postgres of [false, true]) {
     const checked = await json(http(owner, member + '/review', {revision:roleChange.revision}));
     assert.ok(checked.reviewed);
     if (!postgres) {
-      // The supervisor owns SQLite exclusively and forbids triggers. Install a
-      // constraint offline that admits the last event but not the next one.
-      async function changeIndex(sql) {
-        await stop();
-        const disk = new DatabaseSync(join(state, 'app.sqlite'));
-        try { disk.exec(sql); } finally { disk.close(); }
-        await start();
-      }
+      // Admit the last event but not the next one.
       await changeIndex(`CREATE UNIQUE INDEX deny_audit ON roster_events(org_id) WHERE revision >= ${checked.revision}`);
       const failed = await http(owner, member + '/revoke', {revision:checked.revision});
       assert.ok([409,500].includes(failed.status), `unexpected rollback status ${failed.status}`);
@@ -134,9 +253,11 @@ for (const postgres of [false, true]) {
       assert.equal((await json(http(owner, service))).contact, saved.contact);
       await changeIndex('DROP INDEX deny_audit');
     }
+    const waiting = await json(http(outsider, `${orgs}/${other.id}/invitations`, {account:rid}), 201);
     const oldKey = reader;
     await stop(); const rotated = await account('rotate', 'analyst'); await start();
     assert.equal((await json(http(rotated, orgs))).account, rid);
+    assert.deepEqual((await json(http(rotated, '/api/invitations'))).invitations.map(i => [i.org_id,i.revision]), [[other.id,waiting.revision]]);
     await expectStatus(http(oldKey, service), 401);
     assert.equal((await json(http(rotated, service))).contact, saved.contact);
     const receipt = await expectStatus(http(owner, `${page}/members/${rid}/revoke`, {revision:checked.revision}, true), 303);
@@ -160,6 +281,8 @@ for (const postgres of [false, true]) {
     await stop(); await account('remove','analyst'); const replacement = await account('add','analyst'); await start();
     const replacementDirectory = await json(http(replacement,orgs));
     assert.notEqual(replacementDirectory.account,rid); assert.deepEqual(replacementDirectory.organizations,[]);
+    assert.deepEqual((await json(http(replacement, '/api/invitations'))).invitations, []);
+    await expectStatus(http(replacement, `/api/invitations/${other.id}/accept`, {revision:waiting.revision}), 404);
     await expectStatus(http(replacement, service), 404);
   });
 }

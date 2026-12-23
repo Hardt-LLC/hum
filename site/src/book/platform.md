@@ -1,6 +1,6 @@
 # Linux CLI and browser sign-in
 
-Run the On-call incident API or [Roster’s organization directory](roster.html) on a private Linux host. A Rattle app can serve PostgreSQL directly. Use the compiled CLI for SQLite, checked development builds and offline recovery. An optional loopback gateway handles browser sign-in and private files.
+Run the On-call incident API or [Roster’s organization directory](roster.html) on a private Linux host. The Rattle app can [manage accounts](#app-accounts) and [serve PostgreSQL directly](#standalone). Choose a separate driver for [SQLite](#sqlite-driver) or [password-authenticated PostgreSQL](#pg-bridge). The CLI also handles checked development builds and offline recovery. An optional gateway handles browser sign-in and private files.
 
 ## Start the prebuilt service {#run}
 
@@ -66,7 +66,51 @@ export HUM_NATIVE_PG_PORT=5432
 "$app" serve 4317
 ```
 
-No CLI, gateway or Go database process sits on this request path. The application parses options and owns HTTP, transactions and the wire connection. A memory-only app can use `serve` without a database setting. Native SQLite still needs the compiled supervisor and C engine. Rebuild older programs before using the new CLI. Keep the runtime licenses with any distributed executable.
+No CLI, gateway or Go database process sits on this request path. The application parses options and owns HTTP, transactions and the wire connection. A memory-only app can use `serve` without a database setting. For a database requiring a password, use [the TLS helper](#pg-bridge) instead of this port. Rebuild older programs before using new commands. Keep the runtime licenses with any distributed executable.
+
+## Manage accounts with the app {#app-accounts}
+
+Stop the service before editing keys. From `incidents`, create a fresh private directory outside the project. The app needs no database or other programs for these commands. Redirect each new secret into a new private file and deliver it securely.
+
+```sh
+umask 077
+app=.hum/bin/app/app
+mkdir -m 700 ../credentials
+export HUM_NATIVE_KEYS="$(cd ../credentials && pwd -P)/keys"
+"$app" account add operator "$HUM_NATIVE_KEYS" --roles ops > ../credentials/first
+"$app" account list "$HUM_NATIVE_KEYS"
+"$app" account id operator "$HUM_NATIVE_KEYS"
+"$app" account rotate operator "$HUM_NATIVE_KEYS" > ../credentials/replacement
+"$app" account id operator "$HUM_NATIVE_KEYS"
+```
+
+Both `id` calls print the same public subject. Only the replacement key works after restart. Use `account roles operator "$HUM_NATIVE_KEYS" --roles -` to remove all roles without changing the key. Removing a user and adding the name again creates a new subject. You cannot remove the last account. These commands and the CLI share the [account file, lock and rotation bindings](native.html#accounts). Back up the complete directory securely. Restart the keyed app and gateway after edits.
+
+## Run SQLite separately {#sqlite-driver}
+
+For one-command startup, keep using [the CLI](#run). To supervise the database driver and Rattle app independently, run `hum-sqlite` in the foreground. It links Go and SQLite’s C engine and does not start a child. Start in the extracted bundle, using new, private directories:
+
+```sh
+umask 077
+mkdir -m 700 data channel
+export HUM_NATIVE_SQLITE="$(cd data && pwd -P)"
+export HUM_NATIVE_SQLITE_SOCKET="$(cd channel && pwd -P)/db.sock"
+./hum-sqlite listen
+```
+
+In another terminal under the same Unix account, from the bundle, pass the **socket only** to the Rattle program:
+
+```sh
+unset HUM_NATIVE_SQLITE HUM_NATIVE_PG_PORT HUM_NATIVE_PG_SOCKET
+export HUM_NATIVE_SQLITE_SOCKET="$(cd channel && pwd -P)/db.sock"
+cd incidents
+app=.hum/bin/app/app
+"$app" migrate
+"$app" migrate --check
+"$app" serve 4317
+```
+
+Use a physical, absolute socket filename of at most 107 bytes, not a directory. The `0600` socket and its `0700` directory must belong to the caller. Keep all ancestors non-replaceable. The driver handles one app connection at a time. It rolls back an unfinished transaction before accepting the next client. The app does not replay a lost write: check the stored state after a `503` and restart the app to reconnect. Stop both processes before [backup or restore](#backup); the driver holds a recovery lock even between sessions. A clean shutdown removes the socket. Do not move, replace or reuse its path until the driver has exited. After a crash, check for a surviving listener before removing a stale entry.
 
 ## Back up and restore SQLite {#backup}
 
@@ -179,3 +223,39 @@ Keep `backendPort` as the preferred starting port. Add `"failover":{"standbyPort
 The monitor waits two seconds between samples. The first failed active sample stops new dispatches with `503`; a sample older than 12 seconds also blocks admission. Already admitted requests finish on their original listener. Three consecutive failures trigger a full standby check. Recovery also requires full validation. Full checks are spaced at least 30 seconds apart per listener after startup, so a rejected candidate can extend the outage. A successful switch does not automatically switch back when the old port returns.
 
 `/readyz` uses the latest monitor result without issuing more backend probes; `/livez` stays independent. After recovery, inspect `failover.state`, `reason`, `activeProbeFailures`, `candidateRejections` and `lastActiveFailureReason` in the authenticated metrics. Metrics also fail closed while dispatch is blocked. Gateway sessions survive listener switches, not gateway restarts. The gateway never replays a write. Read the incident or audit history after a lost response before submitting again.
+
+## Connect to PostgreSQL over verified TLS {#pg-bridge}
+
+Use the optional Linux `hum-pg` helper when your database requires TLS and a password. The [direct Rattle connection](#standalone) is a different mode: it does not implement TLS or password authentication. With the helper, Rattle still runs HTTP, SQL and transactions. One Go process uses pgx to authenticate one upstream connection per local session. Neither Docker nor a PostgreSQL client installation is required to run the packaged helper.
+
+From the extracted bundle, as the same unprivileged Linux user that will run the app, create a new socket directory. Set the host to a DNS name or IPv4 address in the server certificate. Provision the server CA and password separately. The incidents app expects the role and database to both be `hum`.
+
+```sh
+umask 077
+mkdir -m 700 pg-run
+export HUM_NATIVE_PG_SOCKET="$(cd pg-run && pwd -P)/db.sock"
+export HUM_PG_HOST=db.example.org HUM_PG_PORT=5432
+export HUM_PG_USER=hum HUM_PG_DATABASE=hum
+export HUM_PG_CA_FILE=/srv/hum/secrets/db-ca.pem
+export HUM_PG_PASSWORD_FILE=/srv/hum/secrets/db-password
+./hum-pg listen
+```
+
+`listen` stays in the foreground. It publishes the `0600` socket only after a verified login. In a second shell, from the same bundle, give Rattle **only the socket path**, not the upstream credentials:
+
+```sh
+unset HUM_NATIVE_SQLITE HUM_NATIVE_SQLITE_SOCKET HUM_NATIVE_PG_PORT HUM_NATIVE_PG_TUNNEL
+export HUM_NATIVE_PG_SOCKET="$(cd pg-run && pwd -P)/db.sock"
+cd incidents
+app=.hum/bin/app/app
+"$app" migrate --plan
+"$app" migrate
+"$app" migrate --check
+"$app" serve 4317
+```
+
+- Use clean, absolute physical paths with no symlinks. `HUM_NATIVE_PG_SOCKET` here names a socket file (at most 107 bytes), **not** the Docker volume accepted by the project launcher. Its immediate parent must belong to the caller and have mode `0700`. The helper never replaces an existing entry. Every ancestor must be root- or caller-owned and not writable by others, apart from sticky directories such as `/tmp`. The app checks the socket again on reconnect. The same [worker, pool, reader and burst settings](native.html#readers) apply as for loopback TCP.
+- The password file must be caller-owned, regular, single-link, `0400` or `0600`, and contain one nonempty line of at most 4,096 bytes (optional final LF). Do not pass passwords on the command line. The CA must be a regular file owned by root or the caller and not writable by group or others. For mutual TLS also set `HUM_PG_CLIENT_CERT_FILE` and `HUM_PG_CLIENT_KEY_FILE` together. The certificate follows the CA file rules; the key follows the password file permissions. Provide a matching PEM pair; the server must request the certificate. Restart the helper after updating credentials.
+- Upstream sessions require TLS 1.2 or later, certificate and hostname verification against the supplied CA, and SCRAM-SHA-256 with channel binding. No plaintext or weaker authentication fallback is tried. Ambient `PG*` settings, service profiles and home-directory credentials are not used for authentication. The local Unix socket is not TLS: any process with access as this Unix user can use the configured database identity. Use a dedicated OS account and a least-privilege database role.
+- Optionally set `HUM_PG_FALLBACK_HOST` to a distinct certificate hostname for another endpoint of the **same writable database**. It uses the same port, CA and credentials. Only failure to establish the initial DNS/TCP connection permits this alternate within the shared five-second connection budget. TLS, authentication, and mid-session failures never retry a statement or move an existing transaction. After losing a response, check database state before resubmitting a write. The helper admits up to eight concurrent local sessions.
+- Stop the app first, then send the foreground helper Ctrl-C or `SIGTERM`. It unlinks its socket and allows up to five seconds for active sessions to finish. Do not move, replace or reuse the path until the old helper has exited. Use a different directory for overlapping deployments. A crash or `SIGKILL` can leave an inode; verify the old helper is stopped before removing a stale socket, or start with a new private directory. The argument-free container connector retains its separate, private-volume restart behavior.

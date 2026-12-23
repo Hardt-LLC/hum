@@ -42,18 +42,22 @@ impl Read for Socket {
 }
 
 impl Socket {
-    fn connect(endpoint: Endpoint) -> io::Result<Self> {
+    fn connect(endpoint: &Endpoint) -> io::Result<Self> {
         let read = Some(Duration::from_secs(7));
         let write = Some(Duration::from_secs(2));
         match endpoint {
-            Endpoint::Unix => {
-                let socket = UnixStream::connect("/pg/.s.PGSQL.5432")?;
+            Endpoint::Unix | Endpoint::Private(_) => {
+                let path = if let Endpoint::Private(path) = endpoint {
+                    super::super::command::private_socket(path)?;
+                    path.as_str()
+                } else { "/pg/.s.PGSQL.5432" };
+                let socket = UnixStream::connect(path)?;
                 socket.set_read_timeout(read)?;
                 socket.set_write_timeout(write)?;
                 Ok(Self::Unix(socket))
             },
             Endpoint::Loopback(port) => {
-                let address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+                let address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), *port);
                 let socket = TcpStream::connect_timeout(&address, Duration::from_secs(2))?;
                 socket.set_nodelay(true)?;
                 socket.set_read_timeout(read)?;
@@ -448,7 +452,7 @@ fn prepare(out: &mut Vec<u8>, plans: &mut Plans, earlier: &[Preparation], op: &s
 }
 
 impl Connection {
-    pub(super) fn open(endpoint: Endpoint, user: &str, database: &str, application: &str) -> Option<Self> {
+    pub(super) fn open(endpoint: &Endpoint, user: &str, database: &str, application: &str) -> Option<Self> {
         for name in [user, database] {
             if name.is_empty() || name.len() > 63 || name.contains('\0') { return None; }
         }

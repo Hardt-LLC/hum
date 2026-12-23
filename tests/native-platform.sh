@@ -3,10 +3,11 @@
 set -euo pipefail
 umask 077
 work=$(mktemp -d)
-app= gateway=
+app= gateway= driver=
 cleanup() {
     if [[ $gateway ]]; then kill "$gateway" 2>/dev/null || :; wait "$gateway" || :; fi
     if [[ $app ]]; then kill "$app" 2>/dev/null || :; wait "$app" || :; fi
+    if [[ $driver ]]; then kill "$driver" 2>/dev/null || :; wait "$driver" || :; fi
     rm -rf "$work"
 }
 trap cleanup EXIT
@@ -42,6 +43,32 @@ standalone=(env -i PATH=/nonexistent .hum/bin/app/app)
 "${standalone[@]}" routes --json | jq -e 'any(.[]; .path=="/edge/subject")'
 "${standalone[@]}" openapi | jq -e '.paths["/api/incidents"].get != null'
 "${standalone[@]}" migrate --manifest | jq -e '.[0].id=="sequence"'
+# Interoperate in both directions without handing a key to a subprocess.
+account=$tools/secure/local
+"${standalone[@]}" account add alice "$account" --roles ops,admin > "$tools/secure/key1"
+old=$("${cli[@]}" account id alice "$account")
+[[ $("${standalone[@]}" account id alice "$account") == "$old" ]]
+"${standalone[@]}" account rotate alice "$account" > "$tools/secure/key2"
+! cmp -s "$tools/secure/key1" "$tools/secure/key2" || exit 1
+[[ $("${cli[@]}" account id alice "$account") == "$old" ]]
+"${cli[@]}" account add bob "$account" > /dev/null
+"${standalone[@]}" account roles bob "$account" --roles files
+[[ $("${standalone[@]}" account list "$account") == $'alice ops,admin\nbob files' ]]
+for args in 'add alice' 'rotate missing' 'remove missing'; do
+    if "${standalone[@]}" account $args "$account"; then exit 1; fi
+done
+for roles in 'bad role' $'files\nx' 'same,same' '' 'a,-'; do
+    if "${standalone[@]}" account roles alice "$account" --roles "$roles"; then exit 1; fi
+done
+mkdir "$account.lock"
+if "${standalone[@]}" account remove bob "$account"; then exit 1; fi
+rmdir "$account.lock"
+"${standalone[@]}" account remove alice "$account"
+if "${standalone[@]}" account remove bob "$account"; then exit 1; fi
+"${standalone[@]}" account add alice "$account" > /dev/null
+[[ $("${cli[@]}" account id alice "$account") != "$old" ]]
+ln -s "$account" "$account.alias"
+if "${standalone[@]}" account rotate bob "$account.alias"; then exit 1; fi
 for setting in HUM_NATIVE_KEY=oops HUM_NATIVE_KEYS= HUM_NATIVE_LOGIN=1 HUM_KEYS=private HUM_NATIVE_WORKERS=01 HUM_NATIVE_PG_READERS=1 HUM_NATIVE_SQLITE="$tools/state"; do
     if env -i PATH=/nonexistent "$setting" .hum/bin/app/app serve 15416; then exit 1; fi
     test ! -e "$tools/state/app.sqlite"
@@ -69,6 +96,39 @@ start() {
     status=$("${http[@]}" --retry 5 --retry-delay 1 --retry-connrefused -o /dev/null -w '%{http_code}' "$backend/")
     [[ $status == 401 ]]
 }
+# The isolated driver accepts successive app processes. It does not launch or
+# supervise them and does not leak the database path into their environment.
+mkdir -m 700 "$tools/channel" "$tools/isolated"
+sock=$tools/channel/sqlite
+local_db=(env -i PATH=/nonexistent HUM_NATIVE_SQLITE_SOCKET="$sock")
+"${local_db[@]}" HUM_NATIVE_SQLITE="$tools/isolated" "$tools/hum-sqlite" listen & driver=$!
+for _ in {1..60}; do [[ ! -S $sock ]] || break; sleep .05; done
+[[ -S $sock && $(stat -c %a "$sock") == 600 ]]
+if "${local_db[@]}" HUM_NATIVE_SQLITE="$tools/isolated" "$tools/hum-sqlite" listen; then exit 1; fi
+ln -s "$sock" "$sock.alias"
+for bad in HUM_NATIVE_SQLITE_SOCKET="$sock.alias" HUM_NATIVE_PG_PORT=5432 HUM_NATIVE_SQLITE="$tools/state" HUM_NATIVE_PG_SOCKET="$sock"; do
+    if "${local_db[@]}" "$bad" .hum/bin/app/app migrate; then exit 1; fi
+done
+chmod 0755 "$tools/channel"
+if "${local_db[@]}" .hum/bin/app/app migrate; then exit 1; fi
+chmod 0700 "$tools/channel"
+ln -s "$tools/channel" "$tools/alias"
+for path in "$tools/alias/sqlite" "$tools/channel/./sqlite" "$tools/channel//sqlite" "$tools/channel/../channel/sqlite"; do
+    if env -i PATH=/nonexistent HUM_NATIVE_SQLITE_SOCKET="$path" .hum/bin/app/app migrate; then exit 1; fi
+done
+test ! -e "$tools/isolated/app.sqlite"
+"${local_db[@]}" .hum/bin/app/app migrate
+"${local_db[@]}" .hum/bin/app/app migrate --check
+"${local_db[@]}" .hum/bin/app/app serve 15416 & app=$!
+local_url=http://127.0.0.1:15416/api/incidents
+"${http[@]}" -f --retry 5 --retry-delay 1 --retry-connrefused "$local_url" > /dev/null
+"${http[@]}" -f --json '{"title":"Separate driver","service":"Queue"}' "$local_url" | jq -e '.id==1'
+kill -TERM "$driver"; wait "$driver"; driver=
+test ! -e "$sock"
+[[ $("${http[@]}" -o /dev/null -w '%{http_code}' "$local_url") == 503 ]]
+kill -TERM "$app"; wait "$app" || :; app=
+env -i PATH=/nonexistent HUM_NATIVE_SQLITE="$tools/isolated" "$tools/hum" migrate --check
+if "${local_db[@]}" HUM_NATIVE_SQLITE="$tools/isolated" "$tools/hum" backup "$tools/backups/conflict"; then exit 1; fi
  start
  if "${sql[@]}" backup "$tools/backups/busy"; then exit 1; fi
  test ! -e "$tools/backups/busy"

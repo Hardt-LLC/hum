@@ -1,4 +1,5 @@
 //! Private machine-key authentication, optionally durable sessions, and process-local quotas.
+mod account;
 mod digest;
 mod durable;
 use crate::Response;
@@ -130,16 +131,7 @@ impl State {
         if self.disk.is_none() { self.sessions.retain(|s| now < s.deadline); }
         if self.sessions.iter().filter(|s| s.lease.key == key).count() >= PER_KEY { return Err(429); }
         if self.sessions.len() == MAX_SESSIONS { return Err(503); }
-        // Linux getrandom(GRND_NONBLOCK) never uses uninitialized entropy. Refuse
-        // a short read, EINTR, EAGAIN or denied syscall; there is no fallback.
-        let mut random = [0u8; 32];
-        if linux::getrandom(&mut random, 1) != 32 { return Err(503); }
-        let mut handle = [0u8; KEY_BYTES];
-        let hex = b"0123456789abcdef";
-        for (i, byte) in random.iter().copied().enumerate() {
-            handle[i * 2] = hex[(byte >> 4) as usize];
-            handle[i * 2 + 1] = hex[(byte & 15) as usize];
-        }
+        let handle = random_key().map_err(|_| 503u16)?;
         let stored = if self.disk.is_some() { digest::sha256(&handle) } else { handle };
         if self.sessions.iter().any(|s| same_key(&s.handle, &stored)) { return Err(503); }
         let deadline = now.checked_add(Duration::from_secs(ttl)).ok_or(503u16)?;
@@ -188,6 +180,101 @@ impl State {
 
 fn invalid() -> io::Error { io::Error::new(io::ErrorKind::InvalidData, "Invalid native key file") }
 
+#[unconfined]
+pub(super) fn account<'a>(next: impl FnMut() -> Option<&'a [u8]>) -> io::Result<()> { account::run(next) }
+
+#[unconfined]
+fn random_key() -> io::Result<[u8; KEY_BYTES]> {
+    // GRND_NONBLOCK never uses uninitialized entropy. Refuse a short read,
+    // EINTR, EAGAIN or denied syscall; there is no fallback.
+    let mut random = [0u8; 32];
+    if linux::getrandom(&mut random, 1) != 32 {
+        return Err(io::Error::new(io::ErrorKind::Other, "Could not obtain native key entropy"));
+    }
+    let mut key = [0u8; KEY_BYTES];
+    let hex = b"0123456789abcdef";
+    for (i, byte) in random.iter().copied().enumerate() {
+        key[i * 2] = hex[(byte >> 4) as usize];
+        key[i * 2 + 1] = hex[(byte & 15) as usize];
+    }
+    Ok(key)
+}
+
+fn valid_user(user: &str) -> bool {
+    !user.is_empty() && user.len() <= 128 && user.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.@+-".contains(&b))
+}
+
+fn valid_hex(raw: &[u8]) -> bool {
+    raw.len() == KEY_BYTES && raw.iter().all(|b| matches!(*b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn parse_roles(roles: &str) -> Option<&str> {
+    if roles == "-" { return Some(""); }
+    for (i, role) in roles.split(',').enumerate() {
+        if i >= 16 || role.is_empty() || role.len() > 48 || role == "-" ||
+            !role.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')) ||
+            roles.split(',').take(i).any(|previous| previous == role) { return None; }
+    }
+    Some(roles)
+}
+
+impl Entry {
+    fn new(user: &str, roles: &str, key: [u8; KEY_BYTES]) -> Self {
+        let raw = std::str::from_utf8(&key).unwrap();
+        let subject = digest::sha256(format!("hum-account-v1\0{}\0{}", user, raw).as_bytes());
+        Self { user: user.to_string(), roles: roles.to_string(), key, subject }
+    }
+}
+
+#[unconfined]
+fn private_file(meta: &fs::Metadata) -> bool {
+    meta.is_file() && meta.nlink() == 1 && meta.uid() as isize == linux::geteuid() && matches!(meta.mode() & 0o7777, 0o400 | 0o600)
+}
+
+#[unconfined]
+fn open_private(path: &str, limit: u64) -> io::Result<(fs::File, usize)> {
+    // Preserve NotFound only for an absent directory entry, never a dangling
+    // symlink, a failed open after inspection, or a bad credential file.
+    let listed = fs::symlink_metadata(path)?;
+    if !private_file(&listed) { return Err(invalid()); }
+    let file = OpenOptions::new().read(true).custom_flags(0o400000 | 0o4000).open(path).map_err(|_| invalid())?;
+    let meta = file.metadata().map_err(|_| invalid())?;
+    if !private_file(&meta) || meta.dev() != listed.dev() || meta.ino() != listed.ino() || meta.len() == 0 || meta.len() > limit { return Err(invalid()); }
+    Ok((file, meta.len() as usize))
+}
+
+#[unconfined]
+fn read_table(path: &str) -> io::Result<Vec<u8>> {
+    let (file, length) = open_private(path, LIMIT)?;
+    let mut bytes = Vec::with_capacity(length);
+    file.take(LIMIT + 1).read_to_end(&mut bytes).map_err(|_| invalid())?;
+    if bytes.len() != length { return Err(invalid()); }
+    Ok(bytes)
+}
+
+fn binding_path(path: &str, fingerprint: &[u8; KEY_BYTES]) -> String {
+    format!("{}.{}.owner", path, std::str::from_utf8(fingerprint).unwrap())
+}
+
+#[unconfined]
+fn owner(path: &str, fingerprint: &[u8; KEY_BYTES]) -> io::Result<[u8; KEY_BYTES]> {
+    let binding = binding_path(path, fingerprint);
+    let (mut file, length) = match open_private(binding.as_str(), KEY_BYTES as u64) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(*fingerprint),
+        result => result?,
+    };
+    let (dir, _) = path.rsplit_once('/').ok_or_else(invalid)?;
+    let parent = fs::symlink_metadata(dir).map_err(|_| invalid())?;
+    // The launcher mounts individual files under a root-owned secrets path.
+    let mounted = path == "/run/secrets/hum_native_keys" && parent.uid() == 0 && parent.mode() & 0o022 == 0;
+    let private = parent.uid() as isize == linux::geteuid() && parent.mode() & 0o7777 == 0o700;
+    if !parent.is_dir() || !(mounted || private) || length != KEY_BYTES { return Err(invalid()); }
+    let mut subject = [0u8; KEY_BYTES];
+    file.read_exact(&mut subject).map_err(|_| invalid())?;
+    if !valid_hex(&subject) || file.read(&mut [0u8; 1]).map_err(|_| invalid())? != 0 { return Err(invalid()); }
+    Ok(subject)
+}
+
 // Never branch on a mismatched prefix or replace the reduction with memcmp.
 // Callers check the public token width before reading any key material.
 fn same_key(stored: &[u8; KEY_BYTES], supplied: &[u8]) -> bool {
@@ -200,39 +287,9 @@ impl Keys {
     #[unconfined]
     pub(super) fn load(ttl: usize, rate: usize, login: bool, persistent: bool, path: &str) -> io::Result<Self> {
         if ((login || persistent) && ttl == 0) || ttl > 3600 { return Err(invalid()); }
-        if !fs::symlink_metadata(path).map_err(|_| invalid())?.is_file() { return Err(invalid()); }
-        // O_NOFOLLOW | O_NONBLOCK: do not follow a replacement symlink or block on a FIFO.
-        let file = OpenOptions::new().read(true).custom_flags(0o400000 | 0o4000).open(path).map_err(|_| invalid())?;
-        let meta = file.metadata().map_err(|_| invalid())?;
-        if !meta.is_file() || meta.nlink() != 1 || meta.uid() as isize != linux::geteuid() || !matches!(meta.mode() & 0o7777, 0o400 | 0o600) ||
-            meta.len() == 0 || meta.len() > LIMIT { return Err(invalid()); }
-        let mut bytes = Vec::with_capacity(meta.len() as usize);
-        file.take(LIMIT + 1).read_to_end(&mut bytes).map_err(|_| invalid())?;
-        if bytes.len() as u64 != meta.len() { return Err(invalid()); }
+        let bytes = read_table(path).map_err(|_| invalid())?;
         let mut keys = Self::parse(std::str::from_utf8(&bytes).map_err(|_| invalid())?).ok_or_else(invalid)?;
-        for entry in &mut keys.entries {
-            // The account editor publishes this private binding before the new key.
-            // Missing means a fresh account generation; malformed must never mean missing.
-            let binding = format!("{}.{}.owner", path, std::str::from_utf8(&entry.subject).unwrap());
-            match fs::symlink_metadata(binding.as_str()) {
-                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                Ok(meta) if meta.is_file() => {},
-                _ => return Err(invalid()),
-            }
-            let (dir, _) = path.rsplit_once('/').ok_or_else(invalid)?;
-            let parent = fs::symlink_metadata(dir).map_err(|_| invalid())?;
-            // The container launcher validates the private host directory and
-            // mounts individual files under a root-owned, read-only secrets path.
-            let mounted = path == "/run/secrets/hum_native_keys" && parent.uid() == 0 && parent.mode() & 0o022 == 0;
-            let private = parent.uid() as isize == linux::geteuid() && parent.mode() & 0o7777 == 0o700;
-            if !parent.is_dir() || !(mounted || private) { return Err(invalid()); }
-            let mut owner = OpenOptions::new().read(true).custom_flags(0o400000 | 0o4000).open(binding.as_str()).map_err(|_| invalid())?;
-            let meta = owner.metadata().map_err(|_| invalid())?;
-            if !meta.is_file() || meta.nlink() != 1 || meta.uid() as isize != linux::geteuid() ||
-                !matches!(meta.mode() & 0o7777, 0o400 | 0o600) || meta.len() != 64 { return Err(invalid()); }
-            owner.read_exact(&mut entry.subject).map_err(|_| invalid())?;
-            if !entry.subject.iter().all(|b| matches!(*b, b'0'..=b'9' | b'a'..=b'f')) { return Err(invalid()); }
-        }
+        for entry in &mut keys.entries { entry.subject = owner(path, &entry.subject)?; }
         if ttl != 0 || rate != 0 {
             // The last window is shared by the application's opt-in health probes.
             let windows = if rate != 0 { vec![(0, 0); keys.entries.len() + 1] } else { Vec::new() };
@@ -257,22 +314,12 @@ impl Keys {
             if entries.len() == MAX_KEYS { return None; }
             let mut fields = line.split(' ');
             let (user, roles, raw) = (fields.next()?, fields.next()?, fields.next()?);
-            if fields.next().is_some() || user.is_empty() || user.len() > 128 ||
-                !user.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.@+-".contains(&b)) ||
-                raw.len() != KEY_BYTES || !raw.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) ||
+            if fields.next().is_some() || !valid_user(user) || !valid_hex(raw.as_bytes()) ||
                 entries.iter().any(|old| same_key(&old.key, raw.as_bytes())) { return None; }
-            let roles = if roles == "-" { "" } else {
-                for (i, role) in roles.split(',').enumerate() {
-                    if i >= 16 || role.is_empty() || role.len() > 48 || role == "-" ||
-                        !role.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')) ||
-                        roles.split(',').take(i).any(|previous| previous == role) { return None; }
-                }
-                roles
-            };
+            let roles = parse_roles(roles)?;
             let mut key = [0u8; KEY_BYTES];
             key.copy_from_slice(raw.as_bytes());
-            let subject = digest::sha256(format!("hum-account-v1\0{}\0{}", user, raw).as_bytes());
-            entries.push(Entry { user: user.to_string(), roles: roles.to_string(), key, subject });
+            entries.push(Entry::new(user, roles, key));
         }
         Some(Self { entries, policy: None, probes: &[] })
     }

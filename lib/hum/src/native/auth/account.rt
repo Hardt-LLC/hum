@@ -1,0 +1,237 @@
+//! Offline editor for the same private key table and rotation bindings as the listener.
+use super::{Entry, Keys, KEY_BYTES, LIMIT, MAX_KEYS, binding_path, invalid, owner, parse_roles, private_file, random_key, read_table, same_key, valid_user};
+use std::ffi::CString;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
+use std::os::{fd::AsRawFd, linux};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+
+fn error(message: &'static str) -> io::Error { io::Error::new(io::ErrorKind::InvalidInput, message) }
+fn usage() -> io::Error {
+    error("Usage: account list FILE | id USER FILE | {add|rotate} USER FILE [--roles LIST] | roles USER FILE --roles LIST | remove USER FILE")
+}
+fn text(bytes: Option<&[u8]>) -> io::Result<&str> {
+    std::str::from_utf8(bytes.ok_or_else(usage)?).map_err(|_| usage())
+}
+fn wire_roles(entry: &Entry) -> &str { if entry.roles.is_empty() { "-" } else { entry.roles.as_str() } }
+
+fn entries(raw: &[u8]) -> io::Result<Vec<Entry>> {
+    Ok(Keys::parse(std::str::from_utf8(raw).map_err(|_| invalid())?).ok_or_else(invalid)?.entries)
+}
+
+fn one(table: &[Entry], user: &str) -> io::Result<usize> {
+    let mut matches = table.iter().enumerate().filter(|(_, entry)| entry.user == user);
+    let (i, _) = matches.next().ok_or_else(|| error("Unknown user"))?;
+    if matches.next().is_some() { return Err(error("Expected one key for this account")); }
+    Ok(i)
+}
+
+#[derive(Clone, Copy)]
+enum Edit<'a> { Add(&'a str), Rotate(Option<&'a str>), Roles(&'a str), Remove }
+
+#[unconfined]
+pub(super) fn run<'a>(mut next: impl FnMut() -> Option<&'a [u8]>) -> io::Result<()> {
+    let op = text(next())?;
+    let user = if op == "list" { "" } else {
+        let user = text(next())?;
+        if !valid_user(user) { return Err(error("Invalid account name")); }
+        user
+    };
+    let path = text(next())?;
+    let roles = match next() {
+        None => None,
+        Some(b"--roles") => Some(parse_roles(text(next())?).ok_or_else(|| error("Invalid account roles"))?),
+        _ => return Err(usage()),
+    };
+    if next().is_some() { return Err(usage()); }
+    if path.bytes().any(|b| matches!(b, b',' | b':' | b'"')) { return Err(error("Expected a clean absolute account file path")); }
+    super::super::command::private_parent(path)?;
+    match (op, roles) {
+        ("list", None) => {
+            let table = entries(&read_table(path)?)?;
+            let mut out = io::stdout().lock();
+            for entry in &table { writeln!(out, "{} {}", entry.user, wire_roles(entry))?; }
+            out.flush()
+        },
+        ("id", None) => {
+            let table = entries(&read_table(path)?)?;
+            let subject = owner(path, &table[one(&table, user)?].subject)?;
+            line(&subject)
+        },
+        ("add", roles) => update(path, user, Edit::Add(roles.unwrap_or(""))),
+        ("rotate", roles) => update(path, user, Edit::Rotate(roles)),
+        ("roles", Some(roles)) => update(path, user, Edit::Roles(roles)),
+        ("remove", None) => update(path, user, Edit::Remove),
+        _ => Err(usage()),
+    }
+}
+
+#[unconfined]
+fn line(value: &[u8; KEY_BYTES]) -> io::Result<()> {
+    let mut out = io::stdout().lock();
+    out.write_all(value)?;
+    out.write_all(b"\n")?;
+    out.flush()
+}
+
+#[unconfined]
+fn private_dir(path: &str) -> io::Result<File> {
+    let dir = OpenOptions::new().read(true).custom_flags(0o200000 | 0o400000).open(path)?;
+    let meta = dir.metadata()?;
+    if meta.uid() as isize != linux::geteuid() || meta.mode() & 0o7777 != 0o700 { return Err(invalid()); }
+    Ok(dir)
+}
+
+// A hard link followed by unlink would leave an unusable, two-link key if
+// interrupted. RENAME_NOREPLACE publishes one name without ever replacing an
+// unexpected file (or even a dangling symlink). Keep new files on that FS.
+#[unconfined]
+fn rename_new(stage: &File, parent: &File, target: &str) -> io::Result<()> {
+    let (_, leaf) = target.rsplit_once('/').ok_or_else(invalid)?;
+    let name = CString::new(leaf.as_bytes()).map_err(|_| invalid())?;
+    let bytes = name.as_bytes_with_nul();
+    if bytes.len() > 4096 { return Err(invalid()); }
+    let answer = linux::renameat2(stage.as_raw_fd() as u32, b"new\0", parent.as_raw_fd() as u32, bytes, 1);
+    if answer != 0 { return Err(io::Error::from_raw_os_error((-answer) as i32)); }
+    Ok(())
+}
+
+#[unconfined]
+fn install(stage: &File, parent: &File, temp: &str, target: &str, bytes: &[u8], previous: Option<&[u8]>) -> io::Result<()> {
+    let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(temp)?;
+    let result = (|| {
+        if !private_file(&file.metadata()?) { return Err(invalid()); }
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        file.close()?;
+        if let Some(old) = previous {
+            // A non-cooperating edit must not be silently lost. The .lock
+            // directory serializes every supported writer across this check.
+            if read_table(target)?.as_slice() != old { return Err(error("Account file changed during edit")); }
+            fs::rename(temp, target)?;
+        } else {
+            rename_new(stage, parent, target)?;
+        }
+        parent.sync_all()?;
+        stage.sync_all()
+    })();
+    if result.is_err() { let _ = fs::remove_file(temp); }
+    result
+}
+
+fn encode(table: &[Entry]) -> io::Result<Vec<u8>> {
+    if table.is_empty() { return Err(error("Cannot remove the last account")); }
+    if table.len() > MAX_KEYS { return Err(invalid()); }
+    let mut size = 0;
+    for entry in table { size += entry.user.len() + wire_roles(entry).len() + KEY_BYTES + 3; }
+    if size > LIMIT as usize { return Err(invalid()); }
+    let mut bytes = Vec::with_capacity(size);
+    for entry in table {
+        bytes.extend_from_slice(entry.user.as_bytes()); bytes.push(b' ');
+        bytes.extend_from_slice(wire_roles(entry).as_bytes()); bytes.push(b' ');
+        bytes.extend_from_slice(&entry.key); bytes.push(b'\n');
+    }
+    Ok(bytes)
+}
+
+#[unconfined]
+fn change(path: &str, user: &str, edit: Edit<'_>, table: &mut Vec<Entry>) -> io::Result<Option<[u8; KEY_BYTES]>> {
+    let (roles, replace) = match edit {
+        Edit::Remove => {
+            let before = table.len();
+            table.retain(|entry| entry.user != user);
+            if before == table.len() { return Err(error("Unknown user")); }
+            return Ok(None);
+        },
+        Edit::Roles(roles) => {
+            let mut found = false;
+            for entry in table.iter_mut().filter(|e| e.user == user) {
+                entry.roles = roles.to_string(); found = true;
+            }
+            if !found { return Err(error("Unknown user")); }
+            return Ok(None);
+        },
+        Edit::Add(roles) => {
+            if table.iter().any(|entry| entry.user == user) { return Err(error("User already exists")); }
+            if table.len() == MAX_KEYS { return Err(invalid()); }
+            (roles, None)
+        },
+        Edit::Rotate(roles) => {
+            let i = one(table, user)?;
+            (roles.unwrap_or(table[i].roles.as_str()), Some(i))
+        },
+    };
+    let key = random_key()?;
+    if table.iter().any(|entry| same_key(&entry.key, &key)) { return Err(invalid()); }
+    let issued = Entry::new(user, roles, key);
+    let binding = if let Some(i) = replace {
+        let subject = owner(path, &table[i].subject)?;
+        table.remove(i);
+        Some(subject)
+    } else {
+        // Even an orphaned binding must not confer an earlier enrollment on a fresh add.
+        match fs::symlink_metadata(binding_path(path, &issued.subject).as_str()) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {},
+            _ => return Err(invalid()),
+        }
+        None
+    };
+    table.push(issued);
+    Ok(binding)
+}
+
+#[unconfined]
+fn update(path: &str, user: &str, edit: Edit<'_>) -> io::Result<()> {
+    let (directory, _) = path.rsplit_once('/').ok_or_else(invalid)?;
+    let parent = private_dir(directory)?;
+    let lock = format!("{}.lock", path);
+    fs::DirBuilder::new().mode(0o700).create(lock.as_str()).map_err(|_| error("Cannot acquire account file lock; inspect the .lock directory"))?;
+    // Never clean up a lock that we did not acquire. A crashed writer leaves
+    // its lock and private stage for inspection, as with the Go and shell editors.
+    let result: io::Result<Option<[u8; KEY_BYTES]>> = (|| {
+        let stage = private_dir(lock.as_str())?;
+        let original = match read_table(path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            result => Some(result?),
+        };
+        let mut table = match &original { Some(raw) => entries(raw)?, None => Vec::new() };
+        let binding = change(path, user, edit, &mut table)?;
+        let bytes = encode(&table)?;
+        let temp = format!("{}/new", lock);
+        if let Some(subject) = binding {
+            let target = binding_path(path, &table.last().unwrap().subject);
+            install(&stage, &parent, temp.as_str(), target.as_str(), &subject, None)?;
+        }
+        // No reader can see a replacement key before its immutable binding is durable.
+        let old = original.as_ref().map(|raw| raw.as_slice());
+        install(&stage, &parent, temp.as_str(), path, &bytes, old)?;
+        let issued = if matches!(edit, Edit::Add(_) | Edit::Rotate(_)) { Some(table.last().unwrap().key) } else { None };
+        Ok(issued)
+    })();
+    let unlocked = fs::remove_dir(lock.as_str());
+    let issued = result?;
+    unlocked?;
+    parent.sync_all()?;
+    if let Some(key) = issued { line(&key)?; }
+    let mut err = io::stderr().lock();
+    writeln!(err, "Restart the native listener and any gateway to load the changed account file.")?;
+    err.flush()
+}
+
+#[cfg(test)]
+#[test]
+fn duplicate_names_have_separate_owners_but_shared_role_edits() {
+    let mut table = vec![Entry::new("robot", "ops", [b'a'; KEY_BYTES]), Entry::new("other", "", [b'b'; KEY_BYTES]),
+        Entry::new("robot", "", [b'c'; KEY_BYTES])];
+    let original = encode(&table).unwrap();
+    assert!(one(&table, "robot").is_err());
+    assert!(change("", "robot", Edit::Rotate(None), &mut table).is_err());
+    assert_eq!(encode(&table).unwrap(), original);
+    change("", "robot", Edit::Roles("files"), &mut table).unwrap();
+    assert_eq!(table[0].roles, "files");
+    assert_eq!(table[2].roles, "files");
+    assert_ne!(table[0].subject, table[2].subject);
+    change("", "robot", Edit::Remove, &mut table).unwrap();
+    assert_eq!(table.len(), 1);
+    assert_eq!(table[0].user, "other");
+}

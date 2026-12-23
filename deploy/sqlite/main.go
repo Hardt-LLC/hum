@@ -1,4 +1,4 @@
-// Package sqlite supervises one Rattle application and its private SQLite handle.
+// Package sqlite serves the native Hum transaction protocol over a private Unix socket.
 package sqlite
 
 import (
@@ -10,23 +10,107 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"strings"
+	"sync"
 	"syscall"
 )
 
 const socketPath = "/tmp/hum-sqlite.sock"
 
+// Go's default unlink-on-close would also unlink a replacement socket.
+// In our protected parent directory only the caller can move the bound name.
+// Never remove a pre-existing entry (including a stale socket) to obtain it.
+type boundSocket struct {
+	*net.UnixListener
+	entry os.FileInfo
+	once  sync.Once
+}
+
+func bindSocket(path string) (*boundSocket, error) {
+	ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
+	if err != nil {
+		return nil, err
+	}
+	ln.SetUnlinkOnClose(false)
+	entry, err := os.Lstat(path)
+	if err != nil || entry.Mode().Type() != os.ModeSocket || !owned(entry) {
+		ln.Close()
+		return nil, errors.New("cannot identify bound SQLite socket")
+	}
+	s := &boundSocket{UnixListener: ln, entry: entry}
+	if err := os.Chmod(path, 0600); err != nil {
+		s.close()
+		return nil, err
+	}
+	return s, nil
+}
+
+func (s *boundSocket) close() {
+	s.once.Do(func() {
+		path := s.Addr().String()
+		if current, err := os.Lstat(path); err == nil && os.SameFile(s.entry, current) {
+			os.Remove(path)
+		}
+		s.UnixListener.Close()
+	})
+}
+
+// Listen serves one session at a time until ctx is canceled. It neither starts
+// an application nor opens a database before a client requests one. Hold the
+// shared recovery lock between sessions as well as during each transaction.
+func Listen(ctx context.Context, dir, socket string) error {
+	if err := snapshotDirectory(dir); err != nil {
+		return err
+	}
+	if !filepath.IsAbs(socket) || filepath.Clean(socket) != socket || strings.ContainsAny(socket, "\x00\r\n") {
+		return errors.New("expected a clean absolute SQLite socket path")
+	}
+	parent := filepath.Dir(socket)
+	if parent != dir {
+		if err := snapshotDirectory(parent); err != nil {
+			return err
+		}
+	} else {
+		switch filepath.Base(socket) {
+		case "app.sqlite", "app.sqlite-journal", "app.sqlite-wal", "app.sqlite-shm":
+			return errors.New("SQLite socket conflicts with database path")
+		}
+	}
+	lock, err := lockDirectory(dir, syscall.LOCK_SH)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	ln, err := bindSocket(socket)
+	if err != nil {
+		return err
+	}
+	defer ln.close()
+	stop := context.AfterFunc(ctx, ln.close)
+	defer stop()
+	for {
+		conn, err := ln.AcceptUnix()
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
+			return err
+		}
+		// serve closes the database (rolling back uncommitted writes) and
+		// joins its frame reader before we accept another client.
+		serve(ctx, conn, dir, operationTimeout)
+	}
+}
+
 func run(args []string, socket, dir string) (int, error) {
 	if len(args) == 0 {
 		return 2, errors.New("usage: /hum-sqlite APP [APP_ARGS...]")
 	}
-	ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: socket, Net: "unix"})
+	ln, err := bindSocket(socket)
 	if err != nil {
 		return 1, err
 	}
-	defer ln.Close()
-	if err = os.Chmod(socket, 0600); err != nil {
-		return 1, err
-	}
+	defer ln.close()
 	cmd := exec.Command(args[0], args[1:]...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 	// Linux delivers the parent-death signal on termination of the thread
@@ -45,7 +129,7 @@ func run(args []string, socket, dir string) (int, error) {
 	go func() {
 		defer close(done)
 		conn, err := ln.AcceptUnix()
-		ln.Close() // exactly one client; never replace a disconnected application
+		ln.close() // exactly one client; never replace a disconnected application
 		if err != nil {
 			return
 		}
@@ -59,7 +143,7 @@ func run(args []string, socket, dir string) (int, error) {
 			syscall.Kill(-cmd.Process.Pid, s.(syscall.Signal))
 		case err := <-exited:
 			cancel()
-			ln.Close()
+			ln.close()
 			<-done
 			if err == nil {
 				return 0, nil

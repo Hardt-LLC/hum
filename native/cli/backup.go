@@ -50,7 +50,7 @@ func snapshot(cmd, path string) error {
 	}
 	for _, item := range os.Environ() {
 		k, _, _ := strings.Cut(item, "=")
-		if strings.HasPrefix(k, "HUM_NATIVE_PG_") || k == "HUM_NATIVE_STORE" || k == "HUM_DATABASE" || k == "HUM_MIGRATIONS_COMPAT" {
+		if strings.HasPrefix(k, "HUM_NATIVE_PG_") || k == "HUM_NATIVE_SQLITE_SOCKET" || k == "HUM_NATIVE_STORE" || k == "HUM_DATABASE" || k == "HUM_MIGRATIONS_COMPAT" {
 			return fmt.Errorf("%s is incompatible with offline SQLite recovery", k)
 		}
 	}

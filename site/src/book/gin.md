@@ -86,11 +86,43 @@ Check compatibility before switching traffic. `json:` requires a JSON body, not 
 `r.GET` and `c.Param("id")`
 : Register `app.read("/incidents/:id", handler)` for an ordinary response or `try_read` for a fallible one. Use `req.params().u32("id")` and check the range, or declare `path: Key` with [typed inputs](http.html#binding). A read borrows shared state. A write takes a mutable borrow.
 `r.Group` and middleware
-: Use `app.group` or `app.group_with`. Put access checks on the group, not in a template. A rejected request returns a response before the handler runs. Pass checked values through [request context](http.html#context), not process globals.
+: Put access checks on the group, not in a template. Use `group_layers(prefix, &bundle, register)` to reuse an ordered middleware list. A rejected request skips the handler. Pass checked values through [request context](http.html#context), not process globals.
 `c.ShouldBindQuery` and `c.ShouldBindJSON`
 : Choose `query:`, `json:`, `form:` or `body:`. The last accepts both JSON and URL-encoded fields. Use [api_route!](openapi.html#api-route) when success is JSON; choose `typed!` or explicit request binding when success can be a page or redirect.
 `c.HTML` and `c.Redirect`
 : Return a `Response::page` built with a [layout and components](views.html#parts), or `Response::redirect` for a `303` to a GET after a successful form submission. Use `ui.text` for user data, never a string of interpolated HTML.
+
+## Port a Gin group with a shared limit {#group-layers}
+
+For `v1 := r.Group("/v1", limit)` and `staff := r.Group("/staff", signedIn, limit)`, construct the limiter once. This complete `app/src/main.rt` runs in a server starter with `./hum dev`:
+
+```rt app/src/main.rt
+#![dialect(Rust)]
+
+use hum::{ApiInput, Policy, Response, Router, api_routes, layers};
+use hum::middleware::RateLimit;
+
+#[derive(ApiInput)]
+struct Key { id: u32 }
+
+fn lookup(_: &(), key: Key) -> Result<u32, Response> { Ok(key.id) }
+
+fn main() -> std::io::Result<()> {
+    let mut app = Router::new(());
+    let limit = layers!(rate_limit(RateLimit::new(2, 60, 32)));
+    let signed_in = layers!(require(Policy::User), include(&limit));
+    let ops = app.group_layers("/v1", &limit, |v1| api_routes!(v1;
+        (read, "/items/:id", "Read item ID", path: Key => 200, u32, lookup),
+    ));
+    app.group_layers("/staff", &signed_in, |staff| {
+        staff.read("/me", |_, req| Response::text(200, req.user().unwrap()));
+    });
+    app.openapi("Items", "1", ops);
+    app.run()
+}
+```
+
+On a fresh anonymous worker, `curl -i http://127.0.0.1:4317/staff/me` returns `401` before it charges the limit. Request `/v1/items/7` three times in the same window: the first two return `200` with the JSON number `7`; the third returns `429`. `/openapi.json` stays outside both groups. With authentication enabled, one user spends the same allowance on either prefix. The same registration works with `Router<Database>` and handlers borrowing `&Database` or `&mut Database`.
 
 ## Port an Axum route {#axum}
 

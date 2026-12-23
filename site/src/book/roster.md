@@ -1,6 +1,6 @@
 # Roster: organization access reviews
 
-Run a private service directory. Two teams can use the same database without seeing each other’s services. Each grant, review, revocation and contact edit leaves an audit entry. The HTML forms and JSON routes call the same Rattle handlers.
+Run a private service directory. Two teams can use the same database without seeing each other’s services. An owner can grant access immediately or invite a specific account to decide whether to join. Both flows are available as HTML forms and JSON routes, and both leave an organization audit entry.
 
 ## Start a private directory {#start}
 
@@ -29,11 +29,14 @@ For editable source, unpack the [Roster starter](../hum-native-roster.tar.gz) or
 
 1. As director, create an organization named **Field Office**. The creator is its permanent owner. The analyst’s directory is still empty.
 2. As analyst, copy the **account ID** from the account card. It starts with `acct_`. This is a shareable identifier, not the sign-in key. Verify who sent it before granting access.
-3. As director, open **Members** and add the account. A reviewer can inspect members, services and history, but cannot change them. Change the role to editor.
-4. As analyst, reload the directory, open Field Office and register a service with a support contact. An editor can maintain services but cannot invite or revoke other members.
-5. As director, record an access review. A later role change clears the review. Revoke the membership, then reload the service as analyst. The same address now returns `404`. Check **Audit** as director: the service and its history remain.
+3. As director, open **Sent invitations**, paste the analyst’s ID and choose **Send invitation**. Field Office is not yet in the analyst’s organization index. The director can still cancel the invitation.
+4. As analyst, open **Your invitations** from the account card. Check the organization name and number with the director. **Decline invitation** closes the offer without joining; the owner would have to send another. Choose **Accept invitation** to join as a reviewer. Only the invited account can respond: there is no invitation link, token or email to forward.
+5. As director, open **Members** and change the analyst’s role to editor. A reviewer can read members, services and audit history but cannot change them. As analyst, register a service with a support contact. An editor can maintain services but cannot manage invitations or memberships.
+6. As director, record an access review. A later role change clears the review. Revoke the membership, then reload the service as analyst. The same address now returns `404`. Check **Audit log** as director: the invitation, acceptance and revocation are recorded; the service remains.
 
-A grant stores a syntactically valid account ID; it does not query an external identity directory. For this reason a mistyped ID can be recorded without anyone being able to sign in as that member. Revoke the incorrect grant and add the right one. Never remove the only owner’s credential. There is no owner transfer or administrator bypass.
+**Direct grant or invitation?** Use **Members → Add as reviewer** when access should take effect immediately. A direct grant closes any pending invitation to that account in the same organization, so it cannot restore access after a revocation. Use **Sent invitations** when the recipient should decide first. Neither flow can give editor or owner access on entry. Only the owner can promote an existing reviewer to editor.
+
+Both flows accept a syntactically valid account ID, not a username or a lookup in an identity directory. Verify the ID with your teammate before submitting it. If it was wrong, cancel the pending invitation or revoke the incorrect membership. Never remove the only owner’s credential. There is no owner transfer or administrator bypass.
 
 ## Exercise the JSON routes {#api}
 
@@ -50,19 +53,28 @@ member() { curl -fsS -H @directory-keys/analyst.header "$@"; }
 account=$(member "$base" | jq -er .account)
 org=$(owner --json '{"name":"Night shift"}' "$base" | jq -er .id)
 url=$base/$org/members
-rev=$(owner --json "{\"account\":\"$account\"}" "$url" | jq -er .revision)
+sent=$base/$org/invitations
+inbox=http://127.0.0.1:4317/api/invitations
+owner --json "{\"account\":\"$account\"}" "$sent"
+# For this fresh organization, the offer is on the first page of this account's inbox.
+offer=$(member "$inbox" | jq -er --argjson org "$org" '.invitations[] | select(.org_id == $org) | .revision')
+rev=$(member --json "{\"revision\":$offer}" "$inbox/$org/accept" | jq -er .revision)
 owner --json "{\"role\":\"editor\",\"revision\":$rev}" "$url/$account/role"
 member --json '{"name":"Intake","contact":"Service desk"}' "$base/$org/services"
 owner "$base/$org/audit"
 ```
 
+Instead of accepting a pending offer, the recipient can run `member --json "{\"revision\":$offer}" "$inbox/$org/decline"`. The owner can list pending offers with `owner "$sent"` and cancel one with `owner --json "{\"revision\":$offer}" "$sent/$account/cancel"`. Decline and cancel return `204`. Only one decision can succeed for a given invitation. A closed or replaced invitation returns `409` to the targeted account; an account never invited by that organization gets `404`. Sending another invitation creates a new revision. To grant access directly, post `{"account":"acct_…"}` to the members collection instead of the invitations collection.
+
 Use `GET /api/orgs/:org/members` for the current membership revisions. POST `{"revision":N}` with the observed number to `/api/orgs/:org/members/:member/review` or `/revoke`. A successful revocation has no body (`204`). Reusing an obsolete revision returns `409`, including after a member is added back. Refresh the record rather than blindly retrying. Lists return up to 12 entries; pass `next_before` as `before` until it is null. Run `../hum openapi` inside `roster` for the complete contract.
 
 ## Keep authorization inside the transaction {#isolation}
 
+Only the owner sees sent, canceled and declined invitations in the audit log. Members can see accepted invitations because they grant access. Gaps in the revision numbers of a member’s audit feed are normal.
+
 The native listener supplies `req.subject()`. Roster adds the `acct_` prefix for public IDs. It never takes an actor or permission from the submitted body. A native `ops` grant permits gateway metrics, not access to an organization.
 
-Each request looks up the organization through the caller’s membership. A nonmember and a missing organization both get `404`. An existing member without the required role gets `403`. A service lookup uses **both** the organization ID and the local service number. Do not remove the organization predicate even when a form already came from the right page.
+Organization routes look up the organization through the caller’s membership. A nonmember and a missing organization both get `404`. An existing member without the required role gets `403`. A service lookup uses **both** the organization ID and the local service number. A recipient need not be a member to see an invitation: the inbox filters on the signed-in account, and each decision checks that account, the organization and the invitation revision. It does not authorize reading the organization itself.
 
 Writes also advance the organization’s revision conditionally. The membership check, record change and audit insert share one transaction. Two edits against one revision cannot both win. This favors consistent reviews over high write concurrency within a single organization. The log is application history, not tamper-proof storage against a database administrator.
 

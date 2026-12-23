@@ -98,6 +98,10 @@ impl Native {
         let mut args = std::env::args();
         let _program = args.next_bytes();
         let Some(first) = args.next_bytes() else { return Ok(None); };
+        if first == b"account" {
+            auth::account(|| args.next_bytes())?;
+            std::process::exit(0);
+        }
         if matches!(first, b"serve" | b"migrate" | b"routes" | b"openapi" | b"--hum-sqlite") {
             return command::run(first, || args.next_bytes());
         }
@@ -149,6 +153,7 @@ impl Native {
                     b"--sqlite" => native.sqlite = Some("/tmp/hum-sqlite.sock".to_string()),
                     b"--sqlite-socket" => native.sqlite = Some(socket(next())?),
                     b"--postgres" => native.postgres = Some(postgres::Endpoint::Unix),
+                    b"--postgres-socket" => native.postgres = Some(postgres::Endpoint::Private(socket(next())?)),
                     b"--postgres-tcp" => native.postgres = Some(postgres::Endpoint::Loopback(port(next().ok_or_else(invalid)?.strip_prefix(b"127.0.0.1:").ok_or_else(invalid)?)?)),
                     _ => return Err(invalid()),
                 }
@@ -210,10 +215,11 @@ impl Native {
             if flag == b"--store" { native.store = true; }
             else if flag == b"--sqlite" { native.sqlite = Some("/tmp/hum-sqlite.sock".to_string()); }
             else if flag == b"--sqlite-socket" && local_port.is_some() { native.sqlite = Some(socket(next())?); }
-            else if flag == b"--postgres" || flag == b"--postgres-tcp" {
-                native.postgres = Some(if flag == b"--postgres" { postgres::Endpoint::Unix } else {
-                    let address = std::str::from_utf8(next().ok_or_else(invalid)?).map_err(|_| invalid())?;
-                    postgres::Endpoint::Loopback(port(address.strip_prefix("127.0.0.1:").ok_or_else(invalid)?.as_bytes())?)
+            else if flag == b"--postgres" || flag == b"--postgres-tcp" || (flag == b"--postgres-socket" && local_port.is_some()) {
+                native.postgres = Some(match flag {
+                    b"--postgres" => postgres::Endpoint::Unix,
+                    b"--postgres-socket" => postgres::Endpoint::Private(socket(next())?),
+                    _ => postgres::Endpoint::Loopback(port(next().ok_or_else(invalid)?.strip_prefix(b"127.0.0.1:").ok_or_else(invalid)?)?),
                 });
                 if let Some(value) = next() {
                     let size = count(value)?;
@@ -527,6 +533,9 @@ fn head_end(bytes: &[u8], previous: usize) -> Option<usize> {
 }
 
 trait Handler {
+    // A synchronous database exchange blocks all clients on its worker.
+    fn prefer_idle_worker() -> bool { false }
+
     /// Commit and enqueue publications under the same writer guard. Only the socket owner sends them.
     #[unconfined]
     fn response(&mut self, head: &Head<'_>, body: &str, timing: &mut Option<postgres::Timing>, hub: &live::Hub) -> Response;
@@ -923,7 +932,7 @@ impl Native {
                     return Err(io::Error::new(io::ErrorKind::InvalidInput, "Native launcher options require Native::from_args"));
                 }
             }
-        } else if flag.starts_with(b"--hum-") || matches!(flag, b"serve" | b"migrate" | b"routes" | b"openapi") {
+        } else if flag.starts_with(b"--hum-") || matches!(flag, b"serve" | b"migrate" | b"routes" | b"openapi" | b"account") {
             if let Some(mode) = Inspect::command(flag) {
                 if next().is_none() { return Ok(Some(mode)); }
             }
@@ -1007,7 +1016,7 @@ impl Native {
         let listener = bind(keys, self.local_port)?;
         let stopping = AtomicBool::new(false);
         if workers == 1 && tick.is_none() { return serve(&listener, Site { app: apps.pop().unwrap(), assets, keys, objects, hub }, MAX_CLIENTS, &stopping, None); }
-        let idle = self.postgres.map(|_| AtomicUsize::new(workers));
+        let idle = A::prefer_idle_worker().then(|| AtomicUsize::new(workers));
         thread::scope(|scope| {
             let mut handles = Vec::with_capacity(workers);
             for (index, app) in apps.into_iter().enumerate() {

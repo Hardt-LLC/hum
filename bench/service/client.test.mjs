@@ -94,6 +94,16 @@ test('service and batch responses require all four native stages on every sample
   }
 });
 
+test('unattributed time keeps request order until subtraction, not the difference of percentiles', () => {
+  const header = sql => `pool;dur=0.000, sql;dur=${sql}, commit;dur=0.002, app;dur=0.001`;
+  const samples = [header('0.090'), header('0.001'), header('0.011')];
+  const elapsed = [100, 50, 25];
+  assert.deepEqual(nativeTiming(samples, elapsed).outside, {p50_us:11, p95_us:46, p99_us:46});
+  assert.deepEqual(elapsed, [100, 50, 25]);
+  assert.throws(() => nativeTiming(samples, [100, 50]));
+  assert.throws(() => nativeTiming(samples, [1, 50, 25]));
+});
+
 test('throughput counts HTTP requests; percentiles use nearest rank', () => {
   assert.deepEqual(summary([50, 5, 20, 10], 0.5), {
     requests: 4, seconds: 0.5, requests_per_second: 8, p50_us: 10, p95_us: 50, p99_us: 50,

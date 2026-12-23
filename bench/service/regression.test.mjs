@@ -10,13 +10,14 @@ import {createHash} from 'node:crypto';
 const tool = fileURLToPath(new URL('./regression.mjs', import.meta.url));
 const sha = readFileSync(new URL('./baseline', import.meta.url), 'utf8').trimEnd();
 const digest = 'b'.repeat(64);
+const reference = readFileSync(new URL('./reference', import.meta.url), 'utf8').trimEnd();
 const operations = {'postgres-crud': ['create', 'read-created', 'update', 'read-updated', 'delete', 'read-deleted'],
   'postgres-list': ['list'], 'postgres-ssr': ['render'], 'postgres-write': ['update']};
 const scenarios = ['postgres-crud', 'postgres-list', 'postgres-ssr'];
 function evidence(profile = 'measure') {
   const smoke = profile === 'smoke', rounds = smoke ? 1 : 4;
   const load = {clients: smoke ? 2 : 8, warmup_units: smoke ? 2 : 256, measured_units: smoke ? 4 : 2048};
-  const rows = [{type: 'baseline', revision: sha, app_sha256: digest}, {type: 'environment', ...load,
+  const rows = [{type: 'baseline', revision: sha, app_sha256: digest, reference, reference_sha256:'d'.repeat(64)}, {type: 'environment', ...load,
     profile: smoke ? 'smoke' : 'run', rounds, platform: 'linux/x64', sha256: {app: digest, gin: digest, axum: digest}, client_sha256: digest,
     image: `sha256:${digest}`, postgres_image:'postgres:17.12-alpine@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325',
     server_cpu: 0, database_cpu: 1, client_cpu: 1, server_memory_mib: 1024, database_memory_mib: 1024, client_memory_mib: 1024,
@@ -34,7 +35,7 @@ function evidence(profile = 'measure') {
         requests_per_second: 100, ...latency, operations: Object.fromEntries(ops.map(k => [k, {requests: load.measured_units, ...latency,
           ...(framework === 'hum' && scenario === 'postgres-crud' && {server_timing:{queue:{...latency,p50_us:0}, worker:{...latency}}}),
           ...(type === 'timing' && {server_timing:{pool:{...latency,p50_us:0},sql:{...latency},commit:{...latency},
-            app:{...latency}}})}])),
+            app:{...latency},outside:{...latency}}})}])),
         database: {version: '17.12', fsync: 'on', synchronous_commit: 'on'}});
     }
     for (let i = 0; i < 3; i++) {
@@ -60,9 +61,15 @@ function evidence(profile = 'measure') {
       if (round <= 3) for (const framework of ['hum', 'hum-native', 'hum-split', 'hum-tcp']) {
         const budget = framework === 'hum-tcp' ? {reader_connections:2, writer_connections:1, database_transport:'tcp',
           locked_reader_role:'hum-native-reader', locked_writer_role:'hum-native-writer'} :
-          framework === 'hum-split' ? {reader_connections:2, writer_connections:1, database_transport:'unix'} : framework === 'hum-native' ? single : {};
+          framework === 'hum-native' ? single : {reader_connections:2, writer_connections:1, database_transport:framework === 'hum-split' ? 'unix' : 'tcp'};
         trial('paired', framework, scenario, round % 2 ? 1 : 2, {...pos, ...budget, revision: 'baseline'});
         trial('paired', framework, scenario, round % 2 ? 2 : 1, {...pos, ...budget, revision: 'candidate'});
+        if (['hum','hum-native'].includes(framework)) {
+          for (const [type, versions] of [['replay',['reference','baseline']],['control',['A','B']]]) {
+            versions.forEach((revision,j) => trial(type, framework, scenario, (round + j - 1) % 2 + 1,
+              {...pos, ...budget, revision, app_sha256:revision === 'reference' ? 'd'.repeat(64) : digest}));
+          }
+        }
       }
     }
     for (const w of [1,4]) trial('pool', 'hum', 'postgres-write', (round % 2 === 1) === (w === 1) ? 1 : 2, {writer_connections: w});
@@ -153,6 +160,28 @@ test('authenticated comparison is complete and matched but never contributes pai
   ]) {
     const e = evidence('smoke'); damage(e, e.rows.find(r => r.type === 'authenticated'));
     assert.equal(run(t, e).status, 2, String(damage));
+  }
+});
+
+test('replay and same-build controls require matched pins, order and budgets but never change the release verdict', t => {
+  const e = evidence();
+  for (const row of e.rows.filter(r => r.type === 'control' && r.revision === 'B')) rate(row, 20);
+  const {status,json,markdown} = run(t,e,'--enforce');
+  assert.equal(status,0);
+  assert.equal(json.service_controls.find(r => r.type === 'control' && r.framework === 'hum-native' && r.metric === 'requests_per_second').median_delta_pct,-80);
+  assert.match(markdown,/hum-native .*-80\.00%/);
+  for (const damage of [
+    (e,r) => e.rows.splice(e.rows.indexOf(r),1), (_,r) => { r.connections = 2; }, (_,r) => { r.position = 2; },
+    (_,r) => { r.app_sha256 = 'a'.repeat(64); }, e => { e.rows[0].reference = sha; },
+    e => { delete e.rows.find(r => r.type === 'timing').operations.create.server_timing.outside; },
+    e => { e.rows.find(r => r.type === 'replay').app_sha256 = digest; },
+    e => { e.rows.find(r => r.type === 'replay' && r.framework === 'hum').database.fsync = 'off'; },
+    e => { e.rows.find(r => r.type === 'control' && r.framework === 'hum').writer_connections = 4; },
+    e => { e.rows.find(r => r.type === 'replay' && r.framework === 'hum').database_transport = 'unix'; },
+    e => { delete e.rows.find(r => r.type === 'paired' && r.framework === 'hum').reader_connections; },
+  ]) {
+    const x = evidence('smoke'); damage(x,x.rows.find(r => r.type === 'control' && r.framework === 'hum-native'));
+    const result = run(t,x); assert.equal(result.status,2,String(damage)); assert.deepEqual(result.json.service_controls,[]);
   }
 });
 

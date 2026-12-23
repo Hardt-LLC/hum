@@ -1,5 +1,5 @@
 //! Process-local middleware for the shared HTTP router. No background workers.
-use crate::Response;
+use crate::{ContextValue, Policy, Request, Response};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -13,6 +13,88 @@ pub struct AuditEvent<'a> {
     pub status: u16,
     /// An entry check stopped dispatch; the registered handler was not called.
     pub denied: bool,
+}
+
+pub(crate) type Guard<S> = fn(&S, &Request) -> Option<Response>;
+pub(crate) type After<S> = fn(&S, &Request, Response) -> Response;
+pub(crate) type OnError<S> = fn(&S, &Request, &Response) -> Option<Response>;
+pub(crate) type Provider<S> = fn(&S, &Request) -> Result<ContextValue, Response>;
+type Audit = fn(AuditEvent<'_>);
+
+pub(crate) enum Layer<S> {
+    Check(Guard<S>, Option<After<S>>),
+    After(After<S>),
+    OnError(OnError<S>),
+    Require(Policy),
+    Limit(RateLimit),
+    Provide(&'static str, Provider<S>),
+}
+
+impl<S> Clone for Layer<S> {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Check(before, after) => Self::Check(*before, *after),
+            Self::After(map) => Self::After(*map),
+            Self::OnError(map) => Self::OnError(*map),
+            Self::Require(policy) => Self::Require(*policy),
+            Self::Limit(limit) => Self::Limit(limit.clone()),
+            Self::Provide(key, derive) => Self::Provide(*key, *derive),
+        }
+    }
+}
+
+/// A reusable, ordered middleware bundle for Router<S>. Construct it once at
+/// registration; including it elsewhere shares its limiters, not request context.
+pub struct Layers<S> {
+    pub(crate) entries: Vec<Layer<S>>,
+    pub(crate) audits: Vec<Audit>,
+}
+
+impl<S> Clone for Layers<S> {
+    fn clone(&self) -> Self { Self { entries: self.entries.clone(), audits: self.audits.clone() } }
+}
+
+impl<S> Layers<S> {
+    pub fn new() -> Self { Self { entries: Vec::new(), audits: Vec::new() } }
+
+    /// Insert another bundle here, preserving its entry and observation order.
+    pub fn include(&mut self, other: &Self) {
+        self.entries.extend_from_slice(&other.entries);
+        self.audits.extend_from_slice(&other.audits);
+    }
+
+    pub fn guard(&mut self, before: Guard<S>) { self.entries.push(Layer::Check(before, None)); }
+    pub fn middleware(&mut self, before: Guard<S>, after: After<S>) { self.entries.push(Layer::Check(before, Some(after))); }
+    pub fn after(&mut self, map: After<S>) { self.entries.push(Layer::After(map)); }
+    pub fn on_error(&mut self, map: OnError<S>) { self.entries.push(Layer::OnError(map)); }
+    pub fn audit(&mut self, observe: fn(AuditEvent<'_>)) { self.audits.push(observe); }
+    pub fn rate_limit(&mut self, limit: RateLimit) { self.entries.push(Layer::Limit(limit)); }
+
+    pub fn require(&mut self, policy: Policy) {
+        if let Policy::AnyRole(roles) | Policy::AllRoles(roles) = policy {
+            assert!(!roles.is_empty() && roles.iter().all(|name| valid_role(name)), "expected a nonempty list of valid policy roles");
+        }
+        self.entries.push(Layer::Require(policy));
+    }
+
+    pub fn provide(&mut self, key: &'static str, derive: Provider<S>) {
+        assert!(!key.is_empty() && key.len() <= 64, "expected a context key of 1 to 64 bytes");
+        self.entries.push(Layer::Provide(key, derive));
+    }
+}
+
+pub(crate) fn valid_role(role: &str) -> bool {
+    !role.is_empty() && role.len() <= 48 && role.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// Build a Layers value. Arguments are evaluated once; `include(&base)` composes bundles.
+#[macro_export]
+macro_rules! layers {
+    ($($layer:ident($($arg:expr),* $(,)?)),+ $(,)?) => {{
+        let mut bundle = $crate::Layers::new();
+        $(bundle.$layer($($arg),*);)+
+        bundle
+    }};
 }
 
 struct Window {
