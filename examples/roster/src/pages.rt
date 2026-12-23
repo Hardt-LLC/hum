@@ -1,0 +1,230 @@
+use super::{editable, num, org_path, txt, Section};
+use hum::{Attr, Json, Layout, Page, Request, Response, Tag::*};
+
+struct Shell<'a>(&'a Request);
+impl Layout for Shell<'_> {
+    fn render<F: FnOnce(&mut Page)>(&self, ui: &mut Page, _: &str, body: F) {
+        ui.el(A).class("skip").href("#main").text("Skip to content");
+        ui.el(Header).class("mast").with(|ui| {
+            ui.el(Div).class("mast-inner").with(|ui| {
+                ui.el(A).class("brand").href("/").with(|ui| {
+                    ui.el(Span).class("mark").attr(Attr::AriaHidden,"true").text("R"); ui.el(Span).text("Roster");
+                });
+                ui.el(Span).class("imprint").text("Office of access records");
+                ui.el(Nav).label("Account navigation").with(|ui| {
+                    ui.el(A).href("/docs").text("API reference");
+                    if self.0.has_native_browser_session() { ui.post("/_hum/native/logout").with(|ui| { ui.el(Button).class("quiet").text("Sign out"); }); }
+                });
+            });
+        });
+        ui.el(Main).attr(Attr::Id,"main").attr(Attr::TabIndex,"-1").with(body);
+        ui.el(Footer).class("foot").with(|ui| { ui.el(Strong).text("Roster"); ui.el(Span).text("Private organization register"); });
+    }
+}
+fn page(req: &Request, code: u16, title: &str, body: impl FnOnce(&mut Page)) -> Response {
+    Response::page(code,&format!("{} · Roster",title),&Shell(req),body)
+}
+fn kicker(ui: &mut Page, text: &str) { ui.el(P).class("kicker").text(text); }
+fn account_id(ui: &mut Page, id: &str) { ui.el(Code).class("account-id").text(id); }
+fn role_name(role: &str) -> &'static str { match role { "owner" => "Owner", "editor" => "Editor", "reviewer" => "Reviewer", _ => "Unknown" } }
+fn badge(ui: &mut Page, role: &str) { ui.el(Span).class(&format!("badge {}",role)).text(role_name(role)); }
+fn more(ui: &mut Page, path: &str, cursor: Option<u32>, label: &str) {
+    if let Some(n) = cursor { ui.el(A).class("more").href(&format!("{}?before={}",path,n)).text(label); }
+}
+fn empty(ui: &mut Page, title: &str, text: &str) {
+    ui.el(Div).class("empty").with(|ui| { ui.el(H3).text(title); ui.el(P).text(text); });
+}
+fn field(ui: &mut Page, name: &str, label: &str, value: &str, length: &str) {
+    ui.el(Div).class("field").with(|ui| {
+        ui.input_field(name,label,None,|i| i.attr(Attr::Name,name).attr(Attr::MaxLength,length).attr(Attr::Value,value).attr(Attr::Required,"").empty());
+    });
+}
+fn hidden(ui: &mut Page, name: &str, value: &str) { ui.el(Input).attr(Attr::Type,"hidden").attr(Attr::Name,name).attr(Attr::Value,value).empty(); }
+fn org_form(ui: &mut Page, value: &str) {
+    ui.post("/orgs").with(|ui| { field(ui,"name","Organization name (up to 64 characters)",value,"64"); ui.el(Button).text("Create organization"); });
+}
+pub(super) fn directory(req: &Request, who: &str, rows: &[Json], cursor: Option<u32>) -> Response {
+    page(req,200,"Your directory",|ui| {
+        ui.el(Header).class("hero home-hero").with(|ui| {
+            ui.el(Div).with(|ui| { kicker(ui,"Index  /  Private directory"); ui.el(H1).text("Your organizations");
+                ui.el(P).class("lede").text("Review who has access, what they can change and how to reach the people behind each service."); });
+            ui.el(Aside).class("identity").label("Your account details").with(|ui| {
+                kicker(ui,"Account card"); ui.el(H2).text(req.user().unwrap_or("Native account"));
+                ui.el(P).text("Share this account ID to be added to an organization. Never share your sign-in key."); account_id(ui,who);
+            });
+        });
+        ui.el(Div).class("spread").with(|ui| {
+            ui.el(Section).with(|ui| {
+                kicker(ui,"01  /  Memberships"); ui.el(H2).text("Organization index");
+                if rows.is_empty() { empty(ui,"No organizations on this page.","Create an organization or give your account ID to an existing owner."); }
+                else { ui.el(Ul).class("list index-list").with(|ui| { for row in rows {
+                    let id = num(row,"id"); ui.el(Li).with(|ui| {
+                        ui.el(Span).class("folio").text(&format!("ORG {:04}",id));
+                        ui.el(A).class("record-name").href(&org_path(id)).text(txt(row,"name")); badge(ui,txt(row,"role"));
+                    });
+                }}); }
+                more(ui,"/",cursor,"Older organizations");
+            });
+            ui.el(Aside).class("panel").with(|ui| {
+                kicker(ui,"02  /  New register"); ui.el(H2).text("Open an organization");
+                ui.el(P).text("Start a private register. Your account becomes its permanent owner."); org_form(ui,"");
+            });
+        });
+    })
+}
+fn section_path(base: &str, area: &str) -> String { if area.is_empty() { base.to_string() } else { format!("{}/{}",base,area) } }
+fn header(ui: &mut Page, org: &Json, active: &str, title: &str, intro: &str) {
+    let id = num(org,"id"); let base = org_path(id);
+    ui.el(Nav).class("crumb").label("Breadcrumb").with(|ui| {
+        ui.el(A).href("/").text("Your directory"); ui.el(Span).attr(Attr::AriaHidden,"true").text("/");
+        if active.is_empty() { ui.el(Span).text(txt(org,"name")); } else { ui.el(A).href(&base).text(txt(org,"name")); }
+    });
+    ui.el(Header).class("hero").with(|ui| {
+        kicker(ui,&format!("Organization {:04}  /  Access register",id)); ui.el(H1).text(title);
+        ui.el(P).class("lede").text(intro);
+    });
+    ui.el(Div).class("tabs-row").with(|ui| {
+        ui.el(Nav).class("tabs").label("Organization sections").with(|ui| {
+            for (area,label) in [("","Overview"),("members","Members"),("services","Services"),("audit","Audit log")] {
+                let link = ui.el(A).href(&section_path(&base,area));
+                if area == active { link.attr(Attr::AriaCurrent,"page").text(label); } else { link.text(label); }
+            }
+        });
+        ui.el(Div).class("my-role").with(|ui| { ui.el(Span).text("Your access"); badge(ui,txt(org,"role")); });
+    });
+}
+pub(super) fn overview(req: &Request, org: &Json, totals: &Json) -> Response {
+    let base = org_path(num(org,"id"));
+    page(req,200,txt(org,"name"),|ui| {
+        header(ui,org,"",txt(org,"name"),"A working record of this organization's members, services and access decisions.");
+        ui.el(Section).class("focus").with(|ui| {
+            kicker(ui,"01  /  Review desk"); ui.el(H2).text("Access at a glance");
+            ui.el(Dl).class("stats").with(|ui| {
+                for (key,label) in [("unreviewed","Awaiting review"),("members","Active members"),("services","Registered services")] {
+                    ui.el(Div).with(|ui| { ui.el(Dt).text(label); ui.el(Dd).text(&num(totals,key).to_string()); });
+                }
+            });
+            ui.el(P).text(if num(totals,"unreviewed") == 0 { "Every non-owner role has a recorded review, or there are no non-owner members yet." } else { "Members with new or changed access need the owner's review." });
+            ui.el(A).class("action").href(&format!("{}/members",base)).text("Open member register");
+        });
+        ui.el(Section).class("guide").with(|ui| {
+            kicker(ui,"02  /  Field guide"); ui.el(H2).text("Reading this register");
+            for (area,title,note) in [("members","Member register","Reviewers can read the register. Editors also maintain services. Only the owner manages access."),
+                ("services","Service directory","Find the responsible team, contact channel or desk for a service."),
+                ("audit","Audit log","Trace changes in order, including who made each decision and which record it affected.")] {
+                ui.el(Article).class("guide-row").with(|ui| { ui.el(H3).with(|ui| { ui.el(A).href(&section_path(&base,area)).text(title); }); ui.el(P).text(note); });
+            }
+        });
+    })
+}
+pub(super) fn register(req: &Request, org: &Json, section: Section, rows: &[Json], cursor: Option<u32>) -> Response {
+    let (area,title,intro) = match section {
+        Section::Members => ("members","Member register","Check who can read or maintain this organization and when their access was last reviewed."),
+        Section::Services => ("services","Service directory","Look up the team or contact channel responsible for each service."),
+        Section::Audit => ("audit","Audit log","The permanent record of access decisions and service changes, newest first."),
+    };
+    let path = section_path(&org_path(num(org,"id")),area); let role = txt(org,"role");
+    page(req,200,title,|ui| {
+        header(ui,org,area,title,intro);
+        ui.el(Div).class("spread").with(|ui| {
+            ui.el(Section).with(|ui| {
+                kicker(ui,"01  /  Entries"); ui.el(H2).text(match section { Section::Members => "Active members",Section::Services => "Registered services",Section::Audit => "Recorded changes" });
+                if rows.is_empty() { empty(ui,"No entries on this page.",match section {
+                    Section::Services if editable(role) => "Add a service with the name of its team or support channel.",
+                    Section::Services => "An editor or the owner can add a service and its contact.", _ => "Open the section again to see its newest entries.",
+                }); }
+                else { ui.el(Ol).class("list ledger").with(|ui| { for row in rows { ui.el(Li).with(|ui| match section {
+                    Section::Members => member_row(ui,req,row,&path,role == "owner"),
+                    Section::Services => { let id = num(row,"id"); kicker(ui,&format!("Service {:04}",id));
+                        ui.el(A).class("record-name").href(&format!("{}/{}",path,id)).text(txt(row,"name")); ui.el(P).text(txt(row,"contact")); },
+                    Section::Audit => event_row(ui,row),
+                }); }}); }
+                more(ui,&path,cursor,"Older entries");
+            });
+            ui.el(Aside).class("panel").with(|ui| {
+                match section {
+                    Section::Members if role == "owner" => { kicker(ui,"02  /  Access control"); ui.el(H2).text("Add a member");
+                        ui.el(P).text("Ask for their account ID, not their sign-in key. New members start with read-only reviewer access."); add_form(ui,&path,""); },
+                    Section::Services if editable(role) => { kicker(ui,"02  /  Intake"); ui.el(H2).text("Register a service");
+                        ui.el(P).text("Give teammates a clear route to the people responsible."); service_form(ui,&path,"","",None); },
+                    Section::Audit => { kicker(ui,"02  /  How to read"); ui.el(H2).text("Follow a decision"); ui.el(P).text("Each number is one committed change. Actor IDs identify the same account after a key rotation, even if the member is later removed."); },
+                    _ => { kicker(ui,"02  /  Permissions"); ui.el(H2).text("Your access"); badge(ui,role);
+                        ui.el(P).text(if editable(role) { "You can maintain service contacts. Only the owner can change memberships." } else { "You can read members, services and audit history. Ask the owner if you need to maintain a service." }); },
+                }
+            });
+        });
+    })
+}
+fn add_form(ui: &mut Page, path: &str, account: &str) {
+    ui.post(path).with(|ui| { field(ui,"account","Member account ID (starts with acct_)",account,"69"); ui.el(Button).text("Add as reviewer"); });
+}
+fn member_row(ui: &mut Page, req: &Request, row: &Json, path: &str, manages: bool) {
+    let id = txt(row,"account"); let role = txt(row,"role");
+    ui.el(Div).class("entry-head").with(|ui| { ui.el(H3).text(if req.subject() == id.strip_prefix("acct_") { "Your account" } else { "Member account" }); badge(ui,role); }); account_id(ui,id);
+    let reviewed = row.get("reviewed").and_then(Json::as_str);
+    if role == "owner" { ui.el(P).class("meta").text("Founding owner · protected access"); return; }
+    if let Some(at) = reviewed { ui.el(P).class("meta").text(&format!("Last reviewed: {}",at)); }
+    else { ui.el(P).class("review-note").text("Awaiting owner review"); }
+    if !manages { return; }
+    let member = format!("{}/{}",path,id); let revision = num(row,"revision").to_string();
+    ui.disclosure("Review or change access",false,None,|ui| {
+        ui.el(P).text("Confirm that this member still needs their current role. A role change requires a new review.");
+        ui.post(&format!("{}/review",member)).with(|ui| { hidden(ui,"revision",&revision); ui.el(Button).text("Confirm access review"); });
+        let (value,label) = if role == "editor" { ("reviewer","Change to reviewer") } else { ("editor","Change to editor") };
+        ui.post(&format!("{}/role",member)).with(|ui| { hidden(ui,"revision",&revision); hidden(ui,"role",value); ui.el(Button).class("outline").text(label); });
+        ui.disclosure("Remove this member",false,None,|ui| { ui.el(P).text("Revocation immediately removes access to this organization. The audit record remains.");
+            ui.post(&format!("{}/revoke",member)).with(|ui| { hidden(ui,"revision",&revision); ui.el(Button).class("danger").text("Revoke organization access"); }); });
+    });
+}
+fn event_row(ui: &mut Page, row: &Json) {
+    let event = txt(row,"event");
+    ui.el(Div).class("entry-head").with(|ui| { kicker(ui,&format!("Entry {:04}",num(row,"revision"))); ui.el(Time).text(txt(row,"recorded")); });
+    ui.el(H3).text(match event { "organization.created" => "Organization opened", "member.added" => "Member added", "member.role" => "Role changed", "member.reviewed" => "Access reviewed", "member.revoked" => "Access revoked", "service.added" => "Service registered", "service.edited" => "Service updated", _ => event });
+    ui.el(P).text(txt(row,"detail"));
+    ui.disclosure("Record details",false,None,|ui| { ui.el(Dl).class("facts").with(|ui| {
+        ui.el(Dt).text("Actor account ID"); ui.el(Dd).with(|ui| account_id(ui,txt(row,"actor")));
+        ui.el(Dt).text(if event.starts_with("service.") { "Service number" } else { "Affected account ID" }); ui.el(Dd).with(|ui| account_id(ui,txt(row,"target")));
+    }); });
+}
+fn service_form(ui: &mut Page, path: &str, name: &str, contact: &str, revision: Option<&str>) {
+    ui.post(path).with(|ui| {
+        if let Some(r) = revision { hidden(ui,"revision",r); }
+        field(ui,"name","Service name (up to 80 characters)",name,"80");
+        field(ui,"contact","Team or contact channel (up to 120 characters)",contact,"120");
+        ui.el(Button).text(if revision.is_some() { "Save service changes" } else { "Register service" });
+    });
+}
+pub(super) fn service(req: &Request, org: &Json, row: &Json) -> Response {
+    let id = num(row,"id"); let path = format!("{}/services/{}",org_path(num(org,"id")),id); let name = txt(row,"name");
+    page(req,200,name,|ui| { header(ui,org,"services",name,"Service record and current contact information.");
+        ui.el(Div).class("spread").with(|ui| {
+            ui.el(Section).with(|ui| { kicker(ui,&format!("Service {:04}",id)); ui.el(H2).text("Responsible contact"); ui.el(P).class("contact").text(txt(row,"contact"));
+                ui.el(P).class("meta").text(&format!("Last changed in audit entry {:04}",num(row,"revision")));
+                ui.el(A).class("more").href(&format!("{}/audit",org_path(num(org,"id")))).text("Read the audit log"); });
+            if editable(txt(org,"role")) { ui.el(Aside).class("panel").with(|ui| { kicker(ui,"Stewardship  /  Edit"); ui.el(H2).text("Update this record"); service_form(ui,&path,name,txt(row,"contact"),Some(&num(row,"revision").to_string())); }); }
+        });
+    })
+}
+fn return_path(req: &Request, code: u16) -> String {
+    if matches!(code,401 | 403 | 404) { return "/".to_string(); }
+    if let Some(org) = req.params().u32("org") {
+        let area = if req.path().contains("/members") { "members" } else if req.path().contains("/services") { "services" } else { "" };
+        return section_path(&org_path(org),area);
+    }
+    "/".to_string()
+}
+fn notice_body(ui: &mut Page, req: &Request, code: u16, message: &str) {
+    ui.el(Section).class("notice").with(|ui| {
+        kicker(ui,"Register notice"); ui.el(H1).text(if code == 404 { "Record not found" } else { "Request not completed" });
+        ui.el(P).class("alert").attr(Attr::Role,"alert").text(message);
+        if code == 422 {
+            let draft = |key| req.form().and_then(|f| f.single(key)).unwrap_or("");
+            if req.path() == "/orgs" { org_form(ui,draft("name")); }
+            else if req.path().ends_with("/members") { add_form(ui,req.path(),""); }
+            else if req.path().contains("/services") { service_form(ui,req.path(),draft("name"),draft("contact"),req.form().and_then(|f| f.single("revision"))); }
+        }
+        ui.el(A).class("more").href(&return_path(req,code)).text("Return to register");
+    });
+}
+pub(super) fn notice(req: &Request, code: u16, message: &str) -> Response { page(req,code,"Register notice",|ui| notice_body(ui,req,code,message)) }
+pub(super) fn conflict(ui: &mut Page, req: &Request) { Shell(req).render(ui,"Write conflict",|ui| notice_body(ui,req,409,"Another change took priority. Review the current record before trying again.")); }

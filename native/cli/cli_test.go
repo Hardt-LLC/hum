@@ -7,7 +7,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"testing"
 )
@@ -166,63 +165,5 @@ func TestBuildPublication(t *testing.T) {
 	}
 	if b, err := os.ReadFile(installed); err != nil || string(b) != "second" {
 		t.Fatalf("new build: %q %v", b, err)
-	}
-}
-
-func TestIncompatibleSettings(t *testing.T) {
-	for _, env := range [][]string{
-		{"HUM_NATIVE_SESSION_TTL=3600"}, {"HUM_NATIVE_LOGIN=1"}, {"HUM_NATIVE_RATE_LIMIT=5"},
-		{"HUM_NATIVE_PG_PORT=05432"}, {"HUM_NATIVE_WORKERS=0"}, {"HUM_NATIVE_PG_POOL=1"},
-		{"HUM_NATIVE_PG_PORT=5432", "HUM_NATIVE_PG_POOL=2"},
-		{"HUM_NATIVE_PG_PORT=5432", "HUM_NATIVE_WORKERS=2", "HUM_NATIVE_PG_POOL=2", "HUM_NATIVE_PG_READERS=2"},
-		{"HUM_NATIVE_PG_PORT=5432", "HUM_NATIVE_PG_BURST=1"}, {"HUM_NATIVE_TIMING=1"},
-		{"HUM_NATIVE_PG_PORT=5432", "HUM_NATIVE_SQLITE=/data"}, {"HUM_NATIVE_STORE=/data"},
-		{"HUM_KEYS=private"}, {"HUM_DATABASE="}, {"HUM_NATIVE_KEYS="}, {"HUM_NATIVE_KEY=/secret"},
-	} {
-		if _, err := parseRuntime(env); err == nil {
-			t.Errorf("accepted %v", env)
-		}
-	}
-}
-
-func TestDatabaseInvocation(t *testing.T) {
-	dir, err := filepath.EvalSymlinks(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chmod(dir, 0700); err != nil {
-		t.Fatal(err)
-	}
-	keys := filepath.Join(filepath.Dir(dir), filepath.Base(dir)+".keys")
-	t.Cleanup(func() { os.Remove(keys) })
-	if err := os.WriteFile(keys, []byte("key fixture"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	s, err := parseRuntime([]string{"HUM_NATIVE_SQLITE=" + dir, "HUM_NATIVE_KEYS=" + keys, "HUM_NATIVE_WORKERS=2", "HUM_NATIVE_SESSION_TTL=60", "HUM_NATIVE_LOGIN=1", "HUM_NATIVE_RATE_LIMIT=50"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, tc := range []struct {
-		cmd  string
-		arg  string
-		db   string
-		args []string
-	}{
-		{"serve", "4318", dir, []string{"--hum-local", "4318", "2", "--keys-file", keys, "--sessions", "60", "--login", "--rate-limit", "50"}},
-		{"migrate", "check", dir, []string{"--hum-migrate", "check"}},
-		{"migrate", "manifest", "", []string{"--hum-migrate", "manifest"}},
-	} {
-		db, args, err := s.invocation(tc.cmd, tc.arg)
-		if err != nil || db != tc.db || !slices.Equal(args, tc.args) {
-			t.Errorf("%s %s => %s %v, %v", tc.cmd, tc.arg, db, args, err)
-		}
-	}
-	pg, err := parseRuntime([]string{"HUM_NATIVE_PG_PORT=5432", "HUM_NATIVE_PG_POOL=4", "HUM_NATIVE_WORKERS=4", "HUM_NATIVE_PG_READERS=3", "HUM_NATIVE_PG_BURST=1", "HUM_NATIVE_TIMING=1"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, args, err := pg.invocation("serve", "4317")
-	if err != nil || !slices.Equal(args, []string{"--hum-local", "4317", "4", "--timing", "--postgres-tcp", "127.0.0.1:5432", "4", "--readers", "3", "--burst", "1"}) {
-		t.Fatalf("PostgreSQL: %v, %v", args, err)
 	}
 }

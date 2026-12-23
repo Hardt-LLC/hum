@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -24,13 +25,14 @@ const edge = "/_hum/edge/"
 func addr(port int) string { return fmt.Sprintf("127.0.0.1:%d", port) }
 
 type metrics struct {
-	Port     int    `json:"backendPort"`
-	Active   int    `json:"active"`
-	Draining int    `json:"draining"`
-	Requests uint64 `json:"requests"`
-	Failures uint64 `json:"backendFailures"`
-	Switches uint64 `json:"switches"`
-	Rejected uint64 `json:"rejectedSwitches"`
+	Port     int             `json:"backendPort"`
+	Active   int             `json:"active"`
+	Draining int             `json:"draining"`
+	Requests uint64          `json:"requests"`
+	Failures uint64          `json:"backendFailures"`
+	Switches uint64          `json:"switches"`
+	Rejected uint64          `json:"rejectedSwitches"`
+	Failover failoverMetrics `json:"failover,omitzero"`
 }
 
 type backendSlot struct{ port, pending int }
@@ -42,6 +44,11 @@ type gateway struct {
 	identity     *identity.Service
 	files        *objects.Store
 	transport    http.Transport
+	tlsConfig    *tls.Config
+	auto         *failoverConfig
+	nextAttempt  time.Time    // owned only by the monitor
+	nextFull     [2]time.Time // per-port full probe limits, owned only by the monitor
+	readyUntil   time.Time    // guarded by mu; zero quarantines the active slot
 	mu           sync.Mutex
 	current      *backendSlot
 	stats        metrics
@@ -56,7 +63,17 @@ func newGateway(ctx context.Context, c config) (*gateway, error) {
 	for name, p := range principals {
 		users[name] = p.owner
 	}
-	g := &gateway{host: addr(c.Port), origin: "http://" + addr(c.Port), principals: principals, probe: principals[c.ProbeUser].key}
+	g := &gateway{host: addr(c.Port), origin: "http://" + addr(c.Port), principals: principals, probe: principals[c.ProbeUser].key, auto: c.Failover}
+	if c.TLS != nil {
+		g.tlsConfig, err = c.TLS.serverConfig()
+		if err != nil {
+			return nil, err
+		}
+		g.origin = "https://" + g.host
+	}
+	if c.Failover != nil && !c.Failover.valid(c.Port, c.BackendPort) {
+		return nil, errors.New("failover requires distinct loopback backend ports and a valid deploymentId")
+	}
 	// A fresh connection per dispatch: no idle connection retry, including
 	// when the browser supplied an idempotency header. Never use env proxies.
 	g.transport = http.Transport{DisableKeepAlives: true, DisableCompression: true, ResponseHeaderTimeout: 15 * time.Second, MaxResponseHeaderBytes: 16384}
@@ -73,8 +90,17 @@ func newGateway(ctx context.Context, c config) (*gateway, error) {
 			return nil, err
 		}
 	}
+	if c.Failover != nil {
+		if err := g.validate(ctx, c.Failover.StandbyPort); err != nil {
+			return nil, fmt.Errorf("standby: %w", err)
+		}
+		g.stats.Failover = failoverMetrics{StandbyPort: c.Failover.StandbyPort, State: "healthy", Reason: "startup_validated"}
+	}
 	if err := g.switchTo(ctx, c.BackendPort); err != nil {
 		return nil, err
+	}
+	if g.auto != nil {
+		g.readyUntil = time.Now().Add(sampleFreshness)
 	}
 	return g, nil
 }
@@ -84,7 +110,7 @@ func (g *gateway) failed()           { g.mu.Lock(); g.stats.Failures++; g.mu.Unl
 func (g *gateway) rejected()         { g.mu.Lock(); g.stats.Rejected++; g.mu.Unlock() }
 
 // Neither redirects nor credentials supplied by a browser enter this check.
-func (g *gateway) check(ctx context.Context, port int, route, key, expectedUser string) int {
+func (g *gateway) check(ctx context.Context, port int, route, key, expectedBody string) int {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	r, _ := http.NewRequestWithContext(ctx, "GET", "http://"+addr(port)+route, nil)
@@ -97,9 +123,9 @@ func (g *gateway) check(ctx context.Context, port int, route, key, expectedUser 
 		return 503
 	}
 	defer response.Body.Close()
-	if expectedUser != "" && response.StatusCode == 200 {
+	if expectedBody != "" && response.StatusCode == 200 {
 		name, err := io.ReadAll(io.LimitReader(response.Body, 129))
-		if err != nil || string(name) != expectedUser {
+		if err != nil || string(name) != expectedBody {
 			return 403
 		}
 	}
@@ -109,43 +135,72 @@ func (g *gateway) check(ctx context.Context, port int, route, key, expectedUser 
 	return response.StatusCode
 }
 
-func (g *gateway) ready(ctx context.Context, port int) bool {
-	return g.check(ctx, port, "/edge/ready", "", "") == 401 && g.check(ctx, port, "/edge/ready", g.probe, "") == 204
+func (g *gateway) healthIssue(ctx context.Context, port int) string {
+	if g.check(ctx, port, "/edge/ready", "", "") != 401 || g.check(ctx, port, "/edge/ready", g.probe, "") != 204 {
+		return "readiness_not_confirmed"
+	}
+	if g.auto != nil && g.check(ctx, port, "/edge/deployment", g.probe, g.auto.DeploymentID) != 200 {
+		return "deployment_not_confirmed"
+	}
+	return ""
 }
 
-// Probe before publishing. A request holds one slot until the entire reply
-// has been copied; later switches cannot lose earlier draining generations.
-func (g *gateway) switchTo(ctx context.Context, port int) error {
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	if port < 1 || port > 65535 || addr(port) == g.host || !g.ready(ctx, port) {
-		g.rejected()
-		return errors.New("backend failed the keyed readiness checks")
-	}
-	for user, p := range g.principals {
-		if g.check(ctx, port, "/edge/identity", p.key, user) != 200 {
-			g.rejected()
-			return errors.New("backend did not confirm every native principal")
-		}
+func (g *gateway) publicReady(ctx context.Context) bool {
+	if g.auto == nil {
+		return g.healthIssue(ctx, g.snapshot().Port) == ""
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	return time.Now().Before(g.readyUntil)
+}
+
+// Never dispatch a browser request to a candidate to decide whether it works.
+func (g *gateway) validate(ctx context.Context, port int) error {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	if port < 1 || port > 65535 || addr(port) == g.host || g.healthIssue(ctx, port) != "" {
+		return errors.New("backend failed the keyed readiness or deployment checks")
+	}
+	if g.check(ctx, port, "/edge/identity", "", "") != 401 || g.check(ctx, port, "/edge/subject", "", "") != 401 || g.auto != nil && g.check(ctx, port, "/edge/deployment", "", "") != 401 {
+		return errors.New("backend did not deny anonymous identity or deployment probes")
+	}
+	for user, p := range g.principals {
+		if g.check(ctx, port, "/edge/identity", p.key, user) != 200 || g.check(ctx, port, "/edge/subject", p.key, p.owner) != 200 {
+			return errors.New("backend did not confirm every native principal")
+		}
+	}
+	return ctx.Err()
+}
+
+func (g *gateway) switchTo(ctx context.Context, port int) error {
+	if err := g.validate(ctx, port); err != nil {
+		g.rejected()
+		return err
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.publishLocked(port)
+	return nil
+}
+
+// A request holds its slot until the entire reply has been copied. Later
+// switches cannot lose outstanding requests in earlier draining generations.
+func (g *gateway) publishLocked(port int) {
 	if g.current != nil {
 		if g.current.port == port {
-			return nil
+			return
 		}
 		g.stats.Draining += g.current.pending
 		g.stats.Switches++
 	}
 	g.current = &backendSlot{port: port}
 	g.stats.Port = port
-	return nil
 }
 
 func (g *gateway) begin() *backendSlot {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if g.stats.Active >= 128 {
+	if g.stats.Active >= 128 || g.auto != nil && !time.Now().Before(g.readyUntil) {
 		return nil
 	}
 	g.current.pending++
@@ -183,12 +238,20 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if (p == "/livez" || p == "/readyz") && (r.Method == "GET" || r.Method == "HEAD") {
-		if p == "/readyz" && !g.ready(r.Context(), g.snapshot().Port) {
+		if p == "/readyz" && !g.publicReady(r.Context()) {
 			http.Error(w, "Unavailable", 503)
 			return
 		}
 		w.WriteHeader(204)
 		return
+	}
+	if g.auto != nil {
+		// Do not lend a browser a native probe key to spend the monitor's quota.
+		switch p {
+		case "/edge/ready", "/edge/deployment", "/edge/identity", "/edge/subject":
+			http.NotFound(w, r)
+			return
+		}
 	}
 	files := p == edge+"files" || strings.HasPrefix(p, edge+"files/")
 	observe := p == edge+"metrics"
@@ -213,7 +276,7 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	slot := g.begin()
 	if slot == nil {
-		http.Error(w, "Server busy.", 503)
+		http.Error(w, "Backend unavailable or busy.", 503)
 		return
 	}
 	defer g.end(slot)

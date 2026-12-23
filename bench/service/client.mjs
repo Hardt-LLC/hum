@@ -104,14 +104,13 @@ export function serverTiming(headers) {
   }
   return {queue:distribution(queue), worker:distribution(worker)};
 }
-export function nativeTiming(headers, revision = 'candidate') {
-  assert.ok(headers.length && ['baseline','candidate'].includes(revision), 'Missing native timing samples or invalid revision');
-  const samples = {pool:[], sql:[], commit:[]};
-  if (revision === 'candidate') samples.app = [];
+export function nativeTiming(headers) {
+  assert.ok(headers.length, 'Missing native timing samples');
+  const samples = {pool:[], sql:[], commit:[], app:[]};
   const stages = Object.values(samples);
   for (const header of headers) {
-    const match = /^pool;dur=(\d+\.\d{3}), sql;dur=(\d+\.\d{3}), commit;dur=(\d+\.\d{3})(?:, app;dur=(\d+\.\d{3}))?$/.exec(header);
-    assert.ok(match && (match[4] !== undefined) === (revision === 'candidate'), `Invalid native Server-Timing for ${revision}`);
+    const match = /^pool;dur=(\d+\.\d{3}), sql;dur=(\d+\.\d{3}), commit;dur=(\d+\.\d{3}), app;dur=(\d+\.\d{3})$/.exec(header);
+    assert.ok(match, 'Invalid native Server-Timing');
     for (let i = 0; i < stages.length; i++) {
       const us = Number(match[i+1].replace('.', ''));
       assert.ok(Number.isSafeInteger(us), 'Invalid native timing duration');
@@ -320,7 +319,7 @@ async function trial() {
       const scenario = scenarios[(round - 1 + i) % scenarios.length];
       const untimed = !diagnostic && (native || split || nativeTcp);
       await batch(scenario, warm, clients, false, 0, false, untimed); await verify();
-      const capture = diagnostic ? values => nativeTiming(values, revision || 'candidate') : framework === 'hum' && scenario === 'postgres-crud' && serverTiming;
+      const capture = diagnostic ? nativeTiming : framework === 'hum' && scenario === 'postgres-crud' && serverTiming;
       const m = await batch(scenario, units, clients, true, 0, capture, untimed); await verify();
       const budget = native ? await singleBudget() : split ? splitBudget(await sessions()) : audit ? {...tcp, authentication:await audit()} : tcp;
       if (tcp) {

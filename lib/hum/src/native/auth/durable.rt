@@ -56,7 +56,13 @@ impl Disk {
         // fingerprint, but changing any authority field or key creates a new principal.
         let mut principals = Vec::with_capacity(entries.len());
         for entry in entries {
-            let mapping = format!("{} {} {}", entry.user, entry.roles, std::str::from_utf8(&entry.key).unwrap());
+            let raw = std::str::from_utf8(&entry.key).unwrap();
+            let mut mapping = format!("{} {} {}", entry.user, entry.roles, raw);
+            // Keep the sessions.v1 identifier for an unchanged, unbound key.
+            // A rotation binding adds authority that must not survive remapping.
+            if entry.subject != sha256(format!("hum-account-v1\0{}\0{}", entry.user, raw).as_bytes()) {
+                write!(mapping, " {}", std::str::from_utf8(&entry.subject).unwrap()).unwrap();
+            }
             let id = sha256(mapping.as_bytes());
             if principals.contains(&id) { return Err(invalid()); }
             principals.push(id);

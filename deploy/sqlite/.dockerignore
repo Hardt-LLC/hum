@@ -1,6 +1,8 @@
 *
 !go.mod
 !main.go
+!backup.go
+!backup_test.go
 !process_linux.go
 !cmd/main.go
 !protocol.go

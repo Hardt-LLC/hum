@@ -27,6 +27,10 @@ func backend(t *testing.T, next http.HandlerFunc) int {
 			w.WriteHeader(401)
 			return
 		}
+		if r.URL.Path == "/edge/subject" {
+			fmt.Fprint(w, "171bdf0b95bd2b9630f653f908d6753a58300f8248e102dc477e768801dfd227")
+			return
+		}
 		if r.URL.Path == "/edge/identity" {
 			fmt.Fprint(w, "operator")
 			return
@@ -41,7 +45,7 @@ func backend(t *testing.T, next http.HandlerFunc) int {
 	return s.Listener.Addr().(*net.TCPAddr).Port
 }
 
-func start(t *testing.T, port int) (*gateway, *http.Cookie) {
+func edgeConfig(t *testing.T, port int) config {
 	t.Helper()
 	base, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
@@ -59,6 +63,16 @@ func start(t *testing.T, port int) (*gateway, *http.Cookie) {
 	if err := os.WriteFile(c.KeyFile, []byte("operator files "+strings.Repeat("a", 64)+"\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
+	return c
+}
+
+func start(t *testing.T, port int) (*gateway, *http.Cookie) {
+	t.Helper()
+	return signedGateway(t, edgeConfig(t, port))
+}
+
+func signedGateway(t *testing.T, c config) (*gateway, *http.Cookie) {
+	t.Helper()
 	g, err := newGateway(context.Background(), c)
 	if err != nil {
 		t.Fatal(err)

@@ -152,12 +152,12 @@ impl<S: Snapshot> Handler for &Stored<S> {
     #[unconfined]
     fn response(&mut self, head: &Head<'_>, body: &str, _timing: &mut Option<super::postgres::Timing>, hub: &super::live::Hub) -> Response {
         if matches!(head.method, "GET" | "HEAD" | "OPTIONS") {
-            return checked(head, self.routes.handle_native(&self.live, head.method, head.target, head.media, body, head.user, head.roles, head.session(), |r| r));
+            return checked(head, self.routes.handle_native(&self.live, head.method, head.target, head.media, body, head.caller, |r| r));
         }
         let mut committed = self.committed.lock().unwrap();
         // Restore a candidate, never mutate the published state and then try to undo it.
         let Some(mut next) = S::restore(&committed) else { return Response::error(500, "Invalid state snapshot"); };
-        let response = checked(head, self.routes.handle_local(&mut next, head.method, head.target, head.media, body, head.user, head.roles, head.session()));
+        let response = checked(head, self.routes.handle_local(&mut next, head.method, head.target, head.media, body, head.caller));
         if response.status() >= 400 { return response; }
         let value = next.snapshot();
         if value != *committed {

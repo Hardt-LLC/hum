@@ -496,6 +496,28 @@ mod tests {
     }
 
     #[test]
+    fn thresholds_bind_after_child_filters_and_before_the_parent_cursor() {
+        const LOCAL: Integer = A.integer("local_id");
+        const TITLE: Text = A.text("title");
+        crate::model! { struct Entry(A) { brand: Option<i64> => FK, local: i64 => LOCAL, title: String => TITLE } }
+        let key = ID.matches(FK);
+        let terms = [TITLE.eq("?;雪'"), LOCAL.lt(17)];
+        let stmt = Brand::select().filter(Predicate::related_fewer_than::<Entry>(key, &terms, u32::MAX))
+            .page(Keyset::Id(ID, Some(-4)), Order::Asc, 8).build().unwrap();
+        assert!(stmt.sql.contains("NOT EXISTS (SELECT 1 FROM articles WHERE brands.id = articles.brand_id AND articles.title = ? AND articles.local_id < ? LIMIT 1 OFFSET ?)"));
+        assert_eq!(stmt.params, vec![Json::string("?;雪'"), Json::i64(17), Json::i64(4294967294), Json::i64(-4), Json::i64(8)]);
+        // Even a negated or nested invalid predicate must never broaden a mutation.
+        assert!(B.delete_stmt(vec![Predicate::related_fewer_than::<Entry>(key, &[], 0)]).is_none());
+        assert!(Brand::select().filter(Predicate::related_at_least::<Entry>(key, &[], 0)).build().is_none());
+        assert!(Brand::select().filter(Predicate::related_at_least::<Entry>(key.and(NAME.matches(A.text("absent"))), &[], 2)).build().is_none());
+        assert!(Brand::select().filter(Predicate::related_fewer_than::<Entry>(key, &[NAME.eq("parent")], 2)).build().is_none());
+        let many: Vec<_> = (0..63).map(|_| LOCAL.ge(0)).collect();
+        let query = |n| Brand::select().filter(Predicate::related_at_least::<Entry>(key, &many, n)).limit(1).build();
+        assert!(query(1).is_some());
+        assert!(query(2).is_none(), "the threshold must fit the statement's binding budget");
+    }
+
+    #[test]
     fn a_join_uses_the_non_null_matched_key_not_a_nullable_attribute() {
         let left = A.left_join(B, FK.matches(ID));
         let joined = |json: &str| left.models::<Article, Brand>().run(|_| Some(vec![Json::parse(json).unwrap()]));

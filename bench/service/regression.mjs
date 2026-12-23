@@ -102,7 +102,7 @@ function service(text) {
     if (framework === 'hum' && scenario === 'postgres-crud') check(ops.every(op =>
       ['queue','worker'].every(stage => duration(r.operations[op].server_timing?.[stage]))), `Missing or invalid Server-Timing for ${context}.`);
     if (type === 'timing') for (const op of ops) {
-      const t = r.operations[op].server_timing, stages = revision === 'baseline' ? ['pool','sql','commit'] : ['pool','sql','commit','app'];
+      const t = r.operations[op].server_timing, stages = ['pool','sql','commit','app'];
       check(t && Object.keys(t).length === stages.length && stages.every(stage => duration(t[stage]) &&
         ['p50_us','p95_us','p99_us'].every(q => Number.isSafeInteger(t[stage][q]))), `Missing or invalid native timing for ${context} ${op}.`);
       if (!smoke) {
@@ -214,10 +214,10 @@ function markdown() {
       'A and B are independent runs of the same executable. Order alternates by round. These deltas do not affect the verdict.', '',
       '| Binary | Metric | Round 1 Δ (B vs A) | Round 2 Δ | Round 3 Δ | Median paired Δ |', '|---|---|---:|---:|---:|---:|');
     for (const c of report.codec_controls) out.push(`| ${c.revision} | ${c.metric} | ${c.delta_pct.map(pct).join(' | ')} | ${pct(c.median_delta_pct)} |`);
-    out.push('', '### Native PostgreSQL diagnostics', '', 'Separate instrumented runs, outside the verdict. Median of four p95s (µs). Do not add percentiles. Split Unix is candidate-only; alpha.24 did not emit app duration.', '',
+    out.push('', '### Native PostgreSQL diagnostics', '', 'Separate instrumented runs, outside the verdict. Median of four p95s (µs). Do not add percentiles. Split Unix is candidate-only.', '',
       '| Deployment and revision | Operation | Client | Acquire | SQL | Commit | App |', '|---|---|---:|---:|---:|---:|---:|');
     for (const {framework, revision, operation, samples} of report.native_diagnostics) {
-      const phases = ['pool','sql','commit','app'].map(stage => stage === 'app' && revision === 'baseline' ? '—' : median(samples.map(s => s.server_timing[stage].p95_us)));
+      const phases = ['pool','sql','commit','app'].map(stage => median(samples.map(s => s.server_timing[stage].p95_us)));
       out.push(`| ${framework} ${revision} | ${operation} | ${median(samples.map(s => s.client_p95_us)).toFixed(2)} | ${phases.join(' | ')} |`);
     }
   }

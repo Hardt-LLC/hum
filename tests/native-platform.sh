@@ -38,14 +38,25 @@ cd incidents
 env -i PATH=/nonexistent HUM_NATIVE_SQLITE="$tools/absent" HUM_NATIVE_KEYS="$tools/absent/keys" \
     "$tools/hum" migrate --manifest | jq -e '.[0].id=="sequence"'
 "${cli[@]}" routes --json | jq -e 'any(.[]; .path=="/edge/files" and .method=="GET")'
+standalone=(env -i PATH=/nonexistent .hum/bin/app/app)
+"${standalone[@]}" routes --json | jq -e 'any(.[]; .path=="/edge/subject")'
+"${standalone[@]}" openapi | jq -e '.paths["/api/incidents"].get != null'
+"${standalone[@]}" migrate --manifest | jq -e '.[0].id=="sequence"'
+for setting in HUM_NATIVE_KEY=oops HUM_NATIVE_KEYS= HUM_NATIVE_LOGIN=1 HUM_KEYS=private HUM_NATIVE_WORKERS=01 HUM_NATIVE_PG_READERS=1 HUM_NATIVE_SQLITE="$tools/state"; do
+    if env -i PATH=/nonexistent "$setting" .hum/bin/app/app serve 15416; then exit 1; fi
+    test ! -e "$tools/state/app.sqlite"
+done
 "${cli[@]}" openapi | jq -e '.paths["/api/incidents"].post.responses["201"] != null'
 sql=(env -i PATH=/nonexistent HUM_NATIVE_SQLITE="$tools/state" HUM_NATIVE_KEYS="$key" "$tools/hum")
 "${sql[@]}" migrate --manifest | jq -e 'map(.id) | index("events") != null'
+"${sql[@]}" migrate --plan | jq -e '.applied==0 and .pending[0].id=="sequence" and (.pending[0].sql | startswith("CREATE TABLE"))'
 rc=0; "${sql[@]}" migrate --check || rc=$?
 [[ $rc == 2 && ! -e $tools/state/app.sqlite ]]
 "${sql[@]}" migrate
-"${sql[@]}" migrate --check
-# A hosted program can exit successfully without understanding --hum-migrate.
+ "${sql[@]}" migrate --check
+ "${sql[@]}" migrate --plan | jq -e '.applied==5 and .pending==[]'
+ mkdir -m 700 "$tools/backups" "$tools/restored"
+ # A hosted program can exit successfully without understanding --hum-migrate.
 mkdir -p ../fresh/.hum/bin/app
 cp /bin/true ../fresh/.hum/bin/app/app
 if (cd ../fresh && "${sql[@]}" migrate --check); then exit 1; fi
@@ -58,10 +69,15 @@ start() {
     status=$("${http[@]}" --retry 5 --retry-delay 1 --retry-connrefused -o /dev/null -w '%{http_code}' "$backend/")
     [[ $status == 401 ]]
 }
-start
-"${edge[@]}" serve "$config" & gateway=$!
-"${http[@]}" -f --retry 5 --retry-delay 1 --retry-connrefused "$base/readyz"
-post=("${http[@]}" -b "$tools/secure/cookies" -H "Origin: $base" -o "$work/out" -w '%{http_code}')
+ start
+ if "${sql[@]}" backup "$tools/backups/busy"; then exit 1; fi
+ test ! -e "$tools/backups/busy"
+ printf 'Authorization: Bearer %s\n' "$(cat "$tools/secure/operator")" > "$tools/secure/header"
+ [[ $("${http[@]}" -H "@$tools/secure/header" "$backend/edge/subject") == "$owner" ]]
+ [[ $("${http[@]}" -H "@$tools/secure/header" -o /dev/null -w '%{http_code}' "$backend/edge/deployment") == 503 ]]
+ "${edge[@]}" serve "$config" & gateway=$!
+ "${http[@]}" -f --retry 5 --retry-delay 1 --retry-connrefused "$base/readyz"
+ post=("${http[@]}" -b "$tools/secure/cookies" -H "Origin: $base" -o "$work/out" -w '%{http_code}')
 auth=$base/_hum/edge
 # Submit credentials by file, never in a URL, command line or log.
 printf 'user=operator&password=long-enough-for-a-test' > "$tools/secure/login"
@@ -95,9 +111,15 @@ for i in {1..25}; do
 done
 jq -e '.backendPort==15418 and .rejectedSwitches==1 and .switches==0' "$work/out"
 kill -TERM "$app"; rc=0; wait "$app" || rc=$?; app=
-[[ $rc == 143 ]]
-[[ $("${post[@]}" "$base/readyz") == 503 ]]
-start
+ [[ $rc == 143 ]]
+ [[ $("${post[@]}" "$base/readyz") == 503 ]]
+ snapshot=$tools/backups/incidents.hum
+ "${sql[@]}" backup "$snapshot"
+ if "${sql[@]}" restore "$snapshot"; then exit 1; fi
+ sql=(env -i PATH=/nonexistent HUM_NATIVE_SQLITE="$tools/restored" HUM_NATIVE_KEYS="$key" "$tools/hum")
+ "${sql[@]}" restore "$snapshot"
+ "${sql[@]}" migrate --check
+ start
 [[ $("${post[@]}" "$base/api/incidents/1") == 200 ]]
 jq -e '.incident.revision==2 and (.timeline|map(.actor))==["operator","operator"]' "$work/out"
 [[ $("${post[@]}" -d '' "$auth/revoke") == 303 ]]
@@ -114,9 +136,17 @@ if "${http[@]}" -o /dev/null "$backend/" 2>/dev/null; then exit 1; fi
 # the operator's only application request in this fixed window.
 "${cli[@]}" account rotate operator "$key" > "$tools/secure/operator"
 [[ $("${cli[@]}" account id operator "$key") == "$owner" ]]
+printf 'Authorization: Bearer %s\n' "$(cat "$tools/secure/operator")" > "$tools/secure/header"
+# A corrupted rotation mapping must not silently assign a new identity.
+sidecar=("$key".*.owner)
+mv "${sidecar[0]}" "$tools/secure/binding"
+ln -s "$tools/secure/binding" "${sidecar[0]}"
+if timeout 3 "${sql[@]}" serve 15418; then exit 1; else [[ $? != 124 ]]; fi
+mv -f "$tools/secure/binding" "${sidecar[0]}"
 sed -i 's/"backendPort":15419/"backendPort":15418/' "$config"
-sql=(env -i PATH=/nonexistent HUM_NATIVE_SQLITE="$tools/state" HUM_NATIVE_KEYS="$key" HUM_NATIVE_RATE_LIMIT=1 "$tools/hum")
-start
+ sql=(env -i PATH=/nonexistent HUM_NATIVE_SQLITE="$tools/state" HUM_NATIVE_KEYS="$key" HUM_NATIVE_RATE_LIMIT=1 "$tools/hum")
+ start
+ [[ $("${http[@]}" -H "@$tools/secure/header" "$backend/edge/subject") == "$owner" ]]
 "${edge[@]}" serve "$config" & gateway=$!
 "${http[@]}" -f --retry 5 --retry-delay 1 --retry-connrefused "$base/readyz"
 [[ $("${post[@]}" -c "$tools/secure/cookies" --data-binary "@$tools/secure/login" "$auth/login") == 303 ]]

@@ -644,11 +644,13 @@ test('native PostgreSQL binds text, rolls back refused moves and checks history 
     env.HUM_NATIVE_PG_SOCKET = socket;
     const migrate = (...flags) => docker('./hum', ['migrate','--native','examples/api',...flags], {env});
     assert.match((await migrate('--status')).stdout, /pending\thum-records-v1/);
+    assert.deepEqual(JSON.parse((await migrate('--plan')).stdout), {applied:0, pending:JSON.parse((await migrate('--manifest')).stdout)});
     await assert.rejects(migrate('--check'), {code:2});
     assert.equal(await db("SELECT to_regclass('public.hum_migrations')"), '');
     await migrate();
     await migrate();
     assert.match((await migrate('--check')).stdout, /1 applied, 0 pending/);
+    assert.deepEqual(JSON.parse((await migrate('--plan')).stdout), {applied:1, pending:[]});
     assert.equal(await db('SELECT id FROM hum_migrations'), 'hum-records-v1');
   });
   await t.test('native sessions denied by quota cannot create SQL records', async t => {

@@ -29,13 +29,14 @@ pub struct Database {
 impl Database {
     pub fn new() -> Self { Self { blocked: Rc::new(Cell::new(true)), backend: Backend::Hosted, read_only: true, calls: Cell::new(0) } }
 
+    // Leave the capability blocked until the specific operation has validated its reply.
+    fn charge(&self, write: bool, sql: &str, params: &[Json]) -> Option<()> {
+        if self.blocked.replace(true) { return None; }
+        self.calls.set(crate::dispatch::statement(self.calls.get(), self.read_only, write, sql.len(), params.len())?);
+        Some(())
+    }
+
     fn call(&self, op: &str, sql: &str, params: Vec<Json>) -> Option<Json> {
-        if self.blocked.get() { return None; }
-        // Fail closed even if the handler ignores an oversized call, malformed
-        // reply, unsupported binding, I/O failure, or unexpected result type.
-        self.blocked.set(true);
-        self.calls.set(crate::dispatch::statement(self.calls.get(), self.read_only, op == "execute", sql.len(), params.len())?);
-        if let Backend::Postgres(lease) = &self.backend { return lease.with(|conn| conn.request(self.read_only, op, sql, &params)); }
         let mut payload = String::with_capacity(sql.len() + 24);
         payload.push_str("SQL\t[");
         crate::json::write_string(&mut payload, op);
@@ -61,17 +62,26 @@ impl Database {
     }
 
     fn read_rows(&self, sql: &str, params: Vec<Json>) -> Option<Vec<Json>> {
-        let Json::Array(rows) = self.call("query", sql, params)? else { return None; };
+        self.charge(false, sql, &params)?;
+        let rows = if let Backend::Postgres(lease) = &self.backend {
+            lease.with(|conn| conn.query(self.read_only, sql, &params))?
+        } else {
+            let Json::Array(rows) = self.call("query", sql, params)? else { return None; };
+            rows
+        };
         if rows.len() > 256 { return None; }
         self.blocked.set(false);
         Some(rows)
     }
 
     fn write_rows(&mut self, sql: &str, params: Vec<Json>) -> Result<u32, Response> {
-        if let Some(count) = self.call("execute", sql, params).and_then(|value| value.as_u32()) {
-            self.blocked.set(false);
-            Ok(count)
-        } else { Err(sql_error()) }
+        self.charge(true, sql, &params).ok_or_else(sql_error)?;
+        let count = if let Backend::Postgres(lease) = &self.backend {
+            lease.with(|conn| conn.execute(sql, &params))
+        } else { self.call("execute", sql, params).and_then(|value| value.as_u32()) };
+        let count = count.ok_or_else(sql_error)?;
+        self.blocked.set(false);
+        Ok(count)
     }
 
     /// Read named rows from one static SELECT, binding `?` slots left to right.

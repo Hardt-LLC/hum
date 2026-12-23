@@ -20,6 +20,10 @@ func regular(info os.FileInfo) bool {
 	return info.Mode().IsRegular() && owned(info) && info.Sys().(*syscall.Stat_t).Nlink == 1
 }
 
+func nativeHeader(header *[100]byte) bool {
+	return bytes.Equal(header[:16], []byte(sqliteHeader)) && header[18] == 1 && header[19] == 1 && binary.BigEndian.Uint32(header[68:]) == applicationID
+}
+
 // The bind mount and its contents belong to the caller. A private directory
 // excludes other writers from racing our path checks; the trusted application
 // and operator must not replace database files while a handle is open.
@@ -57,7 +61,7 @@ func inspect(dir, path string) (os.FileInfo, error) {
 		return nil, invalid
 	}
 	var header [100]byte
-	if _, err = io.ReadFull(f, header[:]); err != nil || !bytes.Equal(header[:16], []byte("SQLite format 3\x00")) || header[18] != 1 || header[19] != 1 || binary.BigEndian.Uint32(header[68:]) != applicationID {
+	if _, err = io.ReadFull(f, header[:]); err != nil || !nativeHeader(&header) {
 		return nil, invalid
 	}
 	return actual, nil

@@ -13,9 +13,10 @@ site build.mjs build.sh dispatch.html dispatch.js dispatch-worker.js BUILD.bazel
 site/publisher main.go archives.go demos.go main_test.go
 deploy/rattle notices.patch
 native/cli go.mod go.sum main.go build.go new.go files.go runtime.go accounts.go keys/keys.go exclusive/rename_linux.go exclusive/rename_darwin.go cli_test.go accounts_test.go
-native/edge go.mod go.sum main.go gateway.go gateway_test.go
+native/cli backup.go backup_test.go dev.go dev_diagnostics.go dev_process.go dev_process_darwin.go dev_process_linux.go dev_source.go dev_test.go
+native/edge go.mod go.sum main.go gateway.go gateway_test.go failover.go failover_test.go tls.go tls_test.go
 native/edge/identity service.go store.go oidc.go page.go style.css identity_test.go oidc_test.go
 native/edge/objects store.go input.go local.go fs_linux.go fs_darwin.go s3.go store_test.go s3_test.go
 native package.sh
-tests native-platform.sh native-platform-browser.mjs
+tests native-platform.sh native-platform-browser.mjs native-failover.sh native-dev.sh roster.test.mjs
 site/src main.rt home.rt docs.rt book.rt prose.rt listing.rt

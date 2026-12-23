@@ -75,8 +75,19 @@ func run(args []string, socket, dir string) (int, error) {
 	}
 }
 
+// Hold a shared lock before launching the app, even if it has not opened
+// app.sqlite yet. Recovery takes the exclusive lock on the same directory.
+func runLocked(args []string, socket, dir string) (int, error) {
+	f, err := lockDirectory(dir, syscall.LOCK_SH)
+	if err != nil {
+		return 1, err
+	}
+	defer f.Close()
+	return run(args, socket, dir)
+}
+
 func Container(args []string) (int, error) {
-	return run(args, socketPath, "/state")
+	return runLocked(args, socketPath, "/state")
 }
 
 // Local is linked into the Linux CLI. A random 0700 socket directory keeps
@@ -96,5 +107,5 @@ func Local(dir string, args []string) (int, error) {
 	}
 	defer os.Remove(tmp)
 	socket := filepath.Join(tmp, "s")
-	return run(append(args, "--sqlite-socket", socket), socket, dir)
+	return runLocked(append(args, "--sqlite-socket", socket), socket, dir)
 }

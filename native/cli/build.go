@@ -14,6 +14,15 @@ import (
 )
 
 func build(check bool) error {
+	return checkedBuild(check, func(cmd *exec.Cmd) error {
+		cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stderr, os.Stderr
+		return cmd.Run()
+	}, publishApp)
+}
+
+// Reuse exactly the CLI's toolchain, target selection and verdict checks. Dev
+// owns the command lifecycle and checks its source revision just before rename.
+func checkedBuild(check bool, run func(*exec.Cmd) error, publish func(string) error) error {
 	rattle := os.Getenv("HUM_LOCAL_RATTLE")
 	if runtime.GOOS != "linux" || runtime.GOARCH != "amd64" || !filepath.IsAbs(rattle) {
 		return errors.New("local builds require Linux x86-64, Bazel and HUM_LOCAL_RATTLE pointing to a trusted absolute Rattle checkout")
@@ -55,16 +64,17 @@ func build(check bool) error {
 		args = append(args, "//lib/hum:hum_test")
 	}
 	cmd := exec.Command("bazel", args...)
-	cmd.Stdout = os.Stderr
-	cmd.Stderr = os.Stderr
-	cmd.Stdin = os.Stdin
-	if err := cmd.Run(); err != nil {
+	if err := run(cmd); err != nil {
 		return fmt.Errorf("bazel %s: %w", op, err)
 	}
-	return publishApp(filepath.Join(stage, "hum-bin/app/app"))
+	return publish(filepath.Join(stage, "hum-bin/app/app"))
 }
 
 func publishApp(source string) error {
+	return publishCurrentApp(source, "", nil)
+}
+
+func publishCurrentApp(source, pin string, beforePublish func() error) (err error) {
 	if st, err := os.Stat(source + ".verdict"); err != nil || !st.Mode().IsRegular() || st.Size() == 0 {
 		return errors.New("missing or empty Rattle verdict; previous executable was not changed")
 	}
@@ -111,6 +121,23 @@ func publishApp(source string) error {
 	}
 	if err = errors.Join(err, out.Close()); err != nil {
 		return err
+	}
+	// Link the candidate, never the shared published name. A simultaneous
+	// hum build may replace app immediately after our rename.
+	if pin != "" {
+		if err := r.Link(name, pin); err != nil {
+			return err
+		}
+		defer func() {
+			if err != nil {
+				err = errors.Join(err, r.Remove(pin))
+			}
+		}()
+	}
+	if beforePublish != nil {
+		if err := beforePublish(); err != nil {
+			return err
+		}
 	}
 	return r.Rename(name, "app")
 }

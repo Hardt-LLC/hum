@@ -119,6 +119,16 @@ An event insert failure rolls back the update, including the number allocated fo
 
 For PostgreSQL, generate with `--oncall --postgres`, install the adapter with `npm ci --prefix host --ignore-scripts`, and configure [a dedicated database](postgres.html#configure). To exercise simultaneous writers in the tests, set `HUM_TEST_ONCALL` to a **different, empty disposable database**. Never run tests against application data. A transaction conflict can require a fresh read. A lost response is not proof of rollback: check the register before submitting again.
 
+## Port an access review {#tenants}
+
+For a private service, compare [Roster](roster.html#isolation) rather than On-call. Take one operation: an owner changes a teammate from reviewer to editor.
+
+**Gin or Axum.** Authentication middleware can establish the caller. A route group, extractor or extension alone cannot make a previously fetched role current at commit time. Keep the membership lookup, conditional update and audit insert in one database transaction. Pass the same transaction handle to each repository method; do not fall back to the pool mid-request.
+
+**Django.** A useful starting point is [an atomic block](https://docs.djangoproject.com/en/5.2/topics/db/transactions/#controlling-transactions-explicitly) around an organization-scoped lookup, a revision-filtered update and an audit insert. A user’s global model permissions are not the same as their membership in one organization. Do not catch a database failure inside the block and return a success response.
+
+**Hum.** The SQL handler receives one `&mut Database`. Roster reads the authenticated subject, scopes the lookup, advances the organization revision and requires one changed membership row before writing the event. A failed event insert rolls back the grant. This is application policy, not automatic row-level security. Test a foreign organization, an editor attempting a grant and a repeated revision before moving clients.
+
 ## Add partial navigation last {#visits}
 
 Run `./hum dev` without the environment variable first. Native links, filters and forms work without JavaScript. The HTML form binds the same `Open` type as the API, calls `create`, then redirects to the incident. On a validation error the server returns an editable draft and a [labeled field error](views.html#input-field).

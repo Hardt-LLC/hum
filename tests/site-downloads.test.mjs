@@ -51,12 +51,12 @@ test('published CLI and source archives include reviewed inputs and embed links'
 for (const [example, app] of starters) {
   const cases = [];
   if (app.archive) cases.push([app.archive, false]);
-  if (app.native) cases.push([app.archive ? `native-${app.archive}` : 'native', true]);
+  if (app.native) cases.push([app.native, true]);
   for (const [name, native] of cases) test(`hum-${name}.tar.gz matches a fresh standalone project`, t => {
     const temp = mkdtempSync(join(tmpdir(), 'hum-download-'));
     t.after(() => rmSync(temp, {recursive:true, force:true}));
     const generated = join(temp, 'generated'), downloaded = join(temp, 'downloaded');
-    if (native) execFileSync(join(root, 'hum'), ['new', '--native', ...(app.archive ? [`--${app.archive}`] : []), generated]);
+    if (native) execFileSync(join(root, 'hum'), ['new', '--native', ...(name === 'native' ? [] : [`--${name.slice(7)}`]), generated]);
     else createProject(generated, example);
     unpack(name, downloaded);
     compare(generated, downloaded);

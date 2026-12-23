@@ -52,9 +52,9 @@ function archive(chapters, output) {
     for (const [example, app] of starters) {
       if (app.archive) pack(app.archive, createProject(join(temp, app.archive), example), ['.']);
       if (app.native) {
-        const name = app.archive ? `native-${app.archive}` : 'native';
+        const name = app.native;
         const cwd = join(temp, name);
-        execFileSync(command, ['new', '--native', ...(app.archive ? [`--${app.archive}`] : []), cwd], {env});
+        execFileSync(command, ['new', '--native', ...(name === 'native' ? [] : [`--${name.slice(7)}`]), cwd], {env});
         pack(name, cwd, ['.']);
       }
     }

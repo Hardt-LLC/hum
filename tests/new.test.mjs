@@ -11,7 +11,7 @@ import { cliFiles, createProject } from '../host/new.mjs';
 const generator = fileURLToPath(new URL('../host/new.mjs', import.meta.url));
 const installer = fileURLToPath(new URL('../install-hum.py', import.meta.url));
 const root = fileURLToPath(new URL('../', import.meta.url));
-const version = 'v0.1.0-alpha.25';
+const version = 'v0.1.0-alpha.26';
 
 function archive(dir, base, files) {
   const file = join(dir, 'hum-cli.tar.gz');
@@ -82,14 +82,15 @@ test('native projects work outside the installation without a JavaScript runtime
   const env = {PATH:bin, HOME:home};
   const run = (...args) => execFileSync(join(home, '.local/bin/hum'), ['new', ...args], {cwd:home, env, encoding:'utf8', stdio:'pipe'});
   assert.match(run('--list'), /--native/);
-  for (const [flag, example] of [['', 'native'], ['--api','api'], ['--sql','dispatch'], ['--jobs','jobs'], ['--triage','triage'], ['--relay','relay'], ['--server','server'], ['--oncall','oncall']]) {
+  for (const [flag, example] of [['', 'native'], ['--api','api'], ['--sql','dispatch'], ['--jobs','jobs'], ['--triage','triage'], ['--relay','relay'], ['--server','server'], ['--oncall','oncall'], ['--roster','roster']]) {
     const dir = join(home, `my ${example}`);
     run(...(flag ? [flag] : []), '--native', '--ci', dir);
     accessSync(join(dir, 'hum'), constants.X_OK);
     accessSync(join(dir, '.github/workflows/hum.yml'));
     assert.equal(readFileSync(join(dir,'app/src/main.rt'),'utf8'), readFileSync(join(root, 'examples',example,'src/main.rt'),'utf8'));
     if (example === 'api') accessSync(join(dir,'lib/hum_records/src/lib.rt'));
-    if (['server','dispatch','triage','relay','oncall'].includes(example)) assert.equal(readlinkSync(join(dir,'app/src/app.css')), '../app.css');
+    if (['server','dispatch','triage','relay','oncall','roster'].includes(example)) assert.equal(readlinkSync(join(dir,'app/src/app.css')), '../app.css');
+    if (example === 'roster') accessSync(join(dir,'app/src/pages.rt'));
     if (example === 'relay') {
       assert.equal(readlinkSync(join(dir, 'app/src/app.js')), '../app.js');
       assert.deepEqual(readFileSync(join(dir, 'app/src/app.js')), readFileSync(join(root, 'examples/relay/app.js')));

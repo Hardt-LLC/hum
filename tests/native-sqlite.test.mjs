@@ -54,10 +54,12 @@ test('native SQLite inspects without creating, rolls back a late conflict, and r
   const manifest = JSON.parse((await migrate(clean,'--manifest')).stdout);
   assert.deepEqual(manifest.map(s => s.id), ['notes','sequence','first-id','handoff']);
   assert.match((await migrate(env,'--status')).stdout, /0 applied, 4 pending/);
+  assert.deepEqual(JSON.parse((await migrate(env,'--plan')).stdout), {applied:0, pending:manifest});
   await assert.rejects(migrate(env,'--check'), e => e.code === 2 && /pending\tnotes/.test(e.stdout));
   assert.deepEqual(await readdir(dir), []);
   assert.match((await migrate(env)).stdout, /4 applied, 0 pending/);
   await migrate(env,'--check');
+  assert.deepEqual(JSON.parse((await migrate(env,'--plan')).stdout), {applied:4, pending:[]});
   const text = 'Preserve 007, café & <raw>.';
   await t.test('no partial batch, even after the first update matched', async t => {
     const api = await serve(t, env);
@@ -82,7 +84,7 @@ test('native SQLite inspects without creating, rolls back a late conflict, and r
     assert.equal(db.prepare('SELECT body FROM notes WHERE id=4').get().body, text);
     db.exec("UPDATE hum_migrations SET sql = sql || ' ' WHERE step=1");
   } finally { db.close(); }
-  for (const mode of [['--status'],['--check'],[]]) await assert.rejects(migrate(env,...mode), /SQLite database/);
+  for (const mode of [['--status'],['--check'],['--plan'],[]]) await assert.rejects(migrate(env,...mode), /SQLite database/);
 });
 
 test('native storage never implicitly selects or modifies another database', async t => {

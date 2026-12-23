@@ -82,11 +82,11 @@ func account(args []string) error {
 				case "roles":
 					e.Roles = roles
 				case "rotate":
+					if found {
+						return nil, errors.New("rotation requires one key for this user; distinct accounts cannot be merged")
+					}
 					previous = e
 					if len(args) == 3 {
-						if found && roles != e.Roles {
-							return nil, errors.New("multiple role sets; pass --roles explicitly")
-						}
 						roles = e.Roles
 					}
 				}

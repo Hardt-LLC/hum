@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# On a Linux/amd64 release builder, after exporting the site and On-call.
+# On a Linux/amd64 release builder, after exporting the site, On-call and Roster.
 set -euo pipefail
 [[ $(uname -sm) == 'Linux x86_64' ]]
 export GOWORK=off GOTOOLCHAIN=local
@@ -10,7 +10,7 @@ stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 dist=$stage/hum-linux-amd64
 mkdir -p "$stage/deploy/sqlite" "$stage/native" "$dist/starters" "$dist/licenses"
-cp .hum/site/hum-native{,-server,-api,-sql,-jobs,-triage,-relay,-oncall}.tar.gz "$dist/starters/"
+cp .hum/site/hum-native{,-server,-api,-sql,-jobs,-triage,-relay,-oncall,-roster}.tar.gz "$dist/starters/"
 cp LICENSE "$dist/"
 cp "$(go env GOROOT)/LICENSE" "$dist/licenses/go-LICENSE"
 # Build against the same pinned amalgamation and options as the container.
@@ -42,10 +42,14 @@ for file in hum hum-edge; do
 done
 (
     cd "$dist"
-    env -i PATH=/nonexistent ./hum new --native --oncall incidents
-    mkdir -p incidents/.hum/bin/app
-    cp "$root/.hum/bin/examples/oncall/oncall" incidents/.hum/bin/app/app
-    cp "$root/.hum/bin/rattle-licenses.tar.gz" incidents/
+    for app in oncall roster; do
+        project=$app
+        if [[ $app = oncall ]]; then project=incidents; fi
+        env -i PATH=/nonexistent ./hum new --native "--$app" "$project"
+        mkdir -p "$project/.hum/bin/app"
+        cp "$root/.hum/bin/examples/$app/$app" "$project/.hum/bin/app/app"
+        cp "$root/.hum/bin/rattle-licenses.tar.gz" "$project/"
+    done
 )
 tar -czf "$out/hum-linux-amd64.tar.gz" -C "$stage" hum-linux-amd64
 (cd "$out" && sha256sum hum-linux-amd64.tar.gz)

@@ -338,12 +338,12 @@ impl<A: Handler> Site<'_, A> {
     fn live_post(&mut self, lease: Option<&Lease>, target: &str, origin: &str, body: &str) -> Result<(), u16> {
         if target.starts_with("/_hum/") { return Err(1008); }
         let host = origin.strip_prefix("http://").ok_or(1008u16)?;
-        let (user,roles) = match (self.keys,lease) {
-            (None,None) => ("",""), (Some(keys),Some(lease)) => keys.revalidate(lease,true).map_err(|_| 1008u16)?,
+        let caller = match (self.keys,lease) {
+            (None,None) => crate::http::ANONYMOUS, (Some(keys),Some(lease)) => keys.revalidate(lease,true).map_err(|_| 1008u16)?,
             _ => return Err(1008),
         };
         let head = Head { method:"POST", target, media:"text/plain", length:body.len(), host, origin:Some(origin), ws_key:None,
-            authorization:None, cookie:None, lease:lease.copied(), user, roles, close:false, socket_post:true, objects:None };
+            authorization:None, cookie:None, lease:lease.copied(), caller, close:false, socket_post:true, objects:None };
         let response = self.app.response(&head,body,&mut None,self.hub);
         if response.kind() != "publish" { return Err(if response.status() >= 500 { 1011 } else { 1008 }); }
         Ok(())

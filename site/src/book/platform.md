@@ -1,10 +1,10 @@
 # Linux CLI and browser sign-in
 
-Run On-call, a Rattle website and incident API, with SQLite on a private Linux host. Add a browser gateway for invitations, OpenID Connect and private files. The application still decides who can use each route.
+Run the On-call incident API or [Roster’s organization directory](roster.html) on a private Linux host. A Rattle app can serve PostgreSQL directly. Use the compiled CLI for SQLite, checked development builds and offline recovery. An optional loopback gateway handles browser sign-in and private files.
 
 ## Start the prebuilt service {#run}
 
-On a trusted **x86-64-v3 Linux** machine, download the [Linux bundle](https://github.com/Hardt-LLC/hum/releases/download/v0.1.0-alpha.25/hum-linux-amd64.tar.gz) and [SHA256SUMS](https://github.com/Hardt-LLC/hum/releases/download/v0.1.0-alpha.25/SHA256SUMS) from [alpha.25](https://github.com/Hardt-LLC/hum/releases/tag/v0.1.0-alpha.25). Use a new directory, a regular user and a local filesystem. Keep the applications, build cache and loopback network private. Rattle is experimental; do not expose this example to the Internet.
+On a trusted **x86-64-v3 Linux** machine, download the [Linux bundle](https://github.com/Hardt-LLC/hum/releases/download/v0.1.0-alpha.26/hum-linux-amd64.tar.gz) and [SHA256SUMS](https://github.com/Hardt-LLC/hum/releases/download/v0.1.0-alpha.26/SHA256SUMS) from [alpha.26](https://github.com/Hardt-LLC/hum/releases/tag/v0.1.0-alpha.26). Use a new directory, a regular user and a local filesystem. Keep the applications, build cache and loopback network private. Rattle is experimental; do not expose this example to the Internet.
 
 ```sh
 sha256sum --check --ignore-missing SHA256SUMS &&
@@ -40,7 +40,49 @@ export HUM_LOCAL_RATTLE=/absolute/path/to/rattle
 ../hum routes --json
 ```
 
-`check` builds the project and runs the Hum library tests. `build` skips those tests. Both publish the executable only after a successful build with a nonempty Rattle verdict. Other commands use the last build; they do not compile edits. Use the project launcher for `watch`, model generation, managed packages, container builds and redistribution with updated notices.
+`check` builds the project and runs the Hum library tests. `build` skips those tests. Both publish the executable only after a successful build with a nonempty Rattle verdict. Use the project launcher for model generation, managed packages, container builds and redistribution with updated notices.
+
+## Rebuild on save {#dev}
+
+Inside an editable project with the toolchain configured, run `../hum dev 4317`. For a SQL starter, first set its database and any required keys. The compiled CLI checks the project, watches `app`, `lib` and workspace inputs, and starts a checked revision on loopback. A newer edit cancels an outdated check. The running child uses the executable that passed, even if another terminal runs `build`.
+
+During a check or after a failure, the port serves a `503` diagnostic page instead of the last app. The page refreshes every two seconds. A failed check shows a bounded hint and a source location when available, not raw compiler output. Use `../hum check` in a trusted terminal for the full report. Save a fix to restart. The app itself is not proxied or injected with a reload script; refresh an already open app page manually. Ctrl-C stops the watcher and app. In-memory state resets on restart. Use a disposable development database because startup applies migrations.
+
+`../hum serve` runs the last published build without watching. The portable project launcher’s `./hum watch` is a different workflow: it keeps the previous app serving on compilation failure.
+
+## Run a Rattle executable alone {#standalone}
+
+From `incidents`, inspect the application without any database. For a trusted private PostgreSQL endpoint on loopback, use a dedicated `hum` database and `hum` role. Do not enable trust on a shared machine. Unset SQLite and unrelated hosted options first.
+
+```sh
+app=.hum/bin/app/app
+"$app" routes --json
+"$app" openapi > oncall.json
+"$app" migrate --manifest
+unset HUM_NATIVE_SQLITE
+export HUM_NATIVE_PG_PORT=5432
+"$app" migrate --plan
+"$app" migrate
+"$app" serve 4317
+```
+
+No CLI, gateway or Go database process sits on this request path. The application parses options and owns HTTP, transactions and the wire connection. A memory-only app can use `serve` without a database setting. Native SQLite still needs the compiled supervisor and C engine. Rebuild older programs before using the new CLI. Keep the runtime licenses with any distributed executable.
+
+## Back up and restore SQLite {#backup}
+
+Stop the app and any other database users. From `incidents`, with `HUM_NATIVE_SQLITE` set to its existing private directory and PostgreSQL settings unset, choose a new snapshot name and a separate empty destination:
+
+```sh
+root=$(cd .. && pwd -P)
+mkdir -m 700 "$root/backups" "$root/recovered"
+../hum backup "$root/backups/oncall.hum"
+export HUM_NATIVE_SQLITE="$root/recovered"
+../hum restore "$root/backups/oncall.hum"
+../hum migrate --plan
+../hum migrate --check
+```
+
+Use a trusted local filesystem. Neither command overwrites an existing target. Hum checks the SQLite image and migration history against the built app before publication. A snapshot is a versioned Hum file, not a directly usable SQLite database. The checksum detects damage, not malicious replacement. Encrypt backups separately. Include key bindings, identity records and file storage in a coordinated recovery plan; they are not in this file. Verify restored records before changing the service path. For PostgreSQL use the database’s own backup and recovery tools.
 
 Choose one of the [native starters](native.html#project). For PostgreSQL, unset `HUM_NATIVE_SQLITE` and set `HUM_NATIVE_PG_PORT` for an isolated [loopback database](native.html#local-rattle). The compiled CLI accepts worker, pool, reader, burst and [timing](native.html#timing) settings. The direct connection does not negotiate passwords or TLS. Do not grant trust to other local users. SQLite owns one database exclusively; use PostgreSQL for overlapping deployments.
 
@@ -78,7 +120,7 @@ Visit `/_hum/edge/account` to sign out, revoke all your browser sessions or chan
 
 Keep exactly one [native key](native.html#accounts) per user. The gateway supplies a bearer key to Rattle, never a caller's cookie or role headers. All signed-in operators share the incident queue. Only `files` can transfer personal files and only `ops` can read gateway metrics. Neither role grants access to another user's files.
 
-Stop both processes before changing keys or roles. Use the **compiled CLI** for rotation: `./hum account rotate operator "$root/secure/keys" > /dev/null`. This keeps the account ID, password and private files. Back up the entire private key directory, including the `.owner` files. Hand-editing a credential or rotating with the Bash launcher does not preserve this binding. Removing and re-adding a username creates a new account ID, without deleting the old records. Avoid reusing names: the application timeline records usernames, not account IDs.
+Stop both processes before changing keys or roles. Run `./hum account rotate operator "$root/secure/keys" > /dev/null` from the bundle root. This keeps the account ID, password and private files. Back up the entire private key directory, including the `.owner` files. Hand-editing a credential does not preserve this binding. Removing and re-adding a username creates a new account ID without deleting the old records. Avoid reusing names: the incident timeline records usernames, not account IDs.
 
 ## Sign in with OpenID Connect {#oidc}
 
@@ -112,14 +154,28 @@ Each upload accepts up to 32 MiB plus 16 KiB of multipart overhead. Four transfe
 
 **S3-compatible storage.** Replace `objects.directory` with `objects.s3`. Set `endpoint` to the service origin without a path, `bucket` to an existing private bucket, `region`, `accessKeyId`, `secretAccessKey` and optionally `sessionToken`. Use HTTPS except for a disposable server on `http://127.0.0.1`. Explicit credentials need object reads and conditional writes under `hum-edge/v1/`. The backend must support path-style requests, Signature Version 4, object metadata and `If-None-Match: *`. Hum does not create buckets or change ACLs. A signed upload spools to a private temporary file while hashing, then sends a single PUT; reserve local space even with S3. Switching backends does not migrate files.
 
+## Use TLS on loopback {#tls}
+
+Add `"tls":{"certFile":"/srv/private/loopback.crt","keyFile":"/srv/private/loopback.key"}` to the gateway configuration. Use absolute paths, caller-owned `0700` directories and regular, single-link `0400` or `0600` PEM files. Supply a matching key and a valid server certificate for **IP address 127.0.0.1** with the served chain in leaf-first order. Install trust in the client; do not bypass certificate verification.
+
+Restart, open `https://127.0.0.1:4317/` and register the HTTPS callback with the identity provider. The gateway accepts TLS 1.2 or later on this listener, checks the HTTPS origin and marks cookies Secure. There is no HTTP redirect, ACME client or certificate hot reload. The private hop to each Rattle listener remains HTTP. This does not enable database TLS.
+
 ## Switch listeners without replaying writes {#switch}
 
 `GET /livez` checks the gateway. `GET /readyz` requires the app to reject an anonymous probe with `401` and answer a keyed database check with `204`. An operator with `ops` can inspect `/_hum/edge/metrics` for the active port, requests, active and draining counts, backend failures, accepted switches and rejected switches. A metrics request itself counts as active.
 
 For a rolling update, run two compatible On-call builds against the **same PostgreSQL database** and key file. Check the migration history first. Do not run two listeners on one SQLite directory. Start the next build on a new private loopback port and test it directly. In `secure/edge.json` change **only** `backendPort`, preserve its private mode, then send `SIGHUP` to the gateway process.
 
-The gateway probes the candidate before routing new requests. It checks readiness and requires `GET /edge/identity` to return the exact username as plain text for every configured key. Review roles and schema compatibility separately. A failed check leaves the old listener active. Existing requests finish on their original listener; wait for the expected `backendPort` and `draining: 0` before stopping it. To switch back, restore the previous port and signal again while the previous build and schema are compatible. This changes routing, not database contents. Never reuse a port for an untrusted process.
+The gateway checks readiness and requires `/edge/identity` and `/edge/subject` to reject anonymous access and return the exact username and stable ID for each key. Both listeners must have the same rotation bindings. Rebuild older backends before upgrading the gateway. Review grants and schema compatibility separately. Failed validation leaves the original manual listener active. Existing requests finish there; wait for the new `backendPort` and `draining: 0` before stopping it. To switch back, restore the previous port and signal again. This changes routing, not database contents. Never reuse a port for an untrusted process.
 
-With `HUM_NATIVE_RATE_LIMIT` enabled, On-call uses `Native::probe_paths` to give the two startup and readiness paths a shared allowance of 240 requests per minute per process. This applies only to bodyless, exact machine-key GETs, without a query or upgrade. File and metrics policy checks use the normal per-key allowance. Poll `/livez` for process checks without touching storage.
+For a custom app, use `Router::edge_probes` with a database check and `Native::edge_probes()` as in [On-call](https://github.com/Hardt-LLC/hum/blob/main/examples/oncall/src/main.rt). Add the `/edge/metrics` and optional `/edge/files` role policies separately. With rate limits enabled the four exact, bodyless machine-key GET probes share 480 requests per minute per process. Queries, upgrades, file and metrics policy checks do not get this allowance. The gateway accepts ordinary HTTP requests with explicit lengths up to 64 KiB. Use the [native listener](streams.html#native-relay) directly for WebSocket upgrades and long-lived streams.
 
-The gateway does not retry uncertain writes or automatically fail over. After a lost response, read the incident and timeline before resubmitting. A backend restart on the same port preserves gateway sessions. A gateway restart does not. For your own app, implement the keyed GET policies `/edge/ready`, `/edge/identity`, `/edge/files` and `/edge/metrics` as in [On-call](https://github.com/Hardt-LLC/hum/blob/main/examples/oncall/src/main.rt). The gateway handles ordinary HTTP requests with explicit lengths up to 64 KiB, not WebSocket upgrades or long-lived streams. Use the [native listener](streams.html#native-relay) directly for Relay.
+## Fail over between listeners {#failover}
+
+This switches application processes, not PostgreSQL primaries. Use one writable PostgreSQL database, the same key directory and compatible app builds. Give the database a unique marker, for example `ALTER DATABASE hum SET hum.deployment_id = 'incident-west';`, then restart both listeners to pick it up. A matching label is an operator assertion, not proof that two databases have identical contents. Never reuse a marker on an independent clone.
+
+Keep `backendPort` as the preferred starting port. Add `"failover":{"standbyPort":4319,"deploymentId":"incident-west"}` to the private configuration. Run both listeners before starting the gateway. Both must pass full validation including `/edge/deployment`, which checks the marker, standby state and default read-only setting. SQLite cannot participate. Do not combine this mode with manual `SIGHUP` switches.
+
+The monitor waits two seconds between samples. The first failed active sample stops new dispatches with `503`; a sample older than 12 seconds also blocks admission. Already admitted requests finish on their original listener. Three consecutive failures trigger a full standby check. Recovery also requires full validation. Full checks are spaced at least 30 seconds apart per listener after startup, so a rejected candidate can extend the outage. A successful switch does not automatically switch back when the old port returns.
+
+`/readyz` uses the latest monitor result without issuing more backend probes; `/livez` stays independent. After recovery, inspect `failover.state`, `reason`, `activeProbeFailures`, `candidateRejections` and `lastActiveFailureReason` in the authenticated metrics. Metrics also fail closed while dispatch is blocked. Gateway sessions survive listener switches, not gateway restarts. The gateway never replays a write. Read the incident or audit history after a lost response before submitting again.

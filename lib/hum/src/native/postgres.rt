@@ -14,7 +14,7 @@ use std::io;
 use std::rc::Rc;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
-use wire::{Command, Connection};
+use wire::{Command, Connection, Control};
 
 fn allowed(op: &str, tokens: &str) -> bool {
     let mut words = tokens.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').filter(|s| !s.is_empty()).peekable();
@@ -115,23 +115,26 @@ fn batch_fits(writes: &[(&str, Vec<Json>)]) -> bool {
 
 impl Connection {
 
-    pub(crate) fn request(&mut self, read: bool, op: &str, sql: &str, params: &[Json]) -> Option<Json> {
-        if !fits(op, sql, params) { return None; }
-        let reply = self.statement(read, op, sql, params)?;
-        if self.state != b'T' { return None; }
+    pub(crate) fn query(&mut self, read: bool, sql: &str, params: &[Json]) -> Option<Vec<Json>> {
+        if !fits("query", sql, params) { return None; }
+        let reply = self.statement(read, "query", sql, params)?;
         match reply.command {
-            Command::Selected(n) if op == "query" && reply.columns && n as usize == reply.rows.len() => Some(Json::Array(reply.rows)),
-            Command::Changed(n) if op == "execute" && !reply.columns => Some(Json::u32(n)),
+            Command::Selected(n) if reply.columns && n as usize == reply.rows.len() => Some(reply.rows),
             _ => None,
         }
+    }
+
+    pub(crate) fn execute(&mut self, sql: &str, params: &[Json]) -> Option<u32> {
+        if !fits("execute", sql, params) { return None; }
+        let reply = self.statement(false, "execute", sql, params)?;
+        match reply.command { Command::Changed(n) if !reply.columns => Some(n), _ => None }
     }
 
     fn finish(&mut self, response: Response, failed: bool, read: bool, timing: &mut Option<Timing>) -> Response {
         let commit = dispatch::commit_sql(response.status(), failed, self.state == b'T');
         if self.state == b'T' || self.state == b'E' {
             let start = timing.as_ref().map(|_| Instant::now());
-            let result = if commit { self.control("COMMIT", Command::Commit, b'I') }
-                else { self.control("ROLLBACK", Command::Rollback, b'I') };
+            let result = self.control(if commit { Control::Commit } else { Control::Rollback });
             if let (Some(t), Some(at)) = (timing.as_mut(), start) {
                 t.end = Some((if commit { "commit" } else { "rollback" }, nanos(at)));
             }
@@ -159,8 +162,7 @@ impl Connection {
 // Use the hosted adapter's advisory lock and append-only history. Never adopt
 // an unrelated database, even if it happens to contain a table of that name.
 fn migrate(conn: &mut Connection, steps: &[(&str, &str)], apply: bool) -> Option<usize> {
-    let begin = if apply { "BEGIN ISOLATION LEVEL READ COMMITTED" } else { "BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY" };
-    conn.control(begin, Command::Begin, b'T')?;
+    conn.control(if apply { Control::Apply } else { Control::Verify })?;
     conn.exchange("SELECT 1 AS locked FROM pg_advisory_xact_lock(1215655219, 1)", &[])?;
     let catalog = conn.exchange("SELECT 1 AS valid FROM pg_class WHERE relnamespace='public'::regnamespace AND relname='hum_migrations'
         AND relkind='r' AND relpersistence='p' AND NOT (relispartition OR relhassubclass OR relhasrules OR relhastriggers OR relrowsecurity)
@@ -171,7 +173,7 @@ fn migrate(conn: &mut Connection, steps: &[(&str, &str)], apply: bool) -> Option
             OR EXISTS (SELECT FROM pg_namespace WHERE nspname NOT IN ('public','information_schema') AND left(nspname,3)<>'pg_')", &[])?;
         if !occupied.rows.is_empty() { return None; }
         if !apply {
-            conn.control("COMMIT", Command::Commit, b'I')?;
+            conn.control(Control::Commit)?;
             return Some(0);
         }
         conn.exchange("CREATE TABLE public.hum_migrations (step integer PRIMARY KEY, id text UNIQUE NOT NULL, sql text NOT NULL)", &[])?;
@@ -213,7 +215,7 @@ fn migrate(conn: &mut Connection, steps: &[(&str, &str)], apply: bool) -> Option
             conn.exchange("INSERT INTO public.hum_migrations(step,id,sql) VALUES ($1,$2,$3)", &values)?;
         }
     }
-    conn.control("COMMIT", Command::Commit, b'I')?;
+    conn.control(Control::Commit)?;
     Some(if apply { steps.len() } else { history.rows.len() })
 }
 
@@ -259,18 +261,19 @@ type Slot = Option<Box<Connection>>;
 struct Available {
     slots: [VecDeque<Box<Connection>>; 3],
     vacant: [usize; 3],
-    waiters: Vec<(usize, Group)>,
+    waiters: VecDeque<(usize, Group)>,
     grants: Vec<Option<(Group, Slot)>>,
 }
 
 impl Available {
     fn new(sizes: [usize; 3], workers: usize) -> Self {
-        Self { slots: sizes.map(VecDeque::with_capacity), vacant: [0; 3], waiters: Vec::with_capacity(workers),
+        Self { slots: sizes.map(VecDeque::with_capacity), vacant: [0; 3], waiters: VecDeque::with_capacity(workers),
             grants: (0..workers).map(|_| None).collect() }
     }
 
     fn take(&mut self, group: Group) -> Option<(Group, Slot)> {
-        // Do not strand a live session when PostgreSQL refuses new logins.
+        // Rotate live sessions within each class so steady traffic does not
+        // starve a backend until idle_session_timeout. Reconnect only if needed.
         for eligible in [group, Group::Flex] {
             if let Some(conn) = self.slots[eligible as usize].pop_front() { return Some((eligible, Some(conn))); }
         }
@@ -285,7 +288,8 @@ impl Available {
     // flexible grant. Assign before waking; never race a fresh checkout.
     fn give(&mut self, group: Group, slot: Slot) -> Option<usize> {
         if let Some(i) = self.waiters.iter().position(|(_, wanted)| group == Group::Flex || group == *wanted) {
-            let (worker, _) = self.waiters.remove(i);
+            // Removing the head is constant-time even with a full writer queue.
+            let (worker, _) = self.waiters.remove(i).unwrap();
             self.grants[worker] = Some((group, slot));
             Some(worker)
         } else {
@@ -318,7 +322,7 @@ impl Pool {
     fn take(&self, worker: usize, group: Group) -> Option<(Group, Slot)> {
         let mut state = self.available.lock().unwrap();
         if let Some(slot) = state.take(group) { return Some(slot); }
-        state.waiters.push((worker, group));
+        state.waiters.push_back((worker, group));
         let (mut state, _) = self.changed[worker].wait_timeout_while(state, Duration::from_secs(2), |s| s.grants[worker].is_none()).unwrap();
         // A worker has only one outstanding checkout. A concurrent grant wins.
         if let Some(slot) = state.grants[worker].take() { return Some(slot); }
@@ -457,14 +461,15 @@ impl Supply {
             Some(Session::Ready(group, mut connection)) => {
                 let saving = response.kind() == "upload" && !failed && connection.state == b'T';
                 // Only publishing transactions need a shared order across independent connections.
-                let reply = if response.kind() == "publish" {
-                    let _order = hub.publishing.lock().unwrap();
-                    hub.committed(connection.finish(response, failed, read, timing))
-                } else { connection.finish(response, failed, read, timing) };
+                let publishing = (response.kind() == "publish").then(|| hub.publishing.lock().unwrap());
+                let reply = connection.finish(response, failed, read, timing);
+                self.release(group, connection);
+                // Commit order is protected through publication, but waking a
+                // subscriber or marking a lost upload no longer holds a permit.
+                if publishing.is_some() { return hub.committed(reply); }
                 if saving && reply.status() == 503 {
                     if let Some(transfer) = head.and_then(|h| h.objects.as_ref()) { transfer.lost_commit(); }
                 }
-                self.release(group, connection);
                 reply
             },
         }
@@ -475,7 +480,7 @@ impl Handler for Lane<'_> {
     fn response(&mut self, head: &Head<'_>, body: &str, timing: &mut Option<Timing>, hub: &super::live::Hub) -> Response {
         let routes = self.routes;
         self.supply.transaction(Some(head), self.timed, timing, hub, |db| {
-            checked(head, routes.handle_local(db, head.method, head.target, head.media, body, head.user, head.roles, head.session()))
+            checked(head, routes.handle_local(db, head.method, head.target, head.media, body, head.caller))
         })
     }
 }

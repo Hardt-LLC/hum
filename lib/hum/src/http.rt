@@ -67,7 +67,18 @@ fn valid_role(role: &str) -> bool {
     !role.is_empty() && role.len() <= 48 && role.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
+#[derive(Clone, Copy)]
 pub(crate) enum SessionKind { Browser, Native, NativeBrowser }
+
+#[derive(Clone, Copy)]
+pub(crate) struct Caller<'a> {
+    pub user: &'a str,
+    pub roles: &'a str,
+    pub subject: &'a str,
+    pub session: Option<SessionKind>,
+}
+
+pub(crate) const ANONYMOUS: Caller<'static> = Caller { user: "", roles: "", subject: "", session: None };
 
 pub struct Request {
     method: &'static str,
@@ -75,6 +86,7 @@ pub struct Request {
     params: Data,
     user: String,
     roles: String,
+    subject: String,
     session: Option<SessionKind>,
     request_id: String,
     body: Body,
@@ -91,6 +103,12 @@ impl Request {
     /// The serving transport supplies the authenticated principal, not request data.
     pub fn user(&self) -> Option<&str> {
         if self.user.is_empty() { None } else { Some(&self.user) }
+    }
+
+    /// Stable native account ID, independent of display name or current roles.
+    /// Hosted identities, anonymous requests and direct `handle` calls have none.
+    pub fn subject(&self) -> Option<&str> {
+        if self.subject.is_empty() { None } else { Some(&self.subject) }
     }
 
     /// Roles come from the serving transport's trusted mapping, never from form fields.
@@ -311,6 +329,7 @@ type OnError<S> = fn(&S, &Request, &Response) -> Option<Response>;
 
 enum ReadAction<S> {
     Plain(fn(&S, &Request) -> Response),
+    Ready(fn(&S) -> bool),
     Fallible(fn(&S, &Request) -> Result<Response, Response>),
     Document(Box<Response>),
     Explorer(Box<Json>),
@@ -335,6 +354,8 @@ impl<S> Call<'_, S> {
     fn handle(&mut self, request: &Request) -> Response {
         match self {
             Self::Read(s, ReadAction::Plain(handler)) => (*handler)(*s, request),
+            Self::Read(s, ReadAction::Ready(check)) => if (*check)(*s) { Response::empty(204) }
+                else { Response::error(503, "Database unavailable") },
             Self::Read(s, ReadAction::Fallible(handler)) => (*handler)(*s, request).unwrap_or_else(|error| error),
             Self::Read(_, ReadAction::Document(page)) => (**page).clone(),
             Self::Read(_, ReadAction::Explorer(spec)) => crate::openapi::explore(spec, request.query()),
@@ -661,27 +682,55 @@ impl<S> Routes<S> {
     }
 }
 
+impl Router<crate::Database> {
+    /// Register private gateway challenges alongside an application-specific schema check.
+    /// The deployment marker is read through the actual PostgreSQL session, never HTTP.
+    pub fn edge_probes(&mut self, ready: fn(&crate::Database) -> bool) {
+        self.group("/edge", |edge| {
+            edge.require(Policy::User);
+            edge.add(0, "/ready", Action::Read(ReadAction::Ready(ready)));
+            edge.read("/identity", |_, req| Response::text(200, req.user().unwrap()));
+            edge.read("/subject", |_, req| match req.subject() {
+                Some(id) => Response::text(200, id),
+                None => Response::error(403, "Native account required"),
+            });
+            edge.read("/deployment", |db, _| {
+                if matches!(&db.backend, crate::sql::Backend::Postgres(_)) {
+                    // The probe itself runs in a read-only transaction. Check the
+                    // backend defaults, not transaction_read_only for this GET.
+                    if let Ok(rows) = db.query("SELECT current_setting('hum.deployment_id', true) AS deployment WHERE current_setting('in_hot_standby', true) = 'off' AND current_setting('default_transaction_read_only') = 'off'", vec![]) {
+                        if let Some(value) = rows.first().and_then(|row| row.get("deployment")).and_then(Json::as_str) {
+                            if !value.is_empty() && value.len() <= 128 { return Response::text(200, value); }
+                        }
+                    }
+                }
+                Response::error(503, "No deployment marker")
+            });
+        });
+    }
+}
+
 impl<S> Router<S> {
     /// Dispatch without a socket. Supply the bare media type, not its charset parameters.
     pub fn handle(&mut self, method: &str, target: &str, content_type: &str, body: &str) -> Response {
-        self.dispatch(method, target, "", None, "", "", false, content_type, body)
+        self.dispatch(method, target, ANONYMOUS, "", false, content_type, body)
     }
 
-    pub(crate) fn dispatch(&mut self, method: &str, target: &str, user: &str, session: Option<SessionKind>, roles: &str, id: &str, trusted_upload: bool, content_type: &str, body: &str) -> Response {
-        self.routes.dispatch(State::Local(&mut self.state), method, target, user, session, roles, id, trusted_upload, content_type, body, |r| r)
+    pub(crate) fn dispatch(&mut self, method: &str, target: &str, caller: Caller<'_>, id: &str, trusted_upload: bool, content_type: &str, body: &str) -> Response {
+        self.routes.dispatch(State::Local(&mut self.state), method, target, caller, id, trusted_upload, content_type, body, |r| r)
     }
 }
 
 impl<S> Routes<S> {
-    pub(crate) fn handle_local(&self, state: &mut S, method: &str, target: &str, content_type: &str, body: &str, user: &str, roles: &str, session: Option<SessionKind>) -> Response {
-        self.dispatch(State::Local(state), method, target, user, session, roles, "", true, content_type, body, |r| r)
+    pub(crate) fn handle_local(&self, state: &mut S, method: &str, target: &str, content_type: &str, body: &str, caller: Caller<'_>) -> Response {
+        self.dispatch(State::Local(state), method, target, caller, "", true, content_type, body, |r| r)
     }
 
-    pub(crate) fn handle_native(&self, state: &RwLock<S>, method: &str, target: &str, content_type: &str, body: &str, user: &str, roles: &str, session: Option<SessionKind>, on_write: impl FnOnce(Response) -> Response) -> Response {
-        self.dispatch(State::Shared(state), method, target, user, session, roles, "", true, content_type, body, on_write)
+    pub(crate) fn handle_native(&self, state: &RwLock<S>, method: &str, target: &str, content_type: &str, body: &str, caller: Caller<'_>, on_write: impl FnOnce(Response) -> Response) -> Response {
+        self.dispatch(State::Shared(state), method, target, caller, "", true, content_type, body, on_write)
     }
 
-    fn dispatch(&self, state: State<'_, S>, method: &str, target: &str, user: &str, session: Option<SessionKind>, roles: &str, id: &str, trusted_upload: bool, content_type: &str, body: &str, on_write: impl FnOnce(Response) -> Response) -> Response {
+    fn dispatch(&self, state: State<'_, S>, method: &str, target: &str, caller: Caller<'_>, id: &str, trusted_upload: bool, content_type: &str, body: &str, on_write: impl FnOnce(Response) -> Response) -> Response {
         if target.len() > 4096 { return Response::error(414, "Target too long"); }
         let bodyless = matches!(method, "GET" | "HEAD" | "OPTIONS");
         if body.contains('\0') || (bodyless && !body.is_empty()) { return Response::error(400, "Unexpected body"); }
@@ -712,8 +761,8 @@ impl<S> Routes<S> {
         // Selection already resolved the verb. HEAD borrows its GET handler,
         // but guards and handlers must still observe the original method.
         let method = if method == "HEAD" { "HEAD" } else { METHODS[endpoint.method as usize] };
-        let mut request = Request { method, route, params, user: user.to_string(), roles: roles.to_string(),
-            session, request_id: id.to_string(), body, context: Context { values: Vec::new() } };
+        let mut request = Request { method, route, params, user: caller.user.to_string(), roles: caller.roles.to_string(),
+            subject: caller.subject.to_string(), session: caller.session, request_id: id.to_string(), body, context: Context { values: Vec::new() } };
         let (mut response, denied) = match &endpoint.action {
             Action::Read(action) => state.read(|s| endpoint.invoke(&self.global, Call::Read(s, action), &mut request)),
             Action::Write(action) => state.write(|s| {
@@ -797,7 +846,8 @@ impl<S> Router<S> {
             },
             None => "",
         };
-        Some(self.dispatch(method.as_ref(), target.as_ref(), user.as_ref(), session.then_some(SessionKind::Browser), roles, id, !id.is_empty(), content_type.as_ref(), body.as_ref()))
+        let caller = Caller { user: user.as_ref(), roles, subject: "", session: session.then_some(SessionKind::Browser) };
+        Some(self.dispatch(method.as_ref(), target.as_ref(), caller, id, !id.is_empty(), content_type.as_ref(), body.as_ref()))
     }
 
     /// Reserve stdout for the host protocol. Each input line gets exactly one reply.

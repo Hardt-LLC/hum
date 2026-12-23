@@ -229,7 +229,7 @@ pub struct Predicate<'a>(Condition<'a>);
 enum Condition<'a> {
     Test(Column, &'static str, Option<Value<'a>>),
     Group(&'a [Predicate<'a>], &'static str),
-    Exists(JoinKeys, Table, &'static [Column], &'a [Predicate<'a>], bool),
+    Related { key: JoinKeys, table: Table, columns: &'static [Column], filters: &'a [Predicate<'a>], minimum: u32, absent: bool },
 }
 
 impl<'a> Predicate<'a> {
@@ -240,11 +240,21 @@ impl<'a> Predicate<'a> {
     /// Test for a child whose key equals the parent's key and satisfies every filter.
     /// With no child filters, any matching child suffices.
     pub fn exists<C: Model>(key: impl Into<JoinKeys>, filters: &'a [Self]) -> Self {
-        Self(Condition::Exists(key.into(), C::TABLE, C::COLUMNS, filters, false))
+        Self::related_at_least::<C>(key, filters, 1)
     }
     /// The complement of `exists`, including parents without children.
     pub fn not_exists<C: Model>(key: impl Into<JoinKeys>, filters: &'a [Self]) -> Self {
-        Self(Condition::Exists(key.into(), C::TABLE, C::COLUMNS, filters, true))
+        Self::related_fewer_than::<C>(key, filters, 1)
+    }
+
+    /// Match a parent with at least `minimum` related rows satisfying all child filters.
+    /// Both halves of a composite key are required. Zero is not a valid threshold.
+    pub fn related_at_least<C: Model>(key: impl Into<JoinKeys>, filters: &'a [Self], minimum: u32) -> Self {
+        Self(Condition::Related { key: key.into(), table: C::TABLE, columns: C::COLUMNS, filters, minimum, absent: false })
+    }
+    /// Complement of `related_at_least`, including parents with no matching child rows.
+    pub fn related_fewer_than<C: Model>(key: impl Into<JoinKeys>, filters: &'a [Self], minimum: u32) -> Self {
+        Self(Condition::Related { key: key.into(), table: C::TABLE, columns: C::COLUMNS, filters, minimum, absent: true })
     }
 
     fn write(&self, stmt: &mut Statement, owns: &dyn Fn(Column) -> bool, leaves: &mut usize, depth: u8) -> Option<()> {
@@ -256,10 +266,10 @@ impl<'a> Predicate<'a> {
                 stmt.sql.push_str(op);
                 if let Some(v) = value { v.bind(&mut stmt.params)?; }
             }
-            Condition::Exists(key, table, columns, filters, absent) => {
+            Condition::Related { key, table, columns, filters, minimum, absent } => {
                 // Each correlation equality consumes one leaf in the outer query's budget.
                 let width = if key.second.is_some() { 2 } else { 1 };
-                if *leaves + width > 64 || depth == 16 || filters.len() > 64 - width ||
+                if *minimum == 0 || *leaves + width > 64 || depth == 16 || filters.len() > 64 - width ||
                     !key.valid(key.first.0.table, *table) || !table.columns(columns, |c| *c) ||
                     !key.all(|pair| owns(pair.0) && model::declared(columns, pair.1)) { return None; }
                 *leaves += width;
@@ -270,6 +280,12 @@ impl<'a> Predicate<'a> {
                 for filter in filters.iter() {
                     stmt.sql.push_str(" AND ");
                     filter.write(stmt, &child_owns, leaves, depth + 1)?;
+                }
+                // Presence of an Nth match is independent of row order. Do not count
+                // an entire high-fanout relation when only a threshold was requested.
+                if *minimum > 1 {
+                    stmt.sql.push_str(" LIMIT 1 OFFSET ?");
+                    Value::Integer(i64::from(*minimum - 1)).bind(&mut stmt.params)?;
                 }
                 stmt.sql.push(')');
             }

@@ -11,7 +11,21 @@ const LIMIT: usize = 65536;
 const SAFE: i64 = 9007199254740991;
 
 #[derive(PartialEq, Eq)]
-pub(super) enum Command { Begin, Commit, Rollback, Selected(u32), Changed(u32), Other }
+pub(super) enum Command { Selected(u32), Changed(u32), Other }
+
+pub(super) enum Control { Apply, Verify, Commit, Rollback }
+
+impl Control {
+    // Complete simple Query frames. There are no application values here.
+    fn wire(self) -> (&'static [u8], &'static [u8], u8) {
+        match self {
+            Self::Apply => (b"Q\0\0\0\x29BEGIN ISOLATION LEVEL READ COMMITTED\0", b"BEGIN\0", b'T'),
+            Self::Verify => (b"Q\0\0\0\x33BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY\0", b"BEGIN\0", b'T'),
+            Self::Commit => (b"Q\0\0\0\x0bCOMMIT\0", b"COMMIT\0", b'I'),
+            Self::Rollback => (b"Q\0\0\0\x0dROLLBACK\0", b"ROLLBACK\0", b'I'),
+        }
+    }
+}
 
 pub(super) struct ResultSet {
     pub command: Command,
@@ -141,24 +155,17 @@ impl<'a> Frame<'a> {
     }
 }
 
-// Consume exactly one terminated tag. Never allocate a String for transaction
-// acknowledgements or carry an unchecked row count out of the wire decoder.
+// Consume exactly one terminated tag. Never carry an unchecked row count
+// out of the wire decoder.
 fn command(mut frame: Frame<'_>) -> Option<Command> {
     let tag = frame.string()?;
     if !frame.bytes.is_empty() { return None; }
     let count = |n: &str| if n.as_bytes().first()?.is_ascii_digit() { n.parse::<u32>().ok() } else { None };
-    match tag {
-        "BEGIN" => Some(Command::Begin),
-        "COMMIT" => Some(Command::Commit),
-        "ROLLBACK" => Some(Command::Rollback),
-        _ => {
-            if let Some(n) = tag.strip_prefix("SELECT ") { return Some(Command::Selected(count(n)?)); }
-            if let Some(n) = tag.strip_prefix("INSERT 0 ").or_else(|| tag.strip_prefix("UPDATE ")).or_else(|| tag.strip_prefix("DELETE ")) {
-                return Some(Command::Changed(count(n)?));
-            }
-            Some(Command::Other) // Migration DDL.
-        },
+    if let Some(n) = tag.strip_prefix("SELECT ") { return Some(Command::Selected(count(n)?)); }
+    if let Some(n) = tag.strip_prefix("INSERT 0 ").or_else(|| tag.strip_prefix("UPDATE ")).or_else(|| tag.strip_prefix("DELETE ")) {
+        return Some(Command::Changed(count(n)?));
     }
+    Some(Command::Other) // Migration DDL.
 }
 
 struct Columns {
@@ -258,11 +265,16 @@ fn error_code<'a>(mut f: Frame<'a>) -> Option<&'a str> {
     let mut code = None;
     loop {
         let tag = f.take(1)?[0];
-        if tag == 0 { return code; }
+        if tag == 0 { return if f.bytes.is_empty() { code } else { None }; }
         let value = f.string()?;
-        if tag == b'C' { code = Some(value); }
+        if tag == b'C' {
+            if code.is_some() || value.len() != 5 || !value.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()) { return None; }
+            code = Some(value);
+        }
     }
 }
+
+fn conflict(code: &str) -> bool { matches!(code, "23503" | "40001" | "40P01" | "55P03") }
 
 fn begin(out: &mut Vec<u8>, tag: u8) -> usize {
     if tag != 0 { out.push(tag); }
@@ -296,11 +308,11 @@ impl Plans {
     fn new() -> Self { Self { active: Vec::new(), next_name: 0, unnamed: Vec::new() } }
 }
 
-enum Preparation { Unnamed, New(Plan), Reuse, Control }
+enum Preparation { Unnamed, New(Plan), Reuse }
 
 impl Preparation {
     fn first_step(&self) -> u8 {
-        match self { Self::Control => 3, Self::Reuse => 1, _ => 0 }
+        if matches!(self, Self::Reuse) { 1 } else { 0 }
     }
 }
 
@@ -513,7 +525,7 @@ impl Connection {
         }
         let mut counts = vec![0; writes.len()];
         self.send(opening, false, &mut counts)?;
-        if self.state == b'T' { Some(counts) } else { None }
+        Some(counts)
     }
 
     pub(super) fn exchange(&mut self, sql: &str, params: &[Json]) -> Option<ResultSet> {
@@ -523,32 +535,48 @@ impl Connection {
         self.send(None, true, &mut [])
     }
 
-    // Only fixed, standalone transaction commands use simple Query. It
-    // produces CommandComplete or ErrorResponse followed by ReadyForQuery,
-    // without parsing, binding and describing a new portal for every commit.
-    pub(super) fn control(&mut self, sql: &'static str, expected: Command, ready: u8) -> Option<()> {
-        self.reset_output();
-        let start = begin(&mut self.output, b'Q');
-        string(&mut self.output, sql);
-        end(&mut self.output, start);
-        self.exchanges.push(Preparation::Control);
-        let reply = self.send(None, false, &mut [])?;
-        if reply.command == expected && self.state == ready { Some(()) } else { None }
+    // Simple Query has no Parse/Bind cycle, rows, or pending plans. Only a
+    // correctly acknowledged control command or a synchronized server error
+    // can return the session to the pool. Never retry an ambiguous commit.
+    pub(super) fn control(&mut self, action: Control) -> Option<()> {
+        let (packet, complete, ready) = action.wire();
+        self.exchanges.clear(); // Drop any speculative plans skipped by a failed batch.
+        self.state = 0;
+        self.input.socket.get_mut().write_all(packet).ok()?;
+        let mut outcome = None;
+        for _ in 0..384 {
+            let (tag, frame) = self.input.receive()?;
+            match tag {
+                b'N' | b'S' => {},
+                b'C' if outcome.is_none() && frame.bytes == complete => outcome = Some(true),
+                b'E' if outcome.is_none() => {
+                    self.conflict |= conflict(error_code(frame)?);
+                    outcome = Some(false);
+                },
+                b'Z' if matches!(frame.bytes, b"I" | b"T" | b"E") => {
+                    let success = outcome?;
+                    if success && frame.bytes[0] != ready { return None; }
+                    self.state = frame.bytes[0];
+                    return success.then_some(());
+                },
+                _ => return None,
+            }
+        }
+        None
     }
 
     // Never Sync between BEGIN and its dependent statement. On error the
     // server skips the remaining messages instead of autocommitting a write.
     fn send(&mut self, mut opening: Option<usize>, describe: bool, counts: &mut [u32]) -> Option<ResultSet> {
         let first = self.exchanges.first()?.first_step();
-        if !matches!(self.exchanges[0], Preparation::Control) { self.output.extend_from_slice(b"S\0\0\0\x04"); }
+        self.output.extend_from_slice(b"S\0\0\0\x04");
         self.state = 0;
         self.input.socket.get_mut().write_all(&self.output).ok()?;
         let mut result = ResultSet { command: Command::Other, rows: Vec::new(), columns: false };
         let mut rejected = false;
         let mut completed = 0;
         let mut budget = RowBudget::new();
-        // Extended statements start at ParseComplete (or BindComplete for a
-        // saved plan). A simple transaction command starts at its tag.
+        // Extended statements start at ParseComplete (or BindComplete for a saved plan).
         let mut step = match opening { Some(index) => if self.starts[index] { 1 } else { 0 }, None => first };
         for _ in 0..384 {
             let (tag, frame) = self.input.receive()?;
@@ -604,7 +632,7 @@ impl Connection {
                 b'C' if step == 3 => { result.command = command(frame)?; step = 4; },
                 b'E' if !rejected => {
                     match error_code(frame)? {
-                        "23503" | "40001" | "40P01" | "55P03" => self.conflict = true,
+                        code if conflict(code) => self.conflict = true,
                         // DDL can invalidate multiple projections. Roll back
                         // normally and parse afresh only on a later request.
                         "0A000" | "26000" if opening.is_none() => self.plans.active.clear(),
@@ -615,6 +643,10 @@ impl Connection {
                     step = 4;
                 },
                 b'Z' if step == 4 && matches!(frame.bytes, b"I" | b"T" | b"E") => {
+                    // All extended statements, including migration checks, run
+                    // inside an explicit transaction. A successful tag followed
+                    // by idle/aborted is not a known transaction outcome.
+                    if !rejected && frame.bytes != b"T" { return None; }
                     self.state = frame.bytes[0];
                     return if rejected { None } else { Some(result) };
                 },
@@ -640,7 +672,7 @@ fn interrupted_refills_keep_the_commit_and_ready_frames_in_order() {
     let mut input = Input { socket: BufReader::with_capacity(12, bytes), fragment: Vec::new(), consumed: 0 };
     let (tag, frame) = input.receive().unwrap();
     assert_eq!(tag, b'C');
-    assert!(matches!(command(frame), Some(Command::Commit)));
+    assert_eq!(frame.bytes, b"COMMIT\0");
     let (tag, frame) = input.receive().unwrap();
     assert_eq!((tag, frame.bytes), (b'Z', &b"I"[..]));
 }
@@ -721,12 +753,16 @@ fn invalid_types_and_incomplete_frames_never_yield_rows() {
     assert!(packet(&mut Vec::new(), "SELECT $1", &[Json::i64(9007199254740992)]).is_none());
     assert_eq!(error_code(Frame { bytes: b"SERROR\0C40001\0\0" }), Some("40001"));
     assert_eq!(error_code(Frame { bytes: b"M40001\0C23505\0\0" }), Some("23505"));
+    for malformed in [&b"C40001\0\0x"[..], b"C40001\0C23505\0\0", b"C4000\0\0", b"C40p01\0\0"] {
+        assert!(error_code(Frame { bytes: malformed }).is_none());
+    }
 }
 
 #[cfg(test)]
 fn batch_session() -> (Connection, UnixStream) {
     let (client, backend) = UnixStream::pair().unwrap();
     client.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+    backend.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
     let input = Input { socket: BufReader::new(Socket::Unix(client)), fragment: Vec::new(), consumed: 0 };
     (Connection { input, output: Vec::new(), plans: Plans::new(),
         exchanges: Vec::new(), starts: [false; 2], metadata: None, state: b'I', conflict: false }, backend)
@@ -780,7 +816,7 @@ fn batch_error_preserves_only_acknowledged_typed_plans_for_the_next_request() {
         (b'P', "0"), (b'B', "0"), (b'E', ""), (b'H', ""), (b'B', "0"), (b'E', ""), (b'H', ""),
         (b'P', "1"), (b'B', "1"), (b'E', ""), (b'H', ""), (b'P', "2"), (b'B', "2"), (b'E', ""), (b'S', "")]);
     replies(&mut backend, &[(b'C', b"ROLLBACK\0"), (b'Z', b"I")]);
-    conn.control("ROLLBACK", Command::Rollback, b'I').unwrap();
+    conn.control(Control::Rollback).unwrap();
     replies(&mut backend, &[(b'2', b""), (b'C', b"BEGIN\0"), (b'2', b""), (b'C', b"UPDATE 2\0"),
         (b'1', b""), (b'2', b""), (b'C', b"DELETE 0\0"), (b'2', b""), (b'C', b"UPDATE 3\0"), (b'Z', b"T")]);
     assert_eq!(conn.batch(&[(update, vec![Json::i64(2147483649)]), (delete, vec![Json::u32(3)]),
@@ -923,6 +959,52 @@ fn cached_bind_preserves_internal_inference_null_and_variable_lengths() {
 
 #[cfg(test)]
 #[test]
+fn rotating_writers_keep_plans_on_the_backend_that_prepared_them() {
+    use super::{Available, Group};
+    let sql = "DELETE FROM notes WHERE id = ?";
+    let (mut warm, mut warm_backend) = batch_session();
+    let (cold, mut cold_backend) = batch_session();
+    replies(&mut warm_backend, &[(b'1', b""), (b'2', b""), (b'C', b"BEGIN\0"),
+        (b'1', b""), (b'2', b""), (b'C', b"DELETE 1\0"), (b'Z', b"T"), (b'C', b"COMMIT\0"), (b'Z', b"I")]);
+    assert_eq!(warm.execute(sql, &[Json::u32(1)]), Some(1));
+    warm.control(Control::Commit).unwrap();
+    let mut available = Available::new([2, 0, 0], 2);
+    available.give(Group::Primary, Some(Box::new(warm)));
+    available.give(Group::Primary, Some(Box::new(cold)));
+    let (_, Some(mut first)) = available.take(Group::Primary).unwrap() else { panic!("lost writer"); };
+    let (_, Some(mut second)) = available.take(Group::Primary).unwrap() else { panic!("lost second writer"); };
+    assert!(available.take(Group::Primary).is_none());
+    // Only the warm backend knows the names for BEGIN and DELETE.
+    replies(&mut warm_backend, &[(b'2', b""), (b'C', b"BEGIN\0"), (b'2', b""), (b'C', b"DELETE 2\0"), (b'Z', b"T")]);
+    replies(&mut cold_backend, &[(b'1', b""), (b'2', b""), (b'C', b"BEGIN\0"),
+        (b'1', b""), (b'2', b""), (b'C', b"DELETE 0\0"), (b'Z', b"T")]);
+    assert_eq!(first.execute(sql, &[Json::u32(2)]), Some(2));
+    assert_eq!(second.execute(sql, &[Json::u32(3)]), Some(0));
+}
+
+#[cfg(test)]
+#[test]
+fn fixed_transaction_frames_send_exactly_one_terminated_query() {
+    for (action, expected, done, ready) in [
+        (Control::Apply, "BEGIN ISOLATION LEVEL READ COMMITTED", &b"BEGIN\0"[..], b'T'),
+        (Control::Verify, "BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY", b"BEGIN\0", b'T'),
+        (Control::Commit, "COMMIT", b"COMMIT\0", b'I'), (Control::Rollback, "ROLLBACK", b"ROLLBACK\0", b'I'),
+    ] {
+        let (mut conn, mut backend) = batch_session();
+        replies(&mut backend, &[(b'C', done), (b'Z', &[ready])]);
+        conn.control(action).unwrap();
+        let mut raw = vec![0; 6 + expected.len()];
+        backend.read_exact(&mut raw).unwrap();
+        let mut frame = Frame { bytes: &raw };
+        assert_eq!(frame.take(1), Some(&b"Q"[..]));
+        assert_eq!(frame.int(), Some(expected.len() as u32 + 5));
+        assert_eq!(frame.string(), Some(expected));
+        assert!(frame.bytes.is_empty());
+    }
+}
+
+#[cfg(test)]
+#[test]
 fn buffered_commit_acknowledgement_requires_the_complete_idle_frame() {
     for tail in [&b""[..], &b"Z\0\0\0\x05"[..], &b"Z\0\0\0\x06Ix"[..]] {
         let (mut conn, mut backend) = batch_session();
@@ -931,8 +1013,48 @@ fn buffered_commit_acknowledgement_requires_the_complete_idle_frame() {
         bytes.extend_from_slice(tail);
         backend.write_all(&bytes).unwrap();
         backend.shutdown(std::net::Shutdown::Write).unwrap();
-        assert!(conn.control("COMMIT", Command::Commit, b'I').is_none());
+        assert!(conn.control(Control::Commit).is_none());
         assert_eq!(conn.state, 0);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn wrong_or_duplicate_commit_acknowledgements_do_not_release_an_idle_session() {
+    for first in [&b"UPDATE 1\0"[..], &b"COMMIT\0junk"[..], &b"ROLLBACK\0"[..]] {
+        let (mut conn, mut backend) = batch_session();
+        conn.state = b'T';
+        replies(&mut backend, &[(b'C', first), (b'Z', b"I")]);
+        assert!(conn.control(Control::Commit).is_none());
+        assert_eq!(conn.state, 0);
+    }
+    let (mut conn, mut backend) = batch_session();
+    conn.state = b'T';
+    replies(&mut backend, &[(b'E', b"C40001\0\0"), (b'C', b"COMMIT\0"), (b'Z', b"I")]);
+    assert!(conn.control(Control::Commit).is_none());
+    assert_eq!(conn.state, 0);
+}
+
+#[cfg(test)]
+#[test]
+fn commit_conflict_is_known_only_after_the_idle_acknowledgement() {
+    let (mut conn, mut backend) = batch_session();
+    conn.state = b'T';
+    replies(&mut backend, &[(b'N', b"Mnotice\0\0"), (b'E', b"C40001\0\0"), (b'Z', b"I")]);
+    assert!(conn.control(Control::Commit).is_none());
+    assert_eq!(conn.state, b'I');
+    assert!(conn.conflict);
+}
+
+#[cfg(test)]
+#[test]
+fn typed_write_keeps_the_affected_count_and_requires_an_open_transaction() {
+    for (status, count) in [(b'T', Some(0)), (b'I', None)] {
+        let (mut conn, mut backend) = batch_session();
+        replies(&mut backend, &[(b'1', b""), (b'2', b""), (b'C', b"BEGIN\0"),
+            (b'1', b""), (b'2', b""), (b'C', b"DELETE 0\0"), (b'Z', &[status])]);
+        assert_eq!(conn.execute("DELETE FROM notes WHERE id = ?", &[Json::u32(7)]), count);
+        if status != b'T' { assert_eq!(conn.state, 0); }
     }
 }
 

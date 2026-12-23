@@ -1,0 +1,165 @@
+import assert from 'node:assert/strict';
+import {execFile, spawn} from 'node:child_process';
+import {once} from 'node:events';
+import {mkdir, mkdtemp, rm} from 'node:fs/promises';
+import {createServer} from 'node:net';
+import {tmpdir} from 'node:os';
+import {isAbsolute, join} from 'node:path';
+import {DatabaseSync} from 'node:sqlite';
+import test from 'node:test';
+import {setTimeout as delay} from 'node:timers/promises';
+import {promisify} from 'node:util';
+
+const tools = process.env.HUM_ROSTER_TOOLS, pg = process.env.HUM_TEST_ROSTER_PORT;
+const run = promisify(execFile);
+const clean = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith('HUM_')));
+
+async function fixture(t, postgres) {
+  assert.ok(isAbsolute(tools), 'HUM_ROSTER_TOOLS must be absolute');
+  const cli = join(tools, 'hum'), cwd = join(tools, 'roster');
+  const root = await mkdtemp(join(tmpdir(), 'hum-roster-'));
+  const state = join(root, 'state'), secure = join(root, 'secure'), keys = join(secure, 'keys');
+  let child, stopped;
+  async function stop() { if (child) { child.kill(); await stopped; child = undefined; } }
+  t.after(async () => { try { await stop(); } finally { await rm(root, {recursive:true, force:true}); } });
+  await Promise.all([mkdir(secure, {mode:0o700}), mkdir(state, {mode:0o700})]);
+  const env = {...clean, HUM_NATIVE_KEYS:keys, HUM_NATIVE_WORKERS:'3', ...(postgres ? {HUM_NATIVE_PG_PORT:pg} : {HUM_NATIVE_SQLITE:state})};
+  async function account(op, name, ...options) {
+    return (await run(cli, ['account', op, name, keys, ...options], {cwd, env:clean})).stdout.trim();
+  }
+  const owner = await account('add', 'director');
+  const reader = await account('add', 'analyst', '--roles', 'ops');
+  const outsider = await account('add', 'visitor');
+  const reserve = createServer().listen(0, '127.0.0.1'); await once(reserve, 'listening');
+  const port = reserve.address().port; await new Promise(resolve => reserve.close(resolve));
+  const origin = `http://127.0.0.1:${port}`;
+  function http(key, path, body, form = false) {
+    const headers = key ? {Authorization:`Bearer ${key}`} : {};
+    if (body !== undefined) Object.assign(headers, {Origin:origin, 'Content-Type':form ? 'application/x-www-form-urlencoded' : 'application/json'});
+    return fetch(origin + path, {headers, redirect:'manual', method:body === undefined ? 'GET' : 'POST',
+      body:body === undefined ? undefined : form ? new URLSearchParams(body) : JSON.stringify(body), signal:AbortSignal.timeout(5000)});
+  }
+  async function start() {
+    child = spawn(cli, ['serve', String(port)], {cwd, env, stdio:['ignore','ignore','pipe']});
+    let log = ''; child.stderr.setEncoding('utf8').on('data', data => { log = (log + data).slice(-2048); });
+    stopped = once(child, 'close');
+    const deadline = Date.now() + 15000;
+    while (child.exitCode === null && child.signalCode === null && Date.now() < deadline) {
+      try { const res = await http(null, '/'); assert.equal(res.status, 401); await res.arrayBuffer(); return; }
+      catch (e) { if (!['ECONNREFUSED','ECONNRESET'].includes(e.cause?.code)) throw e; await delay(40); }
+    }
+    throw Error(`Roster did not start: ${log}`);
+  }
+  await start();
+  return {http, start, stop, account, owner, reader, outsider, state};
+}
+
+async function expectStatus(promise, status) {
+  const r = await promise;
+  if (r.status !== status) assert.fail(`Expected HTTP ${status}, got ${r.status}: ${await r.text()}`);
+  return r;
+}
+async function json(promise, status = 200) { return (await expectStatus(promise, status)).json(); }
+const orgs = '/api/orgs';
+for (const postgres of [false, true]) {
+  test(`private directory, access reviews and service stewardship (${postgres ? 'PostgreSQL' : 'SQLite'})`, {
+    skip: !tools || (postgres && !pg), timeout:60000,
+  }, async t => {
+    const {http, owner, reader, outsider, account, stop, start, state} = await fixture(t, postgres);
+    const oid = 'acct_' + await account('id', 'director'), rid = 'acct_' + await account('id', 'analyst');
+    const directory = await json(http(owner, orgs));
+    assert.equal(directory.account, oid); assert.match(oid, /^acct_[0-9a-f]{64}$/);
+    assert.deepEqual(directory.organizations, []);
+    const {id} = await json(http(owner, orgs, {name:'Field & Forge'}), 201);
+    const api = `${orgs}/${id}`, page = `/orgs/${id}`;
+    const other = await json(http(outsider, orgs, {name:'Separate ledger'}), 201);
+    const otherService = await json(http(outsider, `${orgs}/${other.id}/services`, {name:'Separate service',contact:'Other desk'}), 201);
+    assert.deepEqual((await json(http(outsider, orgs))).organizations.map(o => o.id), [other.id]);
+    const missing = await json(http(outsider, `${orgs}/2147483646`), 404);
+    for (const suffix of ['', '/members','/services','/audit',`/services/${otherService.id}`]) {
+      assert.deepEqual(await json(http(outsider, api + suffix), 404), missing);
+    }
+    await expectStatus(http(outsider, api + '/services', {name:'Different',contact:'Visitor'}), 404);
+    assert.match(await (await expectStatus(http(owner, page), 200)).text(), /Field &amp; Forge/);
+    await expectStatus(http(owner, api + '/members', {account:'analyst'}), 422);
+    await expectStatus(http(owner, api + '/members', {account:reader}), 422);
+    const rejected = await expectStatus(http(owner, page + '/members', {account:reader}, true), 422);
+    assert.ok(!(await rejected.text()).includes(reader), 'the form echoed a sign-in key');
+    await expectStatus(http(owner, api + '/members', {account:rid, role:'owner'}), 422);
+    await expectStatus(http(reader, '/edge/metrics'), 204);
+    await expectStatus(http(owner, '/edge/metrics'), 403);
+    const added = await json(http(owner, api + '/members', {account:rid}), 201);
+    assert.equal(added.role, 'reviewer');
+    const member = api + '/members/' + rid;
+    await expectStatus(http(owner, api + '/members', {account:rid}), 409);
+    const entries = (await json(http(owner, api + '/members'))).members;
+    const protectedOwner = entries.find(m => m.account === oid);
+    for (const [action, body] of [['role',{role:'editor'}], ['revoke',{}]]) {
+      await expectStatus(http(owner, `${api}/members/${oid}/${action}`, {revision:protectedOwner.revision,...body}), 409);
+    }
+    await expectStatus(http(reader, member + '/role', {role:'editor',revision:added.revision}), 403);
+    const draft = {name:'Telemetry intake',contact:'Platform desk · #ingest'};
+    await expectStatus(http(reader, api + '/services', draft), 403);
+    const roleChange = await json(http(owner, member + '/role', {role:'editor',revision:added.revision}));
+    await expectStatus(http(reader, `${api}/services/${otherService.id}`), 404);
+    await expectStatus(http(reader, `${api}/services/${otherService.id}`, {...draft,revision:otherService.revision}), 404);
+    await expectStatus(http(owner, member + '/revoke', {revision:added.revision}), 409);
+    await expectStatus(http(reader, `${orgs}/${other.id}/services/${otherService.id}`), 404);
+    const svc = await json(http(reader, api + '/services', draft), 201);
+    const service = `${api}/services/${svc.id}`;
+    assert.equal((await json(http(owner, service))).contact, draft.contact);
+    await expectStatus(http(reader, service, {...draft,revision:svc.revision,actor:oid}), 422);
+    const revisions = await Promise.all(['Pager desk','Service desk'].map(contact => http(reader, service, {...draft,contact,revision:svc.revision})));
+    assert.deepEqual(revisions.map(r => r.status).sort(), [200,409]);
+    const saved = await revisions.find(r => r.status === 200).json();
+    assert.equal((await json(http(owner, service))).contact, saved.contact);
+    assert.equal((await json(http(outsider, `${orgs}/${other.id}/services/${otherService.id}`))).contact, 'Other desk');
+    const checked = await json(http(owner, member + '/review', {revision:roleChange.revision}));
+    assert.ok(checked.reviewed);
+    if (!postgres) {
+      // The supervisor owns SQLite exclusively and forbids triggers. Install a
+      // constraint offline that admits the last event but not the next one.
+      async function changeIndex(sql) {
+        await stop();
+        const disk = new DatabaseSync(join(state, 'app.sqlite'));
+        try { disk.exec(sql); } finally { disk.close(); }
+        await start();
+      }
+      await changeIndex(`CREATE UNIQUE INDEX deny_audit ON roster_events(org_id) WHERE revision >= ${checked.revision}`);
+      const failed = await http(owner, member + '/revoke', {revision:checked.revision});
+      assert.ok([409,500].includes(failed.status), `unexpected rollback status ${failed.status}`);
+      assert.equal((await json(http(reader, service))).contact, saved.contact);
+      const failedEdit = await http(reader, service, {...draft,contact:'Lost change',revision:saved.revision});
+      assert.ok([409,500].includes(failedEdit.status));
+      assert.equal((await json(http(owner, service))).contact, saved.contact);
+      await changeIndex('DROP INDEX deny_audit');
+    }
+    const oldKey = reader;
+    await stop(); const rotated = await account('rotate', 'analyst'); await start();
+    assert.equal((await json(http(rotated, orgs))).account, rid);
+    await expectStatus(http(oldKey, service), 401);
+    assert.equal((await json(http(rotated, service))).contact, saved.contact);
+    const receipt = await expectStatus(http(owner, `${page}/members/${rid}/revoke`, {revision:checked.revision}, true), 303);
+    assert.equal(receipt.headers.get('location'), page + '/members');
+    assert.deepEqual((await json(http(rotated, orgs))).organizations, []);
+    await expectStatus(http(rotated, service), 404);
+    await expectStatus(http(rotated, service, {...draft,revision:saved.revision}), 404);
+    const events = (await json(http(owner, api + '/audit'))).events.reverse();
+    assert.deepEqual(events.map(e => e.event), ['organization.created','member.added','member.role','service.added','service.edited','member.reviewed','member.revoked']);
+    assert.deepEqual(events.map(e => e.actor), [oid,oid,oid,rid,rid,oid,oid]);
+    assert.deepEqual(events.map(e => e.revision), [1,2,3,4,5,6,7]);
+    assert.equal(events.at(-1).target, rid); assert.ok(events.every(e => e.recorded));
+    const older = await json(http(owner, `${api}/audit?before=4`));
+    assert.deepEqual(older.events.map(e => e.revision), [3,2,1]);
+    assert.equal(older.next_before, null);
+    await expectStatus(http(owner, `${api}/members?before=0`), 400);
+    const readded = await json(http(owner, api + '/members', {account:rid}), 201);
+    assert.ok(readded.revision > checked.revision);
+    assert.equal(readded.reviewed,null); assert.equal(readded.role,'reviewer');
+    await expectStatus(http(owner, member + '/revoke', {revision:checked.revision}), 409);
+    await stop(); await account('remove','analyst'); const replacement = await account('add','analyst'); await start();
+    const replacementDirectory = await json(http(replacement,orgs));
+    assert.notEqual(replacementDirectory.account,rid); assert.deepEqual(replacementDirectory.organizations,[]);
+    await expectStatus(http(replacement, service), 404);
+  });
+}

@@ -11,6 +11,8 @@ mkdir "$work/bin"
 for tool in bash dirname cat mkdir rm rmdir ln sed chmod tar gzip cp mv mktemp docker head awk stat id curl jq cmp od tr wc grep; do
     ln -s "$(type -P "$tool")" "$work/bin/$tool"
 done
+if type -P sha256sum >/dev/null; then digest=sha256sum; else digest=shasum; fi
+ln -s "$(type -P "$digest")" "$work/bin/$digest"
 export PATH="$work/bin"
 cd "$work"
 cat > first.json <<'JSON'
@@ -52,7 +54,9 @@ refuse account add admin
 refuse account roles admin --roles admin,admin
 account add guest > guest.key
 account roles guest --roles reader
+guest_id=$(account id guest)
 account rotate guest > new.key
+[[ $(account id guest) = "$guest_id" ]]
 if cmp -s guest.key new.key; then exit 1; fi
 [[ $(tracker/hum account list "$HUM_NATIVE_KEYS") = $'admin admin\nguest reader' ]]
 base=http://127.0.0.1:14349
