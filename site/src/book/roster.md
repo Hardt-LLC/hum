@@ -25,6 +25,20 @@ Open `http://127.0.0.1:4317/_hum/native/login`. In a regular browser window, use
 
 For editable source, unpack the [Roster starter](../hum-native-roster.tar.gz) or run `hum new --native --roster directory`. Use [the project build instructions](native.html#project) before serving. The [Rattle source](https://github.com/Hardt-LLC/hum/tree/main/examples/roster) separates route registration and database operations from the page layouts. No JavaScript is required.
 
+## Upgrade an existing directory from alpha.26 {#upgrade}
+
+Keep the old bundle until you have verified the upgrade. Stop the gateway, listeners and any separate database driver. From the **old** `roster` directory, [back up SQLite](platform.html#backup) or take a PostgreSQL backup with the database’s own tools. Save the entire private key directory separately, including `.owner` bindings. Do not create new accounts for existing users.
+
+From the **new** `roster` directory, keep `HUM_NATIVE_KEYS` and your database setting pointed at the original absolute paths. Run `../hum migrate --plan` before starting a listener. A fully migrated alpha.26 directory has eight applied steps and three pending: `invitations`, `sent-invitations` and `received-invitations`. If the plan differs, check the database and bundle before proceeding.
+
+```sh
+../hum migrate && ../hum migrate --check
+```
+
+Expect 11 applied steps and none pending. Restart with the new bundle. Check an existing member’s account ID, organizations and audit history before accepting new writes. Existing memberships do not need new invitations.
+
+**Rollback requires a restore.** The old app rejects the upgraded migration history. Stop the new processes and restore the pre-upgrade backup into a fresh destination with the old bundle. Do not edit the ledger. Check identity bindings and revocations before reopening access. Restoring an old key directory can reactivate a revoked credential, and the snapshot does not contain writes made after the backup.
+
 ## Review a teammate’s access {#review}
 
 1. As director, create an organization named **Field Office**. The creator is its permanent owner. The analyst’s directory is still empty.
