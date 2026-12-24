@@ -4,7 +4,7 @@ Run the On-call incident API or [Roster’s organization directory](roster.html)
 
 ## Start the prebuilt service {#run}
 
-On a trusted **x86-64-v3 Linux** machine, download the [Linux bundle](https://github.com/Hardt-LLC/hum/releases/download/v0.1.0-alpha.30/hum-linux-amd64.tar.gz) and [SHA256SUMS](https://github.com/Hardt-LLC/hum/releases/download/v0.1.0-alpha.30/SHA256SUMS) from [alpha.30](https://github.com/Hardt-LLC/hum/releases/tag/v0.1.0-alpha.30). Use a new directory, a regular user and a local filesystem. Keep the applications, build cache and loopback network private. Rattle is experimental; do not expose this example to the Internet.
+On a trusted **x86-64-v3 Linux** machine, download the [Linux bundle](https://github.com/Hardt-LLC/hum/releases/download/v0.1.0-alpha.31/hum-linux-amd64.tar.gz) and [SHA256SUMS](https://github.com/Hardt-LLC/hum/releases/download/v0.1.0-alpha.31/SHA256SUMS) from [alpha.31](https://github.com/Hardt-LLC/hum/releases/tag/v0.1.0-alpha.31). Use a new directory, a regular user and a local filesystem. Keep the applications, build cache and loopback network private. Rattle is experimental; do not expose this example to the Internet.
 
 ```sh
 sha256sum --check --ignore-missing SHA256SUMS &&

@@ -136,7 +136,9 @@ Restore the failing dependency first. Watch the two probes, the dependency gauge
 
 ## Rehearse load and recovery {#drill}
 
-Run this drill from a framework checkout on an x86-64-v3 Linux Docker runner. It starts its own release host, compiled Rattle worker and file-backed SQLite database. No port is published, there is no external network, and the anonymous data volume is removed with the container. It does not take a deployment URL or use an existing database.
+To check a native listener without a database, run the [socket churn drill](benchmark.html#native-pairs). It compares the process's open descriptors before and after the load, reconciles acknowledged writes and rejected requests, and checks `stopped` after `SIGTERM`. A stable descriptor count does not rule out memory growth. Inspect RSS separately in [native-soak.jsonl](https://github.com/Hardt-LLC/hum/releases/download/v0.1.0-alpha.31/native-soak.jsonl).
+
+Run the hosted SQLite drill below from a framework checkout on an x86-64-v3 Linux Docker runner. It starts its own release host, compiled Rattle worker and file-backed SQLite database. No port is published, there is no external network, and the anonymous data volume is removed with the container. It does not take a deployment URL or use an existing database.
 
 ```sh
 ./hum build bench/reliability/app
@@ -194,7 +196,7 @@ The numeric argument is **seconds per stage**, from 1 to 3600. Two clients issue
 
 **Pass condition:** require a zero exit status, two positive replica counts in each `load` record, and `audit` records for `fenced-standby` and `promoted-primary` with `invalidSlots: 0`. The last line must be `type: pass`, with equal `acknowledgedWrites` and `verifiedReceipts` covering both windows. If piping to `tee`, keep `pipefail` on so an aborted drill cannot appear successful.
 
-In the [alpha.30 results](benchmark.html#service-results), the standby held all 140,067 receipts before promotion. The promoted server held all 287,365 at the final audit. Download [native-failover.jsonl](https://github.com/Hardt-LLC/hum/releases/download/v0.1.0-alpha.30/native-failover.jsonl) to compare each listener's count with both audits.
+In the [alpha.31 results](benchmark.html#service-results), the standby held all 151,965 receipts before promotion. The promoted server held all 315,872 at the final audit. Download [native-failover.jsonl](https://github.com/Hardt-LLC/hum/releases/download/v0.1.0-alpha.31/native-failover.jsonl) to compare each listener's count with both audits.
 
 This is a **controlled cutover**, not automatic HA. It pauses the load between windows, kills a known primary without restarting it, and changes the apps' socket mounts explicitly. The promoted database has no remaining synchronous standby. The drill does not test automatic election, network partitions, fencing a live machine, uninterrupted service, or arbitrary writes whose replies were lost. In production, establish that the old primary cannot accept writes before promotion, restore redundancy, and reconcile uncertain operations rather than retrying blindly.
 
