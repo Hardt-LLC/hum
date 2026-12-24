@@ -404,13 +404,29 @@ fn packet(out: &mut Vec<u8>, sql: &str, params: &[Json]) -> Option<()> {
     bind(out, "", params, true)
 }
 
+// Check application values before waiting for a scarce backend. The borrowed
+// type signature is tied to these values, not the plan cache or a session.
+pub(super) struct Bound<'a> {
+    query: bool, sql: &'a str, params: &'a [Json], types: &'a [u8],
+}
+
+impl<'a> Bound<'a> {
+    pub(super) fn new(op: &str, sql: &'a str, params: &'a [Json], buffer: &'a mut [u8; 64]) -> Option<Self> {
+        // Only typed mutations promise TEXT (OID 25). NULL has no type witness.
+        let (query, text_oid) = match op {
+            "query" => (true, 0), "execute" => (false, 0), "execute_typed" => (false, 25), _ => return None,
+        };
+        Some(Self { query, sql, params, types: signature(params, text_oid, buffer)? })
+    }
+}
+
 fn prepare(out: &mut Vec<u8>, plans: &mut Plans, earlier: &[Preparation], op: &str, sql: &str, params: &[Json]) -> Option<Preparation> {
-    // Only typed mutations promise TEXT (OID 25). NULL has no type witness.
-    let (query, text_oid) = match op {
-        "query" => (true, 0), "execute" => (false, 0), "execute_typed" => (false, 25), _ => return None,
-    };
     let mut buffer = [0; 64];
-    let types = signature(params, text_oid, &mut buffer)?;
+    prepare_bound(out, plans, earlier, Bound::new(op, sql, params, &mut buffer)?)
+}
+
+fn prepare_bound(out: &mut Vec<u8>, plans: &mut Plans, earlier: &[Preparation], bound: Bound<'_>) -> Option<Preparation> {
+    let Bound { query, sql, params, types } = bound;
     // OID zero is inferred at Parse. Reusing it after DDL can silently bind
     // "007" as integer 7 even when the destination is now text.
     let mut name = String::new();
@@ -491,12 +507,6 @@ impl Connection {
         self.exchanges.clear(); // Drop speculative names from rejected or unsent groups.
     }
 
-    fn append_statement(&mut self, op: &str, sql: &str, params: &[Json]) -> Option<()> {
-        let exchange = prepare(&mut self.output, &mut self.plans, &self.exchanges, op, sql, params)?;
-        self.exchanges.push(exchange);
-        Some(())
-    }
-
     fn start_transaction(&mut self, read: bool) -> Option<Option<usize>> {
         if !matches!(self.state, b'I' | b'T') { return None; }
         self.reset_output();
@@ -515,10 +525,12 @@ impl Connection {
         Some(opening)
     }
 
-    pub(super) fn statement(&mut self, read: bool, op: &str, sql: &str, params: &[Json]) -> Option<ResultSet> {
+    pub(super) fn statement(&mut self, read: bool, bound: Bound<'_>) -> Option<ResultSet> {
         let opening = self.start_transaction(read)?;
-        self.append_statement(op, sql, params)?;
-        self.send(opening, op == "query", &mut [])
+        let query = bound.query;
+        let exchange = prepare_bound(&mut self.output, &mut self.plans, &[], bound)?;
+        self.exchanges.push(exchange);
+        self.send(opening, query, &mut [])
     }
 
     pub(crate) fn batch(&mut self, writes: &[(&str, Vec<Json>)]) -> Option<Vec<u32>> {
@@ -528,7 +540,8 @@ impl Connection {
             // Flush completed commands before the next statement can block.
             // This resets no backend error state; only the final Sync does.
             if i != 0 { self.output.extend_from_slice(b"H\0\0\0\x04"); }
-            self.append_statement("execute", sql, params)?;
+            let exchange = prepare(&mut self.output, &mut self.plans, &self.exchanges, "execute", sql, params)?;
+            self.exchanges.push(exchange);
         }
         let mut counts = vec![0; writes.len()];
         self.send(opening, false, &mut counts)?;
@@ -1001,9 +1014,9 @@ fn rotating_writers_keep_plans_on_the_backend_that_prepared_them() {
     let (cold, mut cold_backend) = batch_session();
     replies(&mut warm_backend, &[(b'1', b""), (b'2', b""), (b'C', b"BEGIN\0"),
         (b'1', b""), (b'2', b""), (b'C', b"DELETE 1\0"), (b'Z', b"T"), (b'C', b"COMMIT\0"), (b'Z', b"I")]);
-    assert_eq!(warm.execute(sql, &[Json::u32(1)], false), Some(1));
+    assert_eq!(warm.execute(Bound::new("execute", sql, &[Json::u32(1)], &mut [0; 64]).unwrap()), Some(1));
     warm.control(Control::Commit).unwrap();
-    let mut available = Available::new([2, 0, 0], 2);
+    let mut available = Available::new([2, 0, 0], 2, false);
     available.give(Group::Primary, Some(Box::new(warm)));
     available.give(Group::Primary, Some(Box::new(cold)));
     let (_, Some(mut first)) = available.take(Group::Primary).unwrap() else { panic!("lost writer"); };
@@ -1013,8 +1026,8 @@ fn rotating_writers_keep_plans_on_the_backend_that_prepared_them() {
     replies(&mut warm_backend, &[(b'2', b""), (b'C', b"BEGIN\0"), (b'2', b""), (b'C', b"DELETE 2\0"), (b'Z', b"T")]);
     replies(&mut cold_backend, &[(b'1', b""), (b'2', b""), (b'C', b"BEGIN\0"),
         (b'1', b""), (b'2', b""), (b'C', b"DELETE 0\0"), (b'Z', b"T")]);
-    assert_eq!(first.execute(sql, &[Json::u32(2)], false), Some(2));
-    assert_eq!(second.execute(sql, &[Json::u32(3)], false), Some(0));
+    assert_eq!(first.execute(Bound::new("execute", sql, &[Json::u32(2)], &mut [0; 64]).unwrap()), Some(2));
+    assert_eq!(second.execute(Bound::new("execute", sql, &[Json::u32(3)], &mut [0; 64]).unwrap()), Some(0));
 }
 
 #[cfg(test)]
@@ -1088,7 +1101,8 @@ fn typed_write_keeps_the_affected_count_and_requires_an_open_transaction() {
         let (mut conn, mut backend) = batch_session();
         replies(&mut backend, &[(b'1', b""), (b'2', b""), (b'C', b"BEGIN\0"),
             (b'1', b""), (b'2', b""), (b'C', b"DELETE 0\0"), (b'Z', &[status])]);
-        assert_eq!(conn.execute("DELETE FROM notes WHERE id = ?", &[Json::u32(7)], false), count);
+        let sql = "DELETE FROM notes WHERE id = ?";
+        assert_eq!(conn.execute(Bound::new("execute", sql, &[Json::u32(7)], &mut [0; 64]).unwrap()), count);
         if status != b'T' { assert_eq!(conn.state, 0); }
     }
 }

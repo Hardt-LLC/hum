@@ -4,9 +4,12 @@ use super::{Handler, Head, checked};
 use crate::{Json, Response, Router, Snapshot};
 use crate::http::Routes;
 use crate::store::{checked_text, invalid_snapshot, restore_document};
+use super::auth::digest::sha256;
+use std::ffi::CString;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::{fd::AsRawFd, linux};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::sync::{Mutex, RwLock};
 
 const LIMIT: u64 = 65536;
@@ -15,17 +18,31 @@ const NOFOLLOW: i32 = 0o400000;
 const NONBLOCK: i32 = 0o4000;
 const DIRECTORY: i32 = 0o200000;
 
+#[unconfined]
+fn lock_directory(dir: &str) -> io::Result<File> {
+    let directory = OpenOptions::new().read(true).custom_flags(DIRECTORY | NOFOLLOW).open(dir)?;
+    match directory.try_lock() {
+        Ok(()) => Ok(directory),
+        Err(TryLockError::WouldBlock) => Err(io::Error::new(io::ErrorKind::WouldBlock, "Native store is already in use")),
+        Err(TryLockError::Error(error)) => Err(error),
+    }
+}
+
+#[unconfined]
+fn read_text(file: File, length: u64, limit: u64) -> io::Result<String> {
+    if length == 0 || length > limit { return Err(invalid_snapshot()); }
+    let mut bytes = Vec::with_capacity(length as usize);
+    file.take(limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 != length { return Err(invalid_snapshot()); }
+    String::from_utf8(bytes).map_err(|_| invalid_snapshot())
+}
+
 struct Disk { directory: File, path: String, stage: String }
 
 impl Disk {
     #[unconfined]
     fn lock(dir: &str) -> io::Result<Self> {
-        let directory = OpenOptions::new().read(true).custom_flags(DIRECTORY | NOFOLLOW).open(dir)?;
-        match directory.try_lock() {
-            Ok(()) => {},
-            Err(TryLockError::WouldBlock) => return Err(io::Error::new(io::ErrorKind::WouldBlock, "Native store is already in use")),
-            Err(TryLockError::Error(error)) => return Err(error),
-        }
+        let directory = lock_directory(dir)?;
         // Never unlink an owner token: the directory inode and kernel lock survive
         // every replacement of snapshot.json. Process death releases the lock.
         Ok(Self { directory, path: format!("{}/snapshot.json", dir), stage: format!("{}/snapshot.tmp", dir) })
@@ -60,11 +77,8 @@ impl Disk {
         }
         let file = OpenOptions::new().read(true).custom_flags(NOFOLLOW | NONBLOCK).open(self.path.as_str())?;
         let meta = file.metadata()?;
-        if !meta.is_file() || meta.len() == 0 || meta.len() > LIMIT { return Err(invalid_snapshot()); }
-        let mut bytes = Vec::with_capacity(meta.len() as usize);
-        file.take(LIMIT + 1).read_to_end(&mut bytes)?;
-        if bytes.len() as u64 != meta.len() { return Err(invalid_snapshot()); }
-        let text = String::from_utf8(bytes).map_err(|_| invalid_snapshot())?;
+        if !meta.is_file() { return Err(invalid_snapshot()); }
+        let text = read_text(file, meta.len(), LIMIT)?;
         // Do not start if the backing filesystem cannot acknowledge directory durability.
         self.directory.sync_all()?;
         Ok(Some(text))
@@ -109,6 +123,124 @@ impl Disk {
             }
             return Err(error);
         }
+        Ok(())
+    }
+}
+
+// The envelope is separate from the application's canonical JSON, so the
+// application's full 64 KiB and nesting budget is still available. No other
+// files in the directory are ever serialized. The digest is not a signature.
+const HEADER: &str = "{\"format\":\"hum-native-snapshot-v1\",\"sha256\":\"";
+const PAYLOAD: &str = "\",\"snapshot\":";
+const END: &str = "}\n";
+const STAGE: &str = ".hum-snapshot.pending";
+
+pub(super) enum Recovery { Backup, Check, Restore }
+
+struct OfflineDir { file: File, root: String }
+
+// RENAME_NOREPLACE also rejects a dangling symlink or a destination that
+// appeared after the directory check. The caller holds the directory lock.
+#[unconfined]
+fn rename_new(directory: &File, name: &str) -> io::Result<()> {
+    let target = CString::new(name.as_bytes()).map_err(|_| invalid_snapshot())?;
+    let bytes = target.as_bytes_with_nul();
+    if bytes.len() > 4096 { return Err(invalid_snapshot()); }
+    let fd = directory.as_raw_fd() as u32;
+    let answer = linux::renameat2(fd, b".hum-snapshot.pending\0", fd, bytes, 1);
+    if answer == -5 { // Linux EIO does not establish that the rename failed.
+        let _ = directory.sync_all();
+        return Err(io::Error::new(io::ErrorKind::Other, "Snapshot publication is uncertain; inspect the destination before retrying"));
+    }
+    if answer != 0 { return Err(io::Error::from_raw_os_error((-answer) as i32)); }
+    Ok(())
+}
+
+impl OfflineDir {
+    #[unconfined]
+    fn lock(path: &str) -> io::Result<Self> {
+        let listed = super::command::private_directory(path)?;
+        let file = lock_directory(path)?;
+        let meta = file.metadata()?;
+        if (meta.dev(), meta.ino()) != (listed.dev(), listed.ino()) || meta.uid() as isize != linux::geteuid() ||
+           meta.mode() & 0o7777 != 0o700 { return Err(invalid_snapshot()); }
+        // Every subsequent lookup is relative to the *locked inode*, even if
+        // the operator concurrently renames a directory. Never reopen by path.
+        let root = format!("/proc/self/fd/{}", file.as_raw_fd());
+        Ok(Self { file, root })
+    }
+
+    #[unconfined]
+    fn only(&self, allowed: &[&[u8]], message: &'static str) -> io::Result<()> {
+        for entry in fs::read_dir(self.root.as_str())? {
+            let name = entry?.file_name();
+            if !allowed.contains(&name.as_os_str().as_bytes()) {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, message));
+            }
+        }
+        Ok(())
+    }
+
+    #[unconfined]
+    fn read(&self, name: &str, limit: u64, archive: bool) -> io::Result<String> {
+        let path = format!("{}/{}", self.root, name);
+        let valid = |meta: &fs::Metadata| {
+            let mode = meta.mode() & 0o7777;
+            meta.is_file() && meta.uid() as isize == linux::geteuid() && meta.nlink() == 1 &&
+                (mode == 0o600 || (archive && mode == 0o400)) && meta.len() != 0 && meta.len() <= limit
+        };
+        let listed = fs::symlink_metadata(path.as_str())?;
+        if !valid(&listed) { return Err(invalid_snapshot()); }
+        let file = OpenOptions::new().read(true).custom_flags(NOFOLLOW | NONBLOCK).open(path.as_str())?;
+        let meta = file.metadata()?;
+        if !valid(&meta) || (meta.dev(), meta.ino(), meta.len()) != (listed.dev(), listed.ino(), listed.len()) { return Err(invalid_snapshot()); }
+        read_text(file, meta.len(), limit)
+    }
+
+    #[unconfined]
+    fn publish(&self, name: &str, chunks: &[&[u8]], fresh_store: bool) -> io::Result<()> {
+        if fresh_store { self.only(&[], "Restore requires an empty snapshot directory")?; }
+        // A private, exclusive stage in the destination filesystem. An interrupted
+        // restore leaves a foreign name, not a partially written snapshot or a
+        // snapshot.tmp that an ordinary startup could discard before seeding.
+        let stage = format!("{}/{}", self.root, STAGE);
+        let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(stage.as_str())?;
+        let installed = (|| {
+            let meta = file.metadata()?;
+            if !meta.is_file() || meta.mode() & 0o7777 != 0o600 || meta.uid() as isize != linux::geteuid() || meta.nlink() != 1 { return Err(invalid_snapshot()); }
+            for chunk in chunks { file.write_all(chunk)?; }
+            file.sync_all()?;
+            file.close()?;
+            if fresh_store { self.only(&[STAGE.as_bytes()], "Snapshot destination changed during restore")?; }
+            rename_new(&self.file, name)
+        })();
+        if installed.is_err() { let _ = fs::remove_file(stage.as_str()); }
+        installed?;
+        // Publication has happened. Do not unlink the destination (or a later
+        // replacement) if its durability cannot be confirmed.
+        self.file.sync_all().map_err(|_| io::Error::new(io::ErrorKind::Other, "Snapshot published but directory durability is uncertain"))
+    }
+}
+
+impl Recovery {
+    #[unconfined]
+    pub(super) fn run<S: Snapshot>(&self, dir: &str, path: &str) -> io::Result<()> {
+        let (parent, name) = path.rsplit_once('/').ok_or_else(invalid_snapshot)?;
+        let state = OfflineDir::lock(dir)?;
+        let archive = OfflineDir::lock(parent)?;
+        if matches!(self, Self::Backup) {
+            state.only(&[b"snapshot.json", b"snapshot.tmp"], "Unexpected entry in snapshot backup source")?;
+            let text = state.read("snapshot.json", LIMIT, false)?;
+            restore_document::<S>(&text).ok_or_else(invalid_snapshot)?;
+            let hash = sha256(text.as_bytes());
+            return archive.publish(name, &[HEADER.as_bytes(), &hash, PAYLOAD.as_bytes(), text.as_bytes(), END.as_bytes()], false);
+        }
+        let limit = LIMIT + (HEADER.len() + 64 + PAYLOAD.len() + END.len()) as u64;
+        let bytes = archive.read(name, limit, true)?;
+        let (digest, text) = bytes.strip_prefix(HEADER).and_then(|s| s.strip_suffix(END)).and_then(|s| s.split_once(PAYLOAD)).ok_or_else(invalid_snapshot)?;
+        if digest.len() != 64 || text.len() as u64 > LIMIT || digest.as_bytes() != &sha256(text.as_bytes()) { return Err(invalid_snapshot()); }
+        restore_document::<S>(text).ok_or_else(invalid_snapshot)?;
+        if matches!(self, Self::Restore) { state.publish("snapshot.json", &[text.as_bytes()], true)?; }
         Ok(())
     }
 }

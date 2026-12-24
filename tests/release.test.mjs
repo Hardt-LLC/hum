@@ -21,13 +21,19 @@ function challenge(origin, ca) {
   });
 }
 
-// On Linux, recreating Compose interfaces can cancel an in-flight Chromium
-// navigation even on loopback. Reissue only that GET, once, in the same tab.
+// A Compose interface change can cancel a loopback navigation. Chromium may
+// commit its error document *after* goto rejects, interrupting an immediate retry.
 async function openReleasePage(page, url) {
-  const response = await page.goto(url).catch(error => {
+  let response;
+  try {
+    response = await page.goto(url);
+  } catch (error) {
     if (!/^page\.goto: net::ERR_NETWORK_CHANGED\b/.test(error.message)) throw error;
-    return page.goto(url);
-  });
+    console.info('Release GET failed: ERR_NETWORK_CHANGED; waiting for Chromium error document');
+    await page.waitForURL('chrome-error://chromewebdata/', {waitUntil:'commit'});
+    console.info('Chromium error document committed; reissuing the same GET once');
+    response = await page.goto(url);
+  }
   assert.equal(response.status(), 200);
   return response;
 }

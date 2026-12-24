@@ -11,7 +11,7 @@ import { cliFiles, createProject } from '../host/new.mjs';
 const generator = fileURLToPath(new URL('../host/new.mjs', import.meta.url));
 const installer = fileURLToPath(new URL('../install-hum.py', import.meta.url));
 const root = fileURLToPath(new URL('../', import.meta.url));
-const version = 'v0.1.0-alpha.28';
+const version = 'v0.1.0-alpha.29';
 
 function archive(dir, base, files) {
   const file = join(dir, 'hum-cli.tar.gz');
@@ -65,9 +65,9 @@ test('installed starter previews refuse occupied paths and pin only requested da
   const host = join(home, 'records/host');
   assert.equal(existsSync(join(host, 'node_modules')), false);
   const lock = JSON.parse(readFileSync(join(host, 'package-lock.json')));
-  const pinned = JSON.parse(readFileSync(join(root, 'package-lock.json'))).packages['node_modules/pg'];
-  assert.deepEqual(lock.packages[''].dependencies, {pg:pinned.version});
-  assert.equal(lock.packages['node_modules/pg'].integrity, pinned.integrity);
+  const pins = JSON.parse(readFileSync(join(root, 'package-lock.json'))).packages;
+  assert.deepEqual(lock.packages[''].dependencies, {pg:pins['node_modules/pg'].version, 'pg-protocol':pins['node_modules/pg-protocol'].version});
+  for (const name of ['node_modules/pg', 'node_modules/pg-protocol']) assert.equal(lock.packages[name].integrity, pins[name].integrity);
 });
 
 test('native projects work outside the installation without a JavaScript runtime or hosted credentials', t => {
@@ -180,9 +180,10 @@ test('a Triage starter restores pinned libraries after the installed generator i
   packages('update', 'hum_records', '0.1.0-alpha.11');
   packages('install', 'hum_csv', '0.1.0');
   packages('install', 'hum_pagination', '0.1.0');
+  packages('install', 'hum_keyset', '0.1.0');
   rmSync(join(cwd, 'hum_packages'), {recursive:true});
   packages('restore');
-  for (const name of ['hum_records', 'hum_csv', 'hum_pagination']) {
+  for (const name of ['hum_records', 'hum_csv', 'hum_pagination', 'hum_keyset']) {
     assert.deepEqual(readFileSync(join(cwd, 'hum_packages', name, 'src/lib.rt')), readFileSync(join(root, 'lib', name, 'src/lib.rt')));
   }
 });
@@ -250,7 +251,7 @@ test('installation refuses an occupied command, unsafe prefix, and existing payl
   assert.equal(existsSync(cli), false);
 });
 
-test('the CLI creates an independent starter relative to the caller', t => {
+test('the CLI creates an independent starter relative to the caller', async t => {
   const cwd = workspace(t);
   execFileSync(fileURLToPath(new URL('../hum', import.meta.url)), ['new', 'first project'], { cwd });
   const project = join(cwd, 'first project');
@@ -260,9 +261,17 @@ test('the CLI creates an independent starter relative to the caller', t => {
     assert.ok(stat.isFile(), file);
     assert.equal(stat.nlink, 1, file);
   }
-  for (const file of ['.git', '.github', '.hum', 'node_modules', 'tests', 'site', 'examples', 'host/new.mjs', 'package.json', 'README.md', 'web/emu.wasm']) {
+  for (const file of ['.git', '.github', '.hum', 'node_modules', 'tests', 'site', 'examples', 'host/new.mjs', 'package.json', 'README.md']) {
     assert.throws(() => lstatSync(join(project, file)), { code: 'ENOENT' }, file);
   }
+  const {emulator} = await import(pathToFileURL(join(project, 'host/export.mjs')).href);
+  const wasm = join(project, 'web/emu.wasm');
+  const bytes = emulator();
+  assert.ok(WebAssembly.validate(bytes));
+  assert.deepEqual(bytes, readFileSync(join(root, 'web/emu.wasm')));
+  bytes[bytes.length - 1] ^= 1;
+  writeFileSync(wasm, bytes);
+  assert.throws(emulator, /checksum mismatch/);
 });
 
 test('the installed server starter embeds edits to the hosted stylesheet', t => {

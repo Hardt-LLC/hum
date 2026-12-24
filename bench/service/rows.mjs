@@ -9,12 +9,11 @@ import {fixture} from './client.mjs';
 const prior = resolve(process.argv[2]);
 const lock = path => JSON.parse(readFileSync(join(path, 'package-lock.json'), 'utf8'));
 const current = lock('.'), baseline = lock(prior);
-// Both service revisions use this image's one dependency tree. The new S3
-// signer is not loaded by either SQL service; require all other pins to match.
-if (!baseline.packages['node_modules/aws4']) {
-  delete current.packages['node_modules/aws4'];
-  delete current.packages[''].dependencies.aws4;
-}
+// pg-protocol used to be transitive only. Allow that metadata difference,
+// but require its exact pin and the entire installed tree to match.
+const protocol = 'pg-protocol';
+assert.equal(current.packages[''].dependencies[protocol], baseline.packages['node_modules/pg-protocol'].version);
+if (!Object.hasOwn(baseline.packages[''].dependencies, protocol)) delete current.packages[''].dependencies[protocol];
 assert.deepEqual(current, baseline);
 const steps = [{id:'notes', sql:'CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT NOT NULL)'}];
 const select = JSON.stringify(['query', 'SELECT id,body FROM notes ORDER BY id LIMIT 16', []]);

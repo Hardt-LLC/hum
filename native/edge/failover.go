@@ -2,13 +2,31 @@ package main
 
 import (
 	"context"
+	"errors"
 	"regexp"
 	"time"
 )
 
 type failoverConfig struct {
-	StandbyPort  int    `json:"standbyPort"`
-	DeploymentID string `json:"deploymentId"`
+	StandbyPort  int             `json:"standbyPort"`
+	DeploymentID string          `json:"deploymentId"`
+	Maintenance  maintenanceFlag `json:"maintenance,omitempty"`
+}
+
+// In particular, don't let encoding/json interpret null as a request to rearm.
+// Omitting the flag retains the normal automatic failover configuration.
+type maintenanceFlag bool
+
+func (m *maintenanceFlag) UnmarshalJSON(raw []byte) error {
+	switch string(raw) {
+	case "true":
+		*m = true
+	case "false":
+		*m = false
+	default:
+		return errors.New("maintenance must be true or false")
+	}
+	return nil
 }
 
 var deploymentIDPattern = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,128}$`)
@@ -19,6 +37,7 @@ func (c *failoverConfig) valid(edgePort, activePort int) bool {
 
 type failoverMetrics struct {
 	StandbyPort             int    `json:"standbyPort"`
+	Maintenance             bool   `json:"maintenance,omitempty"`
 	State                   string `json:"state"`
 	Reason                  string `json:"reason"`
 	LastSwitchReason        string `json:"lastSwitchReason,omitempty"`
@@ -36,8 +55,7 @@ const (
 	sampleFreshness  = 12 * time.Second // 2s interval + three bounded 3s checks + scheduling margin
 )
 
-// The sole routing writer after startup in automatic mode. Sleep between
-// completed samples; slow probes must not queue up and simulate an outage.
+// Sleep between completed samples; slow probes must not queue up and simulate an outage.
 func (g *gateway) monitor(ctx context.Context) {
 	t := time.NewTimer(probeInterval)
 	defer t.Stop()
@@ -55,7 +73,7 @@ func (g *gateway) monitor(ctx context.Context) {
 // Per listener: one startup scan, at most two subsequent scans per rolling
 // minute, and at most two keyed checks per two-second health sample. At 64
 // principals that still fits the native 480 keyed probes/minute budget. Both
-// recovery and standby validation share this limit, successful or otherwise.
+// automatic recovery and operator handoffs share this limit, successful or otherwise.
 func (g *gateway) tryFull(ctx context.Context, port int, now func() time.Time) (bool, error) {
 	index := 0
 	if port == g.auto.StandbyPort {
@@ -77,27 +95,96 @@ func (g *gateway) healthyLocked(now time.Time, reason string) {
 	f.State, f.Reason = "healthy", reason
 }
 
+// A SIGHUP may select only a member of the original pair. A failed handoff
+// never changes routing, maintenance policy or the active slot's health lease.
+func (g *gateway) planned(ctx context.Context, port int, maintenance bool) error {
+	g.routing.Lock()
+	defer g.routing.Unlock()
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	f := &g.stats.Failover
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if port != g.current.port {
+		if port != f.StandbyPort || time.Now().Before(g.nextAttempt) {
+			g.stats.Rejected++
+			return errors.New("handoff refused: outside current pair or switch hold-down; check gateway status")
+		}
+		g.selecting = port
+		g.notifyDrainLocked()
+		g.mu.Unlock()
+		attempted, err := g.tryFull(ctx, port, time.Now)
+		g.mu.Lock()
+		g.selecting = 0
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if !attempted {
+			g.stats.Rejected++
+			return errors.New("handoff refused: candidate validation is on hold; retry after 30 seconds")
+		}
+		g.nextAttempt = time.Now().Add(switchHold)
+		if err != nil {
+			g.rejectCandidateLocked(err)
+			return err
+		}
+		g.promoteLocked(port, time.Now(), "operator_handoff")
+	}
+	if f.Maintenance != maintenance {
+		f.Maintenance = maintenance
+		g.notifyDrainLocked()
+	}
+	return nil
+}
+
+func (g *gateway) rejectCandidateLocked(err error) {
+	g.stats.Rejected++
+	g.stats.Failover.CandidateRejections++
+	g.stats.Failover.LastRejectionReason = err.Error()
+}
+
+func (g *gateway) promoteLocked(port int, now time.Time, reason string) {
+	g.stats.Failover.StandbyPort = g.current.port
+	g.stats.Failover.LastSwitchReason = reason
+	g.publishLocked(port)
+	g.healthyLocked(now, "switched")
+}
+
 func (g *gateway) sample(ctx context.Context, now func() time.Time) {
-	m := g.snapshot()
-	issue := g.healthIssue(ctx, m.Port)
-	if ctx.Err() != nil {
+	// The monitor is single-threaded. Keep refreshing the active lease even
+	// while an operator is waiting for the standby's full principal scan.
+	g.mu.Lock()
+	active := g.current
+	g.mu.Unlock()
+	issue := g.healthIssue(ctx, active.port)
+	g.mu.Lock()
+	if ctx.Err() != nil || active != g.current {
+		g.mu.Unlock()
+		return
+	}
+	if at := now(); issue == "" && at.Before(g.readyUntil) {
+		g.healthyLocked(at, "active_ready")
+		g.mu.Unlock()
+		return
+	}
+	g.readyUntil = time.Time{} // quarantine before waiting for the promotion lock
+	g.mu.Unlock()
+
+	g.routing.Lock()
+	defer g.routing.Unlock()
+	g.mu.Lock()
+	if ctx.Err() != nil || active != g.current {
+		g.mu.Unlock()
 		return
 	}
 	f := &g.stats.Failover
 	if issue == "" {
-		g.mu.Lock()
-		at := now()
-		if at.Before(g.readyUntil) {
-			g.healthyLocked(at, "active_ready")
-			g.mu.Unlock()
-			return
-		}
 		// A missed/failed sample breaks continuity. A database and one key
 		// cannot vouch for other users' bindings when that port comes back.
-		g.readyUntil = time.Time{}
 		f.State, f.Reason = "validating", "active_revalidation"
 		g.mu.Unlock()
-		attempted, err := g.tryFull(ctx, m.Port, now)
+		attempted, err := g.tryFull(ctx, active.port, now)
 		if ctx.Err() != nil {
 			return
 		}
@@ -112,14 +199,18 @@ func (g *gateway) sample(ctx context.Context, now func() time.Time) {
 			return
 		}
 		issue = "active_revalidation_failed"
+		g.mu.Lock()
 	}
 
-	g.mu.Lock()
-	g.readyUntil = time.Time{} // keep old slots alive only for admitted traffic
 	f.ActiveProbeFailures++
 	f.ConsecutiveFailures++
 	f.State, f.Reason, f.LastActiveFailureReason = "degraded", issue, issue
 	if f.ConsecutiveFailures < failureThreshold {
+		g.mu.Unlock()
+		return
+	}
+	if f.Maintenance {
+		f.Reason = "standby_in_maintenance"
 		g.mu.Unlock()
 		return
 	}
@@ -146,14 +237,9 @@ func (g *gateway) sample(ctx context.Context, now func() time.Time) {
 	}
 	g.nextAttempt = now().Add(switchHold)
 	if err != nil {
-		g.stats.Rejected++
-		f.CandidateRejections++
+		g.rejectCandidateLocked(err)
 		f.State, f.Reason = "degraded", "candidate_rejected"
-		f.LastRejectionReason = err.Error()
 		return
 	}
-	g.publishLocked(candidate)
-	f.StandbyPort = m.Port
-	f.LastSwitchReason = "consecutive_active_probe_failures"
-	g.healthyLocked(now(), "switched")
+	g.promoteLocked(candidate, now(), "consecutive_active_probe_failures")
 }

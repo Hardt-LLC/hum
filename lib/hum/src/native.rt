@@ -59,7 +59,7 @@ impl MigrationMode {
     }
 }
 
-enum Launch { Direct, Serve, Inspect(Inspect), Migrate(MigrationMode) }
+enum Launch { Direct, Serve, Inspect(Inspect), Migrate(MigrationMode), Snapshot(persistence::Recovery, String) }
 
 #[derive(Clone, Copy)]
 struct Assets { styled: bool, scripted: bool }
@@ -102,7 +102,7 @@ impl Native {
             auth::account(|| args.next_bytes())?;
             std::process::exit(0);
         }
-        if matches!(first, b"serve" | b"migrate" | b"routes" | b"openapi" | b"--hum-sqlite") {
+        if matches!(first, b"serve" | b"migrate" | b"snapshot" | b"routes" | b"openapi" | b"--hum-sqlite") {
             return command::run(first, || args.next_bytes());
         }
         if first == b"--hum-probe-native-command" && args.next_bytes().is_none() {
@@ -936,7 +936,7 @@ impl Native {
                     return Err(io::Error::new(io::ErrorKind::InvalidInput, "Native launcher options require Native::from_args"));
                 }
             }
-        } else if flag.starts_with(b"--hum-") || matches!(flag, b"serve" | b"migrate" | b"routes" | b"openapi" | b"account") {
+        } else if flag.starts_with(b"--hum-") || matches!(flag, b"serve" | b"migrate" | b"snapshot" | b"routes" | b"openapi" | b"account") {
             if let Some(mode) = Inspect::command(flag) {
                 if next().is_none() { return Ok(Some(mode)); }
             }
@@ -957,6 +957,7 @@ impl Native {
         }
         let inspection = match &self.launch {
             Launch::Serve => None,
+            Launch::Snapshot(_, _) => return Err(io::Error::new(io::ErrorKind::InvalidInput, "Snapshot recovery requires a native stored router")),
             Launch::Migrate(_) => return Err(io::Error::new(io::ErrorKind::InvalidInput, "Migrations require a native SQL router")),
             Launch::Inspect(mode) => Some(*mode),
             Launch::Direct => {
@@ -994,8 +995,10 @@ impl Native {
         if !app.reads_only() {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "Stored routers must register GET handlers with read"));
         }
+        let dir = self.store.as_deref().unwrap();
+        if let Launch::Snapshot(mode, file) = &self.launch { return mode.run::<S>(dir, file); }
         self.mount(&mut app)?;
-        let store = persistence::Stored::open(app, self.store.as_deref().unwrap())?;
+        let store = persistence::Stored::open(app, dir)?;
         self.workers(vec![&store; self.workers])
     }
 

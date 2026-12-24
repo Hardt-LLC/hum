@@ -27,6 +27,9 @@ const catalog = {
   hum_csv: { summary: 'Write quoted UTF-8 CSV records with embedded line breaks.', versions: {
     '0.1.0': release('lib/hum_csv', '7a87a8bbfb26da7b62d0e555eda0dffc26dd31636d1366572b64325ede2bc358'),
   } },
+  hum_keyset: { summary: 'Page ascending positive integer IDs with bounded keyset cursors.', versions: {
+    '0.1.0': release('lib/hum_keyset', '2eb9bfb9b9b75c73aa66e5e769b30ea2b5c3db69f3074239bce8a7974b885aeb'),
+  } },
   hum_pagination: { summary: 'Validate offset cursors and page sizes; slice ordered collections.', versions: {
     '0.1.0': release('lib/hum_pagination', 'ed703be9da2525d2eacda018273becd0b6cc792ad7aa139cbda83f41f98588f2'),
   } },

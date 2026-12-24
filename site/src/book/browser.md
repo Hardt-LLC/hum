@@ -32,7 +32,7 @@ Open `http://127.0.0.1:8080/`. Click **Add one** and **Reset**. In the Network p
 
 ## What runs where {#execution}
 
-Rattle emits an x86-64 Linux executable, not WebAssembly. The export copies that executable to `app.elf`. A dedicated Web Worker runs it with [elf-in-browser](https://github.com/mikamika06/elf-in-browser/tree/7bb28524d8a404fb3e511551e39e7a8d207f8e58), an independent x86 emulator built as WebAssembly. The first export downloads the emulator and checks its SHA-256. The published files don’t depend on a third-party CDN.
+Rattle emits an x86-64 Linux executable, not WebAssembly. The export copies that executable to `app.elf`. A dedicated Web Worker runs it with [elf-in-browser](https://github.com/Hardt-LLC/hum/blob/main/web/elf-license.txt), an independent x86 emulator built as WebAssembly. Hum bundles `web/emu.wasm` and verifies it against [the recorded SHA-256](https://github.com/Hardt-LLC/hum/blob/main/web/emulator.json) before publishing. You don’t need an emulator download, even on the first export. Building the Rattle executable can still require network access.
 
 The browser sends the revision, slot, event kind and fields to the worker instead of an HTTP host. The same Rattle session resolves each message, runs `update` and renders the next frame. Both modes use the same DOM patcher and preserve keyed edits.
 

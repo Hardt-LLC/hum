@@ -215,6 +215,26 @@ test('PostgreSQL router on a dedicated disposable database', {skip:!target && 's
       assert.equal(await write(db, 3, 'uncommitted'), 1);
     } finally { await db.close(); await observer.close(); }
 
+    await t.test('a rejected BEGIN skips the warm write instead of autocommitting it', async t => {
+      let session;
+      const connect = Client.prototype.connect;
+      t.mock.method(Client.prototype, 'connect', function (...args) {
+        session = this;
+        return connect.apply(this, args);
+      }, {times:1});
+      const db = await openDatabase(target, [notes, seed]);
+      try {
+        db.begin(false);
+        assert.equal(await write(db, 3, 'warm'), 1);
+        assert.equal(await db.finish(false), false);
+        await session.query('DEALLOCATE hum_write');
+        db.begin(false);
+        assert.equal(await write(db, 3, 'must not autocommit'), null);
+        assert.equal(await db.finish(true), false);
+        assert.equal((await admin.query('SELECT id FROM notes WHERE id = 3')).rowCount, 0);
+      } finally { await db.close(); }
+    });
+
     for (const steps of [[seed, notes], [notes], [notes, {...seed, sql:seed.sql + ' '}],
       [notes, seed, {id:'index', sql:'CREATE INDEX by_body ON notes(body)'}, {id:'broken', sql:'DROP TABLE absent'}]]) {
       await assert.rejects(openDatabase(target, steps));

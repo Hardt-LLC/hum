@@ -30,7 +30,7 @@ fn compress(h: &mut [u32; 8], block: &[u8]) {
     for (i, x) in [a,b,c,d,e,f,g,v].into_iter().enumerate() { h[i] = h[i].wrapping_add(x); }
 }
 
-pub(super) fn sha256(input: &[u8]) -> [u8; 64] {
+pub(crate) fn sha256(input: &[u8]) -> [u8; 64] {
     let mut h = [0x6a09e667u32,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19];
     for block in input.chunks_exact(64) { compress(&mut h, block); }
     let rest = &input[input.len() / 64 * 64..];

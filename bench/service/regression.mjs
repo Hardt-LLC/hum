@@ -40,7 +40,7 @@ function indexRows(text) {
   for (const [i,line] of text.trimEnd().split('\n').entries()) {
     let r;
     try { r = JSON.parse(line); } catch { throw new Error(`Invalid JSON on service-bench.jsonl line ${i+1}.`); }
-    check(r && ['environment','baseline','adapter','trial','authenticated','pool','native-sql','native-split','paired','timing','replay','control'].includes(r.type), `Unexpected record on line ${i+1}.`);
+    check(r && ['environment','baseline','adapter','trial','authenticated','pool','native-sql','native-split','paired','timing','replay','control','baseline-bindings','bindings'].includes(r.type), `Unexpected record on line ${i+1}.`);
     const key = JSON.stringify([r.type, r.framework, r.scenario, r.round,
       r.type === 'baseline' ? null : r.revision, r.type === 'pool' ? r.writer_connections : null]);
     check(!rows.has(key), `Duplicate service-bench.jsonl record on line ${i+1}.`);
@@ -66,11 +66,16 @@ function service(text) {
   const data = indexRows(text);
   const base = data.take('baseline'), env = data.take('environment'), smoke = profile === 'smoke';
   check(/^[0-9a-f]{40}$/.test(BASELINE) && base.revision === BASELINE && digest(base.app_sha256), 'Missing or incorrect pinned baseline identity.');
-  check(/^[0-9a-f]{40}$/.test(REFERENCE) && REFERENCE !== BASELINE && base.reference === REFERENCE && digest(base.reference_sha256), 'Missing or incorrect replay identity.');
+  check(/^[0-9a-f]{40}$/.test(REFERENCE) && REFERENCE !== BASELINE && base.reference === REFERENCE &&
+    digest(base.reference_sha256) && base.reference_sha256 !== base.app_sha256, 'Missing or incorrect replay identity.');
   const [rounds,clients,warm,units] = smoke ? [1,2,2,4] : [4,8,256,2048];
   check(env.profile === (smoke ? 'smoke' : 'run') && env.platform === 'linux/x64' && env.rounds === rounds &&
     env.clients === clients && env.warmup_units === warm && env.measured_units === units, `Incorrect environment or workload for ${profile}.`);
   check(['app','gin','axum'].every(k => digest(env.sha256?.[k])) && digest(env.client_sha256), 'Missing executable or client identity.');
+  check(digest(base.inferred_sha256) && base.inferred_sha256 !== base.app_sha256,
+    'Missing or identical baseline binding builds.');
+  check(env.binding_revision === report.candidate && digest(env.sha256.inferred) && env.sha256.inferred !== env.sha256.app,
+    'Missing, identical or mismatched candidate binding builds.');
   check(/^sha256:[0-9a-f]{64}$/.test(env.image) && env.postgres_image ===
     'postgres:17.12-alpine@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325', 'Missing image identity or unpinned PostgreSQL distribution.');
   check(env.server_cpu === 0 && env.database_cpu === 1 && env.client_cpu === 1 &&
@@ -113,8 +118,12 @@ function service(text) {
         diagnostics.get(key).samples.push({round, client_p95_us:r.operations[op].p95_us, server_timing:t});
       }
     }
-    if (type === 'replay' || type === 'control') check(r.app_sha256 === (revision === 'reference' ? base.reference_sha256 : base.app_sha256),
-      'Wrong executable in ' + context);
+    if (type === 'replay' || type === 'control') {
+      const reference = revision === 'reference' || (type === 'control' && framework === 'hum-tcp');
+      check(r.app_sha256 === (reference ? base.reference_sha256 : base.app_sha256), 'Wrong executable in ' + context);
+    }
+    if (type === 'baseline-bindings') check(r.app_sha256 === (revision === 'typed' ? base.app_sha256 : base.inferred_sha256), 'Wrong executable in ' + context);
+    if (type === 'bindings') check(r.app_sha256 === (revision === 'typed' ? env.sha256.app : env.sha256.inferred), 'Wrong executable in ' + context);
     if (type !== 'timing' && framework.startsWith('hum-')) check(ops.every(op => r.operations[op].server_timing === undefined),
       `Unexpected instrumentation for ${context}.`);
     if (type === 'authenticated') {
@@ -145,10 +154,11 @@ function service(text) {
         compare(`${framework}/${scenario}`, metric, before.map(r => r[metric]), after.map(r => r[metric]));
       }
     }
-    // Keep the old comparison and the noise control independent of both the
-    // release score and one another. Never reuse a timed or a scored sample.
-    for (const framework of ['hum','hum-native']) {
-      for (const [type,left,right] of [['replay','reference','baseline'],['control','A','B']]) {
+    // These independent pairs never enter the release verdict.
+    for (const framework of ['hum','hum-native','hum-tcp']) {
+      const series = [['replay','reference','baseline'],['control','A','B']];
+      if (framework === 'hum-tcp') series.push(['baseline-bindings','inferred','typed'], ['bindings','inferred','typed']);
+      for (const [type,left,right] of series) {
         const pairs = [];
         for (let r = 1; r <= Math.min(rounds,3); r++) pairs.push([
           trial(type,framework,scenario,r,r % 2 ? 1 : 2,left), trial(type,framework,scenario,r,r % 2 ? 2 : 1,right),
@@ -157,7 +167,10 @@ function service(text) {
         for (const metric of ['requests_per_second','p95_us','p99_us']) {
           const delta_pct = pairs.map(([a,b]) => 100 * (b[metric] / a[metric] - 1));
           check(delta_pct.every(Number.isFinite), 'Invalid control change.');
-          report.service_controls.push({type,framework,metric,delta_pct,median_delta_pct:median(delta_pct)});
+          report.service_controls.push({type,framework,metric,left,right,
+            left_sha256:pairs[0][0].app_sha256,right_sha256:pairs[0][1].app_sha256,
+            left_values:pairs.map(([a]) => a[metric]),right_values:pairs.map(([,b]) => b[metric]),
+            delta_pct,median_delta_pct:median(delta_pct)});
         }
       }
     }
@@ -230,8 +243,8 @@ function markdown() {
       '| Workload | Metric | Baseline median | Candidate median | Median paired Δ | Pairs at or beyond limit | Result |', '|---|---|---:|---:|---:|---:|---|');
     for (const m of report.metrics) out.push(`| ${m.workload} | ${m.metric} | ${median(m.baseline).toFixed(2)} | ${median(m.candidate).toFixed(2)} | ${pct(m.median_delta_pct)} | ${m.breaches}/${m.baseline.length} | ${m.regression ? '**regression**' : '—'} |`);
     out.push('', 'See `regression.json` for individual paired deltas; raw timings and runner details are in `service-benchmark`.');
-    out.push('', '### PostgreSQL CRUD replay and same-build controls', '',
-      'Replay: baseline versus ' + REFERENCE + '. Control: baseline B versus baseline A. Both alternate order and neither affects the verdict.', '',
+    out.push('', '### PostgreSQL CRUD replay, same-build and binding controls', '',
+      `Replay: baseline versus reference (\`${REFERENCE}\`). A/B: two independent launches of the reference on split TCP, or the baseline on hosted and single-session Unix. Compare typed versus inferred separately on the baseline (\`baseline-bindings\`) and candidate (\`bindings\`). All alternate order; none affects the verdict.`, '',
       '| Deployment | Series | Metric | Round 1 Δ | Round 2 Δ | Round 3 Δ | Median paired Δ |', '|---|---|---|---:|---:|---:|---:|');
     for (const c of report.service_controls) out.push(`| ${c.framework} | ${c.type} | ${c.metric} | ${c.delta_pct.map(pct).join(' | ')} | ${pct(c.median_delta_pct)} |`);
     out.push('', '### Codec same-binary controls', '', `Baseline SHA-256: \`${report.codec_sha256.baseline}\` · Candidate SHA-256: \`${report.codec_sha256.candidate}\``, '',

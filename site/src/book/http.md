@@ -279,7 +279,7 @@ Run `./hum dev`, then `curl -i --data-urlencode 'name= Review ' http://127.0.0.1
 `list` and `get`
 : GET `/labels` and `/labels/:name`, respectively, returning JSON with `200`. Add `query: Filter<'_>` for a typed query, or omit it. `get` passes the key before any query.
 `create`, `update` and `replace`
-: POST the collection (`201`), PATCH a member (`200`), or PUT a member (`200`). Specify one `json:`, `form:` or `body:` input. `update ("Edit", json: Edit<'_> => Label<'_>, edit)` calls `edit(state, key, input)`.
+: POST the collection (`201`), PATCH a member (`200`), or PUT a member (`200`). Specify one `json:`, `form:` or `body:` input. You can put `query: Filter` before that input on these writes and on named actions. For example, `update ("Edit", query: Options, json: Edit<'_> => Label<'_>, edit)` calls `edit(state, key, options, input)`.
 `delete`
 : DELETE a member. The handler returns `Result<(), E>`; success is `204` with neither a response body nor an OpenAPI content schema.
 `action "archive"`
@@ -287,16 +287,30 @@ Run `./hum dev`, then `curl -i --data-urlencode 'name= Review ' http://127.0.0.1
 
 Pass the resulting `Vec<ApiOperation>` to `app.openapi`, or extend another group's operation list. Registration rejects duplicate method/path combinations and a key schema that does not match the captures. Hum documents `400` for malformed requests or invalid parameters, and `413`, `415` and `422` for operations with a bound body. Use `errors [MISSING, EXISTS]` for additional public JSON faults, or `errors [409 => "Conflict"]` when several causes share a status. Do not repeat a status already documented on that operation. Listing an error documents it; it does not restrict which errors the handler can return.
 
+**Middleware for one collection.** Put the layers in brackets after the router. This works with either resource or parenthesized entries. Register public reads separately when only the writes need a check:
+
+```rt Protect the edit collection
+let editors = hum::layers!(require(hum::Policy::AnyRole(&["editor"])));
+let edits = api_routes!(app [include(&editors)]; resource "/labels", name: Key<'_>;
+    create ("Make a label", body: Draft<'_> => Label<'_>, label) errors [EXISTS],
+    delete ("Remove a label", remove) errors [MISSING],
+);
+```
+
+Only the methods listed in `edits` inherit `editors`; a separately registered GET at `/labels` does not. This does not add a path prefix. Inside a group, the group's prefix and layers still apply. Bracketed layers enter left to right, before typed binding, and unwind in reverse. To document this policy, include `401 => "Authentication required"` and `403 => "Forbidden"` in each protected operation's `errors` list. Hum cannot infer a custom guard's contract.
+
 For custom statuses or non-resource layouts, the existing `api_route!` and `api_routes!(app; (declaration), ...)` forms remain available. The general call is `api_route!(app, method, pattern, summary, sources => status, Output, handler)`. Choose one of these source lists:
 
 `read`
 : `query: Search<'_>`, `path: Key`, or `path: Key, query: Search<'_>`.
 `post`, `put`, `patch`
-: `json: Edit<'_>`, `form: Edit<'_>`, or `body: Edit<'_>`. Optionally precede any one with `path: Key,`.
+: One `json: Edit<'_>`, `form: Edit<'_>`, or `body: Edit<'_>`. Optionally put `path: Key`, `query: Options`, or both (path first) before it.
 `delete`
 : `path: Key`. For a mutation returning `Result<(), E>`, write `=> no_content, handler` instead of a JSON status and type. Hum sends an empty `204`, not the JSON value `null`.
 
 The first handler argument is `&State` for `read`, `&mut State` for writes. To inspect identity or middleware context, put `request,` before the sources: `api_route!(app, patch, "/items/:id", "Edit", request, path: Key, json: Edit<'_> => 200, Item, edit)` calls `edit(state, req, key, input)`. Without `request,` it calls `edit(state, key, input)`. Handlers return `Result<Output, E>`. Use `Response` directly or implement `From<E> for Response` to choose the error status, body and kind. The optional `errors` list documents additional JSON `ApiError` responses; it does not change dispatch. Use `typed!` for other source combinations, HTML or redirects.
+
+For `PATCH /items/7?revision=2` with `{"title":"Renamed"}`, declare `path: Key, query: ExpectedRevision, json: Edit<'_>`. OpenAPI describes `id` as a path parameter, `revision` as a query parameter and only `Edit` as the JSON body. After the transport has parsed the request and entry checks pass, binding runs in that order. A bad ID wins over a bad revision; a missing or repeated scalar revision returns `400` even if the parsed body is also missing its title. Putting `revision` in the JSON cannot supply the query parameter. With valid parameters, an invalid body field returns `422`. None of these rejections invokes the handler. Malformed JSON is a parsing error (`400`), not a field-binding error.
 
 When upgrading from alpha.19, check handlers generic over the error type. The macros no longer assume that every error is a `Response`. If inference cannot pick `E` for a `Result<Item, E>` handler, pass `lookup::<Response>` instead of `lookup`. Functions with a concrete error type need no annotation.
 

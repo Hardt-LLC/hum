@@ -191,7 +191,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/stage/host"
           ln -s "$RUNNER_TEMP/stage" "$RUNNER_TEMP/release"
           node host/adapters.mjs release "$RUNNER_TEMP/release/host"
-          (cd "$RUNNER_TEMP/stage/host" && node --input-type=module -e 'import "pg"; import "jose"; import "oauth4webapi"; import "ws"; import "ioredis"; import "aws4";')
+          (cd "$RUNNER_TEMP/stage/host" && node --input-type=module -e 'import "pg"; import "pg-protocol"; import "jose"; import "oauth4webapi"; import "ws"; import "ioredis"; import "aws4";')
           ./hum build
           ./hum migrate --manifest | jq -e 'length > 0 and all(.[]; .id and .sql)'
           ./hum migrate --status | grep -q pending
@@ -366,10 +366,11 @@ jobs:
           ./hum package update hum_records 0.1.0-alpha.11
           ./hum package install hum_csv 0.1.0
           ./hum package install hum_pagination 0.1.0
+          ./hum package install hum_keyset 0.1.0
           mv hum_packages "$RUNNER_TEMP/inbox-libraries"
           code=0; ./hum package status --json > missing.json || code=$?
           test "$code" = 1
-          jq -e '(.ok == false) and (.entries | length == 3) and all(.entries[]; .state == "missing")' missing.json
+          jq -e '(.ok == false) and (.entries | length == 4) and all(.entries[]; .state == "missing")' missing.json
           ./hum package restore
           ./hum package status --json | jq -e '.ok and all(.entries[]; .state == "verified")'
           ./hum test

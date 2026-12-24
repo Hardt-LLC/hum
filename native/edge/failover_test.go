@@ -26,6 +26,11 @@ type replica struct {
 
 func appReplica(t *testing.T, name string, write func()) *replica {
 	t.Helper()
+	return replicaWithProbe(t, name, write, nil)
+}
+
+func replicaWithProbe(t *testing.T, name string, write, ready func()) *replica {
+	t.Helper()
 	p := new(replica)
 	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, "/edge/") {
@@ -47,6 +52,9 @@ func appReplica(t *testing.T, name string, write func()) *replica {
 		}
 		switch r.URL.Path {
 		case "/edge/ready":
+			if ready != nil {
+				ready()
+			}
 			if p.unavailable.Load() {
 				w.WriteHeader(503)
 			} else {

@@ -353,6 +353,69 @@ fn declared_api_routes_bind_then_encode_the_same_contract_they_publish() {
 #[derive(crate::ApiInput)]
 struct LabelKey<'a> { name: &'a str }
 
+#[derive(crate::ApiInput)]
+struct Revision { revision: u32 }
+
+#[test]
+fn scoped_resource_writes_bind_path_then_query_then_json_without_merging() {
+    use crate::{Json, api_routes, layers};
+    fn edit(calls: &mut u32, key: LabelKey<'_>, query: Revision, input: TicketEdit<'_>) -> Result<String, Response> {
+        *calls += 1;
+        Ok(format!("{}:{}:{}", key.name, query.revision, input.title))
+    }
+    fn touched(calls: &u32) -> Result<u32, Response> { Ok(*calls) }
+    let staff = layers!(require(Policy::User));
+    let mut app = Router::new(0u32);
+    let ops = app.group("/v1", |v1| {
+        let ops = api_routes!(v1 [include(&staff)]; resource "/labels", name: LabelKey<'_>;
+            list ("Count edits" => u32, touched),
+            update ("Rename", query: Revision, json: TicketEdit<'_> => String, edit),
+        );
+        v1.read("/public", |_, _| Response::empty(204));
+        ops
+    });
+    app.openapi("Scoped labels", "1", ops);
+    let json = "application/json";
+    assert_eq!(app.handle("PATCH", "/v1/labels/%20", json, "{}").status(), 401);
+    assert_eq!(app.handle("GET", "/v1/labels", "", "").status(), 401);
+    assert_eq!(app.handle("GET", "/v1/public", "", "").status(), 204);
+    let caller = crate::http::Caller { user: "lee", roles: "", subject: "", session: None };
+    for (target, media, body, status, field) in [
+        ("/v1/labels/%20", json, "{}", 400, Some("name")),
+        ("/v1/labels/a", json, r#"{"revision":2,"title":"x"}"#, 400, Some("revision")),
+        ("/v1/labels/a?revision=2&revision=3", json, "{}", 400, Some("revision")),
+        ("/v1/labels/a?revision=2&title=x", json, "{}", 400, Some("")),
+        ("/v1/labels/a?revision=2", "application/x-www-form-urlencoded", "title=x", 415, None),
+        ("/v1/labels/a?revision=2", json, "{}", 422, Some("title")),
+        ("/v1/labels/a?revision=2", json, r#"{"title":"x","revision":3}"#, 422, Some("")),
+        ("/v1/labels/a?revision=2", json, r#"{"title":"x","title":"y"}"#, 400, None),
+    ] {
+        let reply = app.dispatch("PATCH", target, caller, "", false, media, body);
+        assert_eq!(reply.status(), status);
+        assert_eq!(Json::parse(reply.body()).unwrap().get("field").and_then(Json::as_str), field);
+    }
+    assert_eq!(app.state, 0);
+    let saved = app.dispatch("PATCH", "/v1/labels/a?revision=2", caller, "", false, json, r#"{"title":"b"}"#);
+    assert_eq!((saved.status(), saved.body()), (200, "\"a:2:b\""));
+    assert_eq!(app.state, 1);
+    let spec = Json::parse(app.handle("GET", "/openapi.json", "", "").body()).unwrap();
+    let patch = spec.get("paths").unwrap().get("/v1/labels/{name}").unwrap().get("patch").unwrap();
+    let Json::Array(params) = patch.get("parameters").unwrap() else { panic!("expected parameters") };
+    assert_eq!(params.len(), 2);
+    for (param, name, location, kind) in [(&params[0], "name", "path", "string"), (&params[1], "revision", "query", "integer")] {
+        assert_eq!(param.get("name").unwrap().as_str(), Some(name));
+        assert_eq!(param.get("in").unwrap().as_str(), Some(location));
+        assert_eq!(param.get("required").unwrap().as_bool(), Some(true));
+        assert_eq!(param.get("schema").unwrap().get("type").unwrap().as_str(), Some(kind));
+    }
+    let media = patch.get("requestBody").unwrap().get("content").unwrap();
+    assert!(media.get("application/x-www-form-urlencoded").is_none());
+    let schema = media.get(json).unwrap().get("schema").unwrap();
+    assert_eq!(schema.get("required"), Json::parse(r#"["title"]"#).as_ref());
+    assert!(schema.get("properties").unwrap().get("revision").is_none());
+    for status in ["200", "400", "413", "415", "422"] { assert!(patch.get("responses").unwrap().get(status).is_some()); }
+}
+
 #[test]
 fn resource_operations_share_the_key_and_preserve_each_wire_contract() {
     use crate::Json;
@@ -748,6 +811,28 @@ fn composed_bundles_preserve_entry_unwind_audit_and_shared_quota_across_mounts()
     assert_eq!(&*EVENTS.lock().unwrap(), &vec![("/staff/edits".to_string(), 401, true),
         ("/staff/edits".to_string(), 403, true), ("/staff/direct".to_string(), 201, false),
         ("/staff/edits".to_string(), 201, false)]);
+}
+
+#[test]
+fn typed_collections_can_share_a_quota_without_charging_a_sibling_at_the_same_url() {
+    use crate::{api_routes, layers};
+    use crate::middleware::RateLimit;
+    fn move_slot(calls: &mut u32, from: Slot, to: Slot) -> Result<Vec<u32>, Response> {
+        *calls += 1;
+        Ok(vec![from.slot, to.slot])
+    }
+    let mut app = Router::new(0u32);
+    let limit = layers!(rate_limit(RateLimit::new(2, 3600, 1)));
+    api_routes!(app [include(&limit)];
+        (post, "/move", "Move", query: Slot, body: Slot => 200, Vec<u32>, move_slot));
+    api_routes!(app [include(&limit)];
+        (put, "/move", "Move from form", query: Slot, form: Slot => 200, Vec<u32>, move_slot));
+    app.read("/move", count);
+    assert_eq!(app.handle("GET", "/move", "", "").body(), "0");
+    assert_eq!(app.handle("POST", "/move?slot=3", "application/json", r#"{"slot":4}"#).body(), "[3,4]");
+    assert_eq!(app.handle("PUT", "/move?slot=5", "application/x-www-form-urlencoded", "slot=6").body(), "[5,6]");
+    assert_eq!(app.handle("POST", "/move?slot=7", "application/json", r#"{"slot":8}"#).status(), 429);
+    assert_eq!(app.handle("GET", "/move", "", "").body(), "2");
 }
 
 #[test]

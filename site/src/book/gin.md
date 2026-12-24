@@ -64,7 +64,7 @@ struct Open<'a> {
 ```
 
 ```rt Inside main
-let operations = api_routes!(app; resource "/api/incidents", id: Key;
+let operations = api_routes!(app [audit(report_api_failure)]; resource "/api/incidents", id: Key;
     list ("Read the incident queue", query: Filter<'_> => Queue, queue),
     create request ("Open an incident", json: Open<'_> => Incident, create)
         errors [409 => "Conflicting opening or exhausted incident numbers"],
@@ -79,6 +79,8 @@ app.openapi("On-call", "1.0", operations);
 
 `MISSING` and `STALE` are `ApiFault` constants. The same fault returned through `DeskError` supplies the JSON error status and description for `/docs` and `/openapi.json`. The HTML endpoints call the same application functions but render their own pages and redirects. See [the runnable create/delete example](http.html#api-route) for a version without a database.
 
+`audit(report_api_failure)` observes only this collection. On a server error it writes the method, registered pattern (such as `/api/incidents/:id`) and status to stderr, not an operator name or incident data. It does not add an access check or change the HTTP reply. The audit event is a dispatch observation, not the incident's transactional timeline.
+
 Check compatibility before switching traffic. `json:` requires a JSON body, not a form. A wrong media type yields `415`, malformed JSON `400`, and a missing, unknown or invalid field `422`. Text is trimmed before its nonempty and character limits are checked. On-call also rejects embedded control characters. If an existing client expects different errors, adapt them explicitly with a [group error handler](http.html#guards). Compare sample responses as well as the schema.
 
 ## Translate the router {#routes}
@@ -88,7 +90,7 @@ Check compatibility before switching traffic. `json:` requires a JSON body, not 
 `r.Group` and middleware
 : Put access checks on the group, not in a template. Use `group_layers(prefix, &bundle, register)` to reuse an ordered middleware list. A rejected request skips the handler. Pass checked values through [request context](http.html#context), not process globals.
 `c.ShouldBindQuery` and `c.ShouldBindJSON`
-: Choose `query:`, `json:`, `form:` or `body:`. The last accepts both JSON and URL-encoded fields. Use [api_route!](openapi.html#api-route) when success is JSON; choose `typed!` or explicit request binding when success can be a page or redirect.
+: Use `query:` before `json:` to bind both without merging them. A member update can take `path: Key, query: Options, json: Change<'_>`; a resource supplies the key automatically. Use `form:` for form-only and `body:` for JSON or URL-encoded fields. Use [api_route!](http.html#api-route) when success is JSON; choose `typed!` or explicit request binding when success can be a page or redirect.
 `c.HTML` and `c.Redirect`
 : Return a `Response::page` built with a [layout and components](views.html#parts), or `Response::redirect` for a `303` to a GET after a successful form submission. Use `ui.text` for user data, never a string of interpolated HTML.
 
@@ -111,9 +113,10 @@ fn main() -> std::io::Result<()> {
     let mut app = Router::new(());
     let limit = layers!(rate_limit(RateLimit::new(2, 60, 32)));
     let signed_in = layers!(require(Policy::User), include(&limit));
-    let ops = app.group_layers("/v1", &limit, |v1| api_routes!(v1;
-        (read, "/items/:id", "Read item ID", path: Key => 200, u32, lookup),
-    ));
+    let ops = api_routes!(app [include(&limit)];
+        (read, "/v1/items/:id", "Read item ID", path: Key => 200, u32, lookup)
+            errors [429 => "Too many requests"],
+    );
     app.group_layers("/staff", &signed_in, |staff| {
         staff.read("/me", |_, req| Response::text(200, req.user().unwrap()));
     });

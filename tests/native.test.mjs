@@ -589,7 +589,7 @@ test('native PostgreSQL requires an explicit loopback binding and reconnects ove
     };
     const writes = await Promise.all(Array.from({length:16}, (_, i) => write('note' + i)));
     assert.ok(writes.every(reply => reply.status === 201));
-    assert.ok(writes.every(reply => !reply.headers.has('server-timing')), 'timing requires explicit opt-in');
+    assert.ok(writes.every(reply => !reply.headers.has('server-timing') && !reply.headers.has('hum-pool-handoff-us')), 'timing requires explicit opt-in');
     // The same writer reuses a Parse/Bind layout, never the previous
     // parameter bytes or length. Check both sides of a rejected transaction.
     const wide = '雪?'.repeat(32);
@@ -869,6 +869,7 @@ test('native PostgreSQL binds text, rolls back refused moves and checks history 
       assert.equal(timeout.status, 503);
       assert.ok(metric(timeout, 'pool') >= 1900);
       assert.equal(metric(timeout, 'sql'), 0);
+      assert.ok(!timeout.headers.has('hum-pool-handoff-us'), 'no grant on timeout');
       assert.doesNotMatch(timeout.headers.get('server-timing'), /commit|rollback/);
       // The configured statement deadline also cancels this test trigger if cleanup is delayed.
       await db(`SELECT pg_cancel_backend(${original})`);

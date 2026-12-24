@@ -198,7 +198,7 @@ jobs:
 
   service:
     runs-on: ubuntu-24.04
-    timeout-minutes: 80
+    timeout-minutes: 100
     env:
       PROFILE: ${{ inputs.profile || 'measure' }}
     steps:
@@ -225,17 +225,16 @@ jobs:
           path: reference
           persist-credentials: false
       - name: Test service evidence checks and the paired regression detector
-        run: node --test bench/service/client.test.mjs bench/service/regression.test.mjs
+        run: node --test bench/service/{client,diagnose,regression}.test.mjs
       - name: Build the checked SQL application and comparators
         run: |
           test "$(uname -m)" = x86_64
           cmp bench/service/codec/src/main.rt prior/bench/service/codec/src/main.rt
           bash bench/service/check-app.sh prior
           openssl version
-          bash bench/service/check-app.sh reference
+          bash bench/service/check-app.sh reference --build-inferred prior
           (cd reference && ./hum build bench/service/app)
-          (cd prior && ./hum build bench/service/app && ./hum build bench/service/codec)
-          ./hum build bench/service/app
+          (cd prior && ./hum build bench/service/codec)
           ./hum build bench/service/codec
           bench/service/bench.sh build
       - name: Measure PostgreSQL CRUD, ordered reads and escaped HTML
@@ -285,6 +284,15 @@ jobs:
             (cd results && sha256sum runner.txt service-bench.jsonl codec.txt > completed.sha256)
           fi
           node bench/service/regression.mjs "$PROFILE" results "${args[@]}"
+      - name: Observe writer handoff, WAL and CPU scheduling outside the rankings
+        if: ${{ !cancelled() && steps.measure.outcome == 'success' }}
+        env:
+          HUM_BENCH_BASELINE: ${{ github.workspace }}/prior
+          HUM_BENCH_REFERENCE: ${{ github.workspace }}/reference
+        run: |
+          jq -e '.status == "smoke" or .status == "ok" or .status == "regression"' results/regression.json
+          bash bench/service/diagnose.sh "$PROFILE" results/service-bench.jsonl > results/writer.jsonl
+          (cd results && sha256sum writer.jsonl > writer.sha256)
       - name: Publish service benchmark summary
         if: ${{ !cancelled() }}
         run: cat results/regression.md >> "$GITHUB_STEP_SUMMARY"

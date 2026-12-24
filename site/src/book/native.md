@@ -348,7 +348,7 @@ HUM_NATIVE_STORE="$HOME/hum-board" HUM_NATIVE_WORKERS=4 ./hum native examples/se
 
 Add a task, stop the listener and repeat the second command. The task remains. The launcher mounts the resolved directory at `/state` under the caller’s user and group IDs. On rootless Docker it uses container ID zero, which maps to the daemon’s unprivileged host account. The rest of the container stays read-only. The Rattle program itself checks the snapshot, holds the exclusive lock and replaces `snapshot.json` before acknowledging a successful change. No Node process or SQL driver is involved.
 
-Use a local filesystem with file locking, atomic rename and file and directory sync. Stop the server before copying or restoring the directory. Never edit the live file, remove a lock or share it across machines. A second owner or an invalid snapshot prevents startup rather than discarding the data. A missing HTTP response does not establish whether a change reached disk. This mode adds storage, **not** authentication or TLS.
+Use a local filesystem with file locking, atomic rename and file and directory sync. Stop the server before [backing up or restoring a standalone snapshot](state.html#native-recovery). Never edit the live file, remove a lock or share it across machines. A second owner or an invalid snapshot prevents startup rather than discarding the data. A missing HTTP response does not establish whether a change reached disk. This mode adds storage, **not** authentication or TLS.
 
 ## Store private binary objects {#objects}
 
@@ -528,10 +528,10 @@ HUM_NATIVE_TIMING=1 HUM_NATIVE_WORKERS=4 HUM_NATIVE_PG_POOL=2 \
 
 In another terminal, use `curl -i http://127.0.0.1:4317/records/first`. Look for `Server-Timing` on responses that used SQL. A missing record can roll back rather than commit. Values are milliseconds, with three fractional digits:
 
-- `pool` measures getting a session, including any reconnect and migration check. An already connected dedicated session reports zero.
+- `pool` measures getting a session, including any reconnect and migration check. An already connected dedicated session reports zero. If another worker handed off a permit, `Hum-Pool-Handoff-Us` shows the **part of pool time**, in integer microseconds, from assigning the permit to the recipient resuming and releasing the queue lock. It includes notification, scheduling and lock contention. An immediate checkout or a timeout has no handoff header.
 - `sql` sums statement calls, including the initial transaction start, wire time and result decoding. It is not PostgreSQL execution time alone.
 - `commit` or `rollback` measures the final command **attempt**, not proof of success. A checkout timeout has neither. Check the HTTP status and stored state separately.
-- `app` measures time in dispatch outside checkout and SQL, including request binding, user code and rendering the response body. It excludes finalization, HTTP headers and socket writes. It is elapsed time, not a CPU measurement.
+- `app` measures time in dispatch outside checkout and SQL, including request binding, single-statement parameter checks, user code and rendering the response body. It excludes finalization, HTTP headers and socket writes. It is elapsed time, not a CPU measurement.
 
 No SQL text, parameters or keys appear in the header. Every admitted caller can see these times, so leave the setting off unless needed. The launcher accepts only `1` with native PostgreSQL. In a standalone image put `--timing` immediately before the database flag. See the [separate diagnostic runs](benchmark.html#diagnostics) for how to compare distributions.
 

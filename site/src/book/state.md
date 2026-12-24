@@ -56,6 +56,25 @@ A snapshot is a single compact JSON value, at most 65,536 UTF-8 bytes and 32 con
 
 New databases start with the value passed to `Router::new`. An existing database takes precedence. An invalid, incompatible or locked database prevents startup instead of resetting the app. Back up the file before changing the format. There is no automatic migration.
 
+## Back up and restore a standalone native snapshot {#native-recovery}
+
+Stop the native listener first. Use the **compiled Linux app** that serves this model with `Native::serve_stored`, not `./hum`. The commands require a [build from alpha.29 or later](native.html#project) but no host, shell, database driver or populated `PATH`. For an existing task board in `$HOME/hum-board`, run the following as one chain so a failed backup cannot restore an older archive:
+
+```sh
+mkdir -p -m 700 "$HOME/board-backups" "$HOME/board-recovered" &&
+  HUM_NATIVE_STORE="$HOME/hum-board" PATH= ./app snapshot backup "$HOME/board-backups/board.json" &&
+  HUM_NATIVE_STORE="$HOME/board-recovered" PATH= ./app snapshot check "$HOME/board-backups/board.json" &&
+  HUM_NATIVE_STORE="$HOME/board-recovered" PATH= ./app snapshot restore "$HOME/board-backups/board.json"
+```
+
+`backup` requires a committed `snapshot.json`; it never seeds an empty store. `check` reads the backup without creating or changing a snapshot. `restore` writes **only into an empty store**. It never overwrites an existing model, even if that model is corrupt. Leave the old store in place until you have started the app with the recovered directory and checked a known record and its ID. Use your usual key, session and other access settings when you start serving again.
+
+Both directories must already exist, be caller-owned `0700` directories on a local filesystem, and have absolute physical paths without symlinks, `.` or `..`. Use a separate backup directory, outside the store and any configured keys, sessions or uploads. Give the archive a new `.json` filename other than `snapshot.json`. A committed source must be a caller-owned, single-link `0600` regular file; backups are created `0600` and can also be read at `0400`. No command follows file symlinks. Even `check` takes the exclusive locks on the store and archive directories. Do not edit, rename or share either directory while it is in use.
+
+The archive contains only the model’s canonical JSON in a versioned envelope. It does **not** contain the account table, sessions, uploads or a SQL database. The app checks SHA-256 for accidental damage, runs its own `Snapshot::restore`, and requires the restored model to serialize to exactly the same value. An app with the same compatible model can accept the archive; this is neither a signature nor encryption. Protect the backup like the model itself. Raw JSON, a SQLite backup from `hum backup`, and archives for incompatible models are not interchangeable.
+
+The Linux recovery commands need `/proc/self/fd`, directory locks, atomic no-replace rename, and file and directory sync. A failed or interrupted publish may leave `.hum-snapshot.pending`; do not rename it into place or delete any lock. `check` validates visible contents only. It cannot tell whether a file will survive a crash after a directory sync failure. If backup durability is uncertain, keep the source and create a new backup under a fresh name on healthy storage. Wait for success before relying on it. If restore durability is uncertain, retain the known-good archive and restore into a new empty directory.
+
 ## When a write commits {#commit}
 
 1. The writer runs the handler and the [middleware](http.html#guards). The final response determines the outcome.

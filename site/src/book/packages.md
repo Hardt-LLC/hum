@@ -20,6 +20,7 @@ cd records-client
 
 - `hum_records` (`0.1.0-alpha.11`, `0.1.0-alpha.10`) mounts versioned text records and their SQL migration.
 - `hum_csv` (`0.1.0`) writes UTF-8 CSV rows with empty cells, quoted text and embedded line breaks.
+- `hum_keyset` (`0.1.0`) pages by immutable positive integer ID and emits a continuation only when another row was found.
 - `hum_pagination` (`0.1.0`) validates an offset cursor and page size, then borrows a window of an ordered slice.
 
 In `app/BUILD.bazel`, replace `//lib/hum_records` with `//hum_packages/hum_records`. The API starter already uses `hum_records::routes` and `hum_records::MIGRATIONS`; leave the imports alone. Run `./hum package verify`, `./hum build` and `./hum serve`. In another terminal, `curl -i --json '{"body":"First edition"}' http://127.0.0.1:4317/records/first` returns `201` on a fresh database. `GET /records/first` returns the stored body.
@@ -58,6 +59,41 @@ app.read("/sample", |_, _| {
 `curl http://127.0.0.1:4317/sample` returns a header and two rows. `write_row` appends to the supplied buffer, quotes every field, doubles literal quotes and ends each row with CRLF. One empty field is `""`; a slice with no fields returns `false` and writes nothing. CSV quoting preserves the text; it is not a spreadsheet formula sanitizer.
 
 For another page, pass `first.next.as_deref()` as the cursor to `Page::parse` **only when `next` is `Some`**. `None` denotes a new first page on input and the last page on output. With request parameters, handle `PageError::Cursor` and `PageError::Size` as bad input rather than using `unwrap`. An absent page size defaults to 25; supplied sizes must be decimal `1` through `100` without padding or signs. Cursors have the form `v1.<offset>`, where the offset is a canonical unsigned decimal index that fits `usize`. A valid cursor past the end returns no rows. This is offset pagination over a stable order, not an authorization token or a snapshot of changing rows.
+
+## Page through a publisher's inventory {#keyset}
+
+Use `./hum package install hum_keyset 0.1.0`, add `//hum_packages/hum_keyset` to your application's `deps`, and run `./hum package verify`. This catalog pin installs and restores offline. Use keysets instead of offsets when rows can appear or disappear between requests.
+
+The [Catalog SQL example](sql.html#groups) ships a working consumer at `GET /brands/inventory`. To try it in a full checkout, start a fresh catalog with a key that grants access to brand 1 (Field Press):
+
+```sh
+./hum build examples/catalog
+private=$(mktemp -d)
+token=$(./hum key editor "$private/keys" --roles brand-1)
+HUM_KEYS="$private/keys" HUM_DATABASE="$private/catalog.sqlite" ./hum serve examples/catalog &
+server=$!
+```
+
+Once it is listening, run these commands in the same shell. This import inserts the larger ID first; the inventory still returns IDs in ascending order.
+
+```sh
+base=http://127.0.0.1:4317
+curl -sS -H "Authorization: Bearer $token" --json \
+  '[{"id":42,"name":"Atlas","rank":0,"brand_id":1},{"id":7,"name":"Field Guide","rank":1,"brand_id":1}]' "$base/items"
+curl -sS -H "Authorization: Bearer $token" "$base/brands/inventory?brand_id=1&size=1"
+curl -sS -H "Authorization: Bearer $token" "$base/brands/inventory?brand_id=1&size=1&cursor=id1.7"
+kill "$server"
+```
+
+The first inventory page contains **Field Guide** and `"next":"id1.7"`. The second contains **Atlas** and `"next":null`. In a client, forward the returned cursor with the same brand and stop on `null`. An absent cursor starts a new listing. The route rejects repeated or malformed query values with `400`. Anonymous callers get `401`; a signed-in caller without the selected `brand-<id>` role gets `403`. The new route does not change the access policy of the catalog's existing demonstration routes.
+
+To implement another consumer:
+
+1. Pass optional, **unmodified** query strings to `hum_keyset::Page::parse(cursor, size)`. Reject repeated parameters before parsing. A token is `id1.` followed by a canonical decimal ID from 1 through 9007199254740991 (the exact integer range of Hum's wire format). An explicit size must be `1` through `64` without padding or a sign; absent size means 25. Handle `PageError::Cursor` and `PageError::Size` as bad input.
+2. Authorize each request independently. Query with the authorized scope **and** `id > page.after_id()`; sort by unique, immutable `id ASC` and bind `LIMIT page.fetch_limit()`. The lower bound is zero on the first page; the limit includes one lookahead row. Catalog uses its existing `(brand_id,id)` index and constrains IDs to `hum_keyset::MAX_ID`.
+3. Call `page.finish(&mut rows, |item| item.id)` before serializing. It validates the rows, removes the lookahead in place and returns `Ok(Some(cursor))` only when another row exists. Empty and exactly full final pages yield `Ok(None)`. An oversized result, an out-of-range ID or keys that do not strictly advance yield `Err(InvalidRows)`; treat this as a server-side query error.
+
+A cursor is a position, not a credential, tenant identifier or snapshot. Deleting its row doesn't invalidate it. Inserts at or below that ID won't move later pages; later inserts can appear, and deleted rows disappear. Use a separate snapshot mechanism if an export must reflect a single instant.
 
 ## Pin another source {#sources}
 

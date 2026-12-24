@@ -44,6 +44,13 @@ impl Brand {
 
 fn number(n: Option<i64>) -> Json { n.map_or(Json::Null, Json::i64) }
 
+impl Item {
+    fn json(self) -> Json {
+        Json::object(vec![("id", Json::i64(self.id)), ("name", Json::String(self.name)),
+            ("rank", Json::i64(self.rank)), ("brand_id", number(self.brand_id))])
+    }
+}
+
 // Existing rows can use the full signed wire range, even though a new
 // shipment accepts only u32 fields. Every returned key must be resumable.
 fn cursor(f: &Fields<'_>, name: &'static str) -> Result<i64, Invalid> {
@@ -96,6 +103,36 @@ fn list(db: &Database, req: &Request) -> Response {
         if end { break; }
     }
     Response::json(200, Json::Array(rows))
+}
+
+struct Inventory { brand: i64, page: hum_keyset::Page }
+
+impl<'a> Bind<'a> for Inventory {
+    fn bind(f: Fields<'a>) -> Result<Self, Invalid> {
+        f.only(&["brand_id", "cursor", "size"])?;
+        let brand = i64::from(f.u32("brand_id", 1, u32::MAX)?);
+        let cursor = if f.has("cursor") { Some(f.string("cursor")?) } else { None };
+        let size = if f.has("size") { Some(f.string("size")?) } else { None };
+        let page = hum_keyset::Page::parse(cursor, size).map_err(|error| match error {
+            hum_keyset::PageError::Cursor => Invalid::new("cursor", "Expected a keyset cursor"),
+            hum_keyset::PageError::Size => Invalid::new("size", "Use a page size from 1 to 64"),
+        })?;
+        Ok(Self { brand, page })
+    }
+}
+
+fn inventory(db: &Database, req: &Request) -> Response {
+    if req.user().is_none() { return Response::error(401, "Authentication required"); }
+    let args = match req.bind_query::<Inventory>() { Ok(v) => v, Err(e) => return e };
+    if !req.has_role(&format!("brand-{}", args.brand)) { return Response::error(403, "Not a publisher for this brand"); }
+    let query = Item::select().filter(ITEM_BRAND.eq(args.brand)).filter(ID.le(hum_keyset::MAX_ID))
+        .page(Keyset::Id(ID, Some(args.page.after_id())), Order::Asc, args.page.fetch_limit());
+    let mut rows = match db.select(query) { Ok(v) => v, Err(e) => return e };
+    let next = match args.page.finish(&mut rows, |item| item.id) {
+        Ok(v) => v, Err(_) => return Response::error(500, "Invalid inventory page"),
+    };
+    Response::json(200, Json::object(vec![("items", Json::Array(rows.into_iter().map(Item::json).collect())),
+        ("next", next.map_or(Json::Null, Json::String))]))
 }
 
 fn item(value: &Json) -> Option<Vec<Assignment<'_>>> {
@@ -241,8 +278,7 @@ fn brand_items(db: &Database, req: &Request) -> Response {
 fn brand_groups(db: &Database, page: Select<'_, (Brand, Vec<Item>)>) -> Response {
     match db.select(page) {
         Ok(groups) => Response::json(200, Json::Array(groups.into_iter().map(|(brand, items)| {
-            let items = items.into_iter().map(|item| Json::object(vec![("id", Json::i64(item.id)),
-                ("name", Json::String(item.name)), ("rank", Json::i64(item.rank)), ("brand_id", number(item.brand_id))])).collect();
+            let items = items.into_iter().map(Item::json).collect();
             Json::object(vec![("brand", brand.json()), ("items", Json::Array(items))])
         }).collect())),
         Err(error) => error,
@@ -414,6 +450,7 @@ fn main() -> std::io::Result<()> {
     app.read("/items/stats", stats);
     app.read("/brands", brands);
     app.read("/brands/items", brand_items);
+    app.read("/brands/inventory", inventory);
     app.read("/brands/matching-items", matching_items);
     app.read("/brands/featured", featured_items);
     app.read("/brands/feature-board", feature_board);

@@ -64,7 +64,7 @@ impl Database {
     fn read_rows(&self, sql: &str, params: Vec<Json>) -> Option<Vec<Json>> {
         self.charge(false, sql, &params)?;
         let rows = if let Backend::Postgres(lease) = &self.backend {
-            lease.with(|conn| conn.query(self.read_only, sql, &params))?
+            lease.query(self.read_only, sql, &params)?
         } else {
             let Json::Array(rows) = self.call("query", sql, params)? else { return None; };
             rows
@@ -77,7 +77,7 @@ impl Database {
     fn write_rows(&mut self, sql: &str, params: Vec<Json>, typed: bool) -> Result<u32, Response> {
         self.charge(true, sql, &params).ok_or_else(sql_error)?;
         let count = if let Backend::Postgres(lease) = &self.backend {
-            lease.with(|conn| conn.execute(sql, &params, typed))
+            lease.execute(sql, &params, typed)
         } else { self.call("execute", sql, params).and_then(|value| value.as_u32()) };
         let count = count.ok_or_else(sql_error)?;
         self.blocked.set(false);
