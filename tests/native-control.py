@@ -1,10 +1,13 @@
 """Linux/x86-64: run the Rattle app without a launcher or PATH."""
+from contextlib import ExitStack
 import json
 import os
+import resource
 import select
 import signal
 import socket
 import subprocess
+import time
 import unittest
 
 
@@ -37,6 +40,53 @@ class Control(unittest.TestCase):
         self.assertEqual(record['event'], 'hum.native')
         self.assertEqual(record['state'], state)
         return record
+
+    def test_descriptor_pressure_preserves_existing_connections_and_recovers(self):
+        port = available_port()
+        addr = ('127.0.0.1', int(port))
+        env = {'PATH': '', 'HUM_NATIVE_CONTROL': '1', 'HUM_NATIVE_WORKERS': '1'}
+
+        def restrict():
+            resource.setrlimit(resource.RLIMIT_NOFILE, (16, 16))
+
+        def check(sock, stream):
+            sock.sendall(GET)
+            self.assertTrue(stream.readline().startswith(b'HTTP/1.1 200 '))
+            while stream.readline() not in (b'', b'\r\n'):
+                pass
+            self.assertEqual(stream.read(1), b'0')
+
+        with subprocess.Popen([APP, 'serve', port], env=env, stderr=subprocess.PIPE, bufsize=0,
+                              preexec_fn=restrict) as app:
+            try:
+                self.event(app, 'ready')
+                with socket.create_connection(addr, 3) as peer, peer.makefile('rb') as stream:
+                    check(peer, stream)
+                    with ExitStack() as held:
+                        for _ in range(16):
+                            held.enter_context(socket.create_connection(addr, 3))
+                        deadline = time.monotonic() + 3
+                        while True:
+                            app.send_signal(signal.SIGUSR1)
+                            snapshot = self.event(app, 'running')
+                            if snapshot['accept_backoffs']:
+                                break
+                            self.assertLess(time.monotonic(), deadline, snapshot)
+                            time.sleep(0.02)
+                        self.assertGreater(snapshot['active'], 1)
+                        self.assertLess(snapshot['active'], 16)
+                        check(peer, stream)
+                    with socket.create_connection(addr, 3) as fresh, fresh.makefile('rb') as reader:
+                        check(fresh, reader)
+                    check(peer, stream)
+                app.terminate()
+                self.event(app, 'draining')
+                final = self.event(app, 'stopped')
+                self.assertEqual([final[k] for k in ('active', 'dispatched', 'completed', 'server_errors')], [0, 4, 4, 0])
+                self.assertEqual(app.wait(timeout=3), 0)
+            finally:
+                if app.poll() is None:
+                    app.kill()
 
     def test_limits_status_and_stop(self):
         for workers, stop in [('1', signal.SIGINT), ('4', signal.SIGTERM)]:
@@ -78,7 +128,7 @@ class Control(unittest.TestCase):
                                 self.event(app, 'draining')
                                 self.assertEqual(stream.read(), b'')
                         final = self.event(app, 'stopped')
-                        self.assertEqual([final[key] for key in ('dispatched', 'completed', 'in_flight')], [5, 6, 0])
+                        self.assertEqual([final[key] for key in ('dispatched', 'completed', 'in_flight', 'active', 'accept_backoffs')], [5, 6, 0, 0, 0])
                         self.assertEqual(app.wait(timeout=3), 0)
                     finally:
                         if app.poll() is None:

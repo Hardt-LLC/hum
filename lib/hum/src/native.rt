@@ -32,6 +32,7 @@ const WRITE_CHUNK: usize = 65536;
 const READ_SECONDS: u64 = 5;
 const WRITE_SECONDS: u64 = 2;
 const DRAIN_MILLIS: u64 = 250;
+const ACCEPT_BACKOFF_MILLIS: u64 = 100;
 
 #[derive(Clone, Copy)]
 enum Inspect { Probe, Routes, Json, OpenApi }
@@ -470,7 +471,7 @@ impl Reply {
             if !value.is_empty() { head.push_str(name); head.push_str(": "); head.push_str(value); head.push_str("\r\n"); }
         }
         let mut suffix = "";
-        let send_body = !head_only && !matches!(status, 204 | 205 | 304);
+        let mut send_body = !head_only && !matches!(status, 204 | 205 | 304);
         if matches!(status, 204 | 304) { head.push_str("\r\n"); }
         else if status == 205 { head.push_str("Content-Length: 0\r\n\r\n"); }
         else {
@@ -500,9 +501,16 @@ impl Reply {
                 suffix = "</div></body></html>";
                 length += before.len() + title.html().len() + icon.len() + link.len() + script.len() + after.len() + suffix.len();
             }
-            write!(head, "Content-Type: {}\r\nContent-Length: {}\r\n\r\n", mime, length).unwrap();
+            head.push_str("Content-Type: ");
+            head.push_str(mime);
+            write!(head, "\r\nContent-Length: {}\r\n\r\n", length).unwrap();
             if send_body && html {
                 for part in [before, title.html(), icon, link, script, after] { head.push_str(part); }
+            } else if send_body && attachment.is_none() && length <= 64 {
+                // Inline tiny replies in the reusable header buffer. Larger
+                // bodies and downloads stay in place for scatter/gather.
+                head.push_str(response.body());
+                send_body = false;
             }
         }
         Self { response, attachment, suffix, send_body, close, sent: 0 }
@@ -510,15 +518,19 @@ impl Reply {
 
     #[unconfined]
     fn write(&mut self, stream: &mut TcpStream, head: &str) -> io::Result<Turn> {
-        let body = if !self.send_body { &[][..] } else if let Some(file) = &self.attachment { file.bytes.as_slice() }
-            else { self.response.body().as_bytes() };
-        let tail = if self.send_body { self.suffix.as_bytes() } else { &[] };
-        let total = head.len() + body.len() + tail.len();
-        let mut skip = self.sent;
-        let mut budget = WRITE_CHUNK;
-        let buffers = [part(head.as_bytes(), &mut skip, &mut budget),
-                       part(body, &mut skip, &mut budget), part(tail, &mut skip, &mut budget)];
-        match stream.write_vectored(&buffers) {
+        let (written, total) = if self.send_body {
+            let body = if let Some(file) = &self.attachment { file.bytes.as_slice() } else { self.response.body().as_bytes() };
+            let tail = self.suffix.as_bytes();
+            let mut skip = self.sent;
+            let mut budget = WRITE_CHUNK;
+            let buffers = [part(head.as_bytes(), &mut skip, &mut budget),
+                           part(body, &mut skip, &mut budget), part(tail, &mut skip, &mut budget)];
+            (stream.write_vectored(&buffers), head.len() + body.len() + tail.len())
+        } else {
+            let rest = &head.as_bytes()[self.sent..];
+            (stream.write(&rest[..rest.len().min(WRITE_CHUNK)]), head.len())
+        };
+        match written {
             Ok(0) => Err(io::Error::from(io::ErrorKind::WriteZero)),
             Ok(n) => { self.sent += n; Ok(if self.sent == total { Turn::Done } else { Turn::Progress }) },
             Err(error) if retry(&error) => Ok(Turn::Wait),
@@ -711,7 +723,8 @@ impl Client {
                     live::Outcome::Live(stream) => {
                         drop(head);
                         self.phase = Phase::Live(stream);
-                        self.input.clear();
+                        self.input = Vec::new();
+                        self.output = String::new();
                         self.start = 0;
                         return Ok(Turn::Progress);
                     },
@@ -722,14 +735,18 @@ impl Client {
             head.close || head.ws_key.is_some() || self.requests == run.limits.requests || run.draining(),
             assets, site.keys.is_some(), timing, cookie.as_deref()));
         drop(head);
-        self.since = Instant::now();
         if *fresh != 0 {
             if frame_len < *fresh { self.input.extend_from_slice(&scratch[frame_len..*fresh]); }
         } else { self.start += frame_len; }
         self.scanned = 0;
         self.body_frame = None;
         self.need_read = self.input.len() == self.start;
-        if self.need_read { self.input.clear(); self.start = 0; }
+        if self.need_read {
+            // Keep small fragments warm, not a previous maximum-size upload.
+            if self.input.capacity() > READ_CHUNK { self.input = Vec::new(); }
+            else { self.input.clear(); }
+            self.start = 0;
+        }
         Ok(Turn::Progress)
     }
 
@@ -748,7 +765,6 @@ impl Client {
                     let bytes = if fresh != 0 { &scratch[..fresh] } else { &self.input[self.start..] };
                     let head_only = bytes.starts_with(b"HEAD ");
                     self.phase = Phase::Writing(Reply::new(&mut self.output, head_only, Response::error(status, reason(status)), None, true, site.assets, site.keys.is_some(), None, None));
-                    self.since = now;
                 },
             }
         }
@@ -771,7 +787,12 @@ impl Client {
                         self.since = Instant::now();
                         Turn::Progress
                     },
-                    Ok(turn) => turn,
+                    Ok(turn) => {
+                        // Only a pending write needs a new deadline. A later
+                        // short write must never extend the original budget.
+                        if reading { self.since = Instant::now(); }
+                        turn
+                    },
                 }
             },
             Phase::Draining => {
@@ -798,12 +819,11 @@ fn watch(set: &mut [u8; 128], fd: i32) -> io::Result<()> {
 // Only wait after a whole pass would block. In particular, a pipelined
 // request already in memory must not wait for another packet to arrive.
 #[unconfined]
-fn wait_ready(listener: &TcpListener, clients: &[Client], capacity: usize, controlled: bool) -> io::Result<bool> {
+fn wait_ready(listener: &TcpListener, clients: &[Client], listen: bool, mut wait: Duration) -> io::Result<bool> {
     let mut read = [0u8; 128];
     let mut write = [0u8; 128];
-    if clients.len() < capacity { watch(&mut read, listener.as_raw_fd())?; }
+    if listen { watch(&mut read, listener.as_raw_fd())?; }
     let now = Instant::now();
-    let mut wait = if controlled { Duration::from_millis(250) } else { Duration::from_secs(READ_SECONDS) };
     for client in clients {
         let (set, limit) = match &client.phase {
             Phase::Reading => (&mut read, Duration::from_secs(READ_SECONDS)),
@@ -830,7 +850,7 @@ fn wait_ready(listener: &TcpListener, clients: &[Client], capacity: usize, contr
     if result < 0 && result != -4 { return Err(io::Error::from_raw_os_error(-result as i32)); }
     // On EINTR the next pass rechecks deadlines and socket state. A full
     // worker did not watch the listener and need not inspect its descriptor.
-    if result <= 0 || clients.len() == capacity { return Ok(false); }
+    if result <= 0 || !listen { return Ok(false); }
     let fd = listener.as_raw_fd() as usize;
     Ok(read[fd / 8] & (1u8 << (fd % 8)) != 0)
 }
@@ -852,20 +872,41 @@ fn bind(keys: Option<&Keys>, local_port: Option<u16>) -> io::Result<TcpListener>
 fn serve<A: Handler>(listener: &TcpListener, mut site: Site<'_, A>, capacity: usize, run: &control::Runtime, idle: Option<&AtomicUsize>) -> io::Result<()> {
     let mut clients: Vec<Client> = Vec::with_capacity(capacity);
     let mut scratch = [0u8; READ_CHUNK];
+    let backoff = Duration::from_millis(ACCEPT_BACKOFF_MILLIS);
+    let mut paused: Option<Instant> = None;
+    let mut skip = 0u8;
     loop {
+        if paused.is_some_and(|since| since.elapsed() >= backoff) { paused = None; }
+        let probe = paused.is_none() && (skip == 0 || clients.is_empty());
+        skip = skip.saturating_sub(1);
         for _ in 0..8 {
-            if clients.len() == capacity || run.draining() { break; }
+            if !probe || clients.len() == capacity || run.draining() { break; }
             // A blocking SQL handler stalls every client on this worker. Give
             // idle workers first choice before taking a second connection.
             if !clients.is_empty() && idle.is_some_and(|n| n.load(Ordering::Relaxed) > 0) { break; }
             let stream = match listener.accept() {
                 Ok((stream, _)) => stream,
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
-                Err(error) if matches!(error.kind(), io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted) => continue,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    // Avoid probing an empty queue on every busy keep-alive
+                    // pass. Readiness always overrides this short deferral.
+                    if idle.is_none() { skip = 3; }
+                    break;
+                },
+                Err(error) if matches!(error.kind(), io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted | io::ErrorKind::ConnectionReset) => continue,
+                // Linux ENOMEM, ENFILE, EMFILE and ENOBUFS. Keep servicing
+                // existing sockets without spinning on a readable listener.
+                Err(error) if matches!(error.raw_os_error(), Some(12 | 23 | 24 | 105)) => {
+                    if let Some(stats) = &run.stats { stats.accept_backoffs.fetch_add(1, Ordering::Relaxed); }
+                    paused = Some(Instant::now());
+                    break;
+                },
                 Err(error) => return Err(error),
             };
             if let Ok(client) = Client::new(stream) {
-                if let Some(stats) = &run.stats { stats.accepted.fetch_add(1, Ordering::Relaxed); }
+                if let Some(stats) = &run.stats {
+                    stats.accepted.fetch_add(1, Ordering::Relaxed);
+                    stats.active.fetch_add(1, Ordering::Relaxed);
+                }
                 if clients.is_empty() {
                     if let Some(n) = idle { n.fetch_sub(1, Ordering::Relaxed); }
                 }
@@ -878,6 +919,8 @@ fn serve<A: Handler>(listener: &TcpListener, mut site: Site<'_, A>, capacity: us
             match clients[index].tick(&mut site, &mut scratch, Instant::now(), run) {
                 Turn::Done => {
                     clients.swap_remove(index);
+                    if let Some(stats) = &run.stats { stats.active.fetch_sub(1, Ordering::Relaxed); }
+                    skip = 0;
                     if clients.is_empty() {
                         if let Some(n) = idle { n.fetch_add(1, Ordering::Relaxed); }
                     }
@@ -888,11 +931,15 @@ fn serve<A: Handler>(listener: &TcpListener, mut site: Site<'_, A>, capacity: us
             }
         }
         if !progress {
-            // Yield only for a waiting connection, never on keep-alive data.
-            let capacity = if run.draining() { clients.len() } else { capacity };
-            if capacity == 0 { break; }
-            if wait_ready(listener, &clients, capacity, run.limits.control)? && !clients.is_empty() && idle.is_some_and(|n| n.load(Ordering::Relaxed) > 0) {
-                thread::yield_now();
+            let draining = run.draining();
+            if draining && clients.is_empty() { break; }
+            let listen = !draining && paused.is_none() && clients.len() < capacity;
+            let mut wait = if run.limits.control { Duration::from_millis(250) } else { Duration::from_secs(READ_SECONDS) };
+            if let Some(since) = paused { wait = wait.min(backoff.saturating_sub(since.elapsed())); }
+            if wait_ready(listener, &clients, listen, wait)? {
+                skip = 0;
+                // Yield only for a waiting connection, never on keep-alive data.
+                if !clients.is_empty() && idle.is_some_and(|n| n.load(Ordering::Relaxed) > 0) { thread::yield_now(); }
             }
         }
     }

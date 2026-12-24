@@ -38,19 +38,31 @@ permissions:
 jobs:
   native:
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 45
+    env:
+      PROFILE: ${{ inputs.profile || 'measure' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Resolve the pinned Hum release
+        id: baseline
+        run: |
+          revision=$(<bench/service/baseline)
+          [[ $revision =~ ^[0-9a-f]{40}$ ]]
+          echo "revision=$revision" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.baseline.outputs.revision }}
+          path: prior
+          persist-credentials: false
       - name: Build the checked Rattle counter and comparison image
         run: |
           test "$(uname -m)" = x86_64
+          (cd prior && ./hum build examples/native)
           ./hum build examples/native
           bench/http/bench.sh build
       - name: Measure the native counter on loopback
-        env:
-          PROFILE: ${{ inputs.profile || 'measure' }}
         run: |
           mkdir results
           {
@@ -75,6 +87,17 @@ jobs:
               ((.requests_per_second * .seconds / .requests) as $ratio | $ratio >= 0.999999999 and $ratio <= 1.000000001) and
               .p50_us <= .p95_us and .p95_us <= .p99_us)
           ' results/http-bench.jsonl > /dev/null
+      - name: Alternate matched Hum binaries on the same CPUs
+        run: |
+          HUM_BENCH_BASELINE="$PWD/prior" bash bench/http/paired.sh "$PROFILE" > results/http-paired.jsonl
+          cat results/http-paired.jsonl
+      - name: Audit native socket churn, resources and shutdown
+        shell: bash
+        run: |
+          python3 bench/reliability/native.py "$PROFILE" | tee results/native-soak.jsonl
+          hash=$(jq -r 'select(.type=="environment").sha256.hum' results/http-bench.jsonl)
+          jq -es --arg hash "$hash" '.[0].sha256.current == $hash' results/http-paired.jsonl
+          jq -es --arg hash "$hash" '.[0].sha256 == $hash and .[-1].type == "pass"' results/native-soak.jsonl
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() }}
         with:

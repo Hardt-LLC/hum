@@ -158,11 +158,62 @@ impl Json {
 
 pub(crate) fn write_array(out: &mut String, values: &[Json]) {
     out.push('[');
-    for (i, value) in values.iter().enumerate() {
-        if i != 0 { out.push(','); }
-        value.write_to(out);
+    if !write_rows(out, values) {
+        for (i, value) in values.iter().enumerate() {
+            if i != 0 { out.push(','); }
+            value.write_to(out);
+        }
     }
     out.push(']');
+}
+
+// Reuse the quoted names and separators of a repeated row shape. Check the
+// shape before allocating scratch space and bound it independently of row count.
+fn write_rows(out: &mut String, values: &[Json]) -> bool {
+    if values.len() < 4 { return false; }
+    let Json::Object(keys) = &values[0] else { return false; };
+    if keys.is_empty() || keys.len() > SMALL_OBJECT { return false; }
+    let Json::Object(next) = &values[1] else { return false; };
+    if next.len() != keys.len() { return false; }
+    let mut length = 0;
+    for (i, (key, _)) in keys.iter().enumerate() {
+        if key.len() > 64 || key != &next[i].0 || keys[..i].iter().any(|(prior, _)| prior == key) { return false; }
+        length += key.len() + 4;
+    }
+    let mut names = String::with_capacity(length);
+    let mut ends = [0; SMALL_OBJECT];
+    for (i, (key, _)) in keys.iter().enumerate() {
+        names.push(if i == 0 { '{' } else { ',' });
+        write_string(&mut names, key);
+        names.push(':');
+        ends[i] = names.len();
+    }
+    let mut prefixes = [""; SMALL_OBJECT];
+    let mut start = 0;
+    for i in 0..keys.len() {
+        prefixes[i] = &names[start..ends[i]];
+        start = ends[i];
+    }
+    for (i, value) in values.iter().enumerate() {
+        if i != 0 { out.push(','); }
+        if let Json::Object(fields) = value {
+            // Identical ordered names imply uniqueness, even for a public Object.
+            if fields.len() == keys.len() && fields.iter().zip(keys).all(|((a, _), (b, _))| a == b) {
+                for (prefix, (_, field)) in prefixes.iter().zip(fields) {
+                    out.push_str(prefix);
+                    match field {
+                        Json::String(text) => write_string(out, text),
+                        Json::Number(n) => out.push_str(&n.0),
+                        _ => field.write_to(out),
+                    }
+                }
+                out.push('}');
+                continue;
+            }
+        }
+        value.write_to(out);
+    }
+    true
 }
 
 fn write_object(out: &mut String, fields: &[(String, Json)]) {
@@ -497,6 +548,17 @@ mod tests {
         assert_eq!(Json::parse(&text).unwrap().get("0").unwrap().as_u32(), Some(0));
         let duplicate = format!("{},\"\\u0030\":null}}", &text[..text.len() - 1]);
         assert!(Json::parse(&duplicate).is_none());
+    }
+
+    #[test]
+    fn repeated_rows_preserve_escaped_names_order_and_first_values_across_shape_changes() {
+        let a = Json::object(vec![("a\"雪", Json::string("a\nb")), ("", Json::u32(1))]);
+        let b = Json::object(vec![("a\"雪", Json::Null), ("", Json::Array(vec![Json::Bool(true)]))]);
+        let swapped = Json::object(vec![("", Json::Null), ("a\"雪", Json::u32(3))]);
+        let dup = Json::Object(vec![("a\"雪".to_string(), Json::u32(4)), ("a\"雪".to_string(), Json::Null)]);
+        let mixed = Json::Array(vec![a.clone(), b, swapped, dup.clone(), Json::Bool(false), a]);
+        assert_eq!(mixed.encode(), r#"[{"a\"雪":"a\nb","":1},{"a\"雪":null,"":[true]},{"":null,"a\"雪":3},{"a\"雪":4},false,{"a\"雪":"a\nb","":1}]"#);
+        assert_eq!(Json::Array(vec![dup; 4]).encode(), r#"[{"a\"雪":4},{"a\"雪":4},{"a\"雪":4},{"a\"雪":4}]"#);
     }
 
     #[test]

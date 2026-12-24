@@ -279,6 +279,20 @@ bench/http/bench.sh run -rounds 1 -connections 2 -warmup 32 -requests 256
 
 A nonzero exit invalidates the comparison, even if earlier rows were printed. A client timeout, malformed response, wrong status or body, or lost persistent connection is an error, not a completed sample. Do not publish the short protocol check as a performance result.
 
+## Compare two Hum builds and check socket cleanup {#native-pairs}
+
+On x86-64 Linux, use a separate clean checkout at the revision in `bench/service/baseline`. Build the current counter and HTTP image as above. Set `HUM_BENCH_BASELINE` to the absolute path of the prior checkout.
+
+```sh
+(cd "$HUM_BENCH_BASELINE" && ./hum build examples/native)
+bash bench/http/paired.sh measure > .hum/http-paired.jsonl
+python3 bench/reliability/native.py measure > .hum/native-soak.jsonl
+```
+
+The first command after the build checks the counter source and compares both binaries in six pairs, alternating which runs first. Every trial uses the same load generator, 8 connections, 4,096 warm-up requests and 32,768 measured requests. The last record reports the median of the six within-pair changes, current divided by prior minus one, in percent. Higher throughput and lower p95 are better. The three-framework run remains separate.
+
+The second runs one four-worker counter for 15 minutes after warm-up. Four paced clients reuse and replace sockets, pipeline requests, disconnect without sending a request, send partial and oversized bodies, and check every response. One client also sends mutations, including 65,536-byte bodies. The final read must match acknowledged writes. The drill samples Linux process resources, checks a 32 MiB RSS growth budget, reconciles response counts and requires a return to the warm descriptor count before shutdown. Counts include warm-up and final reads. This checks a bounded workload, not a throughput target or a guarantee against leaks over longer deployments. Replace `measure` with `smoke` in either command for a correctness check only.
+
 ## What the native counter holds constant {#method}
 
 Each server is a `linux/amd64` executable. Hum runs the proved `examples/native` binary with `--hum-native`. Its target requests Rattle `o3 = True`; upstream's [release rule](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/bazel/rules.bzl) passes `-O3` and permits fallback to fewer optimizations. This is the deployable Hum example, not a separately tuned route implementation. Gin 1.11.0 uses Go 1.25.7's ordinary optimized build, release mode and no logging middleware. Axum 0.8.8 uses Rust 1.93.1, Tokio 1.49.0 and `cargo build --release --locked`. Each handler serializes a numeric count; none serves a prebuilt response. The Dockerfile pins image digests. Go module versions and checksums and the Rust dependency lock are in `bench/http/`.
