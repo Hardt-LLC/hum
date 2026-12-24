@@ -18,12 +18,15 @@ test('intervals keep the original slow request and separate per-thread runqueue 
   const reads = [slow, sample('update', 110, 110, header)];
   const ticks = [
     {at_us:0, app_ns:800, client_ns:90},
-    {at_us:200, app_ns:5800, client_ns:1090, wait:'IO:WALSync'},
+    {at_us:200, app_ns:5800, client_ns:1090, wait:'IO:WalSync'},
     {at_us:260, app_ns:6800, client_ns:1090, wait:'LWLock:WALWrite'},
+    {at_us:280, app_ns:6800, client_ns:1090, wait:'IO:WalWrite'},
+    {at_us:300, app_ns:6800, client_ns:1090, wait:null},
   ];
-  const windows = intervals(ticks, reads);
+  const {windows, sync_samples} = intervals(ticks, reads);
+  assert.equal(sync_samples, 1);
   assert.deepEqual(windows.map(w => [w.requests,w.app_runqueue_us,w.client_runqueue_us,w.wait]),
-    [[0,5,1,'IO:WALSync'],[2,1,0,'LWLock:WALWrite']]);
+    [[0,5,1,'IO:WalSync'],[2,1,0,'LWLock:WALWrite'],[0,0,0,'IO:WalWrite'],[0,0,0,null]]);
   assert.equal(windows[1].slowest, slow);
   assert.throws(() => intervals(ticks.slice(0, 2), reads));
   assert.throws(() => intervals([ticks[1], {...ticks[2],app_ns:0}], []));

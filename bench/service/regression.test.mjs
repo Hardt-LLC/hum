@@ -17,7 +17,7 @@ const scenarios = ['postgres-crud', 'postgres-list', 'postgres-ssr'];
 function evidence(profile = 'measure') {
   const smoke = profile === 'smoke', rounds = smoke ? 1 : 4;
   const load = {clients: smoke ? 2 : 8, warmup_units: smoke ? 2 : 256, measured_units: smoke ? 4 : 2048};
-  const rows = [{type: 'baseline', revision: sha, app_sha256: digest, reference, reference_sha256:'d'.repeat(64)}, {type: 'environment', ...load,
+  const rows = [{type: 'baseline', revision: sha, app_sha256: digest, inferred_sha256:'e'.repeat(64), reference, reference_sha256:'d'.repeat(64)}, {type: 'environment', ...load,
     profile: smoke ? 'smoke' : 'run', rounds, platform: 'linux/x64', sha256: {app: 'a'.repeat(64), inferred: 'f'.repeat(64), gin: digest, axum: digest}, client_sha256: digest,
     image: `sha256:${digest}`, postgres_image:'postgres:17.12-alpine@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325',
     server_cpu: 0, database_cpu: 1, client_cpu: 1, server_memory_mib: 1024, database_memory_mib: 1024, client_memory_mib: 1024,
@@ -68,7 +68,10 @@ function evidence(profile = 'measure') {
           const referenceHash = rows[0].reference_sha256;
           const controlHash = framework === 'hum-tcp' ? referenceHash : digest;
           for (const [type, lanes] of [['replay',[['reference',referenceHash],['baseline',digest]]],['control',[['A',controlHash],['B',controlHash]]],
-            ...(framework === 'hum-tcp' ? [['bindings',[['inferred',rows[1].sha256.inferred],['typed',rows[1].sha256.app]]]] : [])]) {
+            ...(framework === 'hum-tcp' ? [
+              ['baseline-bindings',[['inferred',rows[0].inferred_sha256],['typed',digest]]],
+              ['bindings',[['inferred',rows[1].sha256.inferred],['typed',rows[1].sha256.app]]],
+            ] : [])]) {
             lanes.forEach(([revision,app_sha256],j) => trial(type, framework, scenario, (round + j - 1) % 2 + 1,
               {...pos, ...budget, revision, app_sha256}));
           }
@@ -188,17 +191,26 @@ test('replay and same-build controls require matched pins, order and budgets but
   }
 });
 
-test('TCP controls compare independent reference launches, release replay and candidate bindings, outside the verdict', t => {
+test('TCP binding controls isolate each runtime and never enter the verdict', t => {
   const e = evidence();
-  const variants = e.rows.filter(r => r.type === 'bindings' && r.scenario === 'postgres-crud' && r.revision === 'typed');
-  for (const r of variants) rate(r, [10,20,30][r.round-1]);
+  for (const r of e.rows) {
+    if (r.scenario !== 'postgres-crud' || r.revision !== 'typed') continue;
+    if (r.type === 'bindings') rate(r, [10,20,30][r.round-1]);
+    if (r.type === 'baseline-bindings') rate(r, [200,150,100][r.round-1]);
+  }
   const result = run(t,e,'--enforce');
   assert.equal(result.status,0,result.log);
   assert.equal(result.json.metrics.length,27);
   const c = result.json.service_controls.find(r => r.type === 'bindings' && r.framework === 'hum-tcp' && r.metric === 'requests_per_second');
   assert.deepEqual(c.left_values,[100,100,100]); assert.deepEqual(c.right_values,[10,20,30]);
   assert.deepEqual(c.delta_pct,[-90,-80,-70]); assert.equal(c.median_delta_pct,-80);
+  const prior = result.json.service_controls.find(r => r.type === 'baseline-bindings' && r.metric === 'requests_per_second');
+  assert.deepEqual(prior.delta_pct,[100,50,0]); assert.equal(prior.median_delta_pct,50);
   for (const [type,lane,damage] of [
+    ['baseline-bindings','inferred',(e,r) => { r.app_sha256 = e.rows[1].sha256.inferred; }],
+    ['baseline-bindings','typed',(e,r) => { r.app_sha256 = e.rows[1].sha256.app; }],
+    ['baseline-bindings','inferred',(e,r) => { e.rows[0].inferred_sha256 = r.app_sha256 = digest; }],
+    ['baseline-bindings','typed',(e,r) => e.rows.splice(e.rows.indexOf(r),1)],
     ['control','A',(e,r) => { r.app_sha256 = e.rows[0].app_sha256; }],
     ['replay','baseline',(e,r) => { r.app_sha256 = e.rows[0].reference_sha256; }],
     ['bindings','typed',(e,r) => { r.app_sha256 = e.rows[1].sha256.inferred; }],

@@ -33,9 +33,10 @@ export function intervals(ticks, replies) {
   const end = r => r.start_us + r.client_us;
   replies.sort((a,b) => end(a) - end(b));
   const windows = [];
-  let index = 0;
+  let index = 0, sync_samples = 0;
   for (let i=1; i<ticks.length; i++) {
     const a = ticks[i-1], b = ticks[i], first = index;
+    if (b.wait === 'IO:WalSync') sync_samples++;
     let slowest = null;
     while (index < replies.length && end(replies[index]) <= b.at_us) {
       const r = replies[index++];
@@ -46,7 +47,7 @@ export function intervals(ticks, replies) {
       client_runqueue_us:delta(a.client_ns,b.client_ns)/1000});
   }
   assert.equal(index, replies.length, 'Incomplete scheduler coverage');
-  return windows;
+  return {windows, sync_samples};
 }
 
 function runqueue(path) {
@@ -99,7 +100,7 @@ async function observe(db, writer, units) {
   ]);
   ticks.push({...tick(), wait:null, probe_us:null});
   assert.equal(replies.length, 6*units);
-  const windows = intervals(ticks,replies);
+  const {windows, sync_samples} = intervals(ticks,replies);
   const operations = {};
   const p95 = values => values.sort((a,b) => a-b)[Math.ceil(values.length*.95)-1];
   for (const [op, stats] of Object.entries(result.operations)) {
@@ -113,7 +114,7 @@ async function observe(db, writer, units) {
       pool_p95_us:p95(rows.map(r => r.pool_us)), commit_p95_us:p95(rows.map(r => r.commit_us)),
       sql_p95_us:p95(rows.map(r => r.sql_us)), outside_p95_us:p95(rows.map(r => r.outside_us))};
   }
-  return {operations, windows, tasks:tasks.length, sync_samples:windows.filter(w => w.wait === 'IO:WALSync').length,
+  return {operations, windows, tasks:tasks.length, sync_samples,
     app_runqueue_us:delta(ticks[0].app_ns,ticks.at(-1).app_ns)/1000,
     client_runqueue_us:delta(ticks[0].client_ns,ticks.at(-1).client_ns)/1000};
 }

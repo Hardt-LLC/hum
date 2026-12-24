@@ -42,10 +42,13 @@ if [[ -n $baseline ]]; then
     bash bench/service/check-app.sh "$reference" --inferred
     bin=.hum/bin/bench/service/app
     inferred=$PWD/$bin/app-inferred
-    [[ -x $inferred ]] || { echo 'First run: bash bench/service/check-app.sh "$HUM_BENCH_REFERENCE" --build-inferred' >&2; exit 1; }
+    [[ -x $inferred && -x $prior-inferred ]] || { echo 'First run: bash bench/service/check-app.sh "$HUM_BENCH_REFERENCE" --build-inferred "$HUM_BENCH_BASELINE"' >&2; exit 1; }
     binding_revision=$(git rev-parse HEAD)
-    { echo "$binding_revision"; sha256sum "$bin/app" "$bin/app-inferred"; } | cmp - "$bin/bindings.sha256"
-    printf -v replay ',"reference":"%s","reference_sha256":"%s"' "$previous" "$(sha256sum "$original" | cut -d' ' -f1)"
+    for root in "$baseline" .; do
+      (cd "$root"; { git rev-parse HEAD; sha256sum "$bin/app" "$bin/app-inferred"; } | cmp - "$bin/bindings.sha256")
+    done
+    printf -v replay ',"reference":"%s","reference_sha256":"%s","inferred_sha256":"%s"' "$previous" \
+      "$(sha256sum "$original" | cut -d' ' -f1)" "$(sha256sum "$prior-inferred" | cut -d' ' -f1)"
   fi
   printf '{"type":"baseline","revision":"%s","app_sha256":"%s"%s}\n' "$revision" "$(sha256sum "$prior" | cut -d' ' -f1)" "$replay"
 fi
@@ -159,7 +162,10 @@ run_round() {
         label=hum-native
         if [[ $position == *-split ]]; then label=hum-split; fi
       fi
-      if [[ $revision == inferred ]]; then
+      if [[ $comparison == baseline-bindings ]]; then
+        worker=$prior
+        if [[ $revision == inferred ]]; then worker=$prior-inferred; fi
+      elif [[ $revision == inferred ]]; then
         worker=$inferred
       elif [[ $revision == reference || ( $comparison == control && $name == hum-tcp ) ]]; then
         worker=$original
@@ -188,16 +194,17 @@ run_round() {
       # Never reuse servers, databases or samples, even when comparing one
       # release with itself. The wire probe needs only the scored pair.
       comparisons=('')
-      if [[ -n $inferred ]]; then comparisons+=(control replay bindings); fi
+      if [[ -n $inferred ]]; then comparisons+=(control replay baseline-bindings bindings); fi
       for comparison in "${comparisons[@]}"; do
         case $comparison in
           '') versions=(baseline candidate) ;;
           control) versions=(A B) ;;
           replay) versions=(reference baseline) ;;
-          bindings) versions=(inferred typed) ;;
+          baseline-bindings|bindings) versions=(inferred typed) ;;
         esac
+        db=${comparison:-paired}
         for ((j=0; j<2; j++)); do
-          "${sql[@]}" -c "ALTER DATABASE native RENAME TO finished_tcp_${comparison:-paired}_$j" -c 'CREATE DATABASE native OWNER bench' >&2
+          "${sql[@]}" -c "ALTER DATABASE native RENAME TO finished_tcp_${db//-/_}_$j" -c 'CREATE DATABASE native OWNER bench' >&2
           measure "$url" '' tcp "${versions[(j+r)%2]}" "$((j+1))" "$comparison"
         done
       done

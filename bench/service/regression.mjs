@@ -40,7 +40,7 @@ function indexRows(text) {
   for (const [i,line] of text.trimEnd().split('\n').entries()) {
     let r;
     try { r = JSON.parse(line); } catch { throw new Error(`Invalid JSON on service-bench.jsonl line ${i+1}.`); }
-    check(r && ['environment','baseline','adapter','trial','authenticated','pool','native-sql','native-split','paired','timing','replay','control','bindings'].includes(r.type), `Unexpected record on line ${i+1}.`);
+    check(r && ['environment','baseline','adapter','trial','authenticated','pool','native-sql','native-split','paired','timing','replay','control','baseline-bindings','bindings'].includes(r.type), `Unexpected record on line ${i+1}.`);
     const key = JSON.stringify([r.type, r.framework, r.scenario, r.round,
       r.type === 'baseline' ? null : r.revision, r.type === 'pool' ? r.writer_connections : null]);
     check(!rows.has(key), `Duplicate service-bench.jsonl record on line ${i+1}.`);
@@ -72,6 +72,8 @@ function service(text) {
   check(env.profile === (smoke ? 'smoke' : 'run') && env.platform === 'linux/x64' && env.rounds === rounds &&
     env.clients === clients && env.warmup_units === warm && env.measured_units === units, `Incorrect environment or workload for ${profile}.`);
   check(['app','gin','axum'].every(k => digest(env.sha256?.[k])) && digest(env.client_sha256), 'Missing executable or client identity.');
+  check(digest(base.inferred_sha256) && base.inferred_sha256 !== base.app_sha256,
+    'Missing or identical baseline binding builds.');
   check(env.binding_revision === report.candidate && digest(env.sha256.inferred) && env.sha256.inferred !== env.sha256.app,
     'Missing, identical or mismatched candidate binding builds.');
   check(/^sha256:[0-9a-f]{64}$/.test(env.image) && env.postgres_image ===
@@ -120,6 +122,7 @@ function service(text) {
       const reference = revision === 'reference' || (type === 'control' && framework === 'hum-tcp');
       check(r.app_sha256 === (reference ? base.reference_sha256 : base.app_sha256), 'Wrong executable in ' + context);
     }
+    if (type === 'baseline-bindings') check(r.app_sha256 === (revision === 'typed' ? base.app_sha256 : base.inferred_sha256), 'Wrong executable in ' + context);
     if (type === 'bindings') check(r.app_sha256 === (revision === 'typed' ? env.sha256.app : env.sha256.inferred), 'Wrong executable in ' + context);
     if (type !== 'timing' && framework.startsWith('hum-')) check(ops.every(op => r.operations[op].server_timing === undefined),
       `Unexpected instrumentation for ${context}.`);
@@ -154,7 +157,7 @@ function service(text) {
     // These independent pairs never enter the release verdict.
     for (const framework of ['hum','hum-native','hum-tcp']) {
       const series = [['replay','reference','baseline'],['control','A','B']];
-      if (framework === 'hum-tcp') series.push(['bindings','inferred','typed']);
+      if (framework === 'hum-tcp') series.push(['baseline-bindings','inferred','typed'], ['bindings','inferred','typed']);
       for (const [type,left,right] of series) {
         const pairs = [];
         for (let r = 1; r <= Math.min(rounds,3); r++) pairs.push([
@@ -241,7 +244,7 @@ function markdown() {
     for (const m of report.metrics) out.push(`| ${m.workload} | ${m.metric} | ${median(m.baseline).toFixed(2)} | ${median(m.candidate).toFixed(2)} | ${pct(m.median_delta_pct)} | ${m.breaches}/${m.baseline.length} | ${m.regression ? '**regression**' : '—'} |`);
     out.push('', 'See `regression.json` for individual paired deltas; raw timings and runner details are in `service-benchmark`.');
     out.push('', '### PostgreSQL CRUD replay, same-build and binding controls', '',
-      `Replay: baseline versus reference (\`${REFERENCE}\`). A/B: two independent launches of the reference on split TCP, or the baseline on hosted and single-session Unix. Bindings: typed versus inferred on the candidate runtime. All alternate order; none affects the verdict.`, '',
+      `Replay: baseline versus reference (\`${REFERENCE}\`). A/B: two independent launches of the reference on split TCP, or the baseline on hosted and single-session Unix. Compare typed versus inferred separately on the baseline (\`baseline-bindings\`) and candidate (\`bindings\`). All alternate order; none affects the verdict.`, '',
       '| Deployment | Series | Metric | Round 1 Δ | Round 2 Δ | Round 3 Δ | Median paired Δ |', '|---|---|---|---:|---:|---:|---:|');
     for (const c of report.service_controls) out.push(`| ${c.framework} | ${c.type} | ${c.metric} | ${c.delta_pct.map(pct).join(' | ')} | ${pct(c.median_delta_pct)} |`);
     out.push('', '### Codec same-binary controls', '', `Baseline SHA-256: \`${report.codec_sha256.baseline}\` · Candidate SHA-256: \`${report.codec_sha256.candidate}\``, '',

@@ -232,9 +232,9 @@ jobs:
           cmp bench/service/codec/src/main.rt prior/bench/service/codec/src/main.rt
           bash bench/service/check-app.sh prior
           openssl version
-          bash bench/service/check-app.sh reference --build-inferred
+          bash bench/service/check-app.sh reference --build-inferred prior
           (cd reference && ./hum build bench/service/app)
-          (cd prior && ./hum build bench/service/app && ./hum build bench/service/codec)
+          (cd prior && ./hum build bench/service/codec)
           ./hum build bench/service/codec
           bench/service/bench.sh build
       - name: Measure PostgreSQL CRUD, ordered reads and escaped HTML
