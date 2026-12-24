@@ -31,9 +31,9 @@ macro_rules! api_route {
     (@context $req:ident, request) => { $req };
     (@method read; query) => { $crate::ApiMethod::Get };
     (@method read; path $(, query)?) => { $crate::ApiMethod::Get };
-    (@method $method:ident; $(path,)? json) => { $crate::api_route!(@write $method) };
-    (@method $method:ident; $(path,)? form) => { $crate::api_route!(@write $method) };
-    (@method $method:ident; $(path,)? body) => { $crate::api_route!(@write $method) };
+    (@method $method:ident; $(path,)? $(query,)? json) => { $crate::api_route!(@write $method) };
+    (@method $method:ident; $(path,)? $(query,)? form) => { $crate::api_route!(@write $method) };
+    (@method $method:ident; $(path,)? $(query,)? body) => { $crate::api_route!(@write $method) };
     (@write post) => { $crate::ApiMethod::Post };
     (@write put) => { $crate::ApiMethod::Put };
     (@write patch) => { $crate::ApiMethod::Patch };
@@ -82,10 +82,18 @@ macro_rules! api_route {
 
 /// Register related operations on one router or group. Each parenthesized entry
 /// is an `api_route!` declaration; `errors` documents additional ApiError statuses.
+/// Bracketed middleware after the router applies only to this collection, e.g.
+/// `api_routes!(app [include(&staff)]; ...)`. It does not introduce a URL prefix.
 /// With `resource "/items", id: Key;`, declare only the operations the app supports:
 /// list/create on the collection; get/update/replace/delete and named POST actions on a member.
 #[macro_export]
 macro_rules! api_routes {
+    ($app:ident [$($layer:ident($($arg:expr),* $(,)?)),+ $(,)?]; $($routes:tt)+) => {
+        $app.scope(|collection| {
+            $(collection.$layer($($arg),*);)+
+            $crate::api_routes!(collection; $($routes)+)
+        })
+    };
     ($app:ident; resource $base:literal, $id:ident: $key:ty;
         $($verb:ident $($suffix:literal)? $($ctx:ident)? ($($args:tt)+) $(errors [$($errors:tt)+])?),+ $(,)?) => {
         vec![$($crate::api_routes!(@errors $crate::api_routes!(@op $verb [$($suffix)?] [$($ctx)?]
@@ -115,8 +123,8 @@ macro_rules! api_routes {
         $crate::api_routes!(@write $ctx $app, post, $member, 200; [path: $key,] $args)
     };
     (@write $ctx:tt $app:ident, $method:ident, $path:expr, $status:literal; [$($key:tt)*]
-        ($summary:expr, $src:ident: $input:ty => $out:ty, $handler:path)) => {
-        $crate::api_route!(@route $ctx $app, $method, $path, $summary, $($key)* $src: $input => json, $status, $out, $handler)
+        ($summary:expr, $($src:ident: $input:ty),+ => $out:ty, $handler:path)) => {
+        $crate::api_route!(@route $ctx $app, $method, $path, $summary, $($key)* $($src: $input),+ => json, $status, $out, $handler)
     };
     ($app:ident; $(($($route:tt)+) $(errors [$($errors:tt)+])?),+ $(,)?) => {
         vec![$($crate::api_routes!(@errors $crate::api_route!($app, $($route)+); $($($errors)+)?)),+]

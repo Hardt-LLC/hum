@@ -53,3 +53,4 @@ filename_terminated (zero ∷ _ ∷ _) h = absurd (grind only h)
 filename_terminated (suc _ ∷ next ∷ rest) h = filename_terminated (next ∷ rest) (grind only h)
 
 pub ruleset native-auth-account-rename_new-default_tactic = (default_tactic, filename_terminated)
+pub ruleset native-persistence-rename_new-default_tactic = (default_tactic, filename_terminated)

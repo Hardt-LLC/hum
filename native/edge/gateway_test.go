@@ -90,7 +90,12 @@ func start(t *testing.T, port int) (*gateway, *http.Cookie) {
 
 func signedGateway(t *testing.T, c config) (*gateway, *http.Cookie) {
 	t.Helper()
-	g, err := newGateway(context.Background(), c)
+	return signedGatewayContext(t, context.Background(), c)
+}
+
+func signedGatewayContext(t *testing.T, ctx context.Context, c config) (*gateway, *http.Cookie) {
+	t.Helper()
+	g, err := newGateway(ctx, c)
 	if err != nil {
 		t.Fatal(err)
 	}

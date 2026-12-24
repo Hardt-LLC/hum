@@ -132,27 +132,52 @@ The columns are deployment, revision, round, then six p95s in microseconds: clie
 
 With a baseline, both revisions of the single-session Unix listener (`hum-native`) and split TCP listener (`hum-tcp`) alternate first position over four rounds. Inspect `operations.list.server_timing` for JSON and `operations.render.server_timing` for HTML. The split Unix listener (`hum-split`) runs once per round on the candidate, with no `revision` field. When reading archived data from before alpha.25, a missing `app` phase means it was not measured, not that it took zero time.
 
+## Trace a queued writer {#writer-trace}
+
+Download `writer.jsonl` and `writer.sha256` from the `service-benchmark` artifact. Run `sha256sum -c writer.sha256`, then inspect the **same** request and its surrounding interval. For example, find each run's slowest request:
+
+```sh
+jq -c '{lane, round, wal, slow: (.windows | map(select(.requests > 0)) | max_by(.slowest.client_us))}' writer.jsonl
+```
+
+These runs start **after** scoring. They use the same four executable hashes as the [revision and binding controls](#paired): alpha.27, alpha.28, candidate with inferred writes, candidate with typed writes. Each has a fresh direct TCP PostgreSQL cluster, eight clients, one writer, two readers and normal durable commits. The second round reverses the first. Smoke runs only one round and does not report performance.
+
+- **Handoff:** `handoff_us` starts when the pool assigns a permit to a waiting worker and ends when the worker resumes and releases the queue mutex. It is already part of `pool_us`. Only the candidate emits it. A missing value means no observed grant, not a zero delay. `before_handoff_p95_us` uses the rest of checkout on those same requests, after verifying the same PostgreSQL sessions survived the run.
+- **Scheduling:** Each window records elapsed time, completions and the slowest completed request. `app_runqueue_us` sums Linux runnable wait across listener threads; `client_runqueue_us` covers the driver’s main thread. Thread waits overlap and can exceed the window length. They are not time spent sleeping for SQL.
+- **Durability:** `wal` gives cluster-wide differences in writes, syncs and their elapsed microseconds from `pg_stat_wal` with WAL I/O timing enabled. The driver checks that PostgreSQL has reported the last deletion before reading either snapshot. The sampled writer wait, such as `IO:WALSync`, is one observation, not a duration. Probes share CPU with the driver and database and can miss short waits. Neither a sample nor a cluster counter identifies the cause of a particular slow request.
+
+To repeat the trace on the measurement host, keep both release checkouts, the candidate executables and the comparison image. With the same `HUM_BENCH_BASELINE` and `HUM_BENCH_REFERENCE`, run `bash bench/service/diagnose.sh measure results/service-bench.jsonl > writer.jsonl`. Only the disposable cluster and listener share loopback with the observer. The observer also shares the listener’s PID namespace to read `/proc/1/task/*/schedstat`; it does not need host PID access.
+
 ## Compare two Hum revisions {#paired}
 
-The workflow reads [bench/service/baseline](https://github.com/Hardt-LLC/hum/blob/main/bench/service/baseline), the shipped [alpha.27 revision](https://github.com/Hardt-LLC/hum/tree/372c3dc2b5de1970ffdadb67968c31c7a9d16b66), and builds the SQL app and codec probe at both revisions. The [source check](https://github.com/Hardt-LLC/hum/blob/main/bench/service/check-app.sh) permits one change: the candidate uses [explicit text bindings](sql.html#typed-writes) for the note insert and update. SQL, handlers, migrations and data stay the same. These pairs measure both the framework and that opt-in change, not an automatic speedup for existing callers. The two versions run on the same machine and PostgreSQL cluster with fresh databases, switching which revision goes first by round. Each pair uses the same client, workload, installed dependencies, CPU placement and durability checks.
+The workflow reads [bench/service/baseline](https://github.com/Hardt-LLC/hum/blob/main/bench/service/baseline), the shipped [alpha.28 revision](https://github.com/Hardt-LLC/hum/tree/361d8df4b88933601e2a45d863a4add200ec4e93), and builds the SQL app and codec probe at both revisions. The baseline and candidate use the same application source, including [explicit text bindings](sql.html#typed-writes) for insert and update. The two versions run on the same machine and PostgreSQL cluster with fresh databases, switching which revision goes first by round. Each pair uses the same client, workload, installed dependencies, CPU placement and durability checks.
 
 Compare like deployments: hosted, one-worker single-connection Unix (`hum-native`), eight-worker split Unix (`hum-split`) or eight-worker split TCP (`hum-tcp`). Each split revision starts on a fresh `native` database. The driver checks for exactly two named readers and one named writer on the expected transport. TCP trials also verify those roles under contention.
 
 The four-server TCP rotation spans four rounds so each contender occupies every position once. Revision pairs stay in the first three rounds to preserve the two-of-three regression rule. Both split transports track throughput and p95 for CRUD, list and SSR. These rows are not additional Gin or Axum trials, and the baseline is not a set of old timings from another VM.
 
-To investigate [the earlier CRUD warnings](https://github.com/Hardt-LLC/hum/issues/44), two additional series run the hosted and single-session services. `replay` compares the [alpha.26 reference](https://github.com/Hardt-LLC/hum/blob/main/bench/service/reference) against alpha.27. `control` compares two separate launches of the **same alpha.27 binary**. Each half uses a new database, server and client. Order alternates across three rounds. Both series report paired CRUD throughput, p95 and p99 changes separately from the release verdict. Look at the hosted queue and worker times separately; neither series proves what caused a delay in an earlier run.
+Three independent controls investigate the [hosted and single-session warnings](https://github.com/Hardt-LLC/hum/issues/44) and the [split TCP CRUD tail](https://github.com/Hardt-LLC/hum/issues/49):
 
-To reproduce, make separate trusted checkouts of the commits in `bench/service/baseline` and `bench/service/reference`. Build `bench/service/app` in all three checkouts. The `baseline` record identifies both historical commits and binaries. Only `paired` rows measure the candidate against the baseline.
+- **Release replay (`replay`):** Run the shipped [alpha.27 reference](https://github.com/Hardt-LLC/hum/tree/372c3dc2b5de1970ffdadb67968c31c7a9d16b66) and alpha.28 baseline on hosted, single-session Unix and split TCP. Each runs its own application: alpha.27 infers the SQL parameters, while alpha.28 opts into explicit text bindings for insert and update.
+- **Same build (`control`):** Launch the same executable twice as A and B. Hosted and single-session Unix compare alpha.28 with itself. Split TCP compares **alpha.27 with itself**, before the TCP replay and binding control. The spread shows how much two independent measurements of identical code differed on this runner.
+- **Bindings (`bindings`, split TCP only):** Compare inferred and typed writes on the **same candidate runtime**. The [source guard](https://github.com/Hardt-LLC/hum/blob/main/bench/service/check-app.sh) builds the same target twice in a disposable copy of the candidate commit. It requires the pinned reference application to match the candidate byte for byte after changing only the two method names on insert and update. Delete and every read are unchanged. The experiment does not modify either checkout. Inspect all six CRUD operations: writes compete for the same writer, so an unchanged delete is informative too.
+
+Every half starts its own server, client and empty database. Each series alternates which half runs first across the first three rounds; smoke checks only round one. The controls keep normal durability, sessions, workload order and audits. Native TCP uses eight workers, one writer and two reserved readers without timing instrumentation. None of the control rows is a scored `paired` sample.
+
+To reproduce, make trusted checkouts of the commits in `bench/service/baseline` and `bench/service/reference` and build `bench/service/app` in each. From the candidate checkout build both candidate variants with `bash bench/service/check-app.sh "$HOME/hum-reference" --build-inferred`. The `baseline` record identifies the release pins and executable hashes. The environment's `sha256.app` and `sha256.inferred` identify the two candidate binaries, and each control row records the executable it ran.
 
 ```
 HUM_BENCH_BASELINE="$HOME/hum-prior" HUM_BENCH_REFERENCE="$HOME/hum-reference" \
   bench/service/bench.sh run > .hum/paired.jsonl
 jq -r 'select(.type == "paired") | [.framework,.scenario,.round,.revision,.requests_per_second,.p95_us] | @tsv' .hum/paired.jsonl
+jq -r 'select(.framework == "hum-tcp" and .scenario == "postgres-crud" and (.type == "control" or .type == "replay" or .type == "bindings")) | [.type,.round,.position,.revision,.p50_us,.p95_us,.p99_us,.operations.create.p95_us,.operations.update.p95_us,.operations.delete.p95_us] | @tsv' .hum/paired.jsonl
 ```
 
 ## Read the regression verdict {#regression}
 
 On pushes to `main` that change measured code, the job summary compares each scenario and deployment separately. There are 27 metrics: 24 for HTTP service workloads, two for the codec and one for SQLite. For each matched pair it computes `100 × (candidate − baseline) / baseline`. A throughput drop of **at least 10%**, or a p95 increase of **at least 10%**, triggers a warning only when the same metric crosses its limit in at least **two of three** rounds. Codec decode and encode use the same rule for increases in nanoseconds per operation. SQLite query time needs **six of ten** matched batches. The threshold is inclusive and uses unrounded values. The table shows the median **of the paired changes**, not the change between independent medians. One outlier cannot trigger a warning. This is a review signal, not a statistical guarantee; inspect the raw pairs and rerun close calls.
+
+`regression.json` keeps the controls outside those 27 metrics. In `service_controls`, compare the individual CRUD throughput, p95 and p99 pairs, their executable hashes and median paired changes. Each full run requires 54 `replay`, 54 `control` and 18 `bindings` raw rows across CRUD, list and SSR (18, 18 and 6 in smoke). These include fresh list and board checks even though the control summary covers only CRUD. Do not subtract A/B variation from a warning or infer lower client latency from a faster SQL phase.
 
 A normal measurement warns without blocking. To use the verdict as a release gate, choose **enforce** when dispatching `measure`:
 

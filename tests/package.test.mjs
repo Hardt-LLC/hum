@@ -45,6 +45,7 @@ test('catalog search filters names and descriptions without touching a project',
   assert.match(ok('search'), /hum_csv/);
   const match = ok('search', 'CURSOR');
   assert.match(match, /hum_pagination/);
+  assert.match(match, /hum_keyset/);
   assert.doesNotMatch(match, /hum_records|hum_csv/);
   assert.doesNotMatch(ok('search', 'unknown-name'), /hum_/);
   const versions = ok('versions', records);
@@ -61,6 +62,7 @@ test('catalog pins install actual releases, update only explicitly, and restore 
   const hash = () => createHash('sha256').update(readFileSync(path(recordsFile))).digest('hex');
   ok('install', records, old);
   ok('install', 'hum_csv', '0.1.0'); ok('install', 'hum_pagination', '0.1.0');
+  ok('install', 'hum_keyset', '0.1.0');
   const original = readFileSync(path(lock));
   assert.equal(hash(), firstHash);
   fail('install', records, current);
@@ -69,6 +71,7 @@ test('catalog pins install actual releases, update only explicitly, and restore 
   rmSync(path('hum_packages'), { recursive: true });
   ok('restore'); ok('verify');
   assert.equal(hash(), firstHash);
+  assert.deepEqual(readFileSync(path('hum_packages/hum_keyset/src/lib.rt')), readFileSync(new URL('../lib/hum_keyset/src/lib.rt', import.meta.url)));
   ok('update', records, current);
   assert.ok(ok('list').includes(current));
   assert.equal(hash(), secondHash);

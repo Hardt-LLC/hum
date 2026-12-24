@@ -23,6 +23,7 @@ fi
 app=$PWD/.hum/bin/bench/service/app/app
 [[ -x $app ]] || { echo 'First run: ./hum build bench/service/app' >&2; exit 1; }
 baseline=${HUM_BENCH_BASELINE:-}
+inferred='' binding_revision=''
 if [[ -n $baseline ]]; then
   # A trusted, separately checked out release. Change only the app and host;
   # never import another dependency tree or give it the Docker socket.
@@ -38,7 +39,12 @@ if [[ -n $baseline ]]; then
     [[ $reference = /* && -x $original && -f $reference/host/server.mjs ]]
     previous=$(git -C "$reference" rev-parse HEAD)
     [[ $previous == "$(<bench/service/reference)" && $previous != "$revision" ]]
-    bash bench/service/check-app.sh "$reference"
+    bash bench/service/check-app.sh "$reference" --inferred
+    bin=.hum/bin/bench/service/app
+    inferred=$PWD/$bin/app-inferred
+    [[ -x $inferred ]] || { echo 'First run: bash bench/service/check-app.sh "$HUM_BENCH_REFERENCE" --build-inferred' >&2; exit 1; }
+    binding_revision=$(git rev-parse HEAD)
+    { echo "$binding_revision"; sha256sum "$bin/app" "$bin/app-inferred"; } | cmp - "$bin/bindings.sha256"
     printf -v replay ',"reference":"%s","reference_sha256":"%s"' "$previous" "$(sha256sum "$original" | cut -d' ' -f1)"
   fi
   printf '{"type":"baseline","revision":"%s","app_sha256":"%s"%s}\n' "$revision" "$(sha256sum "$prior" | cut -d' ' -f1)" "$replay"
@@ -63,12 +69,14 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT; trap 'exit 143' TERM
 engine=$(docker version --format '{{.Server.Version}}')
-docker run --rm -i --network none "${common[@]}" -v "$app:/bench/app:ro" "$id" \
-  node --input-type=module - "$id" "$postgres" "$1" "$rounds" "$clients" "$warm" "$units" "$engine" <<'NODE'
+binaries=(-v "$app:/bench/app:ro")
+if [[ -n $inferred ]]; then binaries+=(-v "$inferred:/bench/inferred:ro"); fi
+docker run --rm -i --network none "${common[@]}" "${binaries[@]}" "$id" \
+  node --input-type=module - "$id" "$postgres" "$1" "$rounds" "$clients" "$warm" "$units" "$engine" "$binding_revision" <<'NODE'
 import {execFileSync} from 'node:child_process';
 import {readFileSync} from 'node:fs';
 import {createHash} from 'node:crypto';
-const [image, postgres_image, profile, rounds, clients, warm, units, docker_version] = process.argv.slice(2);
+const [image, postgres_image, profile, rounds, clients, warm, units, docker_version, binding_revision] = process.argv.slice(2);
 console.log(JSON.stringify({type:'environment', utc:new Date().toISOString(), image, postgres_image, profile, docker_version,
   platform:`${process.platform}/${process.arch}`, node:process.version, pg:JSON.parse(readFileSync('node_modules/pg/package.json')).version,
   rounds:+rounds, clients:+clients, warmup_units:+warm, measured_units:+units, server_cpu:0, database_cpu:1, client_cpu:1,
@@ -77,7 +85,8 @@ console.log(JSON.stringify({type:'environment', utc:new Date().toISOString(), im
   hum_tcp_workers:8,
   authenticated_connector:{sha256:execFileSync('sha256sum',['pg-connector'],{encoding:'utf8'}).split(' ')[0], cpu:0, memory_mib:1024, sslmode:'verify-full'},
   hum_native_split:{workers:8, writer_connections:1, reader_connections:2, database_transport:'unix'},
-  sha256:Object.fromEntries(['app','gin','axum'].map(f => [f,execFileSync('sha256sum',[f],{encoding:'utf8'}).split(' ')[0]])),
+  binding_revision:binding_revision || undefined,
+  sha256:Object.fromEntries((binding_revision ? ['app','gin','axum','inferred'] : ['app','gin','axum']).map(f => [f,execFileSync('sha256sum',[f],{encoding:'utf8'}).split(' ')[0]])),
   client_sha256:createHash('sha256').update(readFileSync('client.mjs')).digest('hex')}));
 NODE
 if [[ -n $baseline && $1 != wire ]]; then
@@ -150,7 +159,9 @@ run_round() {
         label=hum-native
         if [[ $position == *-split ]]; then label=hum-split; fi
       fi
-      if [[ $revision == reference ]]; then
+      if [[ $revision == inferred ]]; then
+        worker=$inferred
+      elif [[ $revision == reference || ( $comparison == control && $name == hum-tcp ) ]]; then
         worker=$original
         runtime+=(-v "$reference/host:/bench/host:ro")
       elif [[ $revision == baseline || $comparison == control ]]; then
@@ -174,11 +185,21 @@ run_round() {
       [[ $(docker inspect --format '{{.State.Running}}' "$connector") == true ]]
       docker rm -fv "$connector" >/dev/null; connector=''
     elif [[ $name == hum-tcp && -n $baseline && $r -lt 3 ]]; then
-      # Both binaries support loopback TCP. Reuse the isolated cluster, not its data.
-      versions=(baseline candidate)
-      for ((j=0; j<2; j++)); do
-        "${sql[@]}" -c "ALTER DATABASE native RENAME TO finished_tcp_$j" -c 'CREATE DATABASE native OWNER bench' >&2
-        measure "$url" '' tcp "${versions[(j+r)%2]}" "$((j+1))"
+      # Never reuse servers, databases or samples, even when comparing one
+      # release with itself. The wire probe needs only the scored pair.
+      comparisons=('')
+      if [[ -n $inferred ]]; then comparisons+=(control replay bindings); fi
+      for comparison in "${comparisons[@]}"; do
+        case $comparison in
+          '') versions=(baseline candidate) ;;
+          control) versions=(A B) ;;
+          replay) versions=(reference baseline) ;;
+          bindings) versions=(inferred typed) ;;
+        esac
+        for ((j=0; j<2; j++)); do
+          "${sql[@]}" -c "ALTER DATABASE native RENAME TO finished_tcp_${comparison:-paired}_$j" -c 'CREATE DATABASE native OWNER bench' >&2
+          measure "$url" '' tcp "${versions[(j+r)%2]}" "$((j+1))" "$comparison"
+        done
       done
     elif [[ $name == hum ]]; then
       # The cross-framework trials above always use the same connection budget.
@@ -221,7 +242,7 @@ run_round() {
             fi
           done
         done
-        # Replay #44, then measure the same shipped build twice. Fresh databases,
+        # Replay the prior release pair, then measure the same shipped build twice. Fresh databases,
         # sessions and servers for each half, with the original scenario rotation.
         for comparison in replay control; do
           versions=(reference baseline)

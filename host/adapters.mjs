@@ -5,7 +5,7 @@ import { pathToFileURL } from 'node:url';
 
 // Generated apps ship the framework's pins, not its development tools. Keep
 // optional packages under host/ so the app can have its own npm workspace.
-const features = new Map([['postgres', ['pg']], ['identity', ['jose', 'oauth4webapi']], ['websocket', ['ws']], ['redis', ['ioredis']], ['s3', ['aws4']]]);
+const features = new Map([['postgres', ['pg', 'pg-protocol']], ['identity', ['jose', 'oauth4webapi']], ['websocket', ['ws']], ['redis', ['ioredis']], ['s3', ['aws4']]]);
 // npm ci can treat a symlinked staging prefix as an extra package missing from the lock.
 const install = (dir, command) => execFileSync('npm', [command, '--prefix', realpathSync(dir),
   '--ignore-scripts', '--no-audit', '--no-fund'], {stdio: 'inherit'});

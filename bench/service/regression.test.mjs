@@ -18,11 +18,11 @@ function evidence(profile = 'measure') {
   const smoke = profile === 'smoke', rounds = smoke ? 1 : 4;
   const load = {clients: smoke ? 2 : 8, warmup_units: smoke ? 2 : 256, measured_units: smoke ? 4 : 2048};
   const rows = [{type: 'baseline', revision: sha, app_sha256: digest, reference, reference_sha256:'d'.repeat(64)}, {type: 'environment', ...load,
-    profile: smoke ? 'smoke' : 'run', rounds, platform: 'linux/x64', sha256: {app: digest, gin: digest, axum: digest}, client_sha256: digest,
+    profile: smoke ? 'smoke' : 'run', rounds, platform: 'linux/x64', sha256: {app: 'a'.repeat(64), inferred: 'f'.repeat(64), gin: digest, axum: digest}, client_sha256: digest,
     image: `sha256:${digest}`, postgres_image:'postgres:17.12-alpine@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325',
     server_cpu: 0, database_cpu: 1, client_cpu: 1, server_memory_mib: 1024, database_memory_mib: 1024, client_memory_mib: 1024,
     writer_connections: 1, reader_connections: 2, hum_native_connections: 1, hum_native_transport: 'unix', hum_pool_writers: [1,4],
-    hum_tcp_workers: 8,
+    hum_tcp_workers: 8, binding_revision: 'a'.repeat(40),
     authenticated_connector: {sha256: digest, cpu: 0, memory_mib: 1024, sslmode: 'verify-full'},
     hum_native_split: {workers: 8, writer_connections: 1, reader_connections: 2, database_transport: 'unix'}}];
   for (const revision of ['baseline', 'candidate']) rows.push({type: 'adapter', revision, scenario: 'sqlite-list',
@@ -64,10 +64,13 @@ function evidence(profile = 'measure') {
           framework === 'hum-native' ? single : {reader_connections:2, writer_connections:1, database_transport:framework === 'hum-split' ? 'unix' : 'tcp'};
         trial('paired', framework, scenario, round % 2 ? 1 : 2, {...pos, ...budget, revision: 'baseline'});
         trial('paired', framework, scenario, round % 2 ? 2 : 1, {...pos, ...budget, revision: 'candidate'});
-        if (['hum','hum-native'].includes(framework)) {
-          for (const [type, versions] of [['replay',['reference','baseline']],['control',['A','B']]]) {
-            versions.forEach((revision,j) => trial(type, framework, scenario, (round + j - 1) % 2 + 1,
-              {...pos, ...budget, revision, app_sha256:revision === 'reference' ? 'd'.repeat(64) : digest}));
+        if (framework !== 'hum-split') {
+          const referenceHash = rows[0].reference_sha256;
+          const controlHash = framework === 'hum-tcp' ? referenceHash : digest;
+          for (const [type, lanes] of [['replay',[['reference',referenceHash],['baseline',digest]]],['control',[['A',controlHash],['B',controlHash]]],
+            ...(framework === 'hum-tcp' ? [['bindings',[['inferred',rows[1].sha256.inferred],['typed',rows[1].sha256.app]]]] : [])]) {
+            lanes.forEach(([revision,app_sha256],j) => trial(type, framework, scenario, (round + j - 1) % 2 + 1,
+              {...pos, ...budget, revision, app_sha256}));
           }
         }
       }
@@ -182,6 +185,40 @@ test('replay and same-build controls require matched pins, order and budgets but
   ]) {
     const x = evidence('smoke'); damage(x,x.rows.find(r => r.type === 'control' && r.framework === 'hum-native'));
     const result = run(t,x); assert.equal(result.status,2,String(damage)); assert.deepEqual(result.json.service_controls,[]);
+  }
+});
+
+test('TCP controls compare independent reference launches, release replay and candidate bindings, outside the verdict', t => {
+  const e = evidence();
+  const variants = e.rows.filter(r => r.type === 'bindings' && r.scenario === 'postgres-crud' && r.revision === 'typed');
+  for (const r of variants) rate(r, [10,20,30][r.round-1]);
+  const result = run(t,e,'--enforce');
+  assert.equal(result.status,0,result.log);
+  assert.equal(result.json.metrics.length,27);
+  const c = result.json.service_controls.find(r => r.type === 'bindings' && r.framework === 'hum-tcp' && r.metric === 'requests_per_second');
+  assert.deepEqual(c.left_values,[100,100,100]); assert.deepEqual(c.right_values,[10,20,30]);
+  assert.deepEqual(c.delta_pct,[-90,-80,-70]); assert.equal(c.median_delta_pct,-80);
+  for (const [type,lane,damage] of [
+    ['control','A',(e,r) => { r.app_sha256 = e.rows[0].app_sha256; }],
+    ['replay','baseline',(e,r) => { r.app_sha256 = e.rows[0].reference_sha256; }],
+    ['bindings','typed',(e,r) => { r.app_sha256 = e.rows[1].sha256.inferred; }],
+    ['bindings','inferred',(e,r) => { r.app_sha256 = e.rows[0].reference_sha256; }],
+    ['bindings','inferred',(e,r) => { e.rows[1].sha256.inferred = r.app_sha256 = e.rows[1].sha256.app; }],
+    ['bindings','typed',e => { e.rows[1].binding_revision = sha; }],
+    ['bindings','inferred',(e,r) => e.rows.splice(e.rows.indexOf(r),1)],
+    ['bindings','typed',(_,r) => { r.position = 1; }],
+    ['bindings','typed',(_,r) => { r.database_transport = 'unix'; }],
+    ['control','B',(_,r) => { r.reader_connections = 1; }],
+    ['replay','reference',(_,r) => { delete r.locked_writer_role; }],
+    ['replay','reference',e => {
+      const base = e.rows[0];
+      for (const r of e.rows.filter(r => r.app_sha256 === base.reference_sha256)) r.app_sha256 = base.app_sha256;
+      base.reference_sha256 = base.app_sha256;
+    }],
+  ]) {
+    const e = evidence('smoke');
+    damage(e,e.rows.find(r => r.type === type && r.framework === 'hum-tcp' && r.revision === lane));
+    const invalid = run(t,e); assert.equal(invalid.status,2,String(damage)); assert.deepEqual(invalid.json.service_controls,[]);
   }
 });
 

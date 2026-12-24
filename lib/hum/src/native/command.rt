@@ -1,16 +1,16 @@
 //! Standalone commands, with optional private database sockets.
-use super::Native;
+use super::{Launch, Native, persistence::Recovery};
 use std::fs;
 use std::io;
 use std::os::linux;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 
 fn invalid(message: &'static str) -> io::Error { io::Error::new(io::ErrorKind::InvalidInput, message) }
-fn usage() -> io::Error { invalid("Expected serve [PORT], routes [--json], openapi or migrate [--plan|--manifest|--status|--check]") }
+fn usage() -> io::Error { invalid("Expected serve [PORT], routes [--json], openapi, migrate [--plan|--manifest|--status|--check], or snapshot {backup|check|restore} FILE") }
 
 // Walk from the root so another user cannot replace an unchecked ancestor.
 // A sticky shared directory may contain trusted entries, but not the socket.
-fn private_directory(path: &str) -> io::Result<fs::Metadata> {
+pub(super) fn private_directory(path: &str) -> io::Result<fs::Metadata> {
     let unsafe_path = || invalid("Expected an absolute physical path in a caller-owned 0700 directory");
     if !path.starts_with('/') || path.bytes().any(|b| matches!(b, 0 | b'\r' | b'\n')) ||
        path[1..].split('/').any(|part| matches!(part, "" | "." | "..")) { return Err(unsafe_path()); }
@@ -26,11 +26,10 @@ fn private_directory(path: &str) -> io::Result<fs::Metadata> {
     Ok(meta)
 }
 
-pub(super) fn private_parent(path: &str) -> io::Result<()> {
+pub(super) fn private_parent(path: &str) -> io::Result<fs::Metadata> {
     let Some((parent, name)) = path.rsplit_once('/') else { return Err(invalid("Expected an absolute file path")); };
     if matches!(name, "" | "." | "..") || name.bytes().any(|b| matches!(b, 0 | b'\r' | b'\n')) { return Err(invalid("Invalid filename")); }
-    private_directory(parent)?;
-    Ok(())
+    private_directory(parent)
 }
 
 pub(super) fn private_socket(path: &str) -> io::Result<()> {
@@ -107,6 +106,49 @@ impl Settings {
         if value.is_empty() || self.get(key).is_some() { return Err(invalid("Empty or repeated native setting")); }
         self.0.push((key.to_string(), value.to_string()));
         Ok(())
+    }
+
+    fn environment(serve: bool) -> io::Result<Self> {
+        let mut settings = Settings(Vec::new());
+        for (key, value) in std::env::vars_os() {
+            settings.set(key.as_os_str().as_bytes(), value.as_os_str().as_bytes(), serve)?;
+        }
+        Ok(settings)
+    }
+
+    fn recovery(&self, mode: Recovery, file: &str) -> io::Result<Option<Native>> {
+        let store = self.get("STORE").ok_or_else(|| invalid("Snapshot recovery requires HUM_NATIVE_STORE"))?;
+        if self.0.iter().any(|(key, _)| key.starts_with("PG_") || matches!(key.as_str(), "SQLITE" | "SQLITE_SOCKET" | "TIMING")) {
+            return Err(invalid("Snapshot recovery does not use SQL settings"));
+        }
+        self.directories()?;
+        let archive = private_parent(file)?;
+        let (_, name) = file.rsplit_once('/').unwrap();
+        if !name.ends_with(".json") || name == "snapshot.json" {
+            return Err(invalid("Use a .json name other than snapshot.json"));
+        }
+        // Different absolute paths can still be bind mounts of the same directory.
+        let separate = |dir: &str| -> io::Result<()> {
+            let meta = fs::symlink_metadata(dir)?;
+            if inside(file, dir) || (meta.dev(), meta.ino()) == (archive.dev(), archive.ino()) {
+                return Err(invalid("Use a separate private backup directory"));
+            }
+            Ok(())
+        };
+        for key in ["STORE", "SESSION_DIR", "UPLOAD_DIR"] {
+            if let Some(dir) = self.get(key) { separate(dir)?; }
+        }
+        if let Some(keys) = self.get("KEYS") {
+            // Validate the path, not its contents. An offline recovery never loads a key table.
+            if !keys.starts_with('/') || fs::canonicalize(keys)?.as_os_str().as_bytes() != keys.as_bytes() {
+                return Err(invalid("Keep snapshot backups outside the key directory"));
+            }
+            separate(keys.rsplit_once('/').unwrap().0)?;
+        }
+        let mut native = Native::new(1)?;
+        native.store = Some(store.to_string());
+        native.launch = Launch::Snapshot(mode, file.to_string());
+        Ok(Some(native))
     }
 
     // Normalize to the same strict argument parser as container launches. Never
@@ -186,6 +228,16 @@ impl Settings {
 }
 
 pub(super) fn run<'a>(first: &'a [u8], mut next: impl FnMut() -> Option<&'a [u8]>) -> io::Result<Option<Native>> {
+    if first == b"snapshot" {
+        let mode = match next() {
+            Some(b"backup") => Recovery::Backup, Some(b"check") => Recovery::Check, Some(b"restore") => Recovery::Restore,
+            _ => return Err(usage()),
+        };
+        let file = std::str::from_utf8(next().ok_or_else(usage)?).map_err(|_| usage())?;
+        if next().is_some() { return Err(usage()); }
+        // Keep the configured locations for separation checks; do not start any services.
+        return Settings::environment(true)?.recovery(mode, file);
+    }
     let supervised = first == b"--hum-sqlite";
     let command = if supervised { next().ok_or_else(usage)? } else { first };
     let option = next();
@@ -215,11 +267,7 @@ pub(super) fn run<'a>(first: &'a [u8], mut next: impl FnMut() -> Option<&'a [u8]
         return Native::parse(|| flag.take());
     }
     let serve = command == b"serve";
-    let mut settings = Settings(Vec::new());
-    for (key, value) in std::env::vars_os() {
-        settings.set(key.as_os_str().as_bytes(), value.as_os_str().as_bytes(), serve)?;
-    }
-    settings.launch(serve, arg, socket)
+    Settings::environment(serve)?.launch(serve, arg, socket)
 }
 
 #[cfg(test)]

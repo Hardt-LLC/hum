@@ -54,7 +54,11 @@ const rows = expected => ({type: 'application/json', check: text => expectRows(t
 const ignoreErrorBody = {check() {}};
 const agent = () => new http.Agent({keepAlive: true, maxSockets: 1});
 
-async function prepare(db) {
+export async function verifyRows(db) {
+  assert.deepEqual((await db.query('SELECT id,body FROM notes ORDER BY id')).rows, allRows);
+}
+
+export async function prepare(db) {
   const a = agent();
   try {
     // Only connection refusal is retryable during startup. A bad HTTP response aborts the run.
@@ -104,18 +108,22 @@ export function serverTiming(headers) {
   }
   return {queue:distribution(queue), worker:distribution(worker)};
 }
+export function nativePhases(header) {
+  const match = /^pool;dur=(\d+\.\d{3}), sql;dur=(\d+\.\d{3}), commit;dur=(\d+\.\d{3}), app;dur=(\d+\.\d{3})$/.exec(header);
+  assert.ok(match, 'Invalid native Server-Timing');
+  for (let i = 1; i <= 4; i++) {
+    match[i] = Number(match[i].replace('.', ''));
+    assert.ok(Number.isSafeInteger(match[i]), 'Invalid native timing duration');
+  }
+  return match;
+}
 export function nativeTiming(headers, elapsed) {
   assert.ok(headers.length, 'Missing native timing samples');
   const samples = {pool:[], sql:[], commit:[], app:[]};
   const stages = Object.values(samples);
   for (const header of headers) {
-    const match = /^pool;dur=(\d+\.\d{3}), sql;dur=(\d+\.\d{3}), commit;dur=(\d+\.\d{3}), app;dur=(\d+\.\d{3})$/.exec(header);
-    assert.ok(match, 'Invalid native Server-Timing');
-    for (let i = 0; i < stages.length; i++) {
-      const us = Number(match[i+1].replace('.', ''));
-      assert.ok(Number.isSafeInteger(us), 'Invalid native timing duration');
-      stages[i].push(us);
-    }
+    const match = nativePhases(header);
+    for (let i = 0; i < stages.length; i++) stages[i].push(match[i+1]);
   }
   if (elapsed) {
     assert.equal(elapsed.length, headers.length);
@@ -129,11 +137,11 @@ export function nativeTiming(headers, elapsed) {
   }
   return Object.fromEntries(Object.entries(samples).map(([name, values]) => [name, distribution(values)]));
 }
-async function batch(scenario, units, clients, measure, offset = 0, captureTiming = false, untimed = false) {
+export async function batch(scenario, units, clients, measure, offset = 0, captureTiming = false, untimed = false, observe) {
   const agents = Array.from({length: clients}, agent), byOperation = new Map();
   // Keep identical collection overhead across CRUD lanes. Extra diagnostic
   // runs also capture timing on list and HTML responses, never the pairs.
-  const headers = measure && (scenario === 'postgres-crud' || captureTiming) && new Map();
+  const headers = measure && !observe && (scenario === 'postgres-crud' || captureTiming) && new Map();
   let stopped = false;
   const started = measure && performance.now();
   try {
@@ -144,6 +152,7 @@ async function batch(scenario, units, clients, measure, offset = 0, captureTimin
         const response = await exchange(a, method, path, status, opts, untimed);
         if (!measure) return;
         const us = (performance.now() - start) * 1000;
+        if (observe) observe(op, start, us, response.headers);
         if (!byOperation.has(op)) byOperation.set(op, []);
         byOperation.get(op).push(us);
         if (headers) {
@@ -200,7 +209,7 @@ export function splitBudget(sessions, transport = 'unix') {
 
 // Outside the clock, fill the lazy TCP pools and observe simultaneous work,
 // rather than inferring a read/write split from the number of idle connections.
-async function tcpBudget(db, nativeTcp, audit) {
+export async function tcpBudget(db, nativeTcp, audit) {
   const probes = Array.from({length: 5}, agent);
   await db.query('BEGIN');
   let pending;
@@ -277,7 +286,7 @@ async function trial() {
     assert.equal(database.fsync, 'on');
     assert.equal(database.synchronous_commit, 'on');
     await prepare(db);
-    const verify = async () => assert.deepEqual((await db.query('SELECT id,body FROM notes ORDER BY id')).rows, allRows);
+    const verify = () => verifyRows(db);
     await verify();
     if (writerText) {
       const writers = Number(writerText), scenario = 'postgres-write';

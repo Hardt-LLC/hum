@@ -42,7 +42,7 @@ if (packages.ok) report(packages.entries.length ? 'OK' : 'INFO', packages.entrie
 else for (const entry of packages.entries) if (entry.state !== 'verified') report('FAIL', statusLine(entry));
 const generator = existsSync('host/new.mjs');
 const modules = generator ? 'node_modules' : 'host/node_modules';
-for (const [feature, names] of [['postgres', ['pg']], ['identity', ['jose', 'oauth4webapi']], ['websocket', ['ws']], ['redis', ['ioredis']], ['s3', ['aws4']]]) {
+for (const [feature, names] of [['postgres', ['pg', 'pg-protocol']], ['identity', ['jose', 'oauth4webapi']], ['websocket', ['ws']], ['redis', ['ioredis']], ['s3', ['aws4']]]) {
   const installed = names.every(name => existsSync(`${modules}/${name}/package.json`));
   report(installed ? 'OK' : 'INFO', installed ? `${feature} installed` : `Optional in a project: ./hum add ${feature}`);
 }

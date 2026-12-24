@@ -93,20 +93,31 @@ func (c config) accounts() (map[string]principal, error) {
 }
 
 func reload(ctx context.Context, g *gateway, path string, original config) error {
-	if g.auto != nil {
-		g.rejected()
-		return errors.New("reload refused: automatic failover owns the backend pair; restart to reconfigure")
-	}
 	next, err := load(path)
 	if err == nil {
-		original.BackendPort = next.BackendPort
-		users, e := next.accounts()
-		if e == nil && reflect.DeepEqual(original, next) && reflect.DeepEqual(g.principals, users) {
-			return g.switchTo(ctx, next.BackendPort)
+		// Construct what may change, without mutating the startup configuration.
+		if original.Failover == nil {
+			original.BackendPort = next.BackendPort
+		} else if next.Failover != nil {
+			pair := *original.Failover
+			if next.BackendPort == pair.StandbyPort {
+				original.BackendPort, pair.StandbyPort = pair.StandbyPort, original.BackendPort
+			}
+			pair.Maintenance = next.Failover.Maintenance
+			original.Failover = &pair
+		}
+		if reflect.DeepEqual(original, next) {
+			users, e := next.accounts()
+			if e == nil && reflect.DeepEqual(g.principals, users) {
+				if next.Failover != nil {
+					return g.planned(ctx, next.BackendPort, bool(next.Failover.Maintenance))
+				}
+				return g.switchTo(ctx, next.BackendPort)
+			}
 		}
 	}
 	g.rejected()
-	return errors.New("reload refused: only backendPort can change")
+	return errors.New("reload refused: change only backendPort in manual mode, or reorder the existing failover pair and set its standby maintenance flag")
 }
 
 func serve(path string, c config) error {
@@ -120,6 +131,9 @@ func serve(path string, c config) error {
 	hup := make(chan os.Signal, 1)
 	signal.Notify(hup, syscall.SIGHUP)
 	defer signal.Stop(hup)
+	status := make(chan os.Signal, 1)
+	signal.Notify(status, syscall.SIGUSR1)
+	defer signal.Stop(status)
 	g, err := newGateway(ctx, c)
 	if err != nil {
 		return err
@@ -141,6 +155,9 @@ func serve(path string, c config) error {
 		select {
 		case err := <-done:
 			return err
+		case <-status:
+			// A process-owner diagnostic also works when backend policy checks cannot.
+			json.NewEncoder(os.Stderr).Encode(g.snapshot())
 		case <-hup:
 			if err := reload(ctx, g, path, c); err != nil {
 				fmt.Fprintln(os.Stderr, err)

@@ -113,20 +113,29 @@ fn batch_fits(writes: &[(&str, Vec<Json>)]) -> bool {
     fits(false) || fits(true)
 }
 
-impl Connection {
-
-    pub(crate) fn query(&mut self, read: bool, sql: &str, params: &[Json]) -> Option<Vec<Json>> {
+impl Lease {
+    pub(crate) fn query(&self, read: bool, sql: &str, params: &[Json]) -> Option<Vec<Json>> {
         if !fits("query", sql, params) { return None; }
-        let reply = self.statement(read, "query", sql, params)?;
+        let mut buffer = [0; 64];
+        let bound = wire::Bound::new("query", sql, params, &mut buffer)?;
+        let reply = self.with(|conn| conn.statement(read, bound))?;
         match reply.command {
             Command::Selected(n) if reply.columns && n as usize == reply.rows.len() => Some(reply.rows),
             _ => None,
         }
     }
 
-    pub(crate) fn execute(&mut self, sql: &str, params: &[Json], typed: bool) -> Option<u32> {
+    pub(crate) fn execute(&self, sql: &str, params: &[Json], typed: bool) -> Option<u32> {
         if !fits("execute", sql, params) { return None; }
-        let reply = self.statement(false, if typed { "execute_typed" } else { "execute" }, sql, params)?;
+        let mut buffer = [0; 64];
+        let bound = wire::Bound::new(if typed { "execute_typed" } else { "execute" }, sql, params, &mut buffer)?;
+        self.with(|conn| conn.execute(bound))
+    }
+}
+
+impl Connection {
+    fn execute(&mut self, bound: wire::Bound<'_>) -> Option<u32> {
+        let reply = self.statement(false, bound)?;
         match reply.command { Command::Changed(n) if !reply.columns => Some(n), _ => None }
     }
 
@@ -256,12 +265,13 @@ struct Available {
     slots: [VecDeque<Box<Connection>>; 3],
     vacant: [usize; 3],
     waiters: VecDeque<(usize, Group)>,
-    grants: Vec<Option<(Group, Slot)>>,
+    grants: Vec<Option<(Group, Slot, Option<Instant>)>>,
+    timed: bool,
 }
 
 impl Available {
-    fn new(sizes: [usize; 3], workers: usize) -> Self {
-        Self { slots: sizes.map(VecDeque::with_capacity), vacant: [0; 3], waiters: VecDeque::with_capacity(workers),
+    fn new(sizes: [usize; 3], workers: usize, timed: bool) -> Self {
+        Self { slots: sizes.map(VecDeque::with_capacity), vacant: [0; 3], waiters: VecDeque::with_capacity(workers), timed,
             grants: (0..workers).map(|_| None).collect() }
     }
 
@@ -284,7 +294,8 @@ impl Available {
         if let Some(i) = self.waiters.iter().position(|(_, wanted)| group == Group::Flex || group == *wanted) {
             // Removing the head is constant-time even with a full writer queue.
             let (worker, _) = self.waiters.remove(i).unwrap();
-            self.grants[worker] = Some((group, slot));
+            let assigned = if self.timed { Some(Instant::now()) } else { None };
+            self.grants[worker] = Some((group, slot, assigned));
             Some(worker)
         } else {
             if let Some(conn) = slot { self.slots[group as usize].push_back(conn); }
@@ -303,7 +314,7 @@ struct Pool {
 impl Pool {
     fn open(config: Arc<Config>, size: usize, native: &Native, clients: usize) -> io::Result<Arc<Self>> {
         let sizes = [size - native.pg_readers, native.pg_readers - native.pg_burst, native.pg_burst];
-        let mut state = Available::new(sizes, clients);
+        let mut state = Available::new(sizes, clients, native.timing);
         for group in [Group::Primary, Group::Reader, Group::Flex] {
             let index = group as usize;
             for _ in 0..sizes[index] { state.slots[index].push_back(config.startup(group)?); }
@@ -312,13 +323,19 @@ impl Pool {
         Ok(Arc::new(Self { config, changed, available: Mutex::new(state) }))
     }
 
-    fn take(&self, worker: usize, group: Group) -> Option<(Group, Slot)> {
+    fn take(&self, worker: usize, group: Group, handoff: &mut Option<u64>) -> Option<(Group, Slot)> {
         let mut state = self.available.lock().unwrap();
         if let Some(slot) = state.take(group) { return Some(slot); }
         state.waiters.push_back((worker, group));
         let (mut state, _) = self.changed[worker].wait_timeout_while(state, Duration::from_secs(2), |s| s.grants[worker].is_none()).unwrap();
         // A worker has only one outstanding checkout. A concurrent grant wins.
-        if let Some(slot) = state.grants[worker].take() { return Some(slot); }
+        if let Some((group, slot, assigned)) = state.grants[worker].take() {
+            // This interval includes the wake and mutex reacquisition. Do not
+            // hold up unrelated readers while sampling the completion clock.
+            drop(state);
+            *handoff = assigned.map(nanos);
+            return Some((group, slot));
+        }
         let index = state.waiters.iter().position(|(id, _)| *id == worker).unwrap();
         state.waiters.remove(index);
         None
@@ -329,9 +346,9 @@ impl Pool {
         if let Some(worker) = wake { self.changed[worker].notify_one(); }
     }
 
-    fn checkout(&self, worker: usize, read: bool) -> Option<(Group, Box<Connection>)> {
+    fn checkout(&self, worker: usize, read: bool, handoff: &mut Option<u64>) -> Option<(Group, Box<Connection>)> {
         let wanted = if read && self.config.split { Group::Reader } else { Group::Primary };
-        let (group, slot) = self.take(worker, wanted)?;
+        let (group, slot) = self.take(worker, wanted, handoff)?;
         if let Some(conn) = slot { return Some((group, conn)); }
         // Reopening owns the same permit, without holding the queue lock.
         let fresh = self.config.connect(group);
@@ -344,11 +361,11 @@ impl Pool {
 enum Session { Ready(Group, Box<Connection>), Reconnect(Arc<Config>, Group), Checkout(Arc<Pool>, usize, bool) }
 
 impl Session {
-    fn connection(self) -> Option<(Group, Box<Connection>)> {
+    fn connection(self, handoff: &mut Option<u64>) -> Option<(Group, Box<Connection>)> {
         match self {
             Self::Ready(group, conn) => Some((group, conn)),
             Self::Reconnect(config, group) => config.connect(group).map(|conn| (group, conn)),
-            Self::Checkout(pool, worker, read) => pool.checkout(worker, read),
+            Self::Checkout(pool, worker, read) => pool.checkout(worker, read, handoff),
         }
     }
 }
@@ -358,6 +375,7 @@ fn nanos(start: Instant) -> u64 { start.elapsed().as_nanos() as u64 }
 #[derive(Clone, Copy)]
 pub(super) struct Timing {
     pool: u64,
+    handoff: Option<u64>,
     sql: u64,
     app: u64,
     end: Option<(&'static str, u64)>,
@@ -374,6 +392,7 @@ impl Timing {
             write!(out, ", {};dur={}.{:03}", action, us / 1000, us % 1000).unwrap();
         }
         write!(out, ", app;dur={}.{:03}\r\n", app / 1000, app % 1000).unwrap();
+        if let Some(ns) = self.handoff { write!(out, "Hum-Pool-Handoff-Us: {}\r\n", ns / 1000).unwrap(); }
     }
 }
 
@@ -387,9 +406,10 @@ impl Lease {
     pub(crate) fn with<T>(&self, run: impl FnOnce(&mut Connection) -> Option<T>) -> Option<T> {
         let session = self.session.take()?;
         let start = if self.timed && !matches!(session, Session::Ready(_, _)) { Some(Instant::now()) } else { None };
-        let connection = session.connection();
+        let mut handoff = None;
+        let connection = session.connection(&mut handoff);
         if self.timed && self.timing.get().is_none() {
-            self.timing.set(Some(Timing { pool: start.map(nanos).unwrap_or(0), sql: 0, app: 0, end: None }));
+            self.timing.set(Some(Timing { pool: start.map(nanos).unwrap_or(0), handoff, sql: 0, app: 0, end: None }));
         }
         let (group, mut connection) = connection?;
         let start = if self.timed { Some(Instant::now()) } else { None };
@@ -523,7 +543,7 @@ impl Native {
                 return self.workers_scheduled(lanes, |hub| {
                     // One FIFO checkout spans both commits. Losing a second
                     // checkout must never exhaust a one-attempt job unseen.
-                    let Some((group, conn)) = pool.checkout(self.workers, false) else { return; };
+                    let Some((group, conn)) = pool.checkout(self.workers, false, &mut None) else { return; };
                     let mut supply = Supply::Dedicated(pool.config.clone(), group, Some(conn));
                     dispatcher.poll(|jobs| supply.transaction(None, false, &mut None, hub, |db| jobs.native_tick(db)));
                     if let Supply::Dedicated(_, _, idle) = supply { pool.release(group, idle); }
@@ -543,15 +563,15 @@ impl Native {
 #[test]
 fn permits_wake_the_oldest_eligible_worker_before_any_resume() {
     use Group::{Flex, Primary, Reader};
-    let mut state = Available::new([1, 1, 1], 4);
+    let mut state = Available::new([1, 1, 1], 4, false);
     state.waiters.extend([(2, Primary), (0, Reader), (1, Primary)]);
     assert_eq!(state.give(Reader, None), Some(0));
     assert_eq!(state.give(Flex, None), Some(2));
     assert!(state.take(Primary).is_none());
     assert_eq!(state.give(Primary, None), Some(1));
-    assert!(matches!(state.grants[0].take(), Some((Reader, None))));
-    assert!(matches!(state.grants[2].take(), Some((Flex, None))));
-    assert!(matches!(state.grants[1].take(), Some((Primary, None))));
+    assert!(matches!(state.grants[0].take(), Some((Reader, None, None))));
+    assert!(matches!(state.grants[2].take(), Some((Flex, None, None))));
+    assert!(matches!(state.grants[1].take(), Some((Primary, None, None))));
     state.waiters.extend([(3, Reader), (2, Primary)]);
     assert_eq!(state.give(Flex, None), Some(3));
     assert_eq!(state.give(Reader, None), None);
@@ -561,6 +581,21 @@ fn permits_wake_the_oldest_eligible_worker_before_any_resume() {
     assert!(matches!(state.take(Reader), Some((Reader, None))));
     assert!(matches!(state.take(Primary), Some((Flex, None))));
 }
+#[cfg(test)]
+#[test]
+fn invalid_bindings_never_queue_or_try_to_reconnect() {
+    // A vacant backend would turn a local validation failure into a 503.
+    let config = Config { endpoint: Endpoint::Unix, user: "", database: "test", steps: &[], split: false };
+    let mut supply = Supply::Dedicated(Arc::new(config), Group::Primary, None);
+    let mut timing = None;
+    let result = supply.transaction(None, true, &mut timing, &super::live::Hub::new(), |db| {
+        let _ = db.execute_typed("INSERT INTO notes VALUES (?)", vec![Json::string("a\0b")]);
+        Response::empty(201)
+    });
+    assert_eq!(result.status(), 500);
+    assert!(timing.is_none());
+}
+
 #[cfg(test)]
 #[test]
 fn request_budget_includes_actual_utf8_and_escape_bytes() {

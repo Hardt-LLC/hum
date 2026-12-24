@@ -1,12 +1,27 @@
 import { isIP } from 'node:net';
 import { Transform } from 'node:stream';
 import { Client, Connection, Query } from 'pg';
+import { createRequire } from 'node:module';
 import { appliedPrefix, changes, invalid, maxBytes, maxCalls, maxRows, migrationsValid, parseCall, rowEncoder, staticStatement } from './database.mjs';
+
+// Use the same CommonJS serializer as pg, even with module detection off.
+const { serialize } = createRequire(import.meta.url)('pg-protocol');
+// Only immutable protocol bytes are shared. Bind application values afresh,
+// and send an unnamed Parse even on cache hits so PostgreSQL re-infers types.
+const beginFrame = statement => Buffer.concat([serialize.bind({statement}), serialize.execute()]);
+const beginRead = beginFrame('hum_read'), beginWrite = beginFrame('hum_write');
+const executeSync = Buffer.concat([serialize.execute(), serialize.sync()]);
+const commitFrame = serialize.query('COMMIT'), rollbackFrame = serialize.query('ROLLBACK');
 
 // pg buffers and decodes an entire message before emitting a row. Check the
 // 1-byte tag + 4-byte length on the plaintext stream, even after a TLS upgrade.
 // Allow protocol overhead and wide column descriptions beyond the JSON limit.
 class BoundedConnection extends Connection {
+  query(text) {
+    if (text === 'COMMIT') this._send(commitFrame);
+    else if (text === 'ROLLBACK') this._send(rollbackFrame);
+    else super.query(text);
+  }
   attachListeners(stream) {
     let header = 0, size = 0, remaining = 0;
     super.attachListeners(stream.pipe(new Transform({
@@ -193,10 +208,7 @@ class Statement extends Query {
     this.completed = 0;
   }
   prepare(connection) {
-    if (this.opening) {
-      connection.bind({statement:this.opening});
-      connection.execute({});
-    }
+    if (this.opening) connection._send(this.opening);
     this.send(connection);
   }
   send(connection) { super.prepare(connection); }
@@ -237,12 +249,13 @@ class Mutation extends Statement {
         connection.bind({values, valueMapper:textValue});
         connection.execute({});
       }
+      connection.sync();
     } else {
-      if (!this.hasBeenParsed(connection)) connection.parse({name:this.name, text:this.text});
+      if (this.parseFrame) connection._send(this.parseFrame);
+      else if (!this.hasBeenParsed(connection)) connection.parse({name:this.name, text:this.text});
       connection.bind({statement:this.name, values:this.values, valueMapper:textValue});
-      connection.execute({});
+      connection._send(executeSync);
     }
-    connection.sync();
   }
   handleRowDescription() { this.failed = true; }
   handleDataRow() { this.failed = true; }
@@ -302,6 +315,7 @@ export async function openPostgres(database, migrations, disconnect, registerClo
     // of quoted constants or parameter types inferred from a previous schema.
     if (plans.size < 64) {
       if (nextName < 64 && !shape.includes('t') && !sql.includes("'")) plan.name = `hum_${nextName++}`;
+      else if (mode === 'execute') plan.parseFrame = serialize.parse({text:source});
       plans.set(key, plan);
     }
     return plan;
@@ -361,7 +375,7 @@ export async function openPostgres(database, migrations, disconnect, registerClo
         if (cached !== undefined) return cached;
         const [mode, sql, values] = parseCall(payload);
         if (readOnly && mode !== 'query') throw invalid();
-        const opening = started ? undefined : readOnly ? 'hum_read' : 'hum_write';
+        const opening = started ? undefined : readOnly ? beginRead : beginWrite;
         if (mode === 'batch') {
           if ((calls += sql.length - 1) > maxCalls) throw invalid();
           // Validate and translate the whole group before writing to the socket.
@@ -371,14 +385,16 @@ export async function openPostgres(database, migrations, disconnect, registerClo
           started = true;
           return await query.run(client);
         }
-        const {source, name} = plan(mode, sql, values);
+        const {source, name, parseFrame} = plan(mode, sql, values);
         started = true;
         if (mode === 'query') {
           const rows = await new Select({name, text:source, values, queryMode:'extended'}, opening).run(client);
           if (readOnly && results.size < 8) results.set(payload, rows);
           return rows;
         }
-        return await new Mutation({name, text:source, values, queryMode:'extended'}, opening).run(client);
+        const query = new Mutation({name, text:source, values, queryMode:'extended'}, opening);
+        query.parseFrame = parseFrame;
+        return await query.run(client);
       } catch (cause) {
         // A schema change can invalidate several projections together. Retire
         // them all without recycling names that still exist on the server.

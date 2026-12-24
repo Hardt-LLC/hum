@@ -336,7 +336,7 @@ case "$command" in
             exit 0
         fi
         build test examples/desk examples/counter examples/server examples/api examples/ledger examples/gateway examples/native examples/dispatch examples/jobs examples/catalog examples/fieldnotes examples/relay examples/triage examples/oncall examples/roster site bench/routes bench/service/app bench/service/codec bench/batch/app bench/reliability/app
-        exec node --test bench/batch/driver.test.mjs bench/service/{client,regression}.test.mjs tests/{auth,board,catalog,dispatch,fieldnotes,files,gateway,generate,generate-native,http,identity,jobs,ledger,live,native,native-live,native-login,native-sqlite,native-objects,new,oncall,operations,package,pg-tunnel,policy,postgres,records,redis,relay,s3,security,service,sql,state,store,streams,tools,triage,watch}.test.mjs ;;
+        exec node --test bench/batch/driver.test.mjs bench/service/{client,diagnose,regression}.test.mjs tests/{auth,board,catalog,dispatch,fieldnotes,files,gateway,generate,generate-native,http,identity,jobs,ledger,live,native,native-live,native-login,native-sqlite,native-objects,new,oncall,operations,package,pg-tunnel,policy,postgres,records,redis,relay,s3,security,service,sql,state,store,streams,tools,triage,watch}.test.mjs ;;
     watch)
         [[ $# -le 3 ]] || usage
         exec node host/watch.mjs "$package" "${@:3}" ;;

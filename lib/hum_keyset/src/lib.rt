@@ -1,0 +1,90 @@
+//! Ascending keyset pages for unique, immutable, positive integer IDs.
+#![dialect(Rust)]
+
+/// Largest integer that can round-trip through Hum's JSON and SQL wire formats.
+pub const MAX_ID: i64 = 9007199254740991;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum PageError { Cursor, Size }
+
+#[derive(Debug)]
+pub struct InvalidRows;
+
+pub struct Page { after: i64, size: u32 }
+
+fn positive(text: &str) -> Option<i64> {
+    if text.is_empty() || text.len() > 16 || text.starts_with('0') || !text.bytes().all(|b| b.is_ascii_digit()) { return None; }
+    text.parse::<i64>().ok().filter(|n| *n <= MAX_ID)
+}
+
+impl Page {
+    /// Missing cursor starts before the first positive ID. Sizes default to 25
+    /// and must otherwise be canonical decimals in 1..=64.
+    pub fn parse(cursor: Option<&str>, size: Option<&str>) -> Result<Self, PageError> {
+        let after = match cursor {
+            Some(s) => s.strip_prefix("id1.").and_then(positive).ok_or(PageError::Cursor)?,
+            None => 0,
+        };
+        let size = match size {
+            Some(s) => positive(s).filter(|n| *n <= 64).ok_or(PageError::Size)? as u32,
+            None => 25,
+        };
+        Ok(Self { after, size })
+    }
+
+    /// Bind `id > after_id()` within the caller's own filters on every page.
+    pub fn after_id(&self) -> i64 { self.after }
+
+    /// Fetch up to this many rows, ordered by ID ascending, including one probe.
+    pub fn fetch_limit(&self) -> u32 { self.size + 1 }
+
+    /// Check the ordered result, remove its lookahead in place and return the
+    /// cursor for the last visible row. Invalid results are left unchanged.
+    pub fn finish<T>(&self, rows: &mut Vec<T>, id: impl Fn(&T) -> i64) -> Result<Option<String>, InvalidRows> {
+        if rows.len() > self.fetch_limit() as usize { return Err(InvalidRows); }
+        let mut previous = self.after;
+        let mut next = None;
+        for (i, row) in rows.iter().enumerate() {
+            let key = id(row);
+            if key <= previous || key > MAX_ID { return Err(InvalidRows); }
+            if i == self.size as usize { next = Some(format!("id1.{}", previous)); }
+            previous = key;
+        }
+        rows.truncate(self.size as usize);
+        Ok(next)
+    }
+}
+
+#[test]
+fn cursor_uses_the_last_visible_id_not_the_probe_or_an_offset() {
+    let page = Page::parse(None, Some("2")).unwrap();
+    let mut rows = vec![7, 42, 90];
+    let next = page.finish(&mut rows, |n| *n).unwrap();
+    assert_eq!(rows, vec![7, 42]);
+    let page = Page::parse(next.as_deref(), Some("2")).unwrap();
+    assert_eq!(page.after_id(), 42);
+    let mut last = vec![90, MAX_ID];
+    assert_eq!(page.finish(&mut last, |n| *n).unwrap(), None);
+    assert_eq!(last, vec![90, MAX_ID]);
+}
+
+#[test]
+fn rejects_noncanonical_input_and_inexact_ids() {
+    for token in ["", "42", "v1.42", "id1.0", "id1.01", "id1.-2", "id1.+2", "id1.2 ", "id1.9007199254740992"] {
+        assert!(matches!(Page::parse(Some(token), None), Err(PageError::Cursor)));
+    }
+    for size in ["", "0", "65", "01", "-1", "+1", "1.0", " 1"] {
+        assert!(matches!(Page::parse(None, Some(size)), Err(PageError::Size)));
+    }
+    let page = Page::parse(Some("id1.9007199254740991"), Some("64")).unwrap();
+    assert_eq!(page.after_id(), MAX_ID);
+    assert_eq!(page.fetch_limit(), 65);
+}
+
+#[test]
+fn rejects_invalid_or_oversized_query_results_including_the_probe() {
+    let page = Page::parse(Some("id1.3"), Some("2")).unwrap();
+    for mut rows in [vec![3], vec![5, 4], vec![4, 5, 5], vec![4, 5, MAX_ID + 1], vec![4, 5, 6, 7]] {
+        assert!(page.finish(&mut rows, |n| *n).is_err());
+    }
+}

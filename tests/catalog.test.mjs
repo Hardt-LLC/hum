@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { serve } from './serve.mjs';
+import { execFileSync } from 'node:child_process';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -13,6 +14,48 @@ const original = [
   ['browse-index', 'CREATE INDEX catalog_display ON catalog_items(display_rank,id)'],
   ['first-brand', "INSERT INTO catalog_brands(id,name) VALUES (1,'Field Press')"],
 ].map(([id, sql]) => ({id, sql}));
+
+test('publisher inventory resumes after a deleted item and scopes both the page and its lookahead', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'hum-inventory-'));
+  t.after(() => rm(dir, {recursive:true, force:true}));
+  const keys = join(dir, 'keys'), database = join(dir, 'catalog.db');
+  const issue = brand => ({Authorization: 'Bearer ' + execFileSync('./hum',
+    ['key', `publisher-${brand}`, keys, '--roles', `brand-${brand}`], {encoding:'utf8'}).trim()});
+  const first = issue(1), second = issue(2);
+  const inventory = async t => {
+    const base = await serve(t, 'catalog', undefined, {database, keys});
+    const post = (path, body) => fetch(base + path, {method:'POST', headers:{...first, 'Content-Type':'application/json'}, body:JSON.stringify(body)});
+    const get = (brand, args = '', headers = first) => fetch(`${base}/brands/inventory?brand_id=${brand}${args}`, {headers});
+    const page = async (...args) => { const res = await get(...args); assert.equal(res.status, 200); return res.json(); };
+    return {post, get, page};
+  };
+  const item = (id, brand_id) => ({id, brand_id, name:`Book ${id}`, rank:100-id});
+  let resume;
+  await t.test('issue a cursor and authorize each page independently', async t => {
+    const {post, get, page} = await inventory(t);
+    assert.equal((await post('/brands', {id:2, name:'Archive', imprint:'Press'})).status, 201);
+    assert.equal((await post('/items', [item(50,1), item(20,2), item(10,1), item(70,2), item(30,1), item(40,null)])).status, 201);
+    const start = await page(1, '&size=2');
+    assert.deepEqual(start.items, [item(10,1), item(30,1)]);
+    assert.equal(typeof start.next, 'string');
+    resume = '&size=2&cursor=' + encodeURIComponent(start.next);
+    assert.equal((await get(2, resume, {...first, 'X-Hum-Roles':'brand-2'})).status, 403);
+    assert.equal((await get(1, resume, {})).status, 401);
+    assert.deepEqual(await page(2, resume, second), {items:[item(70,2)], next:null});
+    for (const suffix of ['&cursor=', '&cursor=id1.0', '&cursor=id1.030', '&cursor=id1.9007199254740992',
+      '&cursor=%20id1.30', '&cursor=id1.10&cursor=id1.30', '&size=2&size=1', '&size=0', '&size=65', '&brand_id=2']) {
+      assert.equal((await get(1, suffix)).status, 400, suffix);
+    }
+  });
+  // The host owns SQLite exclusively. Delete the cursor row between two real runs.
+  const {DatabaseSync} = await import('node:sqlite');
+  const db = new DatabaseSync(database);
+  try { assert.equal(db.prepare('DELETE FROM catalog_items WHERE brand_id=1 AND id IN (10,30)').run().changes, 2); } finally { db.close(); }
+  const {post, page} = await inventory(t);
+  assert.equal((await post('/items', [item(5,1), item(60,1)])).status, 201);
+  assert.deepEqual(await page(1, resume), {items:[item(50,1), item(60,1)], next:null});
+  assert.deepEqual(await page(1, '&cursor=id1.9007199254740991'), {items:[], next:null});
+});
 
 for (const driver of ['SQLite', 'PostgreSQL']) {
   test(`catalog batches and pages joined rows on ${driver}`, {

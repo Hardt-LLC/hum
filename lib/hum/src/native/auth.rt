@@ -1,6 +1,6 @@
 //! Private machine-key authentication, optionally durable sessions, and process-local quotas.
 mod account;
-mod digest;
+pub(super) mod digest;
 mod durable;
 use crate::Response;
 use crate::http::{Caller, SessionKind};

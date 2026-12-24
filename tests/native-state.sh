@@ -4,14 +4,15 @@ set -euo pipefail
 umask 077
 board=$PWD/.hum/bin/examples/server/server
 counter=$PWD/.hum/bin/examples/native/native
+sql=$PWD/.hum/bin/examples/api/api
 work=$(mktemp -d /tmp/hum-state.XXXXXXXX)
 pid=
 stop() { if [[ $pid ]]; then kill -TERM "$pid"; wait "$pid" || :; pid=; fi; }
 trap 'stop; rm -rf "$work"' EXIT
 cd "$work"
-mkdir keys state sessions objects
+mkdir keys state sessions objects archive recovered
 ln -s state alias
-bare=(env -i PATH=/nonexistent)
+bare=(env -i PATH=)
 key=$work/keys/native
 "${bare[@]}" "$board" account add operator "$key" --roles operator,machine-only-reader > keys/operator
 "${bare[@]}" "$board" account add robot "$key" --roles machine-only,operator > keys/robot
@@ -37,6 +38,15 @@ refuse "${bare[@]}" HUM_NATIVE_SESSION_DIR="$work/sessions" "$counter"
 refuse "${bare[@]}" HUM_NATIVE_UPLOAD_DIR="$work/objects" "$counter"
 refuse "${common[@]}" HUM_NATIVE_UPLOAD_DIR="$work/sessions" "$counter"
 [[ ! -e sessions/sessions.v1 && ! -e state/snapshot.json ]]
+backup=$work/archive/board.json
+recover=("${bare[@]}" HUM_NATIVE_STORE="$work/recovered" "$board" snapshot)
+reject_snapshot() {
+    local status=0
+    timeout 3 "$@" || status=$?
+    [[ $status == 1 ]] || { echo "Expected rejected snapshot command, exit $status" >&2; exit 1; }
+}
+reject_snapshot "${stored[@]}" "$board" snapshot backup "$backup"
+[[ ! -e $backup && ! -e state/snapshot.json && ! -e sessions/sessions.v1 ]]
 base=http://127.0.0.1:15421
 http=(curl --silent --show-error --max-time 5 --noproxy '*')
 start() {
@@ -53,6 +63,83 @@ refuse "${common[@]}" "$counter"
 jq -er '"Authorization: Bearer " + .token' reply > keys/session.header
 [[ $(status -H @keys/session.header --json '{"title":"Durable task"}' "$base/api/tasks") == 201 ]]
 id=$(jq -er .id reply)
+reject_snapshot "${stored[@]}" "$board" snapshot backup "$backup"
+[[ ! -e $backup ]]
+stop
+printf keep > state/other
+reject_snapshot "${stored[@]}" "$board" snapshot backup "$backup" 2> source-error
+grep -Fq 'Unexpected entry in snapshot backup source' source-error
+[[ ! -e $backup && $(< state/other) == keep ]]
+rm state/other
+"${stored[@]}" "$board" snapshot backup "$backup"
+[[ $(stat -c '%a:%h' "$backup") == 600:1 ]]
+"${stored[@]}" "$board" snapshot check "$backup"
+cp "$backup" original
+reject_snapshot "${stored[@]}" "$board" snapshot backup "$backup"
+cmp original "$backup"
+reject_snapshot "${bare[@]}" "$board" snapshot check "$backup"
+reject_snapshot "${bare[@]}" HUM_NATIVE_STORE="$work/alias" "$board" snapshot check "$backup"
+reject_snapshot "${stored[@]}" HUM_NATIVE_PG_PORT=5432 "$board" snapshot check "$backup"
+reject_snapshot "${stored[@]}" "$counter" snapshot check "$backup"
+reject_snapshot "${stored[@]}" "$sql" snapshot check "$backup"
+reject_snapshot "${stored[@]}" "$board" snapshot backup "$work/state/backup.json"
+reject_snapshot "${stored[@]}" "$board" snapshot backup "$work/keys/backup.json"
+reject_snapshot "${stored[@]}" "$board" snapshot backup "$work/sessions/backup.json"
+reject_snapshot "${stored[@]}" HUM_NATIVE_UPLOAD_DIR="$work/objects" "$board" snapshot backup "$work/objects/backup.json"
+reject_snapshot "${stored[@]}" "$board" snapshot restore "$backup"
+cmp <(jq -cj .snapshot "$backup") state/snapshot.json
+# A valid digest alone is insufficient. Board::restore rejects version 2;
+# an extra field restores but is silently lost by Board::snapshot.
+for doc in '{"version":2,"next_id":1,"tasks":[]}' '{"version":1,"next_id":1,"tasks":[],"extra":0}'; do
+    digest=$(printf %s "$doc" | sha256sum | cut -d' ' -f1)
+    jq -c --arg sum "$digest" --argjson doc "$doc" '.sha256=$sum | .snapshot=$doc' "$backup" > archive/bad.json
+    reject_snapshot "${recover[@]}" check "$work/archive/bad.json"
+    reject_snapshot "${recover[@]}" restore "$work/archive/bad.json"
+done
+sed 's/Durable task/Durable mask/' "$backup" > archive/damaged.json
+reject_snapshot "${recover[@]}" restore "$work/archive/damaged.json"
+cp state/snapshot.json archive/raw.json
+reject_snapshot "${recover[@]}" restore "$work/archive/raw.json"
+truncate -s 66000 archive/oversized.json
+reject_snapshot "${recover[@]}" check "$work/archive/oversized.json"
+mkfifo archive/pipe.json
+reject_snapshot "${recover[@]}" check "$work/archive/pipe.json"
+ln -s board.json archive/alias.json
+reject_snapshot "${recover[@]}" restore "$work/archive/alias.json"
+ln "$backup" archive/linked.json
+reject_snapshot "${recover[@]}" restore "$backup"
+rm archive/linked.json
+chmod 0644 "$backup"
+reject_snapshot "${recover[@]}" check "$backup"
+chmod 0400 "$backup"
+"${recover[@]}" check "$backup"
+[[ -z $(ls -A recovered) ]]
+ln -s missing recovered/snapshot.json
+reject_snapshot "${recover[@]}" restore "$backup"
+[[ -L recovered/snapshot.json && ! -e recovered/missing ]]
+rm recovered/snapshot.json
+printf 'keep' > recovered/other
+reject_snapshot "${recover[@]}" restore "$backup"
+[[ $(< recovered/other) == keep && ! -e recovered/snapshot.json ]]
+rm recovered/other
+printf 'damaged' > recovered/snapshot.json
+reject_snapshot "${recover[@]}" backup "$work/archive/unusable.json"
+reject_snapshot "${recover[@]}" restore "$backup"
+[[ $(< recovered/snapshot.json) == damaged && ! -e archive/unusable.json ]]
+rm recovered/snapshot.json
+# Two processes cannot both report installing a model in the same fresh store.
+"${recover[@]}" restore "$backup" & first=$!
+"${recover[@]}" restore "$backup" & second=$!
+a=0; b=0; wait "$first" || a=$?; wait "$second" || b=$?
+[[ $a:$b == 0:1 || $a:$b == 1:0 ]]
+reject_snapshot "${recover[@]}" restore "$backup"
+[[ $(stat -c '%a:%h' recovered/snapshot.json) == 600:1 ]]
+cmp state/snapshot.json recovered/snapshot.json
+start "${bare[@]}" HUM_NATIVE_STORE="$work/recovered" "$board"
+"${http[@]}" -f "$base/api/tasks/$id" | jq -e '.title=="Durable task"'
+[[ $(status --json '{"title":"After restore"}' "$base/api/tasks") == 201 ]]
+[[ $(jq -er .id reply) == $((id + 1)) ]]
+reject_snapshot "${recover[@]}" check "$backup"
 stop
 [[ $(stat -c %a state/snapshot.json) == 600 && $(stat -c %a sessions/sessions.v1) == 600 ]]
 start "${stored[@]}" "$board"
@@ -77,4 +164,4 @@ start "${files[@]}" "$counter"
 [[ $(status -H @keys/operator.header "$base/api/files/$blob") == 200 ]]
 cmp payload reply
 stop
-echo 'Standalone snapshot, sessions, revocation, object bytes, directory isolation and exclusive ownership passed.'
+echo 'Standalone snapshot recovery, sessions, revocation, object bytes, directory isolation and exclusive ownership passed.'

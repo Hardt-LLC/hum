@@ -55,7 +55,7 @@ fn main() -> std::io::Result<()> {
     app.try_read("/incidents/:id", show_incident);
     app.post("/incidents", |db, req| form_receipt(req, open_form(db, req)));
     app.post("/incidents/:id/transition", |db, req| form_receipt(req, transition_form(db, req)));
-    let operations = api_routes!(app; resource "/api/incidents", id: Key;
+    let operations = api_routes!(app [audit(report_api_failure)]; resource "/api/incidents", id: Key;
         list ("Read the incident queue", query: Filter<'_> => Queue, queue),
         create request ("Open an incident", json: Open<'_> => Incident, create)
             errors [409 => "Conflicting opening or exhausted incident numbers"],
@@ -77,6 +77,14 @@ fn main() -> std::io::Result<()> {
                 .stylesheet(include_str!("app.css")).serve_sql(app, "hum", "hum", MIGRATIONS)
         },
         None => app.run_sql(MIGRATIONS),
+    }
+}
+
+// Report server faults without exposing submitted values, identities or incident numbers.
+fn report_api_failure(event: hum::middleware::AuditEvent<'_>) {
+    if event.status >= 500 {
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr(), "On-call API: {} {} status={}", event.method, event.pattern, event.status);
     }
 }
 
