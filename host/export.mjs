@@ -6,23 +6,15 @@ import { renderDocument } from './server.mjs';
 import { inspectApp } from './inspect.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
-const {url, sha256: digest} = JSON.parse(readFileSync(join(root, 'web/emulator.json'), 'utf8'));
 
-// Fetch at build time only. Check cached bytes too: the export runs this code.
-export async function emulator() {
-  const cache = join(root, '.hum', `emu-${digest}.wasm`);
-  const cached = existsSync(cache);
-  let bytes;
-  if (cached) bytes = readFileSync(cache);
-  else {
-    const response = await fetch(url, {signal: AbortSignal.timeout(30000), redirect: 'error'});
-    if (!response.ok) throw new Error(`Could not download elf-in-browser: HTTP ${response.status}`);
-    bytes = new Uint8Array(await response.arrayBuffer());
+export function emulator() {
+  const {sha256} = JSON.parse(readFileSync(join(root, 'web/emulator.json'), 'utf8'));
+  const path = join(root, 'web/emu.wasm');
+  if (!lstatSync(path).isFile()) throw new Error(`Expected a regular file: ${path}`);
+  const bytes = readFileSync(path);
+  if (createHash('sha256').update(bytes).digest('hex') !== sha256) {
+    throw new Error('Bundled elf-in-browser checksum mismatch. Restore web/emu.wasm before exporting.');
   }
-  if (createHash('sha256').update(bytes).digest('hex') !== digest) {
-    throw new Error(`Unexpected elf-in-browser checksum. Check ${cached ? cache : url} before exporting.`);
-  }
-  if (!cached) writeFileSync(cache, bytes);
   return bytes;
 }
 
@@ -45,7 +37,7 @@ export async function exportApp(pkg, demo) {
     copy('.hum/bin/rattle-licenses.tar.gz');
     copy('LICENSE', 'hum-license.txt');
     for (const file of ['hum.js', 'local.js', 'machine.js', 'process.js', 'wire.mjs', 'elf-license.txt']) copy(`web/${file}`);
-    writeFileSync(join(stage, 'emu.wasm'), await emulator());
+    writeFileSync(join(stage, 'emu.wasm'), emulator());
     const css = `${pkg}/app.css`;
     const stylesheet = existsSync(join(root, css)) ? './app.css' : undefined;
     if (stylesheet) copy(css);

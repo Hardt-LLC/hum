@@ -7,7 +7,6 @@ import (
 	"crypto/sha256"
 	"crypto/sha512"
 	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"hash"
@@ -120,10 +119,12 @@ func requireLive(pkg, binary string) {
 	}
 }
 func demos(output string) {
-	var pin struct{ URL, SHA256 string }
+	var pin struct{ SHA256 string }
 	check(json.Unmarshal(read("web/emulator.json"), &pin))
-	digest := must(hex.DecodeString(pin.SHA256))
-	emu := pinned(pin.URL, ".hum/emu-"+pin.SHA256+".wasm", sha256.New(), digest)
+	emu := read("web/emu.wasm")
+	if fmt.Sprintf("%x", sha256.Sum256(emu)) != pin.SHA256 {
+		fail("bundled elf-in-browser checksum mismatch: web/emu.wasm")
+	}
 	for _, demo := range [][2]string{{"counter", "Counter · Hum"}, {"desk", "Release checklist · Hum"}, {"dispatch", "Dispatch · Hum"}} {
 		name := demo[0]
 		pkg := "examples/" + name

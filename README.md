@@ -316,7 +316,7 @@ Open [127.0.0.1:4317](http://127.0.0.1:4317/). Edit `app/src/main.rt` to [make a
 python3 -m http.server 8080 --bind 127.0.0.1 --directory .hum/export/app
 ```
 
-Preview on [127.0.0.1:8080](http://127.0.0.1:8080/) or publish the contents of `.hum/export/app/` to a static host. No app server is needed. The export includes the original x86-64 Linux binary, a dedicated Web Worker and [elf-in-browser](https://github.com/mikamika06/elf-in-browser), an x86 emulator written in Rust and compiled to WebAssembly. The CLI downloads it at export time and checks its SHA-256, including on cache hits.
+Preview on [127.0.0.1:8080](http://127.0.0.1:8080/) or publish the contents of `.hum/export/app/` to a static host. No app server is needed. The export includes the original x86-64 Linux binary, a dedicated Web Worker and [elf-in-browser](web/elf-license.txt), an x86 emulator written in Rust and compiled to WebAssembly. The CLI verifies the [pinned SHA-256](web/emulator.json) of the bundled emulator before publishing it. No emulator download or warm cache is required.
 
 Use this for small, self-contained apps. Each tab starts a new model. The worker reserves 320 MiB of guest memory, and not all Linux programs run. See [browser requirements and limits](https://hardt-llc.github.io/hum/docs/browser.html#limits).
 
@@ -328,7 +328,7 @@ To run the live app at [127.0.0.1:4321](http://127.0.0.1:4321/), use `./hum dev 
 
 Try the **Update** tab or press `/` in the guide and search for `reset_on_submit`. The browser sends a Hum event, and Rattle updates the model and renders the next frame. The [guide component](site/src/docs.rt) reads [Markdown chapters](site/src/book/) embedded at compile time. [The counter listing](site/src/counter.txt) links to the actual example source. Rebuild after editing either one.
 
-From the checkout, run `./hum export site` with Go 1.20+ and the Rattle build tools. Rattle renders the pages. The [publisher](site/publisher) uses the Go standard library to package the guide, three demos, source and starter downloads without Node or npm. The first export fetches the pinned emulator and browser SQLite distribution over HTTPS. Publish only `.hum/site/` on a static host with directory indexes enabled. A small script switches pre-rendered panels and filters the search index. Only the demos load the emulator.
+From the checkout, run `./hum export site` with Go 1.20+ and the Rattle build tools. Rattle renders the pages. The [publisher](site/publisher) uses the Go standard library to package the guide, three demos, source and starter downloads without Node or npm. The first export fetches the pinned browser SQLite distribution over HTTPS for Dispatch. Publish only `.hum/site/` on a static host with directory indexes enabled. A small script switches pre-rendered panels and filters the search index. Only the demos load the emulator.
 
 For a private instance with live events, `./hum release site hum-site:local` packages the site worker, routes, assets and source archive. Set `HUM_IMAGE=hum-site:local` and follow [Run on a private network](#run-on-a-private-network). For a public site, use the static export instead.
 

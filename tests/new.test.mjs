@@ -251,7 +251,7 @@ test('installation refuses an occupied command, unsafe prefix, and existing payl
   assert.equal(existsSync(cli), false);
 });
 
-test('the CLI creates an independent starter relative to the caller', t => {
+test('the CLI creates an independent starter relative to the caller', async t => {
   const cwd = workspace(t);
   execFileSync(fileURLToPath(new URL('../hum', import.meta.url)), ['new', 'first project'], { cwd });
   const project = join(cwd, 'first project');
@@ -261,9 +261,17 @@ test('the CLI creates an independent starter relative to the caller', t => {
     assert.ok(stat.isFile(), file);
     assert.equal(stat.nlink, 1, file);
   }
-  for (const file of ['.git', '.github', '.hum', 'node_modules', 'tests', 'site', 'examples', 'host/new.mjs', 'package.json', 'README.md', 'web/emu.wasm']) {
+  for (const file of ['.git', '.github', '.hum', 'node_modules', 'tests', 'site', 'examples', 'host/new.mjs', 'package.json', 'README.md']) {
     assert.throws(() => lstatSync(join(project, file)), { code: 'ENOENT' }, file);
   }
+  const {emulator} = await import(pathToFileURL(join(project, 'host/export.mjs')).href);
+  const wasm = join(project, 'web/emu.wasm');
+  const bytes = emulator();
+  assert.ok(WebAssembly.validate(bytes));
+  assert.deepEqual(bytes, readFileSync(join(root, 'web/emu.wasm')));
+  bytes[bytes.length - 1] ^= 1;
+  writeFileSync(wasm, bytes);
+  assert.throws(emulator, /checksum mismatch/);
 });
 
 test('the installed server starter embeds edits to the hosted stylesheet', t => {
