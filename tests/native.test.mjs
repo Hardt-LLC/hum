@@ -6,6 +6,7 @@ import { chmod, copyFile, link, mkdir, mkdtemp, readFile, rm, symlink, writeFile
 import { createConnection, createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { createInterface } from 'node:readline';
 import { promisify } from 'node:util';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -166,6 +167,20 @@ test('native counter over loopback TCP', {timeout: 75000}, async t => {
     } finally { idle.socket.destroy(); slow.socket.destroy(); }
   });
 
+  await t.test('a maximum body split after a pipelined request preserves the next frame', async () => {
+    const client = await connect(port);
+    try {
+      const first = request('GET') + request('POST', 'Content-Type: TEXT/PLAIN\r\nContent-Length: 65536\r\n');
+      client.socket.write(first + 'x'.repeat(8192 - first.length));
+      const before = Number((await client.response('GET')).body);
+      client.socket.write('y'.repeat(65536 - 8192 + first.length) + request('HEAD') + request('GET', close));
+      assert.equal((await client.response('POST')).body, String(before + 1));
+      assert.equal((await client.response('HEAD')).body, '');
+      assert.equal((await client.response('GET')).body, String(before + 1));
+      await client.eof();
+    } finally { client.socket.destroy(); }
+  });
+
   await t.test('rejects ambiguous, oversized and incomplete frames without changing application state', async () => {
     const before = (await exchange(port, 'GET')).body;
     for (const [fields, body, status, fin] of [
@@ -297,10 +312,17 @@ test('native task board serves its compiled stylesheet, forms and API on four wo
   assert.equal((await write('PATCH', `/api/tasks/${apiTask.id}`, json, '{"done":false}', 'http://other.test')).status, 403);
   assert.equal((await write('POST', '/tasks', form, 'title=+')).status, 422);
   assert.equal((await write('POST', '/api/tasks', form, 'title=Wrong')).status, 415);
+  assert.equal((await write('POST', '/api/tasks', 'Application/JSON; charset=latin1', '{"title":"Wrong charset"}')).status, 415);
   const done = JSON.parse((await get('/api/tasks?state=done')).body);
   for (const task of [apiTask, formTask]) assert.deepEqual(done.find(row => row.id === task.id), {...task, done: true});
   assert.deepEqual(JSON.parse((await get('/api/tasks')).body).map(task => task.id), all.map(task => task.id));
   assert.match((await get('/')).body, /Review &amp; ship/);
+  const reopenForm = await write('POST', `/tasks/${apiTask.id}`, 'Application/X-WWW-Form-Urlencoded', 'done=false');
+  assert.equal(reopenForm.status, 303);
+  assert.deepEqual(JSON.parse((await get(`/api/tasks/${apiTask.id}`)).body), apiTask);
+  const reopenJson = await write('PATCH', `/api/tasks/${formTask.id}`, 'Application/JSON; Charset=UTF-8', '{"done":false}');
+  assert.equal(reopenJson.status, 200);
+  assert.deepEqual(JSON.parse(reopenJson.body), formTask);
 });
 
 async function tempStore(t) {
@@ -605,12 +627,57 @@ test('native PostgreSQL requires an explicit loopback binding and reconnects ove
     assert.equal(JSON.parse((await exchange(port, 'GET', '', '', '/records/later')).body).body, 'Saved over TCP');
     assert.equal(await db(labels), expected);
   });
+  await t.test('drain finishes an admitted transaction but never dispatches its pipelined successor', async t => {
+    const app = spawn('./hum', ['native', 'examples/api', String(port)], {
+      env:{...clean, HUM_NATIVE_PG_TCP_CONTAINER:pg, HUM_NATIVE_WORKERS:'2', HUM_NATIVE_CONTROL:'1'},
+      stdio:['ignore', 'ignore', 'pipe'],
+    });
+    const stopped = once(app, 'close');
+    t.after(async () => { app.kill('SIGTERM'); await stopped; });
+    const lines = createInterface({input: app.stderr})[Symbol.asyncIterator]();
+    const event = async state => {
+      for (;;) {
+        const {value, done} = await lines.next();
+        assert.ok(!done, `missing native ${state} event`);
+        if (!value.startsWith('{')) continue;
+        const record = JSON.parse(value);
+        assert.equal(record.state, state);
+        return record;
+      }
+    };
+    await event('ready');
+    const lock = spawn('docker', ['exec', '-i', pg, 'psql', '-XAtq', '-v', 'ON_ERROR_STOP=1', '-U', 'postgres', 'hum']);
+    t.after(() => lock.stdin.end());
+    lock.stdin.write("BEGIN; LOCK TABLE hum_records IN ACCESS EXCLUSIVE MODE; SELECT 'locked';\n");
+    assert.equal(String((await once(lock.stdout, 'data'))[0]).trim(), 'locked');
+    const client = await connect(port, 7000);
+    t.after(() => client.socket.destroy());
+    const body = '{"body":"keep"}';
+    const post = key => request('POST', `Content-Type: application/json\r\nContent-Length: ${body.length}\r\n`, `/records/${key}`) + body;
+    client.socket.write(post('inflight') + post('queued'));
+    // Synchronize on the real blocked SQL statement, not an arbitrary delay.
+    await db(`DO $$ BEGIN FOR attempt IN 1..100 LOOP
+      IF EXISTS (SELECT 1 FROM pg_locks WHERE relation='hum_records'::regclass AND NOT granted) THEN RETURN; END IF;
+      PERFORM pg_sleep(0.01); END LOOP; RAISE EXCEPTION 'no blocked statement'; END $$`);
+    app.kill('SIGTERM');
+    assert.equal((await event('draining')).in_flight, 1);
+    lock.stdin.end('ROLLBACK;\n');
+    const reply = await client.response('POST');
+    assert.deepEqual([reply.status, reply.headers.get('connection')], [201, 'close']);
+    await client.eof();
+    const final = await event('stopped');
+    assert.deepEqual([final.dispatched, final.completed, final.in_flight], [1, 1, 0]);
+    assert.equal((await stopped)[0], 0);
+    assert.equal(await db("SELECT record_key FROM hum_records WHERE record_key IN ('inflight', 'queued')"), 'inflight');
+  });
 });
 
 test('the native launcher refuses ambiguous storage and hosted identity modes before publishing', async () => {
   const clean = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('HUM_')));
   for (const settings of [{HUM_AUTH_MODE:'local-oidc'}, {HUM_NATIVE_PG_TCP_CONTAINER:''}, {HUM_VISITS:'1'}, {HUM_PRE_DRAIN_MS:'5000'},
     {HUM_NATIVE_SESSION_TTL:'30'}, {HUM_NATIVE_RATE_LIMIT:'4'}, {HUM_NATIVE_TIMING:'1'},
+    {HUM_NATIVE_CONTROL:'0'}, {HUM_NATIVE_MAX_BODY:'65537'}, {HUM_NATIVE_MAX_BODY:''},
+    {HUM_NATIVE_MAX_REQUESTS:'129'}, {HUM_NATIVE_MAX_REQUESTS:'01'},
     {HUM_NATIVE_PG_BURST:'1'}, {HUM_INSTANCE_ID:'east-01'}, {HUM_MIGRATIONS_COMPAT:'/tmp/next.json'},
     {HUM_NATIVE_TIMING:'yes', HUM_NATIVE_PG_TCP_CONTAINER:'pg'},
     {HUM_NATIVE_PG_TCP_CONTAINER:'pg', HUM_NATIVE_PG_SOCKET:'other'}, {HUM_NATIVE_PG_TCP_CONTAINER:'pg', HUM_NATIVE_STORE:'/data'},

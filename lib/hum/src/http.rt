@@ -223,7 +223,7 @@ impl Response {
     }
 
     pub fn json(status: u16, value: Json) -> Self {
-        Self::new(status, "json", value.encode())
+        Self::new(status, "json", value.into_encoded())
     }
 
     /// JSON intended to be pasted into a form. JSON already escapes C0;
@@ -761,6 +761,7 @@ impl<S> Routes<S> {
 impl<S> Endpoint<S> {
     // Keep guards, handler and after hooks on the same borrow, including on denial.
     fn invoke(&self, global: &[Layer<S>], mut call: Call<'_, S>, request: &mut Request) -> (Response, bool) {
+        if global.is_empty() && self.layers.entries.is_empty() { return (call.handle(request), false); }
         let layers = global.iter().chain(self.layers.entries.iter());
         let mut remaining = global.len() + self.layers.entries.len();
         let mut denied = None;

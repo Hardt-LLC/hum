@@ -1,6 +1,7 @@
 //! A bounded HTTP/1.1 socket loop for a loopback-published container.
 mod auth;
 mod command;
+mod control;
 mod live;
 mod objects;
 mod persistence;
@@ -15,7 +16,7 @@ use std::io::{self, IoSlice, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::os::{fd::AsRawFd, linux};
 use std::sync::RwLock;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -67,6 +68,7 @@ struct Assets { styled: bool, scripted: bool }
 /// Options for a loopback-published native HTTP site. No host services are enabled.
 pub struct Native {
     workers: usize,
+    limits: control::Limits,
     keys: Option<Keys>,
     keys_required: bool,
     objects: Option<objects::Store>,
@@ -88,7 +90,7 @@ impl Native {
         if !(1..=MAX_WORKERS).contains(&workers) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "Expected 1 to 8 native workers"));
         }
-        Ok(Self { workers, keys: None, keys_required: false, objects: None, local_port: None, launch: Launch::Direct, store: None,
+        Ok(Self { workers, limits: control::Limits::DEFAULT, keys: None, keys_required: false, objects: None, local_port: None, launch: Launch::Direct, store: None,
                   sqlite: None, postgres: None, pg_pool: None, pg_readers: 0, pg_burst: 0, timing: false, stylesheet: None, script: None })
     }
 
@@ -129,7 +131,7 @@ impl Native {
             out.flush()?;
             std::process::exit(0);
         }
-        let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "Expected --hum-native or --hum-local PORT, then WORKERS [--keys [--sessions TTL [--login] [--persist-sessions]] [--rate-limit REQUESTS] [--objects]] [--store|--sqlite|[--timing] (--postgres|--postgres-tcp 127.0.0.1:PORT) [POOL [--readers COUNT [--burst N]]]], or --hum-migrate MODE [DATABASE]");
+        let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "Expected --hum-native or --hum-local PORT, then WORKERS [--control] [--max-body BYTES] [--max-requests COUNT] [--keys [--sessions TTL [--login] [--persist-sessions]] [--rate-limit REQUESTS] [--objects]] [--store|--sqlite|[--timing] (--postgres|--postgres-tcp 127.0.0.1:PORT) [POOL [--readers COUNT [--burst N]]]], or --hum-migrate MODE [DATABASE]");
         let count = |s: &[u8]| -> io::Result<usize> {
             if s.len() == 1 && matches!(s[0], b'1'..=b'8') { Ok((s[0] - b'0') as usize) }
             else { Err(invalid()) }
@@ -182,7 +184,16 @@ impl Native {
         let mut native = Self::new(workers)?;
         native.launch = Launch::Serve;
         native.local_port = local_port;
+        let bounded = |value: Option<&[u8]>, max: usize| -> io::Result<usize> {
+            let s = value.ok_or_else(invalid)?;
+            if s.is_empty() || s.len() > 5 || s[0] == b'0' || !s.iter().all(|b| b.is_ascii_digit()) { return Err(invalid()); }
+            let n = s.iter().fold(0usize, |n, b| n * 10 + (*b - b'0') as usize);
+            if n > max { Err(invalid()) } else { Ok(n) }
+        };
         let mut storage = next();
+        if storage == Some(b"--control".as_slice()) { native.limits.control = true; storage = next(); }
+        if storage == Some(b"--max-body".as_slice()) { native.limits.body = bounded(next(), MAX_BODY)?; storage = next(); }
+        if storage == Some(b"--max-requests".as_slice()) { native.limits.requests = bounded(next(), MAX_REQUESTS)?; storage = next(); }
         let key_file = match storage {
             Some(b"--keys") => Some("/run/secrets/hum_native_keys"),
             Some(b"--keys-file") if local_port.is_some() => {
@@ -195,12 +206,6 @@ impl Native {
         let (mut ttl, mut rate) = (0, 0);
         let (mut login, mut sessions, mut uploads) = (false, None, false);
         if key_file.is_some() {
-            let bounded = |value: Option<&[u8]>, max: usize| -> io::Result<usize> {
-                let s = value.ok_or_else(invalid)?;
-                if s.is_empty() || s.len() > 5 || s[0] == b'0' || !s.iter().all(|b| b.is_ascii_digit()) { return Err(invalid()); }
-                let n = s.iter().fold(0usize, |n, b| n * 10 + (*b - b'0') as usize);
-                if n > max { Err(invalid()) } else { Ok(n) }
-            };
             storage = next();
             if storage == Some(b"--sessions".as_slice()) {
                 ttl = bounded(next(), 3600)?;
@@ -338,7 +343,6 @@ fn parse_head<'a>(input: &'a str, keys: Option<&Keys>) -> Result<Head<'a>, u16> 
         if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') ||
            !value.bytes().all(|b| b == b'\t' || (32..=126).contains(&b)) { return Err(400); }
         let value = value.trim();
-        upgrade.header(name, value)?;
         if name.eq_ignore_ascii_case("Host") {
             if host.is_some() || !loopback(value) { return Err(403); }
             host = Some(value);
@@ -359,6 +363,7 @@ fn parse_head<'a>(input: &'a str, keys: Option<&Keys>) -> Result<Head<'a>, u16> 
                 // HTTP lists may contain empty elements. Only tokens are valid options.
                 if !token.bytes().all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)) { return Err(400); }
                 if token.eq_ignore_ascii_case("close") { close = true; }
+                else if token.eq_ignore_ascii_case("upgrade") { upgrade.connection = true; }
             }
         } else if name.eq_ignore_ascii_case("Content-Length") {
             if length.is_some() || value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) { return Err(400); }
@@ -374,12 +379,13 @@ fn parse_head<'a>(input: &'a str, keys: Option<&Keys>) -> Result<Head<'a>, u16> 
                 if value.contains(';') || matches!(method, "GET" | "HEAD" | "OPTIONS") { return Err(415); }
                 media = Some(objects::BINARY);
             } else {
-                if !matches!(bare, "application/json" | "text/plain" | "application/x-www-form-urlencoded") { return Err(415); }
-                media = Some(bare);
+                media = Some(["application/json", "text/plain", "application/x-www-form-urlencoded"]
+                    .into_iter().find(|kind| kind.eq_ignore_ascii_case(bare)).ok_or(415u16)?);
             }
         } else if name.eq_ignore_ascii_case("Transfer-Encoding") ||
                   name.eq_ignore_ascii_case("Trailer") || name.eq_ignore_ascii_case("Expect") { return Err(400); }
         else if name.eq_ignore_ascii_case("Content-Encoding") { return Err(415); }
+        else { upgrade.header(name, value)?; }
     }
     let host = host.ok_or(400u16)?;
     if let Some(origin) = origin {
@@ -448,11 +454,14 @@ impl Reply {
     fn new(head: &mut String, head_only: bool, response: Response, attachment: Option<objects::Download>, close: bool, assets: Assets, keyed: bool, timing: Option<postgres::Timing>, cookie: Option<&str>) -> Self {
         head.clear();
         let status = response.status();
-        let connection = if close { "close" } else { "keep-alive" };
         let login = response.kind() == "native-login";
-        let style_policy = if assets.styled || login { " style-src 'self';" } else { "" };
-        let script_policy = if assets.scripted { " script-src 'self'; connect-src 'self';" } else { "" };
-        write!(head, "HTTP/1.1 {} {}\r\nConnection: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: same-origin\r\nContent-Security-Policy: default-src 'none';{}{} form-action 'self'; frame-ancestors 'none'; base-uri 'none'\r\n", status, reason(status), connection, style_policy, script_policy).unwrap();
+        write!(head, "HTTP/1.1 {} ", status).unwrap();
+        head.push_str(reason(status));
+        head.push_str(if close { "\r\nConnection: close" } else { "\r\nConnection: keep-alive" });
+        head.push_str("\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: same-origin\r\nContent-Security-Policy: default-src 'none';");
+        if assets.styled || login { head.push_str(" style-src 'self';"); }
+        if assets.scripted { head.push_str(" script-src 'self'; connect-src 'self';"); }
+        head.push_str(" form-action 'self'; frame-ancestors 'none'; base-uri 'none'\r\n");
         if status == 426 { head.push_str("Upgrade: websocket\r\n"); }
         if let Some(value) = cookie { head.push_str("Set-Cookie: "); head.push_str(value); head.push_str("\r\n"); }
         if let Some(timing) = timing { timing.write(head); }
@@ -606,7 +615,7 @@ impl Client {
     }
 
     #[unconfined]
-    fn read<A: Handler>(&mut self, site: &mut Site<'_, A>, scratch: &mut [u8], now: Instant) -> Result<Turn, u16> {
+    fn read<A: Handler>(&mut self, site: &mut Site<'_, A>, scratch: &mut [u8], now: Instant, run: &control::Runtime, fresh: &mut usize) -> Result<Turn, u16> {
         if now.duration_since(self.since) >= Duration::from_secs(READ_SECONDS) {
             return if self.input.len() == self.start { Ok(Turn::Done) } else { Err(408) };
         }
@@ -623,10 +632,12 @@ impl Client {
                 self.input.truncate(left);
                 self.start = 0;
             }
-            if self.input.is_empty() { self.since = now; }
-            self.input.extend_from_slice(&scratch[..n]);
+            // A whole frame usually fits in one read. Borrow the worker buffer
+            // for this turn and keep only fragments or the next pipelined frame.
+            if self.input.is_empty() { self.since = now; *fresh = n; }
+            else { self.input.extend_from_slice(&scratch[..n]); }
         }
-        let bytes = &self.input[self.start..];
+        let bytes = if *fresh != 0 { &scratch[..*fresh] } else { &self.input[self.start..] };
         self.need_read = true;
         let end = match self.body_frame {
             Some((_, frame_len)) if bytes.len() < frame_len => return Ok(Turn::Progress),
@@ -634,10 +645,16 @@ impl Client {
             None => match head_end(bytes, self.scanned) {
                 Some(end) if end <= MAX_HEAD => end,
                 _ if bytes.len() >= MAX_HEAD => return Err(431),
-                _ => { self.scanned = bytes.len(); return Ok(Turn::Progress); },
+                _ => {
+                    self.scanned = bytes.len();
+                    if *fresh != 0 { self.input.extend_from_slice(&scratch[..*fresh]); }
+                    return Ok(Turn::Progress);
+                },
             },
         };
         let mut head = parse_head(std::str::from_utf8(&bytes[..end]).map_err(|_| 400u16)?, site.keys)?;
+        if head.length > run.limits.body { return Err(413); }
+        if run.draining() { return Ok(Turn::Done); }
         let upload = head.media == objects::BINARY;
         if upload && site.objects.is_none() { return Err(415); }
         let frame_len = end + head.length;
@@ -660,6 +677,8 @@ impl Client {
         }
         if !complete {
             // A fragmented body does not cause a header scan on every read.
+            drop(head);
+            if *fresh != 0 { self.input.extend_from_slice(&scratch[..*fresh]); }
             self.body_frame = Some((end, frame_len));
             return Ok(Turn::Progress);
         }
@@ -678,7 +697,12 @@ impl Client {
                     head.media = "hum/upload";
                     head.objects.as_ref().and_then(|t| t.metadata()).ok_or(500u16)?
                 } else { text };
+                if let Some(stats) = &run.stats {
+                    stats.dispatched.fetch_add(1, Ordering::Relaxed);
+                    stats.in_flight.fetch_add(1, Ordering::Relaxed);
+                }
                 let response = site.app.response(&head, body, &mut timing, site.hub);
+                if let Some(stats) = &run.stats { stats.in_flight.fetch_sub(1, Ordering::Relaxed); }
                 let (response, attachment) = match head.objects.take() {
                     Some(transfer) => transfer.finish(response), None => (response, None),
                 };
@@ -695,10 +719,13 @@ impl Client {
             },
         };
         self.phase = Phase::Writing(Reply::new(&mut self.output, head.method == "HEAD", response, attachment,
-            head.close || head.ws_key.is_some() || self.requests == MAX_REQUESTS, assets, site.keys.is_some(), timing, cookie.as_deref()));
+            head.close || head.ws_key.is_some() || self.requests == run.limits.requests || run.draining(),
+            assets, site.keys.is_some(), timing, cookie.as_deref()));
         drop(head);
         self.since = Instant::now();
-        self.start += frame_len;
+        if *fresh != 0 {
+            if frame_len < *fresh { self.input.extend_from_slice(&scratch[frame_len..*fresh]); }
+        } else { self.start += frame_len; }
         self.scanned = 0;
         self.body_frame = None;
         self.need_read = self.input.len() == self.start;
@@ -707,16 +734,19 @@ impl Client {
     }
 
     #[unconfined]
-    fn tick<A: Handler>(&mut self, site: &mut Site<'_, A>, scratch: &mut [u8], now: Instant) -> Turn {
+    fn tick<A: Handler>(&mut self, site: &mut Site<'_, A>, scratch: &mut [u8], now: Instant, run: &control::Runtime) -> Turn {
+        if run.draining() && !matches!(self.phase, Phase::Writing(_) | Phase::Draining) { return Turn::Done; }
         // Give a completed request one bounded write immediately. It need not
         // wait behind SQL work on every other socket before sending a byte.
         let reading = matches!(self.phase, Phase::Reading);
         if reading {
-            match self.read(site, scratch, now) {
+            let mut fresh = 0;
+            match self.read(site, scratch, now, run, &mut fresh) {
                 Ok(Turn::Progress) => {},
                 Ok(turn) => return turn,
                 Err(status) => {
-                    let head_only = self.input[self.start..].starts_with(b"HEAD ");
+                    let bytes = if fresh != 0 { &scratch[..fresh] } else { &self.input[self.start..] };
+                    let head_only = bytes.starts_with(b"HEAD ");
                     self.phase = Phase::Writing(Reply::new(&mut self.output, head_only, Response::error(status, reason(status)), None, true, site.assets, site.keys.is_some(), None, None));
                     self.since = now;
                 },
@@ -730,7 +760,8 @@ impl Client {
                 match reply.write(&mut self.stream, &self.output) {
                     Err(_) => Turn::Done,
                     Ok(Turn::Done) => {
-                        self.phase = if reply.close {
+                        run.completed(reply.response.status());
+                        self.phase = if reply.close || run.draining() {
                             // Send the FIN before discarding unread input so a reset does not
                             // erase the final response. Never parse or dispatch another frame.
                             if self.stream.shutdown(Shutdown::Write).is_err() { return Turn::Done; }
@@ -767,12 +798,12 @@ fn watch(set: &mut [u8; 128], fd: i32) -> io::Result<()> {
 // Only wait after a whole pass would block. In particular, a pipelined
 // request already in memory must not wait for another packet to arrive.
 #[unconfined]
-fn wait_ready(listener: &TcpListener, clients: &[Client], capacity: usize) -> io::Result<bool> {
+fn wait_ready(listener: &TcpListener, clients: &[Client], capacity: usize, controlled: bool) -> io::Result<bool> {
     let mut read = [0u8; 128];
     let mut write = [0u8; 128];
     if clients.len() < capacity { watch(&mut read, listener.as_raw_fd())?; }
     let now = Instant::now();
-    let mut wait = Duration::from_secs(READ_SECONDS);
+    let mut wait = if controlled { Duration::from_millis(250) } else { Duration::from_secs(READ_SECONDS) };
     for client in clients {
         let (set, limit) = match &client.phase {
             Phase::Reading => (&mut read, Duration::from_secs(READ_SECONDS)),
@@ -818,12 +849,12 @@ fn bind(keys: Option<&Keys>, local_port: Option<u16>) -> io::Result<TcpListener>
 }
 
 #[unconfined]
-fn serve<A: Handler>(listener: &TcpListener, mut site: Site<'_, A>, capacity: usize, stopping: &AtomicBool, idle: Option<&AtomicUsize>) -> io::Result<()> {
+fn serve<A: Handler>(listener: &TcpListener, mut site: Site<'_, A>, capacity: usize, run: &control::Runtime, idle: Option<&AtomicUsize>) -> io::Result<()> {
     let mut clients: Vec<Client> = Vec::with_capacity(capacity);
     let mut scratch = [0u8; READ_CHUNK];
-    while !stopping.load(Ordering::Relaxed) {
+    loop {
         for _ in 0..8 {
-            if clients.len() == capacity { break; }
+            if clients.len() == capacity || run.draining() { break; }
             // A blocking SQL handler stalls every client on this worker. Give
             // idle workers first choice before taking a second connection.
             if !clients.is_empty() && idle.is_some_and(|n| n.load(Ordering::Relaxed) > 0) { break; }
@@ -834,6 +865,7 @@ fn serve<A: Handler>(listener: &TcpListener, mut site: Site<'_, A>, capacity: us
                 Err(error) => return Err(error),
             };
             if let Ok(client) = Client::new(stream) {
+                if let Some(stats) = &run.stats { stats.accepted.fetch_add(1, Ordering::Relaxed); }
                 if clients.is_empty() {
                     if let Some(n) = idle { n.fetch_sub(1, Ordering::Relaxed); }
                 }
@@ -843,7 +875,7 @@ fn serve<A: Handler>(listener: &TcpListener, mut site: Site<'_, A>, capacity: us
         let mut progress = false;
         let mut index = 0;
         while index < clients.len() {
-            match clients[index].tick(&mut site, &mut scratch, Instant::now()) {
+            match clients[index].tick(&mut site, &mut scratch, Instant::now(), run) {
                 Turn::Done => {
                     clients.swap_remove(index);
                     if clients.is_empty() {
@@ -857,7 +889,9 @@ fn serve<A: Handler>(listener: &TcpListener, mut site: Site<'_, A>, capacity: us
         }
         if !progress {
             // Yield only for a waiting connection, never on keep-alive data.
-            if wait_ready(listener, &clients, capacity)? && !clients.is_empty() && idle.is_some_and(|n| n.load(Ordering::Relaxed) > 0) {
+            let capacity = if run.draining() { clients.len() } else { capacity };
+            if capacity == 0 { break; }
+            if wait_ready(listener, &clients, capacity, run.limits.control)? && !clients.is_empty() && idle.is_some_and(|n| n.load(Ordering::Relaxed) > 0) {
                 thread::yield_now();
             }
         }
@@ -870,13 +904,16 @@ impl<S> Router<S> {
     #[unconfined]
     pub fn run_native(mut self) -> io::Result<()> {
         Native::new(1)?.mount(&mut self)?;
-        self.serve_local(Assets { styled: false, scripted: false }, None, None, None)
+        self.serve_local(Assets { styled: false, scripted: false }, None, None, None, control::Limits::DEFAULT)
     }
 
     #[unconfined]
-    fn serve_local(mut self, assets: Assets, keys: Option<&Keys>, local_port: Option<u16>, objects: Option<&objects::Store>) -> io::Result<()> {
-        let listener = bind(keys, local_port)?;
-        serve(&listener, Site { app: &mut self, assets, keys, objects, hub: &live::Hub::new() }, MAX_CLIENTS, &AtomicBool::new(false), None)
+    fn serve_local(mut self, assets: Assets, keys: Option<&Keys>, local_port: Option<u16>, objects: Option<&objects::Store>, limits: control::Limits) -> io::Result<()> {
+        control::supervise(limits, |run| {
+            let listener = bind(keys, local_port)?;
+            run.ready()?;
+            serve(&listener, Site { app: &mut self, assets, keys, objects, hub: &live::Hub::new() }, MAX_CLIENTS, run, None)
+        })
     }
 }
 
@@ -983,7 +1020,7 @@ impl Native {
     pub fn serve<S: Send + Sync>(self, mut app: Router<S>) -> io::Result<()> {
         if self.is_stored() || self.sqlite.is_some() || self.postgres.is_some() { return Err(io::Error::new(io::ErrorKind::InvalidInput, "This application does not support a native store")); }
         self.mount(&mut app)?;
-        if self.workers == 1 { return app.serve_local(self.assets(), self.keys.as_ref(), self.local_port, self.objects.as_ref()); }
+        if self.workers == 1 { return app.serve_local(self.assets(), self.keys.as_ref(), self.local_port, self.objects.as_ref(), self.limits); }
         let (state, routes) = app.into_parts();
         self.workers(vec![(&routes, &RwLock::new(state)); self.workers])
     }
@@ -1013,23 +1050,29 @@ impl Native {
     }
 
     #[unconfined]
-    fn run_workers<A: Handler + Send, T: FnMut(&live::Hub) + Send>(&self, mut apps: Vec<A>, tick: Option<T>) -> io::Result<()> {
+    fn run_workers<A: Handler + Send, T: FnMut(&live::Hub) + Send>(&self, apps: Vec<A>, tick: Option<T>) -> io::Result<()> {
+        control::supervise(self.limits, |run| self.serve_workers(apps, tick, run))
+    }
+
+    #[unconfined]
+    fn serve_workers<A: Handler + Send, T: FnMut(&live::Hub) + Send>(&self, mut apps: Vec<A>, tick: Option<T>, run: &control::Runtime) -> io::Result<()> {
         let workers = apps.len();
         let assets = self.assets();
         let hub = &live::Hub::new();
         let keys = self.keys.as_ref();
         let objects = self.objects.as_ref();
         let listener = bind(keys, self.local_port)?;
-        let stopping = AtomicBool::new(false);
-        if workers == 1 && tick.is_none() { return serve(&listener, Site { app: apps.pop().unwrap(), assets, keys, objects, hub }, MAX_CLIENTS, &stopping, None); }
+        let stopping = &run.stopping;
+        run.ready()?;
+        if workers == 1 && tick.is_none() { return serve(&listener, Site { app: apps.pop().unwrap(), assets, keys, objects, hub }, MAX_CLIENTS, run, None); }
         let idle = A::prefer_idle_worker().then(|| AtomicUsize::new(workers));
         thread::scope(|scope| {
             let mut handles = Vec::with_capacity(workers);
             for (index, app) in apps.into_iter().enumerate() {
                 let capacity = MAX_CLIENTS / workers + if index < MAX_CLIENTS % workers { 1 } else { 0 };
-                let (listener, stopping, idle) = (&listener, &stopping, idle.as_ref());
+                let (listener, idle) = (&listener, idle.as_ref());
                 let started = thread::Builder::new().spawn_scoped(scope, move || {
-                    let result = serve(listener, Site { app, assets, keys, objects, hub }, capacity, stopping, idle);
+                    let result = serve(listener, Site { app, assets, keys, objects, hub }, capacity, run, idle);
                     if result.is_err() { stopping.store(true, Ordering::Relaxed); }
                     result
                 });
@@ -1041,9 +1084,8 @@ impl Native {
             // Start only after binding and starting every HTTP worker. A failed
             // start must also wake the scoped workers before leaving this scope.
             if let Some(mut tick) = tick {
-                let stop = &stopping;
                 let started = thread::Builder::new().spawn_scoped(scope, move || {
-                    while !stop.load(Ordering::Relaxed) {
+                    while !run.draining() {
                         tick(hub);
                         thread::sleep(Duration::from_millis(250));
                     }

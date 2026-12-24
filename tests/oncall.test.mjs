@@ -45,6 +45,9 @@ test('opening an incident validates both sources before reserving a number', asy
   assert.deepEqual(schema(advance.responses['409']).required, ['error']);
   assert.deepEqual(advance.parameters.map(p => [p.name, p.in, p.required, p.schema.minimum]), [['id', 'path', true, 1]]);
   const member = spec[api + '/{id}'].get;
+  for (const operation of [spec[api].get, spec[api].post, member, advance]) {
+    assert.deepEqual(schema(operation.responses['500']).required, ['error']);
+  }
   assert.deepEqual(member.parameters, advance.parameters);
   const missing = await json(await app.request(`${api}/2`), 404);
   assert.deepEqual(missing, {error:'Incident not found.'});

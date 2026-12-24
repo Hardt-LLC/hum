@@ -6,7 +6,7 @@ use std::os::linux;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 
 fn invalid(message: &'static str) -> io::Error { io::Error::new(io::ErrorKind::InvalidInput, message) }
-fn usage() -> io::Error { invalid("Expected serve [PORT], routes [--json], openapi, migrate [--plan|--manifest|--status|--check], or snapshot {backup|check|restore} FILE") }
+fn usage() -> io::Error { invalid("Expected serve [PORT], routes [--json], openapi, migrate [--plan|--manifest|--status|--check], or snapshot {backup|check|restore|ensure} FILE") }
 
 // Walk from the root so another user cannot replace an unchecked ancestor.
 // A sticky shared directory may contain trusted entries, but not the socket.
@@ -87,7 +87,7 @@ impl Settings {
         if !name.starts_with(b"HUM_") { return Ok(()); }
         let name = std::str::from_utf8(name).map_err(|_| invalid("Invalid Hum variable name"))?;
         if !serve && matches!(name, "HUM_NATIVE_KEYS" | "HUM_NATIVE_LOGIN" | "HUM_NATIVE_SESSION_TTL" | "HUM_NATIVE_RATE_LIMIT" |
-            "HUM_NATIVE_SESSION_DIR" | "HUM_NATIVE_UPLOAD_DIR" |
+            "HUM_NATIVE_SESSION_DIR" | "HUM_NATIVE_UPLOAD_DIR" | "HUM_NATIVE_CONTROL" | "HUM_NATIVE_MAX_BODY" | "HUM_NATIVE_MAX_REQUESTS" |
             "HUM_NATIVE_WORKERS" | "HUM_NATIVE_TIMING" | "HUM_NATIVE_PG_POOL" | "HUM_NATIVE_PG_READERS" | "HUM_NATIVE_PG_BURST") {
             return Ok(()); // An offline operation has no listeners, sessions, quotas or worker pool.
         }
@@ -101,7 +101,7 @@ impl Settings {
             return Ok(());
         };
         if !matches!(key, "KEYS" | "SESSION_TTL" | "SESSION_DIR" | "UPLOAD_DIR" | "STORE" | "LOGIN" | "RATE_LIMIT" | "WORKERS" | "SQLITE" | "SQLITE_SOCKET" |
-            "PG_PORT" | "PG_SOCKET" | "PG_POOL" | "PG_READERS" | "PG_BURST" | "TIMING") { return Err(invalid("Unsupported HUM_NATIVE_ setting")); }
+            "CONTROL" | "MAX_BODY" | "MAX_REQUESTS" | "PG_PORT" | "PG_SOCKET" | "PG_POOL" | "PG_READERS" | "PG_BURST" | "TIMING") { return Err(invalid("Unsupported HUM_NATIVE_ setting")); }
         let value = std::str::from_utf8(bytes).map_err(|_| invalid("Invalid native setting encoding"))?;
         if value.is_empty() || self.get(key).is_some() { return Err(invalid("Empty or repeated native setting")); }
         self.0.push((key.to_string(), value.to_string()));
@@ -160,6 +160,12 @@ impl Settings {
             args.push(b"--hum-local");
             args.push(arg);
             args.push(self.get("WORKERS").unwrap_or("1").as_bytes());
+            if let Some(value) = self.get("CONTROL") {
+                if value != "1" { return Err(invalid("HUM_NATIVE_CONTROL must be 1")); }
+                args.push(b"--control");
+            }
+            if let Some(value) = self.get("MAX_BODY") { args.push(b"--max-body"); args.push(value.as_bytes()); }
+            if let Some(value) = self.get("MAX_REQUESTS") { args.push(b"--max-requests"); args.push(value.as_bytes()); }
             if let Some(path) = self.get("KEYS") {
                 if !path.starts_with('/') || std::fs::canonicalize(path)?.as_os_str().as_bytes() != path.as_bytes() {
                     return Err(invalid("HUM_NATIVE_KEYS requires a physical absolute path"));
@@ -231,6 +237,7 @@ pub(super) fn run<'a>(first: &'a [u8], mut next: impl FnMut() -> Option<&'a [u8]
     if first == b"snapshot" {
         let mode = match next() {
             Some(b"backup") => Recovery::Backup, Some(b"check") => Recovery::Check, Some(b"restore") => Recovery::Restore,
+            Some(b"ensure") => Recovery::Ensure,
             _ => return Err(usage()),
         };
         let file = std::str::from_utf8(next().ok_or_else(usage)?).map_err(|_| usage())?;

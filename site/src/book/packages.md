@@ -21,6 +21,7 @@ cd records-client
 - `hum_records` (`0.1.0-alpha.11`, `0.1.0-alpha.10`) mounts versioned text records and their SQL migration.
 - `hum_csv` (`0.1.0`) writes UTF-8 CSV rows with empty cells, quoted text and embedded line breaks.
 - `hum_keyset` (`0.1.0`) pages by immutable positive integer ID and emits a continuation only when another row was found.
+- `hum_selection` (`0.1.0`) validates a short list of IDs and returns an exact match in the caller's order.
 - `hum_pagination` (`0.1.0`) validates an offset cursor and page size, then borrows a window of an ordered slice.
 
 In `app/BUILD.bazel`, replace `//lib/hum_records` with `//hum_packages/hum_records`. The API starter already uses `hum_records::routes` and `hum_records::MIGRATIONS`; leave the imports alone. Run `./hum package verify`, `./hum build` and `./hum serve`. In another terminal, `curl -i --json '{"body":"First edition"}' http://127.0.0.1:4317/records/first` returns `201` on a fresh database. `GET /records/first` returns the stored body.
@@ -94,6 +95,17 @@ To implement another consumer:
 3. Call `page.finish(&mut rows, |item| item.id)` before serializing. It validates the rows, removes the lookahead in place and returns `Ok(Some(cursor))` only when another row exists. Empty and exactly full final pages yield `Ok(None)`. An oversized result, an out-of-range ID or keys that do not strictly advance yield `Err(InvalidRows)`; treat this as a server-side query error.
 
 A cursor is a position, not a credential, tenant identifier or snapshot. Deleting its row doesn't invalidate it. Inserts at or below that ID won't move later pages; later inserts can appear, and deleted rows disappear. Use a separate snapshot mechanism if an export must reflect a single instant.
+
+## Fetch a selection in request order {#selection}
+
+Install `./hum package install hum_selection 0.1.0`, add `//hum_packages/hum_selection` to the app's dependencies and run `./hum package verify`.
+
+In [Catalog](https://github.com/Hardt-LLC/hum/blob/main/examples/catalog/src/main.rt), an authorized publisher can request `GET /brands/selection?brand_id=1&id=50&id=10&id=30`. The response lists items 50, 10 and 30 in that order, independent of SQL row order.
+
+1. Authenticate and check the caller's role for the requested brand. Validate other field names separately.
+2. `hum_selection::Selection::parse(req.query().fields(), "id")` reads the decoded, repeated `id` fields. Supply 1–16 distinct positive decimal IDs up to `9007199254740991`, without signs or leading zeros.
+3. Bind `selection.ids()` in one query **scoped to that brand**. The IDs do not grant access.
+4. `selection.ordered(rows, |item| item.id)` reorders the owned rows without cloning them. Missing, extra or duplicate results return `None`. The example returns the same `404` for an absent item and an item outside the authorized brand. It never returns a partial selection.
 
 ## Pin another source {#sources}
 

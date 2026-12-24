@@ -95,6 +95,7 @@ for doc in '{"version":2,"next_id":1,"tasks":[]}' '{"version":1,"next_id":1,"tas
     jq -c --arg sum "$digest" --argjson doc "$doc" '.sha256=$sum | .snapshot=$doc' "$backup" > archive/bad.json
     reject_snapshot "${recover[@]}" check "$work/archive/bad.json"
     reject_snapshot "${recover[@]}" restore "$work/archive/bad.json"
+    reject_snapshot "${recover[@]}" ensure "$work/archive/bad.json"
 done
 sed 's/Durable task/Durable mask/' "$backup" > archive/damaged.json
 reject_snapshot "${recover[@]}" restore "$work/archive/damaged.json"
@@ -113,6 +114,9 @@ chmod 0644 "$backup"
 reject_snapshot "${recover[@]}" check "$backup"
 chmod 0400 "$backup"
 "${recover[@]}" check "$backup"
+reject_snapshot "${recover[@]}" ensure
+reject_snapshot "${recover[@]}" ensure "$work/archive/missing.json"
+reject_snapshot "${recover[@]}" ensure "$work/archive/alias.json"
 [[ -z $(ls -A recovered) ]]
 ln -s missing recovered/snapshot.json
 reject_snapshot "${recover[@]}" restore "$backup"
@@ -124,8 +128,21 @@ reject_snapshot "${recover[@]}" restore "$backup"
 rm recovered/other
 printf 'damaged' > recovered/snapshot.json
 reject_snapshot "${recover[@]}" backup "$work/archive/unusable.json"
+reject_snapshot "${recover[@]}" ensure "$backup"
 reject_snapshot "${recover[@]}" restore "$backup"
 [[ $(< recovered/snapshot.json) == damaged && ! -e archive/unusable.json ]]
+rm recovered/snapshot.json
+mkfifo recovered/snapshot.json
+reject_snapshot "${recover[@]}" ensure "$backup"
+[[ -p recovered/snapshot.json ]]
+rm recovered/snapshot.json
+ln -s "$work/state/snapshot.json" recovered/snapshot.json
+reject_snapshot "${recover[@]}" ensure "$backup"
+[[ -L recovered/snapshot.json ]]
+rm recovered/snapshot.json
+ln state/snapshot.json recovered/snapshot.json
+reject_snapshot "${recover[@]}" ensure "$backup"
+[[ recovered/snapshot.json -ef state/snapshot.json ]]
 rm recovered/snapshot.json
 # Two processes cannot both report installing a model in the same fresh store.
 "${recover[@]}" restore "$backup" & first=$!
@@ -135,12 +152,41 @@ a=0; b=0; wait "$first" || a=$?; wait "$second" || b=$?
 reject_snapshot "${recover[@]}" restore "$backup"
 [[ $(stat -c '%a:%h' recovered/snapshot.json) == 600:1 ]]
 cmp state/snapshot.json recovered/snapshot.json
+# Start a fresh recovery drill. Retry after publication without replacing the file.
+rm recovered/snapshot.json
+"${recover[@]}" ensure "$backup"
+inode=$(stat -c '%d:%i' recovered/snapshot.json)
+"${recover[@]}" ensure "$backup"
+[[ $(stat -c '%d:%i:%a:%h' recovered/snapshot.json) == "$inode:600:1" ]]
+cmp state/snapshot.json recovered/snapshot.json
+# Matching bytes never excuse a bad archive, a nonprivate file or extra entries.
+reject_snapshot "${recover[@]}" ensure "$work/archive/damaged.json"
+chmod 0400 recovered/snapshot.json
+reject_snapshot "${recover[@]}" ensure "$backup"
+[[ $(stat -c %a recovered/snapshot.json) == 400 ]]
+chmod 0600 recovered/snapshot.json
+for extra in other snapshot.tmp .hum-snapshot.pending; do
+    printf keep > "recovered/$extra"
+    reject_snapshot "${recover[@]}" ensure "$backup"
+    [[ $(< "recovered/$extra") == keep ]]
+    rm "recovered/$extra"
+done
+[[ $(stat -c '%d:%i' recovered/snapshot.json) == "$inode" ]]
+cmp state/snapshot.json recovered/snapshot.json
 start "${bare[@]}" HUM_NATIVE_STORE="$work/recovered" "$board"
+reject_snapshot "${recover[@]}" ensure "$backup"
 "${http[@]}" -f "$base/api/tasks/$id" | jq -e '.title=="Durable task"'
 [[ $(status --json '{"title":"After restore"}' "$base/api/tasks") == 201 ]]
 [[ $(jq -er .id reply) == $((id + 1)) ]]
 reject_snapshot "${recover[@]}" check "$backup"
 stop
+# A valid store that advanced since backup must never be rolled back.
+cp recovered/snapshot.json advanced
+inode=$(stat -c '%d:%i' recovered/snapshot.json)
+reject_snapshot "${recover[@]}" ensure "$backup"
+[[ $(stat -c '%d:%i' recovered/snapshot.json) == "$inode" ]]
+cmp advanced recovered/snapshot.json
+cmp original "$backup"
 [[ $(stat -c %a state/snapshot.json) == 600 && $(stat -c %a sessions/sessions.v1) == 600 ]]
 start "${stored[@]}" "$board"
 "${http[@]}" -f -H @keys/session.header "$base/api/tasks/$id" | jq -e '.title=="Durable task"'

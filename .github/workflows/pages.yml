@@ -104,6 +104,8 @@ jobs:
           HUM_TEST_NATIVE_IMAGE=hum-counter:native node --test --test-name-pattern='standalone native release' tests/release.test.mjs
       - name: Persist snapshots, sessions and binary objects with the Rattle executables alone
         run: bash tests/native-state.sh
+      - name: Drain native HTTP workers and inspect process-local counters
+        run: python3 tests/native-control.py
       - name: Serve the Rattle counter without the Node host
         run: |
           HUM_NATIVE_WORKERS=2 ./hum native examples/native 4322 &
@@ -367,10 +369,11 @@ jobs:
           ./hum package install hum_csv 0.1.0
           ./hum package install hum_pagination 0.1.0
           ./hum package install hum_keyset 0.1.0
+          ./hum package install hum_selection 0.1.0
           mv hum_packages "$RUNNER_TEMP/inbox-libraries"
           code=0; ./hum package status --json > missing.json || code=$?
           test "$code" = 1
-          jq -e '(.ok == false) and (.entries | length == 4) and all(.entries[]; .state == "missing")' missing.json
+          jq -e '(.ok == false) and (.entries | length == 5) and all(.entries[]; .state == "missing")' missing.json
           ./hum package restore
           ./hum package status --json | jq -e '.ok and all(.entries[]; .state == "verified")'
           ./hum test

@@ -94,6 +94,11 @@ macro_rules! api_routes {
             $crate::api_routes!(collection; $($routes)+)
         })
     };
+    ($app:ident; errors [$($common:tt)+]; $($routes:tt)+) => {{
+        let operations = $crate::api_routes!($app; $($routes)+);
+        operations.into_iter().map(|op| $crate::api_routes!(@errors op; $($common)+))
+            .collect::<::std::vec::Vec<_>>()
+    }};
     ($app:ident; resource $base:literal, $id:ident: $key:ty;
         $($verb:ident $($suffix:literal)? $($ctx:ident)? ($($args:tt)+) $(errors [$($errors:tt)+])?),+ $(,)?) => {
         vec![$($crate::api_routes!(@errors $crate::api_routes!(@op $verb [$($suffix)?] [$($ctx)?]
@@ -210,6 +215,23 @@ impl<'a> Fields<'a> {
             Source::Pairs(data) => data.get(name).is_some(),
             _ => self.single(name).is_some(),
         }
+    }
+
+    /// Optional fields default only on absence. Validate supplied values just like required ones.
+    pub fn optional_u32(&self, name: &'static str, min: u32, max: u32) -> Result<Option<u32>, Invalid> {
+        if self.has(name) { self.u32(name, min, max).map(Some) } else { Ok(None) }
+    }
+
+    pub fn optional_text(&self, name: &'static str, max: usize) -> Result<Option<&'a str>, Invalid> {
+        if self.has(name) { self.text(name, max).map(Some) } else { Ok(None) }
+    }
+
+    pub fn optional_string(&self, name: &'static str) -> Result<Option<&'a str>, Invalid> {
+        if self.has(name) { self.string(name).map(Some) } else { Ok(None) }
+    }
+
+    pub fn optional_boolean(&self, name: &'static str) -> Result<Option<bool>, Invalid> {
+        if self.has(name) { self.boolean(name).map(Some) } else { Ok(None) }
     }
 
     pub fn only(&self, names: &[&str]) -> Result<(), Invalid> {

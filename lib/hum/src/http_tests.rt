@@ -11,7 +11,7 @@ impl<'a> Bind<'a> for Report<'a> {
     fn bind(fields: Fields<'a>) -> Result<Self, Invalid> {
         fields.only(&["name", "page", "all"])?;
         Ok(Self { name: fields.text("name", 2)?, page: fields.u32("page", 1, 50)?,
-                  all: if fields.has("all") { fields.boolean("all")? } else { false } })
+                  all: fields.optional_boolean("all")?.unwrap_or(false) })
     }
 }
 
@@ -55,6 +55,31 @@ fn binding_keeps_sources_distinct_and_rejects_ambiguous_or_coerced_input() {
     assert_eq!(response.status(), 422);
     assert!(response.body().contains("\"field\":\"name\""));
     assert!(!response.body().contains("private"));
+}
+
+#[test]
+fn absent_fields_default_but_ambiguous_and_null_values_never_do() {
+    struct PageSize { size: u32, q: String }
+    impl<'a> Bind<'a> for PageSize {
+        fn bind(f: Fields<'a>) -> Result<Self, Invalid> {
+            Ok(Self { size: f.optional_u32("size", 1, 3)?.unwrap_or(2),
+                      q: f.optional_text("q", 2)?.unwrap_or("all").to_string() })
+        }
+    }
+    let mut app = Router::new(());
+    app.try_post("/", |_, req| {
+        let p: PageSize = req.bind_body()?;
+        Ok(Response::text(200, &format!("{}:{}", p.size, p.q)))
+    });
+    let form = "application/x-www-form-urlencoded";
+    assert_eq!(app.handle("POST", "/", "application/json", "{}").body(), "2:all");
+    assert_eq!(app.handle("POST", "/", form, "size=3&q=+ab+").body(), "3:ab");
+    for raw in ["size=1&size=1", "size=01", "size=4", "q=x&q=y", "q=", "q=abc"] {
+        assert_eq!(app.handle("POST", "/", form, raw).status(), 422);
+    }
+    for raw in [r#"{"size":null}"#, r#"{"q":null}"#, r#"{"size":"2"}"#] {
+        assert_eq!(app.handle("POST", "/", "application/json", raw).status(), 422);
+    }
 }
 
 #[test]
@@ -366,10 +391,12 @@ fn scoped_resource_writes_bind_path_then_query_then_json_without_merging() {
     fn touched(calls: &u32) -> Result<u32, Response> { Ok(*calls) }
     let staff = layers!(require(Policy::User));
     let mut app = Router::new(0u32);
+    const LOGIN: crate::ApiFault = crate::ApiFault::new(401, "Authentication required");
     let ops = app.group("/v1", |v1| {
-        let ops = api_routes!(v1 [include(&staff)]; resource "/labels", name: LabelKey<'_>;
+        let ops = api_routes!(v1 [include(&staff)]; errors [LOGIN, 503 => "Unavailable"];
+            resource "/labels", name: LabelKey<'_>;
             list ("Count edits" => u32, touched),
-            update ("Rename", query: Revision, json: TicketEdit<'_> => String, edit),
+            update ("Rename", query: Revision, json: TicketEdit<'_> => String, edit) errors [409 => "Stale name"],
         );
         v1.read("/public", |_, _| Response::empty(204));
         ops
@@ -413,7 +440,14 @@ fn scoped_resource_writes_bind_path_then_query_then_json_without_merging() {
     let schema = media.get(json).unwrap().get("schema").unwrap();
     assert_eq!(schema.get("required"), Json::parse(r#"["title"]"#).as_ref());
     assert!(schema.get("properties").unwrap().get("revision").is_none());
-    for status in ["200", "400", "413", "415", "422"] { assert!(patch.get("responses").unwrap().get(status).is_some()); }
+    let list = spec.get("paths").unwrap().get("/v1/labels").unwrap().get("get").unwrap();
+    for op in [list, patch] {
+        let responses = op.get("responses").unwrap();
+        assert_eq!(responses.get("401").unwrap().get("description").unwrap().as_str(), Some(LOGIN.message()));
+        assert!(responses.get("503").is_some());
+    }
+    assert!(list.get("responses").unwrap().get("409").is_none());
+    for status in ["200", "400", "409", "413", "415", "422"] { assert!(patch.get("responses").unwrap().get(status).is_some()); }
 }
 
 #[test]
@@ -843,8 +877,8 @@ fn database_group_returns_typed_operations_without_leaking_its_policy_to_docs() 
     }
     let private: Layers<Database> = layers!(require(Policy::User), provide("offset", |_, _| Ok(ContextValue::U32(2))));
     let mut app = Router::new(Database::new());
-    let operations = app.group_layers("/api", &private, |r| api_routes!(r;
-        (read, "/slots/:slot", "Read slot", request, path: Slot => 200, u32, slot),
+    let operations = app.group_layers("/api", &private, |r| api_routes!(r; errors [401 => "Authentication required"];
+        (read, "/slots/:slot", "Read slot", request, path: Slot => 200, u32, slot) errors [404 => "No slot"],
     ));
     app.openapi("Slots", "1", operations);
     assert_eq!(app.handle("GET", "/api/slots/invalid", "", "").status(), 401);
@@ -852,7 +886,9 @@ fn database_group_returns_typed_operations_without_leaking_its_policy_to_docs() 
     assert_eq!(app.receive("HEAD\t/api/slots/3\tlee\t\t").unwrap().body(), "5");
     let spec = app.handle("GET", "/openapi.json", "", "");
     assert_eq!(spec.status(), 200);
-    assert!(crate::Json::parse(spec.body()).unwrap().get("paths").unwrap().get("/api/slots/{slot}").is_some());
+    let doc = crate::Json::parse(spec.body()).unwrap();
+    let replies = doc.get("paths").unwrap().get("/api/slots/{slot}").unwrap().get("get").unwrap().get("responses").unwrap();
+    for code in ["200", "400", "401", "404"] { assert!(replies.get(code).is_some()); }
 }
 
 #[test]

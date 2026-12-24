@@ -72,7 +72,7 @@ impl<'a> Bind<'a> for Browse {
             Some((cursor(&f, "after_rank")?, cursor(&f, "after_id")?))
         } else { None };
         let order = item_order(&f, Order::Asc)?;
-        Ok(Self { after, order, size: if f.has("size") { f.u32("size", 1, 256)? } else { 32 } })
+        Ok(Self { after, order, size: f.optional_u32("size", 1, 256)?.unwrap_or(32) })
     }
 }
 
@@ -111,8 +111,8 @@ impl<'a> Bind<'a> for Inventory {
     fn bind(f: Fields<'a>) -> Result<Self, Invalid> {
         f.only(&["brand_id", "cursor", "size"])?;
         let brand = i64::from(f.u32("brand_id", 1, u32::MAX)?);
-        let cursor = if f.has("cursor") { Some(f.string("cursor")?) } else { None };
-        let size = if f.has("size") { Some(f.string("size")?) } else { None };
+        let cursor = f.optional_string("cursor")?;
+        let size = f.optional_string("size")?;
         let page = hum_keyset::Page::parse(cursor, size).map_err(|error| match error {
             hum_keyset::PageError::Cursor => Invalid::new("cursor", "Expected a keyset cursor"),
             hum_keyset::PageError::Size => Invalid::new("size", "Use a page size from 1 to 64"),
@@ -133,6 +133,25 @@ fn inventory(db: &Database, req: &Request) -> Response {
     };
     Response::json(200, Json::object(vec![("items", Json::Array(rows.into_iter().map(Item::json).collect())),
         ("next", next.map_or(Json::Null, Json::String))]))
+}
+
+fn selection(db: &Database, req: &Request) -> Response {
+    if req.user().is_none() { return Response::error(401, "Authentication required"); }
+    let query = req.query();
+    let Some(brand) = query.u32("brand_id").filter(|id| *id > 0) else { return Response::error(400, "Expected a brand"); };
+    if !req.has_role(&format!("brand-{}", brand)) { return Response::error(403, "Not a publisher for this brand"); }
+    if query.fields().iter().any(|(key, _)| !matches!(key.as_str(), "brand_id" | "id")) {
+        return Response::error(400, "Unexpected selection field");
+    }
+    let Ok(selection) = hum_selection::Selection::parse(query.fields(), "id") else {
+        return Response::error(400, "Expected 1 to 16 distinct item IDs");
+    };
+    let terms: Vec<_> = selection.ids().iter().map(|id| ID.eq(*id)).collect();
+    let statement = Item::select().filter(ITEM_BRAND.eq(i64::from(brand))).filter(Predicate::any(&terms))
+        .limit(selection.ids().len() as u32);
+    let rows = match db.select(statement) { Ok(rows) => rows, Err(error) => return error };
+    let Some(items) = selection.ordered(rows, |item| item.id) else { return Response::error(404, "Selection not found"); };
+    Response::json(200, Json::Array(items.into_iter().map(Item::json).collect()))
 }
 
 fn item(value: &Json) -> Option<Vec<Assignment<'_>>> {
@@ -190,7 +209,7 @@ impl<'a> Bind<'a> for BrandPage {
 impl BrandPage {
     fn parse(f: &Fields<'_>) -> Result<Self, Invalid> {
         Ok(Self { after: if f.has("after_id") { Some(cursor(f, "after_id")?) } else { None },
-            size: if f.has("size") { f.u32("size", 1, 64)? } else { 32 } })
+            size: f.optional_u32("size", 1, 64)?.unwrap_or(32) })
     }
 }
 
@@ -219,8 +238,8 @@ impl<'a> Bind<'a> for MatchingItems<'a> {
         let without = if f.has("mode") { match f.text("mode", 7)? {
             "with" => false, "without" => true, _ => return Err(Invalid::new("mode", "Use with or without")),
         } } else { false };
-        Ok(Self { without, count: if f.has("count") { f.u32("count", 1, u32::MAX)? } else { 1 },
-            feature_note: if f.has("feature_note") { Some(f.text("feature_note", 120)?) } else { None }, items: ItemPage::parse(&f)? })
+        Ok(Self { without, count: f.optional_u32("count", 1, u32::MAX)?.unwrap_or(1),
+            feature_note: f.optional_text("feature_note", 120)?, items: ItemPage::parse(&f)? })
     }
 }
 
@@ -371,9 +390,9 @@ struct Board<'a> { term: Option<&'a str>, min: Option<i64>, size: u32 }
 impl<'a> Bind<'a> for Board<'a> {
     fn bind(f: Fields<'a>) -> Result<Self, Invalid> {
         f.only(&["match", "min_rank", "size"])?;
-        Ok(Self { term: if f.has("match") { Some(f.text("match", 120)?) } else { None },
+        Ok(Self { term: f.optional_text("match", 120)?,
             min: if f.has("min_rank") { Some(cursor(&f, "min_rank")?) } else { None },
-            size: if f.has("size") { f.u32("size", 1, 32)? } else { 32 } })
+            size: f.optional_u32("size", 1, 32)?.unwrap_or(32) })
     }
 }
 
@@ -402,9 +421,9 @@ impl<'a> Bind<'a> for Stats {
             "max" => Aggregate::Max(RANK), "sum" => Aggregate::Sum(RANK),
             _ => return Err(Invalid::new("metric", "Use count, min, max or sum")),
         }) } else { None };
-        Ok(Self { metric, min: if f.has("min_rank") { Some(i64::from(f.u32("min_rank", 0, u32::MAX)?)) } else { None },
-            min_items: if f.has("min_items") { Some(f.u32("min_items", 0, u32::MAX)?) } else { None },
-            size: if f.has("size") { f.u32("size", 1, 256)? } else { 32 } })
+        Ok(Self { metric, min: f.optional_u32("min_rank", 0, u32::MAX)?.map(i64::from),
+            min_items: f.optional_u32("min_items", 0, u32::MAX)?,
+            size: f.optional_u32("size", 1, 256)?.unwrap_or(32) })
     }
 }
 
@@ -451,6 +470,7 @@ fn main() -> std::io::Result<()> {
     app.read("/brands", brands);
     app.read("/brands/items", brand_items);
     app.read("/brands/inventory", inventory);
+    app.read("/brands/selection", selection);
     app.read("/brands/matching-items", matching_items);
     app.read("/brands/featured", featured_items);
     app.read("/brands/feature-board", feature_board);

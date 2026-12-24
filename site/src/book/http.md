@@ -220,6 +220,8 @@ An `ApiInput` rejects unknown fields. All fields are required except `Option<T>`
 : Require an integer within inclusive bounds. Padded decimals and JSON strings are not integers.
 `fields.boolean("done")`
 : Require a JSON boolean, or exactly `true` or `false` in a form, query or path.
+`fields.optional_u32("page", 1, 50)?.unwrap_or(1)`
+: Use a default only when the field is absent. `optional_string`, `optional_text`, `optional_u32` and `optional_boolean` take the same arguments as their required counterparts and return `Result<Option<T>, Invalid>`. An empty string is valid for `optional_string`, not `optional_text`. Duplicate scalar names, explicit JSON `null` and out-of-range values still fail.
 `fields.has("page")`
 : Test for an optional field before validating it. A repeated field or an explicit JSON `null` is present, not a default. Return `Invalid::new("page", "Page out of range")` for an application-specific rule.
 
@@ -291,13 +293,17 @@ Pass the resulting `Vec<ApiOperation>` to `app.openapi`, or extend another group
 
 ```rt Protect the edit collection
 let editors = hum::layers!(require(hum::Policy::AnyRole(&["editor"])));
-let edits = api_routes!(app [include(&editors)]; resource "/labels", name: Key<'_>;
+let edits = api_routes!(app [include(&editors)];
+    errors [401 => "Authentication required", 403 => "Forbidden"];
+    resource "/labels", name: Key<'_>;
     create ("Make a label", body: Draft<'_> => Label<'_>, label) errors [EXISTS],
     delete ("Remove a label", remove) errors [MISSING],
 );
 ```
 
-Only the methods listed in `edits` inherit `editors`; a separately registered GET at `/labels` does not. This does not add a path prefix. Inside a group, the group's prefix and layers still apply. Bracketed layers enter left to right, before typed binding, and unwind in reverse. To document this policy, include `401 => "Authentication required"` and `403 => "Forbidden"` in each protected operation's `errors` list. Hum cannot infer a custom guard's contract.
+Only the methods listed in `edits` inherit `editors`; a separately registered GET at `/labels` does not. This does not add a path prefix. Inside a group, the group's prefix and layers still apply. Bracketed layers enter left to right, before typed binding, and unwind in reverse.
+
+Put `errors [...]` before the resource or parenthesized declarations to document the same faults on every operation in the collection. Here both writes advertise `401` and `403`, but only creation advertises `EXISTS`. A shared status must not duplicate an automatic or operation-specific status. The list describes responses; the policy still enforces access.
 
 For custom statuses or non-resource layouts, the existing `api_route!` and `api_routes!(app; (declaration), ...)` forms remain available. The general call is `api_route!(app, method, pattern, summary, sources => status, Output, handler)`. Choose one of these source lists:
 

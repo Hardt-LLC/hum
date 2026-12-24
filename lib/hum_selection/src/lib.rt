@@ -1,0 +1,68 @@
+//! Select a small set of IDs without losing the caller's order.
+#![dialect(Rust)]
+
+pub const MAX_ITEMS: usize = 16;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Invalid { Missing, Id, Duplicate, TooMany }
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Selection(Vec<i64>);
+
+impl Selection {
+    /// Read repeated, already decoded fields. Other names belong to the caller.
+    pub fn parse(fields: &[(String, String)], name: &str) -> Result<Self, Invalid> {
+        let mut ids = Vec::new();
+        for (key, value) in fields {
+            if key != name { continue; }
+            if ids.len() == MAX_ITEMS { return Err(Invalid::TooMany); }
+            if value.is_empty() || value.len() > 16 || value.starts_with('0') || !value.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(Invalid::Id);
+            }
+            let id = value.parse::<i64>().map_err(|_| Invalid::Id)?;
+            if id > 9007199254740991 { return Err(Invalid::Id); }
+            if ids.contains(&id) { return Err(Invalid::Duplicate); }
+            ids.push(id);
+        }
+        if ids.is_empty() { Err(Invalid::Missing) } else { Ok(Self(ids)) }
+    }
+
+    pub fn ids(&self) -> &[i64] { &self.0 }
+
+    /// Return the exact selection or nothing. Scope the query before calling this.
+    pub fn ordered<T>(&self, mut rows: Vec<T>, id: impl Fn(&T) -> i64) -> Option<Vec<T>> {
+        if rows.len() != self.0.len() { return None; }
+        // The bounded search avoids a second collection and never clones a row.
+        for (i, wanted) in self.0.iter().enumerate() {
+            let offset = rows[i..].iter().position(|row| id(row) == *wanted)?;
+            rows.swap(i, i + offset);
+        }
+        Some(rows)
+    }
+}
+
+#[test]
+fn decode_once_and_require_an_exact_permutation() {
+    let fields = [("id".to_string(), "42".to_string()), ("other".to_string(), "42".to_string()),
+                  ("id".to_string(), "9007199254740991".to_string()), ("id".to_string(), "1".to_string())];
+    let selection = Selection::parse(&fields, "id").unwrap();
+    assert_eq!(selection.ordered(vec![1, 42, 9007199254740991], |n| *n), Some(vec![42, 9007199254740991, 1]));
+    for rows in [vec![42, 1], vec![42, 1, 1], vec![42, 1, 2], vec![42, 1, 2, 9007199254740991]] {
+        assert!(selection.ordered(rows, |n| *n).is_none());
+    }
+    assert_eq!(Selection::parse(&fields, "missing"), Err(Invalid::Missing));
+}
+
+#[test]
+fn reject_aliases_overflow_and_excess_input() {
+    for raw in ["", "0", "01", "+1", "-1", " 1", "1,2", "１", "9007199254740992", "10000000000000000"] {
+        assert_eq!(Selection::parse(&[("id".to_string(), raw.to_string())], "id"), Err(Invalid::Id));
+    }
+    let mut fields = vec![("id".to_string(), "1".to_string()); 2];
+    assert_eq!(Selection::parse(&fields, "id"), Err(Invalid::Duplicate));
+    fields.pop();
+    for i in 2..=16 { fields.push(("id".to_string(), i.to_string())); }
+    assert_eq!(Selection::parse(&fields, "id").unwrap().ids().len(), 16);
+    fields.push(("id".to_string(), "17".to_string()));
+    assert_eq!(Selection::parse(&fields, "id"), Err(Invalid::TooMany));
+}

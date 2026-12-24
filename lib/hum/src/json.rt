@@ -57,6 +57,16 @@ impl Json {
         if reader.rest.is_empty() { Some(value) } else { None }
     }
 
+    pub(crate) fn into_encoded(self) -> std::borrow::CowStr<'static> {
+        match self {
+            Self::Number(number) => number.0.into(),
+            Self::Null => "null".into(),
+            Self::Bool(true) => "true".into(),
+            Self::Bool(false) => "false".into(),
+            other => other.encode().into(),
+        }
+    }
+
     /// Writes compact JSON. Even a manually assembled `Object` emits each name
     /// only once, using the same first-field-wins policy as `object` and `get`.
     pub fn encode(&self) -> String {

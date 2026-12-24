@@ -13,7 +13,7 @@ import tarfile
 import tempfile
 from urllib.request import build_opener, HTTPRedirectHandler
 
-VERSION = 'v0.1.0-alpha.29'
+VERSION = 'v0.1.0-alpha.30'
 URL = 'https://github.com/Hardt-LLC/hum/releases/download/' + VERSION + '/hum-cli.tar.gz'
 MIB = 1024 * 1024
 
@@ -77,6 +77,7 @@ def unpack(source, directory):
                  'host/native.files', 'host/new-native.sh', 'host/native.sh', 'host/native-ci.yml',
                  'host/generate-native.sh', 'host/models.sh', 'host/models/src/main.rt', 'host/accounts.sh', 'host/owners.sh',
                  'host/models/src/schema.rt', 'host/generate-native/admin.rt.in', 'host/generate-native/desk.rt.in',
+                 'lib/hum/src/native/control.rt', 'lib/hum_selection/src/lib.rt',
                  'host/hosted.files', 'host/starters.json', 'deploy/sqlite/Dockerfile'):
         if not (directory / path).is_file():
             raise ValueError(f'Incomplete CLI archive: missing {path}')
@@ -96,6 +97,11 @@ def install(args):
         source = args.archive.open('rb') if args.archive else build_opener(HTTPSRedirect()).open(URL, timeout=30)
         with source:
             verify(source, verified, args.sha256)
+        if args.verify_only:
+            with tempfile.TemporaryDirectory() as stage:
+                unpack(verified, Path(stage))
+            print(f'Verified Hum {VERSION} CLI archive. Nothing installed.')
+            return
         command = install_directory(home, prefix / 'bin') / 'hum'
         if os.path.lexists(command):
             raise FileExistsError(f'Command already exists: {command}')
@@ -129,14 +135,23 @@ esac
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--sha256', required=True, help=f'trusted SHA-256 of the {VERSION} CLI archive')
+    checksum = parser.add_mutually_exclusive_group(required=True)
+    checksum.add_argument('--sha256', help=f'trusted SHA-256 of the {VERSION} CLI archive')
+    checksum.add_argument('--sha256-file', type=Path, help='trusted release checksum file for hum-cli.tar.gz')
+    parser.add_argument('--verify-only', action='store_true', help='verify the digest and inspect archive contents without installing')
     parser.add_argument('--archive', type=Path, help='use a local hum-cli.tar.gz instead of downloading the release')
     parser.add_argument('--prefix', type=Path, default=Path.home() / '.local', help='user-owned prefix under HOME (default: ~/.local)')
     args = parser.parse_args()
-    if not re.fullmatch(r'[0-9a-fA-F]{64}', args.sha256):
-        parser.error('--sha256 requires exactly 64 hexadecimal digits')
     os.umask(0o077)
     try:
+        if args.sha256_file:
+            with args.sha256_file.open('rb') as source:
+                record = re.fullmatch(rb'([0-9a-fA-F]{64}) [ *]hum-cli\.tar\.gz(?:\r?\n)?', source.read(128))
+            if not record:
+                parser.error('Expected a single SHA-256 record for hum-cli.tar.gz')
+            args.sha256 = record[1].decode('ascii')
+        elif not re.fullmatch(r'[0-9a-fA-F]{64}', args.sha256):
+            parser.error('--sha256 requires exactly 64 hexadecimal digits')
         install(args)
     except (OSError, ValueError, EOFError, tarfile.TarError) as error:
         sys.exit(f'Could not install Hum: {error}')
