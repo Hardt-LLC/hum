@@ -109,7 +109,9 @@ kill -TERM "$pid"  # stop accepting work
 wait "$pid"
 ```
 
-`SIGUSR1` reports `running` without adding a management route. `accepted` counts connections. `dispatched` and `in_flight` count HTTP dispatches to the app and those still running. `completed` counts fully written ordinary HTTP replies, including errors rejected before dispatch. `client_errors` and `server_errors` count completed 4xx and 5xx replies. Streams and individual WebSocket messages are not completed HTTP replies. Counts are process-wide, sampled independently and reset at restart. The records contain no request targets, headers or bodies.
+`SIGUSR1` reports `running` without adding a management route. `accepted` counts connections since startup; `active` counts sockets still held by workers, including idle keep-alive connections and live streams. `accept_backoffs` counts temporary pauses admitting connections under [descriptor or memory pressure](native.html#connections). If it rises, check the process file limit, open sockets and host resources before increasing traffic.
+
+`dispatched` and `in_flight` count HTTP dispatches to the app and those still running. `completed` counts fully written ordinary HTTP replies, including errors rejected before dispatch. `client_errors` and `server_errors` count completed 4xx and 5xx replies. Streams and individual WebSocket messages are not completed HTTP replies. Counts are process-wide, sampled independently and reset at restart. The records contain no request targets, headers or bodies.
 
 `SIGTERM` and `SIGINT` report `draining`. Workers stop admitting requests, discard partial and queued requests, disconnect live subscribers and let admitted handlers finish. Ordinary responses keep their two-second write budget. A slow synchronous handler or running job is **not** forcibly interrupted. Allow for database timeouts and handler duration in the supervisor's shutdown deadline. `stopped` follows worker exit. Check the process exit status before running offline recovery.
 

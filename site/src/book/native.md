@@ -578,6 +578,8 @@ The server sends `Connection: close` for a client’s `close` option, a framing 
 
 Up to 64 accepted sockets share one router. These slots are divided among the workers; adding threads does not increase the total. A connection stays with the worker that accepted it. Each socket has its own input buffer, response cursor and deadline. Each loop reads or writes a bounded chunk per socket per turn. When no socket can progress, Linux `select` waits for readiness or the nearest deadline. The Rattle interface requires socket descriptors below 1024. When all slots are occupied, new connections wait in the operating system’s bounded accept queue.
 
+If Linux temporarily runs out of file descriptors, socket buffers or memory while accepting a connection, the affected worker pauses admission for 100 milliseconds. It can still serve existing connections and resume admission after resources become available. This does not reserve space in the queue or guarantee that callers will not time out. Watch `accept_backoffs` and `active` with [process control](platform.html#control).
+
 ## Request and response limits {#limits}
 
 Set `HUM_NATIVE_MAX_BODY` to 1–65,536 bytes or `HUM_NATIVE_MAX_REQUESTS` to 1–128 requests per connection to lower either limit. Use decimal digits without padding or a sign. The defaults are the upper bounds. For a valid request head declaring a body above the configured limit, the listener sends `413` and closes without waiting for the body. This applies to binary uploads too, not to WebSocket messages. These are not per-user quotas. See [process-local counters and graceful shutdown](platform.html#control).

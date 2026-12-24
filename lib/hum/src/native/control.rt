@@ -19,6 +19,8 @@ impl Limits {
 #[derive(Default)]
 pub(super) struct Counters {
     pub accepted: AtomicUsize,
+    pub active: AtomicUsize,
+    pub accept_backoffs: AtomicUsize,
     pub dispatched: AtomicUsize,
     pub in_flight: AtomicUsize,
     completed: AtomicUsize,
@@ -53,8 +55,8 @@ impl Runtime {
         let stats = self.stats.as_ref().unwrap();
         let count = |counter: &AtomicUsize| counter.load(Ordering::Relaxed);
         let mut out = io::stderr().lock();
-        writeln!(out, "{{\"event\":\"hum.native\",\"state\":\"{}\",\"accepted\":{},\"dispatched\":{},\"in_flight\":{},\"completed\":{},\"client_errors\":{},\"server_errors\":{}}}",
-            state, count(&stats.accepted), count(&stats.dispatched), count(&stats.in_flight),
+        writeln!(out, "{{\"event\":\"hum.native\",\"state\":\"{}\",\"accepted\":{},\"active\":{},\"accept_backoffs\":{},\"dispatched\":{},\"in_flight\":{},\"completed\":{},\"client_errors\":{},\"server_errors\":{}}}",
+            state, count(&stats.accepted), count(&stats.active), count(&stats.accept_backoffs), count(&stats.dispatched), count(&stats.in_flight),
             count(&stats.completed), count(&stats.client_errors), count(&stats.server_errors))?;
         out.flush()
     }
