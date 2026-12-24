@@ -6,7 +6,7 @@ Run a website and JSON API directly over TCP. The compiled Rattle process accept
 
 Need a database instead of an in-memory board? The [Linux CLI bundle](platform.html#run) includes the On-call incident desk, SQLite and an optional browser gateway. It runs without a shell or a separate driver installation.
 
-On a trusted **x86-64-v3 Linux** machine, download the [board executable and licenses](https://github.com/Hardt-LLC/hum/releases/download/v0.1.0-alpha.28/hum-board-linux-amd64.tar.gz) and [SHA256SUMS](https://github.com/Hardt-LLC/hum/releases/download/v0.1.0-alpha.28/SHA256SUMS) into an empty directory. This is the prebuilt archive, not the [editable starter](../hum-native-server.tar.gz). As an unprivileged user, check the archive before extracting it:
+On a trusted **x86-64-v3 Linux** machine, download the [board executable and licenses](https://github.com/Hardt-LLC/hum/releases/download/v0.1.0-alpha.29/hum-board-linux-amd64.tar.gz) and [SHA256SUMS](https://github.com/Hardt-LLC/hum/releases/download/v0.1.0-alpha.29/SHA256SUMS) into an empty directory. This is the prebuilt archive, not the [editable starter](../hum-native-server.tar.gz). As an unprivileged user, check the archive before extracting it:
 
 ```sh
 sha256sum --check --ignore-missing SHA256SUMS &&
@@ -515,7 +515,7 @@ This passes `--postgres 4 --readers 3 --burst 2`. One session stays available ex
 
 The burst count must be positive and smaller than the reader count. Omit it for a strict split. Multiple writers can now overlap; serializable transactions can conflict. Handle `409` by reloading current state. After a lost commit response, check durable state before deciding whether to retry. Never enable this to parallelize work that relies on a single writer's ordering. Compare checkout time with [request timing](#timing), and test both read and write latency on your workload.
 
-If checkout dominates write latency, compare the same four-session pool with `HUM_NATIVE_PG_READERS=1` and `HUM_NATIVE_PG_BURST` unset. That gives you three dedicated writers, which cannot take reads even when idle. In the [alpha.28 mixed workload](benchmark.html#native-batch) with batched writes, three dedicated writers served 2,275 requests per second at 10.04 ms write p95 and 11.74 ms read p95. Two shared sessions served 2,283 at 12.65 ms write p95 and 10.70 ms read p95. These six-round medians show why similar throughput can hide a trade between read and write latency. Measure both on your workload.
+If checkout dominates write latency, compare the same four-session pool with `HUM_NATIVE_PG_READERS=1` and `HUM_NATIVE_PG_BURST` unset. That gives you three dedicated writers, which cannot take reads even when idle. In the [alpha.29 mixed workload](benchmark.html#native-batch) with batched writes, three dedicated writers served 2,760 requests per second at 10.58 ms write p95 and 9.49 ms read p95. Two shared sessions served 2,780 at 12.35 ms write p95 and 9.03 ms read p95. These six-round medians show why similar throughput can hide a trade between read and write latency. Measure both on your workload.
 
 ## Time a PostgreSQL request {#timing}
 
