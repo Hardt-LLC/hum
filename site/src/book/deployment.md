@@ -4,10 +4,10 @@ Build an app, check its behavior, and run a single instance on a private network
 
 ## Install the project generator {#install}
 
-On macOS or Linux, use Python 3.8+ to install the generator under your home directory. Save `install-hum.py` and `hum-cli.tar.gz.sha256` from [v0.1.0-alpha.29](https://github.com/Hardt-LLC/hum/releases/tag/v0.1.0-alpha.29) in a new directory. Inspect the installer before running it. The checksum file must come from the trusted release, not from the copy of the archive you want to check.
+On macOS or Linux, use Python 3.8+ to install the generator under your home directory. Save `install-hum.py` and `hum-cli.tar.gz.sha256` from [v0.1.0-alpha.30](https://github.com/Hardt-LLC/hum/releases/tag/v0.1.0-alpha.30) in a new directory. Inspect the installer before running it. Use the checksum from the trusted release. Computing a checksum from an untrusted copy of the archive does not verify its origin.
 
 ```
-python3 install-hum.py --sha256 "$(awk '{print $1}' hum-cli.tar.gz.sha256)"
+python3 install-hum.py --sha256-file hum-cli.tar.gz.sha256
 export PATH="$HOME/.local/bin:$PATH"
 hum --version
 hum new --native --server my-site
@@ -22,13 +22,20 @@ For related tables, use the [projects and tasks schema](native.html#models) with
 
 The installer downloads `hum-cli.tar.gz` from the exact release over HTTPS, verifies SHA-256, then installs regular files. It does not run the downloaded launcher, use sudo, install packages or edit shell profiles. To keep the command on your PATH, add the export to your shell profile yourself. The global command supports `new`, `generate`, [account](native.html#accounts), `doctor`, `--help` and `--version`. Use the project's `./hum` for builds and adapter management.
 
-For an offline install, save the same release archive alongside its trusted checksum and pass `--archive ./hum-cli.tar.gz` to the installer. Installing and creating a starter with `hum new --native` need neither a network nor Docker. The first `generate models --native` command, even a preview, builds the Rattle planner. Like the first app build, it needs the [build prerequisites](index.html#prerequisites) and access to uncached Bazel dependencies. Use the default toolchain image or a [local Linux toolchain](native.html#local-rattle). Maintainers can exercise the installer against a locally packed CLI without downloading a release:
+**Check a local copy before installing.** Save `hum-cli.tar.gz` from the same release alongside the installer and checksum. The first command verifies the digest and unpacks the archive in a temporary directory without installing anything. The second installs that copy, checking it again.
+
+```
+python3 install-hum.py --archive hum-cli.tar.gz --sha256-file hum-cli.tar.gz.sha256 --verify-only &&
+python3 install-hum.py --archive hum-cli.tar.gz --sha256-file hum-cli.tar.gz.sha256
+```
+
+With these files, installing and creating a starter with `hum new --native` need neither a network nor Docker. The first `generate models --native` command, even a preview, builds the Rattle planner. Like the first app build, it needs the [build prerequisites](index.html#prerequisites) and access to uncached Bazel dependencies. Use the default toolchain image or a [local Linux toolchain](native.html#local-rattle). Maintainers can exercise the installer against a locally packed CLI without downloading a release:
 
 ```
 node --test tests/new.test.mjs
 ```
 
-Use `--prefix "$HOME/tools"` to choose a different prefix, and put that prefix's `bin` on PATH. Install directories must belong to you and must not be symlinks or writable by group or others. The installer refuses to replace an existing `bin/hum` or version directory. To uninstall, check the target with `readlink "$HOME/.local/bin/hum"`. If it points to this installation, remove just that link and `~/.local/share/hum/v0.1.0-alpha.29`. Substitute your prefix if you used one.
+Use `--prefix "$HOME/tools"` to choose a different prefix, and put that prefix's `bin` on PATH. Install directories must belong to you and must not be symlinks or writable by group or others. The installer refuses to replace an existing `bin/hum` or version directory. To uninstall, check the target with `readlink "$HOME/.local/bin/hum"`. If it points to this installation, remove just that link and `~/.local/share/hum/v0.1.0-alpha.30`. Substitute your prefix if you used one.
 
 Installing a new generator does not upgrade existing projects. Each project owns its launcher, host and Rattle sources. Before using [batched writes](sql.html#pipeline), update the host and library together and rebuild the worker. Check [generic handler error types](http.html#api-route) when recompiling. For Triage, [check the starting version](triage.html#persistence) before switching hosts. An alpha.19 inbox needs the comments migration. An alpha.20 inbox already has the alpha.21 schema.
 
