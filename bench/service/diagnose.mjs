@@ -119,6 +119,12 @@ async function observe(db, writer, units) {
     client_runqueue_us:delta(ticks[0].client_ns,ticks.at(-1).client_ns)/1000};
 }
 
+export function validHandoffs(lane, profile, operations) {
+  const observed = Object.values(operations).some(op => op.handoffs > 0);
+  // The pinned reference predates the header. The rolling baseline now emits it.
+  return lane === 'reference' ? !observed : profile === 'smoke' || observed;
+}
+
 async function main() {
   const {Client} = await import('pg');
   const [profile, round, position, lane, app_sha256] = process.argv.slice(2);
@@ -141,12 +147,8 @@ async function main() {
     const before = await wal(db,1+warm);
     const result = await observe(db,initial.find(s => s.application_name === 'hum-native-writer').pid,units);
     const counters = walDelta(before,await wal(db,1+warm+units));
-    const grants = Object.values(result.operations).reduce((n, op) => n + op.handoffs, 0);
-    if (lane === 'typed' || lane === 'inferred') {
-      if (profile === 'measure') assert.ok(grants > 0, 'No handoffs observed under load');
-    } else {
-      assert.equal(grants, 0, 'Unexpected handoff header from prior release');
-    }
+    assert.ok(validHandoffs(lane, profile, result.operations),
+      lane === 'reference' ? 'Unexpected handoff header from reference' : `No handoffs observed under load on ${lane}`);
     assert.ok(counters.syncs > 0 && counters.writes > 0, 'No durable WAL sample');
     await verifyRows(db);
     assert.deepEqual(await sessions(),initial);
