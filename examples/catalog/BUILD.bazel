@@ -3,5 +3,5 @@ load("@rattle//bazel:rules.bzl", "rattle_binary")
 rattle_binary(
     name = "catalog",
     const_eval = True,
-    deps = ["//lib/hum", "//lib/hum_keyset", "@rattle//library/std"],
+    deps = ["//lib/hum", "//lib/hum_keyset", "//lib/hum_selection", "@rattle//library/std"],
 )

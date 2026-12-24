@@ -250,7 +250,7 @@ if [[ -n ${HUM_VISITS+x} ]]; then
             fi ;;
     esac
 fi
-if [[ -n ${HUM_NATIVE_KEYS+x}${HUM_NATIVE_SESSION_TTL+x}${HUM_NATIVE_RATE_LIMIT+x}${HUM_NATIVE_TIMING+x}${HUM_NATIVE_PG_BURST+x}${HUM_NATIVE_LOGIN+x}${HUM_NATIVE_SQLITE+x}${HUM_NATIVE_SESSION_DIR+x}${HUM_NATIVE_UPLOAD_DIR+x}${HUM_NATIVE_PG_PORT+x} && ( $command = dev || $command = watch || $command = serve ) ]]; then
+if [[ -n ${HUM_NATIVE_KEYS+x}${HUM_NATIVE_SESSION_TTL+x}${HUM_NATIVE_RATE_LIMIT+x}${HUM_NATIVE_TIMING+x}${HUM_NATIVE_PG_BURST+x}${HUM_NATIVE_LOGIN+x}${HUM_NATIVE_SQLITE+x}${HUM_NATIVE_SESSION_DIR+x}${HUM_NATIVE_UPLOAD_DIR+x}${HUM_NATIVE_PG_PORT+x}${HUM_NATIVE_CONTROL+x}${HUM_NATIVE_MAX_BODY+x}${HUM_NATIVE_MAX_REQUESTS+x} && ( $command = dev || $command = watch || $command = serve ) ]]; then
     echo 'Native settings require ./hum native. Use HUM_KEYS for hosted access keys.' >&2
     exit 1
 fi
@@ -391,7 +391,7 @@ if [[ $command = migrate ]]; then
     fi
     # No HTTP listener, issuer or connection pool participates in an offline migration.
     unset HUM_NATIVE_KEYS HUM_NATIVE_LOGIN HUM_NATIVE_SESSION_TTL HUM_NATIVE_SESSION_DIR HUM_NATIVE_UPLOAD_DIR HUM_NATIVE_RATE_LIMIT HUM_NATIVE_WORKERS \
-          HUM_NATIVE_PG_POOL HUM_NATIVE_PG_READERS HUM_NATIVE_PG_BURST HUM_NATIVE_TIMING
+          HUM_NATIVE_PG_POOL HUM_NATIVE_PG_READERS HUM_NATIVE_PG_BURST HUM_NATIVE_TIMING HUM_NATIVE_CONTROL HUM_NATIVE_MAX_BODY HUM_NATIVE_MAX_REQUESTS
 fi
 if [[ -n ${HUM_LOCAL_RATTLE+x} && $command = worker ]]; then exec "$binary" "${@:3}"; fi
 runtime=("${container[@]}" --init --read-only --pids-limit 32 -v "$binary:/app:ro")
@@ -456,6 +456,18 @@ if [[ $command = native || $native_migration = true ]]; then
             probe_native "$binary" local
             native=(--hum-local "$port" "$workers")
         fi
+    fi
+    if [[ -n ${HUM_NATIVE_CONTROL+x} ]]; then
+        [[ $HUM_NATIVE_CONTROL == 1 ]] || { echo 'HUM_NATIVE_CONTROL must be 1.' >&2; exit 2; }
+        native+=(--control)
+    fi
+    if [[ -n ${HUM_NATIVE_MAX_BODY+x} ]]; then
+        [[ $HUM_NATIVE_MAX_BODY =~ ^[1-9][0-9]{0,4}$ && $HUM_NATIVE_MAX_BODY -le 65536 ]] || { echo 'Expected HUM_NATIVE_MAX_BODY from 1 to 65536.' >&2; exit 2; }
+        native+=(--max-body "$HUM_NATIVE_MAX_BODY")
+    fi
+    if [[ -n ${HUM_NATIVE_MAX_REQUESTS+x} ]]; then
+        [[ $HUM_NATIVE_MAX_REQUESTS =~ ^[1-9][0-9]{0,2}$ && $HUM_NATIVE_MAX_REQUESTS -le 128 ]] || { echo 'Expected HUM_NATIVE_MAX_REQUESTS from 1 to 128.' >&2; exit 2; }
+        native+=(--max-requests "$HUM_NATIVE_MAX_REQUESTS")
     fi
     user=65534:65534
     access='anonymous'

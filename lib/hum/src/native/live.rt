@@ -20,7 +20,7 @@ const HEARTBEAT: u64 = 15;
 const POLICY: &str = "Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: same-origin\r\nContent-Security-Policy: default-src 'none'; frame-ancestors 'none'; base-uri 'none'\r\n";
 
 pub(super) struct Upgrade<'a> {
-    connection: bool, websocket: bool, version: bool, key: Option<&'a str>, extensions: bool, protocols: bool,
+    pub(super) connection: bool, websocket: bool, version: bool, key: Option<&'a str>, extensions: bool, protocols: bool,
 }
 
 fn token(s: &str) -> bool {
@@ -32,9 +32,7 @@ impl<'a> Upgrade<'a> {
         Self { connection:false, websocket:false, version:false, key:None, extensions:false, protocols:false }
     }
     pub(super) fn header(&mut self, name: &str, value: &'a str) -> Result<(), u16> {
-        if name.eq_ignore_ascii_case("Connection") {
-            if value.split(',').any(|v| v.trim().eq_ignore_ascii_case("upgrade")) { self.connection = true; }
-        } else if name.eq_ignore_ascii_case("Upgrade") {
+        if name.eq_ignore_ascii_case("Upgrade") {
             if self.websocket || !value.eq_ignore_ascii_case("websocket") { return Err(400); }
             self.websocket = true;
         } else if name.get(..14).is_some_and(|prefix| prefix.eq_ignore_ascii_case("sec-websocket-")) {

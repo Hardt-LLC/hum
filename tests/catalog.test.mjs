@@ -23,11 +23,13 @@ test('publisher inventory resumes after a deleted item and scopes both the page 
     ['key', `publisher-${brand}`, keys, '--roles', `brand-${brand}`], {encoding:'utf8'}).trim()});
   const first = issue(1), second = issue(2);
   const inventory = async t => {
-    const base = await serve(t, 'catalog', undefined, {database, keys});
+    const events = [];
+    const base = await serve(t, 'catalog', event => events.push(event), {database, keys});
+    const select = (query, headers = first) => fetch(`${base}/brands/selection?${query}`, {headers});
     const post = (path, body) => fetch(base + path, {method:'POST', headers:{...first, 'Content-Type':'application/json'}, body:JSON.stringify(body)});
     const get = (brand, args = '', headers = first) => fetch(`${base}/brands/inventory?brand_id=${brand}${args}`, {headers});
     const page = async (...args) => { const res = await get(...args); assert.equal(res.status, 200); return res.json(); };
-    return {post, get, page};
+    return {post, get, page, select, events};
   };
   const item = (id, brand_id) => ({id, brand_id, name:`Book ${id}`, rank:100-id});
   let resume;
@@ -45,6 +47,28 @@ test('publisher inventory resumes after a deleted item and scopes both the page 
     for (const suffix of ['&cursor=', '&cursor=id1.0', '&cursor=id1.030', '&cursor=id1.9007199254740992',
       '&cursor=%20id1.30', '&cursor=id1.10&cursor=id1.30', '&size=2&size=1', '&size=0', '&size=65', '&brand_id=2']) {
       assert.equal((await get(1, suffix)).status, 400, suffix);
+    }
+  });
+  await t.test('return a complete ordered selection or disclose no rows', async t => {
+    const {select, events} = await inventory(t);
+    const query = 'brand_id=1&id=50&id=10&%69d=30';
+    const found = await select(query);
+    assert.equal(found.status, 200);
+    assert.deepEqual(await found.json(), [item(50,1), item(10,1), item(30,1)]);
+    const statements = res => events.find(e => e.event === 'request' && e.requestId === res.headers.get('x-request-id'))?.statements;
+    assert.equal(statements(found), 1);
+    assert.equal((await select(query, {})).status, 401);
+    const denied = await select(query, second);
+    assert.equal(denied.status, 403);
+    assert.equal(statements(denied) ?? 0, 0);
+    for (const id of [20, 40, 999]) {
+      const missing = await select(`brand_id=1&id=10&id=${id}`);
+      assert.equal(missing.status, 404);
+      assert.deepEqual(await missing.json(), {error:'Selection not found'});
+    }
+    for (const tail of ['', '&id=01', '&id=10&id=10', '&id=1&brand_id=2', '&id=30&other=1',
+      Array.from({length:17}, (_, i) => `&id=${i+1}`).join('')]) {
+      assert.equal((await select('brand_id=1' + tail)).status, 400, tail);
     }
   });
   // The host owns SQLite exclusively. Delete the cursor row between two real runs.

@@ -93,6 +93,28 @@ export HUM_NATIVE_PG_PORT=5432
 
 No CLI, gateway or Go database process sits on this request path. The application parses options and owns HTTP, transactions and the wire connection. A memory-only app can use `serve` without a database setting. For a database requiring a password, use [the TLS helper](#pg-bridge) instead of this port. Rebuild older programs before using new commands. Keep the runtime licenses with any distributed executable.
 
+## Inspect and stop a running app {#control}
+
+On Linux, opt in **before** starting a rebuilt Rattle app. This example uses a memory-only counter. Wait for the `hum.native` JSON record with `"state":"ready"` on standard error before sending signals. Send them to the app process, not the gateway, a shell wrapper or a database supervisor.
+
+```sh
+HUM_NATIVE_CONTROL=1 HUM_NATIVE_WORKERS=4 HUM_NATIVE_MAX_BODY=4096 \
+  HUM_NATIVE_MAX_REQUESTS=32 ./app serve 4317 &
+pid=$!
+```
+
+```sh
+kill -USR1 "$pid"  # report current counts on standard error
+kill -TERM "$pid"  # stop accepting work
+wait "$pid"
+```
+
+`SIGUSR1` reports `running` without adding a management route. `accepted` counts connections. `dispatched` and `in_flight` count HTTP dispatches to the app and those still running. `completed` counts fully written ordinary HTTP replies, including errors rejected before dispatch. `client_errors` and `server_errors` count completed 4xx and 5xx replies. Streams and individual WebSocket messages are not completed HTTP replies. Counts are process-wide, sampled independently and reset at restart. The records contain no request targets, headers or bodies.
+
+`SIGTERM` and `SIGINT` report `draining`. Workers stop admitting requests, discard partial and queued requests, disconnect live subscribers and let admitted handlers finish. Ordinary responses keep their two-second write budget. A slow synchronous handler or running job is **not** forcibly interrupted. Allow for database timeouts and handler duration in the supervisor's shutdown deadline. `stopped` follows worker exit. Check the process exit status before running offline recovery.
+
+With control off (the default), the app does not subscribe to these signals. **Do not send `SIGUSR1` to an unconfigured app**: the default action may terminate it. Control needs a Linux signal descriptor and must start before any application-created threads. [HTTP limits](native.html#limits) work independently of signal handling.
+
 ## Keep local data without a launcher {#local-storage}
 
 Stop the [prebuilt board](native.html#prebuilt). In its directory, start a fresh terminal with no SQL or hosted settings. The following commands create a private snapshot and session store, not a database. Keep the new key outside your project.

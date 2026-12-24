@@ -1,0 +1,104 @@
+//! Optional, process-local control. No management route or network credentials.
+use std::io::{self, Write};
+use std::os::{fd::AsRawFd, linux};
+use std::signal::{Signal, Signals};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::thread;
+
+#[derive(Clone, Copy)]
+pub(super) struct Limits {
+    pub control: bool,
+    pub body: usize,
+    pub requests: usize,
+}
+
+impl Limits {
+    pub(super) const DEFAULT: Self = Self { control: false, body: super::MAX_BODY, requests: super::MAX_REQUESTS };
+}
+
+#[derive(Default)]
+pub(super) struct Counters {
+    pub accepted: AtomicUsize,
+    pub dispatched: AtomicUsize,
+    pub in_flight: AtomicUsize,
+    completed: AtomicUsize,
+    client_errors: AtomicUsize,
+    server_errors: AtomicUsize,
+}
+
+pub(super) struct Runtime {
+    pub limits: Limits,
+    pub stopping: AtomicBool,
+    pub stats: Option<Counters>,
+}
+
+impl Runtime {
+    pub(super) fn draining(&self) -> bool { self.stopping.load(Ordering::Acquire) }
+
+    #[unconfined]
+    pub(super) fn ready(&self) -> io::Result<()> {
+        if self.stats.is_some() { self.report("ready") } else { Ok(()) }
+    }
+
+    pub(super) fn completed(&self, status: u16) {
+        if let Some(stats) = &self.stats {
+            if status >= 500 { stats.server_errors.fetch_add(1, Ordering::Relaxed); }
+            else if status >= 400 { stats.client_errors.fetch_add(1, Ordering::Relaxed); }
+            stats.completed.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[unconfined]
+    fn report(&self, state: &str) -> io::Result<()> {
+        let stats = self.stats.as_ref().unwrap();
+        let count = |counter: &AtomicUsize| counter.load(Ordering::Relaxed);
+        let mut out = io::stderr().lock();
+        writeln!(out, "{{\"event\":\"hum.native\",\"state\":\"{}\",\"accepted\":{},\"dispatched\":{},\"in_flight\":{},\"completed\":{},\"client_errors\":{},\"server_errors\":{}}}",
+            state, count(&stats.accepted), count(&stats.dispatched), count(&stats.in_flight),
+            count(&stats.completed), count(&stats.client_errors), count(&stats.server_errors))?;
+        out.flush()
+    }
+
+    #[unconfined]
+    fn monitor(&self, signals: &Signals) -> io::Result<()> {
+        while !self.draining() {
+            let mut read = [0u8; 128];
+            super::watch(&mut read, signals.as_raw_fd())?;
+            // Also wake if startup or a worker fails without a signal.
+            let mut timeout = [0u8; 16];
+            timeout[8..].copy_from_slice(&250000u64.to_le_bytes());
+            let ready = linux::select(1024, &mut read, &mut [0; 128], &mut [0; 128], Some(&mut timeout));
+            if ready == 0 || ready == -4 { continue; }
+            if ready < 0 { return Err(io::Error::from_raw_os_error(-ready as i32)); }
+            match signals.wait()? {
+                Signal::User1 => self.report("running")?,
+                Signal::Terminate | Signal::Interrupt => {
+                    self.stopping.store(true, Ordering::Release);
+                    return self.report("draining");
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+}
+
+#[unconfined]
+pub(super) fn supervise(limits: Limits, serve: impl FnOnce(&Runtime) -> io::Result<()>) -> io::Result<()> {
+    let run = Runtime { limits, stopping: AtomicBool::new(false), stats: limits.control.then(Counters::default) };
+    if !limits.control { return serve(&run); }
+    // Subscribe before binding or starting workers so every thread inherits the mask.
+    let signals = Signals::new(&[Signal::Terminate, Signal::Interrupt, Signal::User1])?;
+    thread::scope(|scope| {
+        let monitor = thread::Builder::new().spawn_scoped(scope, || {
+            let result = run.monitor(&signals);
+            run.stopping.store(true, Ordering::Release);
+            result
+        })?;
+        let result = serve(&run);
+        run.stopping.store(true, Ordering::Release);
+        monitor.join().unwrap()?;
+        result?;
+        run.report("stopped")
+    })
+}

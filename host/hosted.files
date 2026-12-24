@@ -1,5 +1,6 @@
 lib/hum_csv BUILD.bazel src/lib.rt
 lib/hum_keyset BUILD.bazel src/lib.rt
+lib/hum_selection BUILD.bazel src/lib.rt
 lib/hum_pagination BUILD.bazel src/lib.rt
 lib/hum_records BUILD.bazel src/lib.rt
 lib/hum_records/releases/alpha_10 BUILD.bazel src/lib.rt

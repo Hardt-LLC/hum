@@ -11,7 +11,7 @@ import { cliFiles, createProject } from '../host/new.mjs';
 const generator = fileURLToPath(new URL('../host/new.mjs', import.meta.url));
 const installer = fileURLToPath(new URL('../install-hum.py', import.meta.url));
 const root = fileURLToPath(new URL('../', import.meta.url));
-const version = 'v0.1.0-alpha.29';
+const version = 'v0.1.0-alpha.30';
 
 function archive(dir, base, files) {
   const file = join(dir, 'hum-cli.tar.gz');
@@ -181,9 +181,11 @@ test('a Triage starter restores pinned libraries after the installed generator i
   packages('install', 'hum_csv', '0.1.0');
   packages('install', 'hum_pagination', '0.1.0');
   packages('install', 'hum_keyset', '0.1.0');
+  packages('install', 'hum_selection', '0.1.0');
   rmSync(join(cwd, 'hum_packages'), {recursive:true});
   packages('restore');
-  for (const name of ['hum_records', 'hum_csv', 'hum_pagination', 'hum_keyset']) {
+  packages('verify');
+  for (const name of ['hum_records', 'hum_csv', 'hum_pagination', 'hum_keyset', 'hum_selection']) {
     assert.deepEqual(readFileSync(join(cwd, 'hum_packages', name, 'src/lib.rt')), readFileSync(join(root, 'lib', name, 'src/lib.rt')));
   }
 });
@@ -204,6 +206,29 @@ test('private CLI files do not hide the build inputs from Docker or override a p
     }
     accessSync(join(dir, 'hum'), constants.X_OK);
   }
+});
+
+test('release checksum files support offline preflight without claiming an install', t => {
+  const home = workspace(t);
+  const {file, digest} = archive(home, root, cliFiles);
+  const sums = join(home, 'hum-cli.tar.gz.sha256');
+  const run = (...args) => execFileSync('python3', [installer, '--archive', file, '--sha256-file', sums, ...args],
+    {cwd:home, env:{...process.env, HOME:home}, encoding:'utf8', stdio:'pipe'});
+  for (const contents of [`${digest}  other.tar.gz\n`, `${digest}  hum-cli.tar.gz\n${digest}  hum-cli.tar.gz\n`, `${'0'.repeat(64)}  hum-cli.tar.gz\n`]) {
+    writeFileSync(sums, contents);
+    assert.throws(() => run('--verify-only'));
+  }
+  writeFileSync(sums, `${digest}  hum-cli.tar.gz\n`);
+  assert.match(run('--verify-only'), /Verified Hum/);
+  assert.throws(() => run('--sha256', digest));
+  assert.equal(existsSync(join(home, '.local')), false);
+  run();
+  const cli = join(home, '.local/bin/hum');
+  assert.equal(execFileSync(cli, ['--version'], {encoding:'utf8'}).trim(), version);
+  const incomplete = archive(home, root, cliFiles.filter(path => path !== 'lib/hum/src/native/control.rt'));
+  writeFileSync(sums, `${incomplete.digest}  hum-cli.tar.gz\n`);
+  assert.throws(() => run('--verify-only'), /missing lib\/hum\/src\/native\/control.rt/);
+  assert.equal(execFileSync(cli, ['--version'], {encoding:'utf8'}).trim(), version);
 });
 
 test('an invalid digest fails before publishing any install', t => {

@@ -135,7 +135,7 @@ const PAYLOAD: &str = "\",\"snapshot\":";
 const END: &str = "}\n";
 const STAGE: &str = ".hum-snapshot.pending";
 
-pub(super) enum Recovery { Backup, Check, Restore }
+pub(super) enum Recovery { Backup, Check, Restore, Ensure }
 
 struct OfflineDir { file: File, root: String }
 
@@ -240,8 +240,19 @@ impl Recovery {
         let (digest, text) = bytes.strip_prefix(HEADER).and_then(|s| s.strip_suffix(END)).and_then(|s| s.split_once(PAYLOAD)).ok_or_else(invalid_snapshot)?;
         if digest.len() != 64 || text.len() as u64 > LIMIT || digest.as_bytes() != &sha256(text.as_bytes()) { return Err(invalid_snapshot()); }
         restore_document::<S>(text).ok_or_else(invalid_snapshot)?;
-        if matches!(self, Self::Restore) { state.publish("snapshot.json", &[text.as_bytes()], true)?; }
-        Ok(())
+        if matches!(self, Self::Check) { return Ok(()); }
+        if matches!(self, Self::Ensure) {
+            state.only(&[b"snapshot.json"], "Unexpected entry in snapshot destination")?;
+            match state.read("snapshot.json", LIMIT, false) {
+                Ok(current) => {
+                    if current != text { return Err(invalid_snapshot()); }
+                    return state.file.sync_all();
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+        state.publish("snapshot.json", &[text.as_bytes()], true)
     }
 }
 

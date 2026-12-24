@@ -12,7 +12,7 @@ for package in "$@"; do
 done
 if [[ $operation = test ]]; then
     targets+=(//lib/hum:hum_test)
-    if [[ -f host/new.mjs ]]; then targets+=(//lib/hum_csv:hum_csv_test //lib/hum_pagination:hum_pagination_test //lib/hum_keyset:hum_keyset_test); fi
+    if [[ -f host/new.mjs ]]; then targets+=(//lib/hum_csv:hum_csv_test //lib/hum_pagination:hum_pagination_test //lib/hum_keyset:hum_keyset_test //lib/hum_selection:hum_selection_test); fi
 fi
 if [[ -n ${HUM_LOCAL_RATTLE+x} ]]; then
     options+=("--override_module=rattle=$HUM_LOCAL_RATTLE")
