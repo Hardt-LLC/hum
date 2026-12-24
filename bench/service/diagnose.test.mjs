@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {intervals, sample, walDelta} from './diagnose.mjs';
+import {intervals, sample, validHandoffs, walDelta} from './diagnose.mjs';
 
 const header = {'server-timing':'pool;dur=0.080, sql;dur=0.005, commit;dur=0.004, app;dur=0.001'};
 test('a handoff is part of acquisition, never another server stage', () => {
@@ -11,6 +11,21 @@ test('a handoff is part of acquisition, never another server stage', () => {
   assert.equal(reply({'hum-pool-handoff-us':'0'}).handoff_us, 0);
   for (const value of ['81','-1','1.5','1, 1','']) assert.throws(() => reply({'hum-pool-handoff-us':value}));
   assert.throws(() => sample('create', 300, 60, header));
+});
+
+test('only the reference predates handoff timing; short runs may see no contention', () => {
+  const queued = {read:{handoffs:0}, update:{handoffs:3}};
+  const idle = {read:{handoffs:0}, update:{handoffs:0}};
+  for (const lane of ['baseline', 'inferred', 'typed']) {
+    assert.equal(validHandoffs(lane, 'measure', queued), true);
+    assert.equal(validHandoffs(lane, 'measure', idle), false);
+    assert.equal(validHandoffs(lane, 'smoke', idle), true);
+    assert.equal(validHandoffs(lane, 'smoke', queued), true);
+  }
+  for (const profile of ['measure', 'smoke']) {
+    assert.equal(validHandoffs('reference', profile, idle), true);
+    assert.equal(validHandoffs('reference', profile, queued), false);
+  }
 });
 
 test('intervals keep the original slow request and separate per-thread runqueue growth from WAL observations', () => {
