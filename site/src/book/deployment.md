@@ -100,7 +100,7 @@ For **native** projects, use the [native command guide](native.html#project). `h
 `./hum watch [package] [port]`
 : Build, serve and recheck after saves in the package, `lib/`, locked dependencies, the launcher or root Bazel settings. A configured [page module](streams.html#relay) is checked for readability and saved with the matching HTTP build. Watch groups nearby edits and skips saves that leave file contents unchanged. If a compiler input is rewritten during compilation, the candidate is discarded and watch checks the latest save. A successful check restarts an HTTP router and reopens any stored model. For a live document, refresh to start a new model. Stop with Ctrl+C.
 `./hum build [package]`
-: Compile into `.hum/bin/`. Set `HUM_BAZEL_CACHE` to choose a Docker volume for Bazel.
+: Compile into `.hum/bin/`. Set `HUM_BAZEL_CACHE` to choose a Docker volume for Bazel. To share checked build steps between fresh workspaces, set `HUM_BAZEL_ACTION_CACHE` to a separate Docker volume or, with `HUM_LOCAL_RATTLE`, an absolute directory. Use only trusted caches from the same toolchain. Tests still run on a cache hit.
 `./hum serve [package] [port]`
 : Serve the existing binary with the package’s `app.css`, if present.
 `./hum native [package] [port]`

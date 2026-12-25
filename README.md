@@ -353,6 +353,8 @@ For automatic rebuilds, use `./hum watch examples/desk` or `./hum watch examples
 
 Watch covers the selected package, local libraries under `lib/`, the launcher and root Bazel settings. It doesn't discover arbitrary external dependencies. Binaries live in `.hum/bin/`. Bazel uses the `hum-bazel-3237c14` Docker volume unless you set `HUM_BAZEL_CACHE`.
 
+To reuse checked build steps across fresh workspaces, run `HUM_BAZEL_ACTION_CACHE=hum-actions ./hum test` with a separate Docker volume. With `HUM_LOCAL_RATTLE`, use an absolute directory instead. Bazel matches actions by their inputs and runs the tests again. Use only caches from trusted builds with the same toolchain. The optional cache can grow by several GiB; removing it makes the next fresh build cold.
+
 The development server listens on loopback without authentication by default. Don't put it behind a public proxy. To talk to a worker over stdin and stdout without HTTP, run `./hum worker examples/counter`.
 
 ### Tests

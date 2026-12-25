@@ -79,6 +79,13 @@ func checkedBuild(check bool, run func(*exec.Cmd) error, publish func(string) er
 		op = "test"
 	}
 	args := []string{"--batch", "--host_jvm_args=-Xmx900m", "--host_jvm_args=-XX:ActiveProcessorCount=4", op, "--lockfile_mode=off", "--symlink_prefix=" + filepath.Join(stage, "hum-"), "--override_module=rattle=" + rattle, "//app"}
+	if cache := os.Getenv("HUM_BAZEL_ACTION_CACHE"); cache != "" {
+		if !filepath.IsAbs(cache) {
+			return errors.New("HUM_BAZEL_ACTION_CACHE must be an absolute directory for local builds")
+		}
+		// A cache hit normally materializes the app but not its intermediate verdict.
+		args = append(args, "--disk_cache="+cache, "--remote_download_regex=.*[.]verdict$", "--cache_test_results=no")
+	}
 	if check {
 		args = append(args, "//lib/hum:hum_test")
 	}
