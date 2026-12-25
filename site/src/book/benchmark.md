@@ -2,6 +2,24 @@
 
 Choose the service comparison for database-backed HTTP work, or the native counter baseline to isolate HTTP serving. Both compare Hum, Gin and Axum on loopback and report completed requests per second and client-observed latency. They exercise different deployments and must not share a ranking.
 
+## What changed in alpha.32? {#alpha-32}
+
+**The JSON list endpoint was not measurably faster.** In three matched direct TCP pairs against alpha.31, native Hum served 0.90% fewer requests per second and client p95 fell 0.48%. The [16-row codec](https://github.com/Hardt-LLC/hum/releases/download/v0.1.0-alpha.32/codec.txt) took 6.80% less time to decode and 7.71% more time to encode. Even two launches of the baseline binary differed by 22.62% on encoding time. The [report](https://github.com/Hardt-LLC/hum/releases/download/v0.1.0-alpha.32/regression.json) flagged none of 27 metrics. That is a regression check, not proof of a speedup.
+
+**First requests were more variable.** The [six HTTP pairs](https://github.com/Hardt-LLC/hum/releases/download/v0.1.0-alpha.32/http-paired.jsonl) used 512 sockets for 32,768 requests per trial. Throughput changed by −0.04% and overall p95 by −0.21%. First-request p95 including dial changed by +2.24%, ranging from −8.53% to +11.95% across pairs. The other 32,256 requests per trial used existing sockets; their p95 changed by +0.07%. The [same-binary control](https://github.com/Hardt-LLC/hum/releases/download/v0.1.0-alpha.32/http-control.jsonl) changed by +0.29% overall. These medians of paired changes do not establish a latency win. See [the investigation](https://github.com/Hardt-LLC/hum/issues/58).
+
+For a separate comparison between frameworks, the [authenticated PostgreSQL run](https://github.com/Hardt-LLC/hum/releases/download/v0.1.0-alpha.32/service-bench.jsonl) used the same [TLS and SCRAM connector](#authenticated) for each server. These are median completed requests per second over four rounds:
+
+- **CRUD:** native Hum 3,882, Axum 3,701, Gin 3,639, hosted Hum 3,005.
+- **JSON list:** native Hum 5,868, Axum 5,273, Gin 5,124, hosted Hum 4,089.
+- **HTML board:** native Hum 6,307, Axum 5,421, Gin 5,246, hosted Hum 3,872.
+
+On a different VM, the [counter without a database](https://github.com/Hardt-LLC/hum/releases/download/v0.1.0-alpha.32/http-bench.jsonl) served median rates of 68,547 requests per second for Axum, 67,968 for native Hum and 47,614 for Gin over three rounds. Compare absolute rates only within the same workload and run.
+
+The [15-minute socket drill](https://github.com/Hardt-LLC/hum/releases/download/v0.1.0-alpha.32/native-soak.jsonl) completed 2,332,084 responses including warm-up and checkpoint reads. At each of three checkpoints, the same process returned to five descriptors and six threads with 2,264 KiB RSS. It reported no server errors. In a separate [PostgreSQL promotion](operations.html#native-failover), all 461,279 acknowledged writes survived.
+
+[Download alpha.32 and the raw evidence](https://github.com/Hardt-LLC/hum/releases/tag/v0.1.0-alpha.32) or inspect the [Linux run](https://github.com/Hardt-LLC/hum/actions/runs/51712119962). The detailed [alpha.31 service](#service-results) and [counter](#results) examples below use their original binaries and baselines.
+
 ## Run the PostgreSQL service comparison {#service}
 
 Use a native **x86-64 Linux** host and local amd64 Docker Engine with CPUs 0 and 1 available. The script refuses Arm and macOS rather than measuring emulation. No system PostgreSQL, Node, Go or Rust install is needed. From a full checkout:
@@ -140,9 +158,9 @@ Download [writer.jsonl](https://github.com/Hardt-LLC/hum/releases/download/v0.1.
 jq -c '{lane, round, wal, slow: (.windows | map(select(.requests > 0)) | max_by(.slowest.client_us))}' writer.jsonl
 ```
 
-These runs start **after** scoring. They use the same four executable hashes as the [revision and binding controls](#paired): alpha.27, alpha.30, candidate with inferred writes, candidate with typed writes. Each has a fresh direct TCP PostgreSQL cluster, eight clients, one writer, two readers and normal durable commits. The second round reverses the first. Smoke runs only one round and does not report performance.
+These runs start **after** scoring. They use the same four executable hashes as the [revision and binding controls](#paired): reference, baseline, candidate with inferred writes, candidate with typed writes. Each has a fresh direct TCP PostgreSQL cluster, eight clients, one writer, two readers and normal durable commits. The second round reverses the first. Smoke runs only one round and does not report performance.
 
-- **Handoff:** `handoff_us` starts when the pool assigns a permit to a waiting worker and ends when the worker resumes and releases the queue mutex. It is already part of `pool_us`. The alpha.30 baseline and both candidate builds report it on queued grants. The alpha.27 reference predates this measurement. A missing value is not a zero delay. `before_handoff_p95_us` uses the rest of checkout on those same requests, after verifying the same PostgreSQL sessions survived the run.
+- **Handoff:** `handoff_us` starts when the pool assigns a permit to a waiting worker and ends when the worker resumes and releases the queue mutex. It is already part of `pool_us`. The baseline and both candidate builds report it on queued grants. The alpha.27 reference predates this measurement. A missing value is not a zero delay. `before_handoff_p95_us` uses the rest of checkout on those same requests, after verifying the same PostgreSQL sessions survived the run.
 - **Scheduling:** Each window records elapsed time, completions and the slowest completed request. `app_runqueue_us` sums Linux runnable wait across listener threads; `client_runqueue_us` covers the driver’s main thread. Thread waits overlap and can exceed the window length. They are not time spent sleeping for SQL.
 - **Durability:** `wal` gives cluster-wide differences in writes, syncs and their elapsed microseconds from `pg_stat_wal` with WAL I/O timing enabled. The driver checks that PostgreSQL has reported the last deletion before reading either snapshot. `sync_samples` counts observations of `IO:WalSync` on the writer, not sync operations or their duration. Probes share CPU with the driver and database and can miss short waits. Neither a sample nor a cluster counter identifies the cause of a particular slow request.
 
@@ -158,7 +176,7 @@ To repeat the trace on the measurement host, keep both release checkouts, the ca
 
 ## Compare two Hum revisions {#paired}
 
-The workflow reads [bench/service/baseline](https://github.com/Hardt-LLC/hum/blob/main/bench/service/baseline), the shipped [alpha.30 revision](https://github.com/Hardt-LLC/hum/tree/670bd3807d30e28c3252f9741540f5bd168ee9f7), and builds the SQL app and codec probe at both revisions. The baseline and candidate use the same application source, including [explicit text bindings](sql.html#typed-writes) for insert and update. The two versions run on the same machine and PostgreSQL cluster with fresh databases, switching which revision goes first by round. Each pair uses the same client, workload, installed dependencies, CPU placement and durability checks.
+The workflow reads [bench/service/baseline](https://github.com/Hardt-LLC/hum/blob/main/bench/service/baseline), the shipped [alpha.31 revision](https://github.com/Hardt-LLC/hum/tree/709c8c8fc829a9c55bae7907b5f83010282ffd73) for the alpha.32 run, and builds the SQL app and codec probe at both revisions. The baseline and candidate use the same application source, including [explicit text bindings](sql.html#typed-writes) for insert and update. The two versions run on the same machine and PostgreSQL cluster with fresh databases, switching which revision goes first by round. Each pair uses the same client, workload, installed dependencies, CPU placement and durability checks.
 
 Compare like deployments: hosted, one-worker single-connection Unix (`hum-native`), eight-worker split Unix (`hum-split`) or eight-worker split TCP (`hum-tcp`). Each split revision starts on a fresh `native` database. The driver checks for exactly two named readers and one named writer on the expected transport. TCP trials also verify those roles under contention.
 
@@ -166,9 +184,9 @@ The four-server TCP rotation spans four rounds so each contender occupies every 
 
 Three independent controls investigate the [hosted and single-session warnings](https://github.com/Hardt-LLC/hum/issues/44) and the [split TCP CRUD tail](https://github.com/Hardt-LLC/hum/issues/49):
 
-- **Release replay (`replay`):** Run the shipped [alpha.27 reference](https://github.com/Hardt-LLC/hum/tree/372c3dc2b5de1970ffdadb67968c31c7a9d16b66) and alpha.30 baseline on hosted, single-session Unix and split TCP. Each runs its own application: alpha.27 infers the SQL parameters, while alpha.30 opts into explicit text bindings for insert and update.
-- **Same build (`control`):** Launch the same executable twice as A and B. Hosted and single-session Unix compare alpha.30 with itself. Split TCP compares **alpha.27 with itself**, before the TCP replay and binding control. The spread shows how much two independent measurements of identical code differed on this runner.
-- **Bindings (split TCP only):** Compare inferred and typed writes twice: first on alpha.30 (`baseline-bindings`), then on the candidate (`bindings`). This isolates the choice of bindings on each runtime. The [source guard](https://github.com/Hardt-LLC/hum/blob/main/bench/service/check-app.sh) builds each pair in a disposable copy of one commit. The reference application must match both typed applications byte for byte after changing only the two method names on insert and update. Delete and every read are unchanged. Inspect all six CRUD operations: writes compete for the same writer, so an unchanged delete is informative too.
+- **Release replay (`replay`):** Run the shipped [alpha.27 reference](https://github.com/Hardt-LLC/hum/tree/372c3dc2b5de1970ffdadb67968c31c7a9d16b66) and the baseline on hosted, single-session Unix and split TCP. Each runs its own application: alpha.27 infers the SQL parameters, while the baseline opts into explicit text bindings for insert and update.
+- **Same build (`control`):** Launch the same executable twice as A and B. Hosted and single-session Unix compare the baseline with itself. Split TCP compares **alpha.27 with itself**, before the TCP replay and binding control. The spread shows how much two independent measurements of identical code differed on this runner.
+- **Bindings (split TCP only):** Compare inferred and typed writes twice: first on the baseline (`baseline-bindings`), then on the candidate (`bindings`). This isolates the choice of bindings on each runtime. The [source guard](https://github.com/Hardt-LLC/hum/blob/main/bench/service/check-app.sh) builds each pair in a disposable copy of one commit. The reference application must match both typed applications byte for byte after changing only the two method names on insert and update. Delete and every read are unchanged. Inspect all six CRUD operations: writes compete for the same writer, so an unchanged delete is informative too.
 
 Every half starts its own server, client and empty database. Each series alternates which half runs first across the first three rounds; smoke checks only round one. The controls keep normal durability, sessions, workload order and audits. Native TCP uses eight workers, one writer and two reserved readers without timing instrumentation. None of the control rows is a scored `paired` sample.
 
@@ -194,7 +212,7 @@ A normal measurement warns without blocking. To use the verdict as a release gat
 gh workflow run benchmark.yml --ref BRANCH -f profile=measure -f enforce=true
 ```
 
-A smoke run checks evidence completeness but never gives a performance verdict, even with enforcement enabled. A failed producer, missing pair, wrong baseline, malformed timing or incomplete workload fails either profile and invalidates the comparison. The workflow still publishes its report and available raw files. The separate native counter job is not a revision comparison.
+A smoke run checks evidence completeness but never gives a performance verdict, even with enforcement enabled. A failed producer, missing pair, wrong baseline, malformed timing or incomplete workload fails either profile and invalidates the comparison. The workflow still publishes its report and available raw files. The separate [native counter pairs](#native-pairs) do not count toward the 27 metrics.
 
 ## Read service evidence {#service-results}
 
@@ -255,7 +273,9 @@ gh run download RUN_ID -n postgres-recovery-drill -D results/recovery
 gh run download RUN_ID -n native-failover-drill -D results/recovery
 ```
 
-`results/service/` contains `service-bench.jsonl`, `codec.txt`, `runner.txt` (revision, run URL, kernel, CPU, memory and storage), `regression.md` (the job summary) and `regression.json` (verdict, revisions, policy, per-pair values and deltas, warnings or evidence errors). Only a successful measurement produces `completed.sha256`, the checksums of the three raw files. Attach the reports, checksums and raw evidence to a release. `results/native/` contains `http-bench.jsonl`, `http-paired.jsonl`, `native-soak.jsonl` and its own `runner.txt`. Check the current binary hash across all three JSONL files. `results/batch/` contains `batch-bench.jsonl` and a separate `runner.txt` with the checked listener’s SHA-256. Compare it with `app_sha256` in the environment record.
+`results/service/` contains `service-bench.jsonl`, `codec.txt`, `runner.txt` (revision, run URL, kernel, CPU, memory and storage), `regression.md` (the job summary) and `regression.json` (verdict, revisions, policy, per-pair values and deltas, warnings or evidence errors). Only a successful measurement produces `completed.sha256`, the checksums of the three raw files. Attach the reports, checksums and raw evidence to a release.
+
+`results/native/` contains `http-bench.jsonl`, `http-paired.jsonl`, `native-soak.jsonl` and its own `runner.txt`. A measurement also includes `http-control.jsonl`. Check the current binary hash across these JSONL files, including both control lanes. `results/batch/` contains `batch-bench.jsonl` and a separate `runner.txt` with the checked listener’s SHA-256. Compare it with `app_sha256` in the environment record.
 
 In `results/recovery/`, check that `recovery.jsonl`, `postgres-recovery.jsonl` and `native-failover.jsonl` each end with a `pass` record. The [native failover drill](operations.html#native-failover) promotes a standby; the hosted PostgreSQL drill restarts the same database. The jobs may use different VMs.
 

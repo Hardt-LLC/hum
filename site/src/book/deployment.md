@@ -4,7 +4,7 @@ Build an app, check its behavior, and run a single instance on a private network
 
 ## Install the project generator {#install}
 
-On macOS or Linux, use Python 3.8+ to install the generator under your home directory. Save `install-hum.py` and `hum-cli.tar.gz.sha256` from [v0.1.0-alpha.31](https://github.com/Hardt-LLC/hum/releases/tag/v0.1.0-alpha.31) in a new directory. Inspect the installer before running it. Use the checksum from the trusted release. Computing a checksum from an untrusted copy of the archive does not verify its origin.
+On macOS or Linux, use Python 3.8+ to install the generator under your home directory. Save `install-hum.py` and `hum-cli.tar.gz.sha256` from [v0.1.0-alpha.32](https://github.com/Hardt-LLC/hum/releases/tag/v0.1.0-alpha.32) in a new directory. Inspect the installer before running it. Use the checksum from the trusted release. Computing a checksum from an untrusted copy of the archive does not verify its origin.
 
 ```
 python3 install-hum.py --sha256-file hum-cli.tar.gz.sha256
@@ -35,7 +35,7 @@ With these files, installing and creating a starter with `hum new --native` need
 node --test tests/new.test.mjs
 ```
 
-Use `--prefix "$HOME/tools"` to choose a different prefix, and put that prefix's `bin` on PATH. Install directories must belong to you and must not be symlinks or writable by group or others. The installer refuses to replace an existing `bin/hum` or version directory. To uninstall, check the target with `readlink "$HOME/.local/bin/hum"`. If it points to this installation, remove just that link and `~/.local/share/hum/v0.1.0-alpha.31`. Substitute your prefix if you used one.
+Use `--prefix "$HOME/tools"` to choose a different prefix, and put that prefix's `bin` on PATH. Install directories must belong to you and must not be symlinks or writable by group or others. The installer refuses to replace an existing `bin/hum` or version directory. To uninstall, check the target with `readlink "$HOME/.local/bin/hum"`. If it points to this installation, remove just that link and `~/.local/share/hum/v0.1.0-alpha.32`. Substitute your prefix if you used one.
 
 Installing a new generator does not upgrade existing projects. Each project owns its launcher, host and Rattle sources. Before using [batched writes](sql.html#pipeline), update the host and library together and rebuild the worker. Check [generic handler error types](http.html#api-route) when recompiling. For Triage, [check the starting version](triage.html#persistence) before switching hosts. An alpha.19 inbox needs the comments migration. An alpha.20 inbox already has the alpha.21 schema.
 
@@ -121,6 +121,13 @@ If a check fails, look above the watch status line for the compiler’s original
 `hum new --api --ci records` includes `.github/workflows/hum.yml`. Push the generated project to a GitHub repository with Actions enabled. The workflow runs `./hum test` on pushes to `main` and manual dispatches. It uses a Linux runner and Node 24, restores locked adapters if present, and does not deploy the app. It does not execute unreviewed pull requests. Without `--ci` the generator leaves out the workflow.
 
 In a starter, `./hum test` builds the app, runs the Rattle library tests, then runs `tests/*.test.mjs` if present. The server starter includes a [test client example](http.html#testing) that submits a form and completes the new task over HTTP. Adapt this test when changing the example routes.
+
+**Working on Hum itself?** In a framework checkout, choose one of these checks while editing. They do not change the test command in generated apps.
+
+- `./hum test bench` checks the HTTP load generator, service clients and evidence readers without building any apps. Use Go 1.25+ and Node.
+- `./hum test http` builds just the native counter, checks connection limits, descriptor pressure and shutdown, then runs two short [load windows](benchmark.html#native-pairs).
+- `./hum test http --no-build` runs the same socket checks against the last counter executable. Use this when changing the test harness. **Omit the flag after editing Rattle code** or you will test the old program.
+- `HUM_BROWSER=chrome ./hum test site` builds the guide and demos, checks the publisher and download archives, and opens the examples in Chrome. Install the browser dependencies first.
 
 In a full checkout, use Python 3.8+ for the installer tests, Node 24.16+ LTS or 26.1+ for hosted and browser tests, and Go 1.20+ for the static publisher. Building the [Linux CLI and gateway](platform.html) from source needs Go 1.25+, a C toolchain and the SQLite amalgamation pinned in the Dockerfile. After exporting the site and building On-call, run `bash native/package.sh .hum/release` on Linux x86-64. Install the pinned adapters and browser dependencies first. The test command builds the examples and [this site](index.html#site). Render the site from those binaries to exercise the browser examples:
 
