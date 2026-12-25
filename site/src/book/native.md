@@ -75,7 +75,9 @@ export HUM_LOCAL_RATTLE=/absolute/path/to/rattle
 ./hum serve app 4317
 ```
 
-This serves on loopback without a container. With `HUM_LOCAL_RATTLE` set, you can also use a private [account file](#accounts) and a local PostgreSQL server. For a generated SQL project, point `HUM_NATIVE_PG_PORT` at a trusted PostgreSQL instance bound to `127.0.0.1` and configured for the app’s database and role (both `hum` by default). Only use a disposable instance or a tightly isolated host: this connection does not negotiate passwords or TLS. Never enable trust for arbitrary local users.
+For repeated builds in this workspace, `export HUM_BAZEL_SERVER=1` before `./hum watch` or `./hum check`. With `HUM_LOCAL_RATTLE` set, the project launcher and Linux CLI reuse Bazel’s analysis between commands. Rattle still checks changed inputs. A new Bazel server can outlive the watcher by up to 60 idle seconds; run `bazel shutdown` in the project to stop it now. Unset `HUM_BAZEL_SERVER` to return to batch mode. The default Docker launcher always runs in batch mode.
+
+`./hum serve app 4317` serves on loopback without a container. With `HUM_LOCAL_RATTLE` set, you can also use a private [account file](#accounts) and a local PostgreSQL server. For a generated SQL project, point `HUM_NATIVE_PG_PORT` at a trusted PostgreSQL instance bound to `127.0.0.1` and configured for the app’s database and role (both `hum` by default). Only use a disposable instance or a tightly isolated host: this connection does not negotiate passwords or TLS. Never enable trust for arbitrary local users.
 
 ```sh
 export HUM_NATIVE_PG_PORT=5432

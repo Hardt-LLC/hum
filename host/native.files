@@ -8,4 +8,4 @@ lib/hum/src/native/postgres wire.rt
 lib/hum/src/query model.rt
 lib/hum/proofs Lib.antt
 lib/hum/specs Lib.antt
-host format.sh build.sh accounts.sh owners.sh
+host format.sh build.sh bazel.sh accounts.sh owners.sh

@@ -14,9 +14,6 @@ if [[ $operation = test ]]; then
     targets+=(//lib/hum:hum_test)
     if [[ -f host/new.mjs ]]; then targets+=(//lib/hum_csv:hum_csv_test //lib/hum_pagination:hum_pagination_test //lib/hum_keyset:hum_keyset_test //lib/hum_selection:hum_selection_test); fi
 fi
-if [[ -n ${HUM_LOCAL_RATTLE+x} ]]; then
-    options+=("--override_module=rattle=$HUM_LOCAL_RATTLE")
-fi
 if [[ -n ${HUM_BAZEL_ACTION_CACHE:-} ]]; then
     # Share checked actions, but never substitute a previous test run.
     if [[ $HUM_BAZEL_ACTION_CACHE != /* ]]; then
@@ -26,8 +23,7 @@ if [[ -n ${HUM_BAZEL_ACTION_CACHE:-} ]]; then
     # Rattle publishes a copy; the verdict we require is an intermediate output.
     options+=("--disk_cache=$HUM_BAZEL_ACTION_CACHE" '--remote_download_regex=.*[.]verdict$' --cache_test_results=no)
 fi
-bazel --batch --host_jvm_args=-Xmx900m --host_jvm_args=-XX:ActiveProcessorCount=4 \
-    "$operation" --lockfile_mode=off --symlink_prefix="$tmp/hum-" "${options[@]}" "${targets[@]}" >&2
+bash host/bazel.sh "$operation" --symlink_prefix="$tmp/hum-" "${options[@]}" "${targets[@]}" >&2
 cd "$tmp/hum-bin"
 for binary in "${binaries[@]}"; do test -s "$binary.verdict"; done
 if [[ -n ${HUM_LOCAL_RATTLE+x} ]]; then

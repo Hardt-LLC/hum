@@ -73,7 +73,7 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/hum-actions
-          key: hum-actions-v1-${{ hashFiles('hum', 'host/build.sh', '.bazelrc', '.bazelversion', 'MODULE.bazel', 'lib/**') }}
+          key: hum-actions-v1-${{ hashFiles('hum', 'host/build.sh', 'host/bazel.sh', '.bazelrc', '.bazelversion', 'MODULE.bazel', 'lib/**') }}
       - &mount-actions
         name: Prepare the action cache for the unprivileged compiler container
         run: |
@@ -248,7 +248,7 @@ jobs:
           # The image provides only the trusted local compiler and Bazel here.
           tar -xzf "$RUNNER_TEMP/platform/hum-linux-amd64.tar.gz" -C "$RUNNER_TEMP/platform"
           # Warm the package check, then leave the dev startup drill cold.
-          docker run --rm --platform linux/amd64 --cap-drop ALL --security-opt no-new-privileges \
+          docker run --rm --init --platform linux/amd64 --cap-drop ALL --security-opt no-new-privileges \
             -v "$RUNNER_TEMP/platform/hum-linux-amd64:/tools:ro" -v hum-bazel-3237c14:/root/.cache/bazel \
             -v "$HUM_BAZEL_ACTION_CACHE:/hum-actions" \
             -v "$PWD/tests/native-dev.sh:/dev-test.sh:ro" -e HUM_LOCAL_RATTLE=/opt/rattle/rattle -w /tmp \
