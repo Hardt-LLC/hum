@@ -368,6 +368,19 @@ HUM_BROWSER=chrome npm run test:export
 
 If you don't have Chrome, run `npx playwright install chromium` and omit `HUM_BROWSER=chrome`.
 
+For a shorter feedback loop in a framework checkout, choose the check that exercises your change:
+
+```sh
+./hum test bench                  # HTTP client and service evidence tests, no application builds
+./hum test http                   # One checked counter, real sockets, descriptor pressure and brief churn
+./hum test http --no-build        # Repeat against that executable, without starting Bazel
+HUM_BROWSER=chrome ./hum test site # Publisher, guide, three demos, downloads and browser checks
+```
+
+These do not replace `./hum test` or change generated projects. The site check builds its own binaries. The HTTP check uses Python 3 in the pinned Linux image (or locally with `HUM_LOCAL_RATTLE`). Omit `--no-build` after changing Rattle code: the flag explicitly tests the last executable, not the current sources. Use the benchmark workflow for timings; a smoke run checks correctness, not speed.
+
+CI rebuilds and tests the site alone for edits confined to existing guide chapters on a verified base. The HTTP tutorial contains code tested in a standalone starter, so it still triggers the full pipeline. Other changes and manual runs use all lanes. The native board builds in parallel with the framework. The Linux package and starter checks then run independently against the same checked binaries and archives. Deployment requires every applicable lane to pass.
+
 Set `HUM_BROWSER=chrome` on `./hum test` for browser-based OIDC. For the full integration run, use **eight separate empty disposable PostgreSQL databases** (`HUM_TEST_POSTGRES`, `HUM_TEST_RECOVERY_POSTGRES`, `HUM_TEST_DISPATCH`, `HUM_TEST_CATALOG`, `HUM_TEST_FIELDNOTES`, `HUM_TEST_TRIAGE`, `HUM_TEST_ONCALL`, `HUM_TEST_JOBS`) and a disposable Redis server (`HUM_TEST_REDIS`). Supply connection URLs, never application databases: the tests create and drop tables and write expiring Redis keys. Set `HUM_TEST_NATIVE_PG=1` and `HUM_TEST_NATIVE_TLS=1` for isolated local and TLS Docker clusters. Set `HUM_TEST_OTLP_TLS=1` to test collector certificate checks with OpenSSL. For S3, set `HUM_TEST_S3_GATEWAY` to the full path of [VersityGW v1.12.0](https://github.com/versity/versitygw/releases/tag/v1.12.0). Tests run a private instance on loopback. CI includes these services and Chrome. Set `HUM_TEST_PACKAGE_GITHUB=1` to also check a pinned public GitHub dependency.
 
 After `./hum test`, run `./hum worker bench/routes` for a [routing microbenchmark](bench/routes/src/main.rt). It times `Router::handle` over five batches of 500 GETs after warmup, with one or 64 literal paths and one overlapping capture. The median includes target parsing and an empty response, not sockets, worker startup, authentication or SQLite. It does not measure HTTP throughput.

@@ -13,7 +13,7 @@ import tarfile
 import tempfile
 from urllib.request import build_opener, HTTPRedirectHandler
 
-VERSION = 'v0.1.0-alpha.31'
+VERSION = 'v0.1.0-alpha.32'
 URL = 'https://github.com/Hardt-LLC/hum/releases/download/' + VERSION + '/hum-cli.tar.gz'
 MIB = 1024 * 1024
 

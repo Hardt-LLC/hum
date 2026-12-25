@@ -83,7 +83,7 @@ jobs:
             ([$trials[] | [.round,.framework]] | sort) ==
               ([range(1;$env.rounds+1) as $r | ["axum","gin","hum"][] | [$r,.]]) and
             all($trials[]; .requests == $env.requests and .connections == ($env.requests / $env.requests_per_socket) and
-              all(.seconds,.requests_per_second,.p50_us,.p95_us,.p99_us; type == "number" and . > 0) and
+              all(.seconds,.requests_per_second,.p50_us,.p95_us,.p99_us,.first_p95_us,.reuse_p95_us; type == "number" and . > 0) and
               ((.requests_per_second * .seconds / .requests) as $ratio | $ratio >= 0.999999999 and $ratio <= 1.000000001) and
               .p50_us <= .p95_us and .p95_us <= .p99_us)
           ' results/http-bench.jsonl > /dev/null
@@ -91,13 +91,26 @@ jobs:
         run: |
           HUM_BENCH_BASELINE="$PWD/prior" bash bench/http/paired.sh "$PROFILE" > results/http-paired.jsonl
           cat results/http-paired.jsonl
+      - name: Repeat the HTTP comparison with identical candidate binaries
+        if: env.PROFILE == 'measure'
+        run: |
+          HUM_BENCH_BASELINE="$PWD/prior" bash bench/http/paired.sh control > results/http-control.jsonl
+          jq -es --arg rev "$GITHUB_SHA" --slurpfile pairs results/http-paired.jsonl '
+            .[0].baseline == $rev and .[0].pairs == $pairs[0].pairs and
+            .[0].sha256.prior == $pairs[0].sha256.current and .[0].sha256.current == $pairs[0].sha256.current and
+            .[-1].type == "control"' results/http-control.jsonl
       - name: Audit native socket churn, resources and shutdown
         shell: bash
         run: |
           python3 bench/reliability/native.py "$PROFILE" | tee results/native-soak.jsonl
           hash=$(jq -r 'select(.type=="environment").sha256.hum' results/http-bench.jsonl)
           jq -es --arg hash "$hash" '.[0].sha256.current == $hash' results/http-paired.jsonl
-          jq -es --arg hash "$hash" '.[0].sha256 == $hash and .[-1].type == "pass"' results/native-soak.jsonl
+          jq -es --arg hash "$hash" --arg profile "$PROFILE" '
+            (if $profile == "smoke" then [2,2] else [900,3] end) as [$seconds,$windows] |
+            .[0].sha256 == $hash and .[-1].type == "pass" and .[-1].seconds == $seconds and
+            .[-1].checkpoints == $windows and
+            [.[] | select(.type == "checkpoint") | .window] == [range(1; $windows + 1)]
+          ' results/native-soak.jsonl
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() }}
         with:

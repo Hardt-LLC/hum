@@ -64,6 +64,7 @@ usage() {
         echo 'Generate related APIs: ./hum generate models <name> <schema.json> [--native] [--admin] [--ci] [--dry-run]' >&2
         echo 'Plan model changes: ./hum generate models <name> <schema.json> --update [--native | --previous old.json] [--check] [--plan-json]' >&2
         echo 'Apply model changes: ./hum generate models <name> <schema.json> --update [--native | --previous old.json] --apply' >&2
+        if [[ -f site/build.sh ]]; then echo 'Focused repository checks: ./hum test {bench|http [--no-build]|site}' >&2; fi
     fi
     echo 'Check an app: ./hum fmt [package] [--check] | ./hum check [package] | ./hum openapi [package] | ./hum routes [package] [--json]' >&2
     echo 'Manage an app: ./hum doctor | ./hum add {postgres|identity|websocket|redis|s3} ... | ./hum migrate [package] [--status|--check|--plan|--manifest]' >&2
@@ -321,6 +322,33 @@ case "$command" in
         if [[ $command = routes ]]; then exec node host/openapi.mjs "$package" --routes "${@:3}"; fi
         exec node host/openapi.mjs "$package" ;;
     test)
+        if [[ $# -ge 2 && $default != app && -f site/build.sh ]]; then
+            [[ $# = 2 || ( $# = 3 && $2 = http && $3 = --no-build ) ]] || usage
+            case $2 in
+                bench)
+                    GO111MODULE=off go test ./bench/http/client
+                    exec node --test bench/batch/driver.test.mjs bench/service/{client,diagnose,regression}.test.mjs ;;
+                http)
+                    if [[ $# = 2 ]]; then
+                        build build examples/native
+                    else
+                        if [[ ! -x $out/examples/native/native ]]; then
+                            echo 'No counter executable. Run ./hum test http first.' >&2
+                            exit 1
+                        fi
+                        echo 'Testing the last built counter. Rattle source changes are not checked.' >&2
+                    fi
+                    checks='python3 tests/native-control.py && python3 bench/reliability/native.py smoke'
+                    if [[ -n ${HUM_LOCAL_RATTLE+x} ]]; then exec bash -c "$checks"; fi
+                    exec "${container[@]}" --network none --read-only --user 65534:65534 \
+                        -v "$PWD:/workspace:ro" -w /workspace "$image" bash -c "$checks" ;;
+                site)
+                    GO111MODULE=off go test ./site/publisher
+                    ./hum export site
+                    node --test tests/site-downloads.test.mjs tests/site.test.mjs
+                    exec node --test tests/export.test.mjs ;;
+            esac
+        fi
         [[ $# = 1 ]] || usage
         if [[ $default = app ]]; then
             build test app
