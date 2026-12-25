@@ -10,11 +10,47 @@ const MAX_DEPTH: usize = 32;
 const SMALL_OBJECT: usize = 8;
 
 /// The original spelling of a JSON number; only validated text gets stored.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct JsonNumber(String);
+#[derive(Clone)]
+pub struct JsonNumber(NumberText);
+
+// An integer from a native SQL row fits in 16 digits and a possible sign.
+// Borrowed lexemes of that size need no allocation. Keep strings that are
+// already owned so a numeric HTTP response can still move its body out.
+#[derive(Clone)]
+enum NumberText { Inline([u8; 17], u8), Owned(String) }
 
 impl JsonNumber {
-    pub(crate) fn as_str(&self) -> &str { &self.0 }
+    fn validated(text: &str) -> Self {
+        let mut bytes = [0; 17];
+        if text.len() > bytes.len() { return Self(NumberText::Owned(text.to_string())); }
+        bytes[..text.len()].copy_from_slice(text.as_bytes());
+        Self(NumberText::Inline(bytes, text.len() as u8))
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        match &self.0 {
+            NumberText::Inline(bytes, len) => std::str::from_utf8(&bytes[..*len as usize]).unwrap(),
+            NumberText::Owned(text) => text.as_str(),
+        }
+    }
+
+    fn into_string(self) -> String {
+        match self.0 {
+            NumberText::Owned(text) => text,
+            NumberText::Inline(_, _) => self.as_str().to_string(),
+        }
+    }
+}
+
+impl PartialEq for JsonNumber {
+    fn eq(&self, other: &Self) -> bool { self.as_str() == other.as_str() }
+}
+impl Eq for JsonNumber {}
+
+impl std::fmt::Debug for JsonNumber {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "JsonNumber({:?})", self.as_str())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -28,7 +64,7 @@ pub enum Json {
 }
 
 impl Json {
-    pub fn i64(value: i64) -> Self { Self::Number(JsonNumber(value.to_string())) }
+    pub fn i64(value: i64) -> Self { Self::Number(JsonNumber(NumberText::Owned(value.to_string()))) }
 
     // PostgreSQL integer output is already decimal. Validate the spelling and
     // exact JavaScript range before retaining it; never reformat every row.
@@ -38,12 +74,12 @@ impl Json {
            (digits.len() == 16 && digits > "9007199254740991") || !digits.bytes().all(|b| b.is_ascii_digit()) {
             return None;
         }
-        Some(Self::Number(JsonNumber(text.to_string())))
+        Some(Self::Number(JsonNumber::validated(text)))
     }
 
     /// Read a signed integer literal without rounding fractions or exponents.
     pub fn as_i64(&self) -> Option<i64> {
-        match self { Self::Number(number) => number.0.parse::<i64>().ok(), _ => None }
+        match self { Self::Number(number) => number.as_str().parse::<i64>().ok(), _ => None }
     }
 
     /// Parses exactly one document; malformed or over-limit input returns `None`.
@@ -59,7 +95,7 @@ impl Json {
 
     pub(crate) fn into_encoded(self) -> std::borrow::CowStr<'static> {
         match self {
-            Self::Number(number) => number.0.into(),
+            Self::Number(number) => number.into_string().into(),
             Self::Null => "null".into(),
             Self::Bool(true) => "true".into(),
             Self::Bool(false) => "false".into(),
@@ -73,7 +109,7 @@ impl Json {
         let mut out = match self {
             Self::Null => return "null".to_string(),
             Self::Bool(value) => return if *value { "true".to_string() } else { "false".to_string() },
-            Self::Number(number) => return number.0.clone(),
+            Self::Number(number) => return number.as_str().to_string(),
             Self::String(text) => String::with_capacity(text.len() + 2),
             Self::Array(values) => {
                 // Sample one row, not the whole tree. Bound speculation when a
@@ -84,7 +120,7 @@ impl Json {
                         for (key, value) in fields.iter().take(SMALL_OBJECT) {
                             bytes += key.len() + 4 + match value {
                                 Self::String(text) => text.len() + 2,
-                                Self::Number(n) => n.0.len(),
+                                Self::Number(n) => n.as_str().len(),
                                 _ => 4,
                             };
                         }
@@ -107,7 +143,7 @@ impl Json {
         match self {
             Self::Null => out.push_str("null"),
             Self::Bool(value) => out.push_str(if *value { "true" } else { "false" }),
-            Self::Number(number) => out.push_str(&number.0),
+            Self::Number(number) => out.push_str(number.as_str()),
             Self::String(text) => write_string(out, text),
             Self::Array(values) => write_array(out, values),
             Self::Object(fields) => write_object(out, fields),
@@ -130,7 +166,7 @@ impl Json {
     /// Returns only nonnegative integer literals that fit in a `u32`.
     /// Signs (even `-0`), fractions and exponent notation do not coerce.
     pub fn as_u32(&self) -> Option<u32> {
-        match self { Self::Number(number) => number.0.parse::<u32>().ok(), _ => None }
+        match self { Self::Number(number) => number.as_str().parse::<u32>().ok(), _ => None }
     }
 
     pub fn as_bool(&self) -> Option<bool> {
@@ -139,7 +175,7 @@ impl Json {
 
     pub fn string(value: &str) -> Self { Self::String(value.to_string()) }
 
-    pub fn u32(value: u32) -> Self { Self::Number(JsonNumber(value.to_string())) }
+    pub fn u32(value: u32) -> Self { Self::Number(JsonNumber(NumberText::Owned(value.to_string()))) }
 
     /// Keeps the first occurrence of each key, in insertion order.
     pub fn object(fields: Vec<(&str, Json)>) -> Self {
@@ -203,7 +239,7 @@ fn write_rows(out: &mut String, values: &[Json]) -> bool {
                     out.push_str(prefix);
                     match field {
                         Json::String(text) => write_string(out, text),
-                        Json::Number(n) => out.push_str(&n.0),
+                        Json::Number(n) => out.push_str(n.as_str()),
                         _ => field.write_to(out),
                     }
                 }
@@ -352,7 +388,7 @@ impl<'a> Reader<'a> {
             if !self.digits() { return None; }
         }
         let lexeme = &start[..start.len() - self.rest.len()];
-        Some(Json::Number(JsonNumber(lexeme.to_string())))
+        Some(Json::Number(JsonNumber::validated(lexeme)))
     }
 
     fn next_char(&mut self) -> Option<char> {
@@ -498,6 +534,19 @@ mod tests {
         for invalid in ["-", "00", "-01", "+1", ".1", "1.", "1e", "2e+", "2E--1", "NaN", "Infinity", "１"] {
             assert!(Json::parse(invalid).is_none(), "{}", invalid);
         }
+    }
+
+    #[test]
+    fn row_and_response_numbers_compare_by_spelling_across_storage_boundaries() {
+        for text in ["0", "4294967295", "-9007199254740991", "12345678901234567", "123456789012345678"] {
+            let parsed = Json::parse(text).unwrap();
+            let number = text.parse::<i64>().unwrap();
+            assert_eq!(parsed, Json::i64(number));
+            assert_eq!(parsed.as_i64(), Some(number));
+            assert_eq!(parsed.into_encoded().as_ref(), text);
+        }
+        assert_ne!(Json::parse("-0").unwrap(), Json::u32(0));
+        assert_eq!(Json::safe_decimal("-9007199254740991"), Some(Json::i64(-9007199254740991)));
     }
 
     #[test]

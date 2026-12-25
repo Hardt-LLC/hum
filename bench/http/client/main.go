@@ -36,6 +36,8 @@ type measurement struct {
 	P50         float64 `json:"p50_us"`
 	P95         float64 `json:"p95_us"`
 	P99         float64 `json:"p99_us"`
+	FirstP95    float64 `json:"first_p95_us"`
+	ReuseP95    float64 `json:"reuse_p95_us"`
 }
 
 func exchange(c net.Conn, in *bufio.Reader) error {
@@ -126,9 +128,33 @@ func sample(addr string, requests, concurrency int) (measurement, error) {
 		}
 		connections += w.connections
 	}
+	return summarize(latency, concurrency, connections, seconds), nil
+}
+
+func percentile(sorted []time.Duration, p int) float64 {
+	if len(sorted) == 0 {
+		return 0 // The readiness probe makes a single request.
+	}
+	return float64(sorted[(p*len(sorted)+99)/100-1]) / float64(time.Microsecond)
+}
+
+// Partition in place after the clock stops. Each worker rotates independently,
+// so every worker's first sample includes a dial, even after a partial batch.
+func summarize(latency []time.Duration, concurrency, connections int, seconds float64) measurement {
+	n, first := len(latency), 0
+	for worker := range concurrency {
+		for i := worker * n / concurrency; i < (worker+1)*n/concurrency; i += perSocket {
+			latency[first], latency[i] = latency[i], latency[first]
+			first++
+		}
+	}
+	slices.Sort(latency[:first])
+	slices.Sort(latency[first:])
+	m := measurement{Requests: n, Connections: connections, Seconds: seconds, Rate: float64(n) / seconds,
+		FirstP95: percentile(latency[:first], 95), ReuseP95: percentile(latency[first:], 95)}
 	slices.Sort(latency)
-	percentile := func(p int) float64 { return float64(latency[(p*requests+99)/100-1]) / float64(time.Microsecond) }
-	return measurement{requests, connections, seconds, float64(requests) / seconds, percentile(50), percentile(95), percentile(99)}, nil
+	m.P50, m.P95, m.P99 = percentile(latency, 50), percentile(latency, 95), percentile(latency, 99)
+	return m
 }
 
 func binaryID(path string) (string, error) {

@@ -288,12 +288,17 @@ On x86-64 Linux, use a separate clean checkout at the revision in `bench/service
 ```sh
 (cd "$HUM_BENCH_BASELINE" && ./hum build examples/native)
 bash bench/http/paired.sh measure > .hum/http-paired.jsonl
+bash bench/http/paired.sh control > .hum/http-control.jsonl
 python3 bench/reliability/native.py measure > .hum/native-soak.jsonl
 ```
 
 The first command after the build checks the counter source and compares both binaries in six pairs, alternating which runs first. Every trial uses the same load generator, 8 connections, 4,096 warm-up requests and 32,768 measured requests. The last record reports the median of the six within-pair changes, current divided by prior minus one, in percent. Higher throughput and lower p95 are better. The three-framework run remains separate.
 
-The second runs one four-worker counter for 15 minutes after warm-up. Four paced clients reuse and replace sockets, pipeline requests, disconnect without sending a request, send partial and oversized bodies, and check every response. One client also sends mutations, including 65,536-byte bodies. The final read must match acknowledged writes. The drill samples Linux process resources, checks a 32 MiB RSS growth budget, reconciles response counts and requires a return to the warm descriptor count before shutdown. Counts include warm-up and final reads. This checks a bounded workload, not a throughput target or a guarantee against leaks over longer deployments. Replace `measure` with `smoke` in either command for a correctness check only.
+Use `first_p95_us` for the first request on each socket, including the dial, and `reuse_p95_us` for subsequent requests. The overall p95 still covers every request. `control` repeats the same ordering with two fresh launches of the current binary in each pair. The two lane names stand for positions in the comparison, not different revisions. Check their spread before interpreting small changes.
+
+The last command runs one four-worker counter for 15 minutes after warm-up. Four paced clients reuse and replace sockets, pipeline requests, disconnect without sending a request, send partial and oversized bodies, and check every response. One client sends mutations, including 65,536-byte bodies. Every five minutes the clients drain without restarting the server. A read must match all acknowledged writes; response counts must reconcile, open descriptors and threads must return to their warm counts, and RSS growth must remain within 32 MiB. Counts include warm-up and checkpoint reads. `hour` runs twelve windows instead of three. This checks a bounded workload, not a throughput target or a guarantee against leaks over longer deployments.
+
+For a development check, run `./hum test bench` for the clients and evidence checks, or `./hum test http` for a checked counter build, control tests and two one-second load windows. Use `bash bench/http/paired.sh smoke` to check the two binaries without collecting performance evidence.
 
 ## What the native counter holds constant {#method}
 

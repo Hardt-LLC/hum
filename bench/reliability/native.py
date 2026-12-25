@@ -9,6 +9,7 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 
 
@@ -65,11 +66,11 @@ def response(stream, status):
     require(headers[b'connection'] == b'close' and stream.read(1) == b'', 'rejected connection reused')
 
 
-def lane(addr, writer, initial, end):
+def lane(addr, writer, initial, end, stop):
     value = initial
     cycles = rejected = empty = 0
     # Pace connection churn to stay below the local ephemeral port budget.
-    while cycles < 2 or time.monotonic() < end:
+    while not stop.is_set() and (cycles < 2 or time.monotonic() < end):
         start = time.monotonic()
         if cycles % 8 == 0:
             with socket.create_connection(addr, 5):
@@ -101,17 +102,25 @@ def exercise(app, addr, seconds):
     event(app, 'ready')
     peak = {}
     accepted = writes = dispatched = errors = samples = 0
-    for duration in [0, seconds]:
-        start = time.monotonic()
-        end = start + duration
+    # Drain the clients, not the process, after each load window. A single
+    # end-of-run snapshot cannot distinguish a persistent leak from a spike.
+    window = 1 if seconds == 2 else 300
+    checkpoints = seconds // window
+    for phase in range(checkpoints + 1):
+        duration = window if phase else 0
+        end = time.monotonic() + duration
+        stop = threading.Event()
         with concurrent.futures.ThreadPoolExecutor(CLIENTS) as pool:
-            runs = [pool.submit(lane, addr, i == 0, writes, end) for i in range(CLIENTS)]
-            if duration:
+            runs = [pool.submit(lane, addr, i == 0, writes, end, stop) for i in range(CLIENTS)]
+            try:
                 while True:
-                    done, pending = concurrent.futures.wait(runs, timeout=min(5, duration / 4),
-                                                          return_when=concurrent.futures.FIRST_EXCEPTION)
+                    done, pending = concurrent.futures.wait(runs, timeout=min(5, window / 4) if phase else 5,
+                                                           return_when=concurrent.futures.FIRST_EXCEPTION)
                     for job in done:
                         job.result()
+                    if not phase:
+                        require(not pending, 'warmup timed out')
+                        break
                     sample = resources(app.pid)
                     peak = {key: max(peak.get(key, 0), n) for key, n in sample.items()}
                     samples += 1
@@ -119,8 +128,11 @@ def exercise(app, addr, seconds):
                             peak['fds'] <= initial['fds'] + 64 and peak['threads'] == initial['threads'], peak)
                     if not pending:
                         break
+                    require(time.monotonic() < end + 10, 'load window timed out')
                     if samples % 12 == 0:
                         emit('sample', elapsed=int(time.monotonic() - start), resources=sample, counters=event(app, 'running'))
+            finally:
+                stop.set()
         for i, run in enumerate(runs):
             cycles, rejected, empty = run.result()
             accepted += cycles + rejected + empty
@@ -143,23 +155,28 @@ def exercise(app, addr, seconds):
         expected = dict(dispatched=dispatched, completed=dispatched + errors, client_errors=errors,
                         in_flight=0, server_errors=0, accept_backoffs=0)
         require(all(report[k] == v for k, v in expected.items()), (expected, report))
-        if not duration:
-            initial = resources(app.pid)
+        final = resources(app.pid)
+        if not phase:
+            initial = final
             emit('warm', resources=initial, counters=report)
-    final = resources(app.pid)
-    require(final['fds'] == initial['fds'] and final['threads'] == initial['threads'] and
-            final['rssKiB'] <= initial['rssKiB'] + RSS_GROWTH_KIB, (initial, final))
+            start = time.monotonic()
+        else:
+            require(final['fds'] == initial['fds'] and final['threads'] == initial['threads'] and
+                    final['rssKiB'] <= initial['rssKiB'] + RSS_GROWTH_KIB, (initial, final))
+            emit('checkpoint', elapsed=int(time.monotonic() - start), window=phase, writes=writes,
+                 resources=final, counters=report)
     app.terminate()
     event(app, 'draining')
     stopped = event(app, 'stopped')
     require(stopped == dict(report, state='stopped') and app.wait(timeout=5) == 0, stopped)
-    emit('pass', seconds=seconds, samples=samples, writes=writes, peak=peak, final=final, counters=stopped)
+    emit('pass', seconds=seconds, checkpoints=checkpoints, samples=samples, writes=writes, peak=peak, final=final, counters=stopped)
 
 
 def main():
-    if sys.argv[1:] not in (['smoke'], ['measure']):
-        sys.exit('Usage: python3 bench/reliability/native.py {smoke|measure}')
-    seconds = 2 if sys.argv[1] == 'smoke' else 900
+    profiles = {'smoke': 2, 'measure': 900, 'hour': 3600}
+    if len(sys.argv) != 2 or sys.argv[1] not in profiles:
+        sys.exit('Usage: python3 bench/reliability/native.py {smoke|measure|hour}')
+    seconds = profiles[sys.argv[1]]
     with socket.socket() as sock:
         sock.bind(('127.0.0.1', 0))
         addr = sock.getsockname()

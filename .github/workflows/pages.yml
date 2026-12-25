@@ -15,13 +15,71 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  build:
+  scope:
     # The experimental Rattle toolchain is for trusted sources only.
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-24.04
-    # The two fresh native workspaces and the legacy starter each rebuild
-    # Rattle proofs. On slower runners the last check starts near minute 60.
-    timeout-minutes: 90
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      suite: ${{ steps.select.outputs.suite }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Limit prose edits to the publisher and its consumers
+        id: select
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          suite=full
+          # Only shorten a direct successor of a successfully published tree.
+          # PR checkouts use the synthetic merge, with the base as first parent.
+          if [[ $BASE =~ ^[0-9a-f]{40}$ && $(git rev-parse HEAD^1) == "$BASE" ]] &&
+             changes=$(git diff --no-renames --name-status "$BASE" HEAD) && [[ -n $changes ]] &&
+             [[ $(bash .github/check-scope.sh <<< "$changes") == guide ]] &&
+             [[ $(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/pages.yml/runs?branch=main&event=push&head_sha=$BASE&status=success&per_page=1" --jq '.workflow_runs[0].head_sha') == "$BASE" ]]; then
+            suite=guide
+          fi
+          echo "suite=$suite" | tee -a "$GITHUB_OUTPUT"
+
+  guide:
+    needs: scope
+    if: needs.scope.outputs.suite == 'guide'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - &node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - &install
+        name: Install pinned adapters and browser dependencies
+        run: npm ci --ignore-scripts
+      - name: Rebuild the guide, browser demos and all downloads
+        env:
+          HUM_BROWSER: chrome
+        run: ./hum test site
+      - &pages
+        uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+        if: github.ref == 'refs/heads/main'
+        with:
+          path: .hum/site
+
+  build:
+    needs: scope
+    if: needs.scope.outputs.suite == 'full'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
     services:
       redis:
         image: redis:7.4-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
@@ -30,7 +88,7 @@ jobs:
         options: >-
           --health-cmd "redis-cli ping" --health-interval 2s
           --health-timeout 3s --health-retries 15
-      postgres:
+      postgres: &postgres
         image: postgres:17-alpine
         env:
           POSTGRES_PASSWORD: hum-ci-only
@@ -41,15 +99,9 @@ jobs:
           --health-cmd "pg_isready -U postgres" --health-interval 2s
           --health-timeout 3s --health-retries 15
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: 24
-          package-manager-cache: false
-      - name: Install pinned adapters and browser dependencies
-        run: npm ci --ignore-scripts
+      - *checkout
+      - *node
+      - *install
       - name: Fetch the pinned S3 test server
         working-directory: ${{ runner.temp }}
         run: |
@@ -127,6 +179,42 @@ jobs:
         env:
           HUM_TEST_S3_GATEWAY: ${{ runner.temp }}/versitygw_v1.12.0_Linux_x86_64/versitygw
         run: go test -mod=readonly -race -count=1 -v ./...
+      - name: Exercise the HTTP host, guide and static apps in Chrome
+        env:
+          HUM_BROWSER: chrome
+        run: |
+          npm run test:browser
+          npm run test:site
+          npm run test:export
+      # Preserve executable bits and only hand off inputs from this workflow run.
+      - name: Bundle checked packaging and starter inputs
+        run: |
+          tar -cf "$RUNNER_TEMP/checked.tar" .hum/site/hum-*.tar.gz \
+            .hum/bin/rattle-licenses.tar.gz .hum/bin/examples/{oncall/oncall,roster/roster}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: checked-inputs
+          path: ${{ runner.temp }}/checked.tar
+          if-no-files-found: error
+          retention-days: 2
+      - *pages
+
+  platform:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    steps:
+      - *checkout
+      - *node
+      - *install
+      - &download
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: checked-inputs
+          path: ${{ runner.temp }}
+      - &extract
+        name: Restore checked binaries and starter archives
+        run: tar -xf "$RUNNER_TEMP/checked.tar"
       - name: Package the Linux CLI and exercise On-call with an empty PATH
         run: |
           bash native/package.sh "$RUNNER_TEMP/platform"
@@ -156,13 +244,14 @@ jobs:
           path: ${{ runner.temp }}/platform/hum-linux-amd64.tar.gz
           compression-level: 0
           if-no-files-found: error
-      - name: Exercise the HTTP host, guide and static apps in Chrome
-        env:
-          HUM_BROWSER: chrome
-        run: |
-          npm run test:browser
-          npm run test:site
-          npm run test:export
+
+  board:
+    needs: scope
+    if: needs.scope.outputs.suite == 'full'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - *checkout
       - name: Build without Node and run the unpacked Rattle server directly on Linux
         run: |
           bash tests/native-models.sh
@@ -175,6 +264,21 @@ jobs:
           path: ${{ runner.temp }}/board-release/hum-board-linux-amd64.tar.gz
           compression-level: 0
           if-no-files-found: error
+
+  starters:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    services:
+      postgres: *postgres
+    steps:
+      - *checkout
+      - *node
+      - *install
+      - *download
+      - *extract
+      - name: Create the starter's disposable PostgreSQL database
+        run: docker exec ${{ job.services.postgres.id }} createdb -U postgres hum_dispatch
       - name: Build the starter as a standalone project
         run: |
           mkdir "$RUNNER_TEMP/starter"
@@ -445,14 +549,14 @@ jobs:
           cd legacy
           sha256sum --check ../original.sha256
           ./hum test
-      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
-        if: github.ref == 'refs/heads/main'
-        with:
-          path: .hum/site
 
   deploy:
-    if: github.ref == 'refs/heads/main'
-    needs: build
+    needs: [scope, guide, build, board, platform, starters]
+    if: >-
+      github.ref == 'refs/heads/main' && !cancelled() && needs.scope.result == 'success' &&
+      ((needs.scope.outputs.suite == 'guide' && needs.guide.result == 'success') ||
+       (needs.scope.outputs.suite == 'full' && needs.build.result == 'success' &&
+        needs.board.result == 'success' && needs.platform.result == 'success' && needs.starters.result == 'success'))
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:

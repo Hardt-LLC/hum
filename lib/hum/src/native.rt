@@ -554,8 +554,20 @@ fn retry(error: &io::Error) -> bool {
 
 // Only the last three bytes of the previous read can begin a new terminator.
 fn head_end(bytes: &[u8], previous: usize) -> Option<usize> {
-    let scan = previous.saturating_sub(3);
-    bytes[scan..].windows(4).position(|w| w == b"\r\n\r\n").map(|offset| scan + offset + 4)
+    let mut end = previous.saturating_sub(3) + 4;
+    // Match the last byte first. A non-CR/LF byte cannot occur anywhere
+    // in the delimiter, and a mismatched LF can only be its second byte.
+    while end <= bytes.len() {
+        match bytes[end - 1] {
+            b'\n' => {
+                if &bytes[end - 4..end] == b"\r\n\r\n" { return Some(end); }
+                end += 2;
+            },
+            b'\r' => end += 1,
+            _ => end += 4,
+        }
+    }
+    None
 }
 
 trait Handler {
@@ -889,7 +901,7 @@ fn serve<A: Handler>(listener: &TcpListener, mut site: Site<'_, A>, capacity: us
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                     // Avoid probing an empty queue on every busy keep-alive
                     // pass. Readiness always overrides this short deferral.
-                    if idle.is_none() { skip = 3; }
+                    if idle.is_none() { skip = 1; }
                     break;
                 },
                 Err(error) if matches!(error.kind(), io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted | io::ErrorKind::ConnectionReset) => continue,
@@ -940,6 +952,10 @@ fn serve<A: Handler>(listener: &TcpListener, mut site: Site<'_, A>, capacity: us
                 skip = 0;
                 // Yield only for a waiting connection, never on keep-alive data.
                 if !clients.is_empty() && idle.is_some_and(|n| n.load(Ordering::Relaxed) > 0) { thread::yield_now(); }
+            } else if listen {
+                // select already checked the listener. Serve the waking
+                // client before probing again, including on SQL workers.
+                skip = 1;
             }
         }
     }
@@ -1305,6 +1321,20 @@ mod tests {
         for split in 15..19 {
             assert_eq!(head_end(&bytes[..split], 0), None);
             assert_eq!(head_end(bytes, split), Some(19));
+        }
+    }
+
+    #[test]
+    fn framing_stops_at_the_first_blank_line_at_every_alignment() {
+        for pad in 0..8 {
+            let mut frame = format!("GET / HTTP/1.1\r\nX: {}\r\n\r\n", "a".repeat(pad));
+            let end = frame.len();
+            frame.push_str("POST / HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            let bytes = frame.as_bytes();
+            for split in 0..end {
+                assert_eq!(head_end(&bytes[..split], 0), None);
+                assert_eq!(head_end(bytes, split), Some(end));
+            }
         }
     }
 
