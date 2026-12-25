@@ -65,6 +65,22 @@ jobs:
       - &install
         name: Install pinned adapters and browser dependencies
         run: npm ci --ignore-scripts
+      # Only build writes. GitHub scopes PR writes to the PR merge ref;
+      # main never restores a pull request's proofs. No output bases or .hum/bin.
+      - &restore-actions
+        name: Restore checked Bazel actions
+        id: actions
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/hum-actions
+          key: hum-actions-v1-${{ hashFiles('hum', 'host/build.sh', '.bazelrc', '.bazelversion', 'MODULE.bazel', 'lib/**') }}
+      - &mount-actions
+        name: Prepare the action cache for the unprivileged compiler container
+        run: |
+          mkdir -p "$RUNNER_TEMP/hum-actions"
+          # The container runs as root without DAC_OVERRIDE.
+          sudo chown -R root:root "$RUNNER_TEMP/hum-actions"
+          echo "HUM_BAZEL_ACTION_CACHE=$RUNNER_TEMP/hum-actions" >> "$GITHUB_ENV"
       - name: Rebuild the guide, browser demos and all downloads
         env:
           HUM_BROWSER: chrome
@@ -102,6 +118,8 @@ jobs:
       - *checkout
       - *node
       - *install
+      - *restore-actions
+      - *mount-actions
       - name: Fetch the pinned S3 test server
         working-directory: ${{ runner.temp }}
         run: |
@@ -197,6 +215,12 @@ jobs:
           path: ${{ runner.temp }}/checked.tar
           if-no-files-found: error
           retention-days: 2
+      - name: Share checked actions with packaging and starter builds
+        if: steps.actions.outputs.cache-hit != 'true' && steps.actions.outputs.cache-primary-key != ''
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/hum-actions
+          key: ${{ steps.actions.outputs.cache-primary-key }}
       - *pages
 
   platform:
@@ -215,17 +239,23 @@ jobs:
       - &extract
         name: Restore checked binaries and starter archives
         run: tar -xf "$RUNNER_TEMP/checked.tar"
+      - *restore-actions
+      - *mount-actions
       - name: Package the Linux CLI and exercise On-call with an empty PATH
         run: |
           bash native/package.sh "$RUNNER_TEMP/platform"
           HUM_BROWSER=chrome bash tests/native-platform.sh "$RUNNER_TEMP/platform/hum-linux-amd64.tar.gz"
           # The image provides only the trusted local compiler and Bazel here.
           tar -xzf "$RUNNER_TEMP/platform/hum-linux-amd64.tar.gz" -C "$RUNNER_TEMP/platform"
+          # Warm the package check, then leave the dev startup drill cold.
           docker run --rm --platform linux/amd64 --cap-drop ALL --security-opt no-new-privileges \
             -v "$RUNNER_TEMP/platform/hum-linux-amd64:/tools:ro" -v hum-bazel-3237c14:/root/.cache/bazel \
+            -v "$HUM_BAZEL_ACTION_CACHE:/hum-actions" \
             -v "$PWD/tests/native-dev.sh:/dev-test.sh:ro" -e HUM_LOCAL_RATTLE=/opt/rattle/rattle -w /tmp \
             ghcr.io/martinshane/rattle-toolchain@sha256:31c9d8ccd5b2340cdeeaab08a767a8aa426a063632bd0c123c2c7d358234e137 \
-            bash -ec '/tools/hum new --native --oncall desk; cd desk; /tools/hum check; /tools/hum routes --json; bash /dev-test.sh'
+            bash -ec '/tools/hum new --native --oncall desk; cd desk
+              HUM_BAZEL_ACTION_CACHE=/hum-actions /tools/hum check
+              /tools/hum routes --json; bash /dev-test.sh'
       - name: Exercise Roster, TLS and listener failover with the packaged executables
         run: |
           pg=$(docker run -d --rm -p 127.0.0.1::5432 -e POSTGRES_USER=hum -e POSTGRES_HOST_AUTH_METHOD=trust \
@@ -252,6 +282,8 @@ jobs:
     timeout-minutes: 40
     steps:
       - *checkout
+      - *restore-actions
+      - *mount-actions
       - name: Build without Node and run the unpacked Rattle server directly on Linux
         run: |
           bash tests/native-models.sh
@@ -277,6 +309,8 @@ jobs:
       - *install
       - *download
       - *extract
+      - *restore-actions
+      - *mount-actions
       - name: Create the starter's disposable PostgreSQL database
         run: docker exec ${{ job.services.postgres.id }} createdb -U postgres hum_dispatch
       - name: Build the starter as a standalone project

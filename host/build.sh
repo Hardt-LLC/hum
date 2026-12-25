@@ -17,6 +17,15 @@ fi
 if [[ -n ${HUM_LOCAL_RATTLE+x} ]]; then
     options+=("--override_module=rattle=$HUM_LOCAL_RATTLE")
 fi
+if [[ -n ${HUM_BAZEL_ACTION_CACHE:-} ]]; then
+    # Share checked actions, but never substitute a previous test run.
+    if [[ $HUM_BAZEL_ACTION_CACHE != /* ]]; then
+        echo 'HUM_BAZEL_ACTION_CACHE must be an absolute directory for local builds' >&2
+        exit 2
+    fi
+    # Rattle publishes a copy; the verdict we require is an intermediate output.
+    options+=("--disk_cache=$HUM_BAZEL_ACTION_CACHE" '--remote_download_regex=.*[.]verdict$' --cache_test_results=no)
+fi
 bazel --batch --host_jvm_args=-Xmx900m --host_jvm_args=-XX:ActiveProcessorCount=4 \
     "$operation" --lockfile_mode=off --symlink_prefix="$tmp/hum-" "${options[@]}" "${targets[@]}" >&2
 cd "$tmp/hum-bin"

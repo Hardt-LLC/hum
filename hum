@@ -85,6 +85,9 @@ build() (
     if [[ -z ${HUM_LOCAL_RATTLE+x} ]]; then
         builder=("${container[@]}")
         if [[ -n ${HUM_WATCH_DIR:-} ]]; then builder+=(--init --cidfile "$HUM_WATCH_DIR/build.cid"); fi
+        if [[ -n ${HUM_BAZEL_ACTION_CACHE:-} ]]; then
+            builder+=(-v "$HUM_BAZEL_ACTION_CACHE:/hum-actions" -e HUM_BAZEL_ACTION_CACHE=/hum-actions)
+        fi
         builder+=(-v "$PWD:/workspace:ro" -v "$cache:/root/.cache/bazel" -w /workspace "$image")
     fi
     mkdir -p "$out"
