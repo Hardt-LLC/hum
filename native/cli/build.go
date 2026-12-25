@@ -78,7 +78,13 @@ func checkedBuild(check bool, run func(*exec.Cmd) error, publish func(string) er
 	if check {
 		op = "test"
 	}
-	args := []string{"--batch", "--host_jvm_args=-Xmx900m", "--host_jvm_args=-XX:ActiveProcessorCount=4", op, "--lockfile_mode=off", "--symlink_prefix=" + filepath.Join(stage, "hum-"), "--override_module=rattle=" + rattle, "//app"}
+	// Match the short-lived JVM in host/build.sh, including for rebuilds on save.
+	args := []string{
+		"--batch", "--host_jvm_args=-Xmx900m", "--host_jvm_args=-XX:ActiveProcessorCount=4",
+		"--host_jvm_args=-XX:CompileThresholdScaling=10", "--host_jvm_args=-XX:+UseSerialGC",
+		op, "--lockfile_mode=off", "--symlink_prefix=" + filepath.Join(stage, "hum-"),
+		"--override_module=rattle=" + rattle, "//app",
+	}
 	if cache := os.Getenv("HUM_BAZEL_ACTION_CACHE"); cache != "" {
 		if !filepath.IsAbs(cache) {
 			return errors.New("HUM_BAZEL_ACTION_CACHE must be an absolute directory for local builds")

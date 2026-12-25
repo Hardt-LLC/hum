@@ -37,6 +37,7 @@ tar -C "$stage/before" -cf - . | "$@" bash -euc '
     tar --no-same-owner -C "$stage" -xf -
     chmod -R u+rwX "$stage"
     bazel --batch --host_jvm_args=-Xmx900m --host_jvm_args=-XX:ActiveProcessorCount=4 \
+        --host_jvm_args=-XX:CompileThresholdScaling=10 --host_jvm_args=-XX:+UseSerialGC \
         run --lockfile_mode=off --symlink_prefix="$stage/hum-" --script_path="$stage/hum-rattle-format" "${options[@]}" \
         @rattle//tools/format/cli:rattle_format >&2
     find "$stage" -type f -name "*.rt" -print0 | LC_ALL=C sort -z | xargs -0 "$stage/hum-rattle-format" >&2

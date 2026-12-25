@@ -26,7 +26,10 @@ if [[ -n ${HUM_BAZEL_ACTION_CACHE:-} ]]; then
     # Rattle publishes a copy; the verdict we require is an intermediate output.
     options+=("--disk_cache=$HUM_BAZEL_ACTION_CACHE" '--remote_download_regex=.*[.]verdict$' --cache_test_results=no)
 fi
+# Delay JIT work in the one-shot Bazel JVM, but let hot cache paths reach
+# the optimizing compiler. Keep these flags out of long-lived Bazel servers.
 bazel --batch --host_jvm_args=-Xmx900m --host_jvm_args=-XX:ActiveProcessorCount=4 \
+    --host_jvm_args=-XX:CompileThresholdScaling=10 --host_jvm_args=-XX:+UseSerialGC \
     "$operation" --lockfile_mode=off --symlink_prefix="$tmp/hum-" "${options[@]}" "${targets[@]}" >&2
 cd "$tmp/hum-bin"
 for binary in "${binaries[@]}"; do test -s "$binary.verdict"; done
