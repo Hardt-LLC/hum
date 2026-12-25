@@ -23,29 +23,42 @@ jobs:
     permissions:
       contents: read
       actions: read
+      pull-requests: read
     outputs:
       suite: ${{ steps.select.outputs.suite }}
+      fingerprint: ${{ steps.select.outputs.fingerprint }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           fetch-depth: 2
-      - name: Limit prose edits to the publisher and its consumers
+      - name: Test merge verification guards
+        run: bash .github/verified-merge.test.sh
+      # verified-merge.sh reads the immutable ref and checkout SHA from the job steps.
+      - name: Select checks for ${{ github.ref }} at ${{ github.sha }}
         id: select
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          FORCED: ${{ github.event.forced }}
+          FINGERPRINT: ${{ hashFiles('hum', 'host/build.sh', 'host/bazel.sh', '.bazelrc', '.bazelversion', 'MODULE.bazel', 'lib/**') }}
           GH_TOKEN: ${{ github.token }}
         run: |
           suite=full
           # Only shorten a direct successor of a successfully published tree.
           # PR checkouts use the synthetic merge, with the base as first parent.
-          if [[ $BASE =~ ^[0-9a-f]{40}$ && $(git rev-parse HEAD^1) == "$BASE" ]] &&
+          if [[ $FORCED != true && $BASE =~ ^[0-9a-f]{40}$ && $(git rev-parse HEAD^1) == "$BASE" ]] &&
              changes=$(git diff --no-renames --name-status "$BASE" HEAD) && [[ -n $changes ]] &&
-             [[ $(bash .github/check-scope.sh <<< "$changes") == guide ]] &&
-             [[ $(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/pages.yml/runs?branch=main&event=push&head_sha=$BASE&status=success&per_page=1" --jq '.workflow_runs[0].head_sha') == "$BASE" ]]; then
-            suite=guide
+             scope=$(bash .github/check-scope.sh <<< "$changes") &&
+             [[ $scope == guide || $GITHUB_EVENT_NAME == push ]] &&
+             published=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/pages.yml/runs?branch=main&event=push&head_sha=$BASE&status=success&per_page=1" --jq '.workflow_runs[0].head_sha') &&
+             [[ $published == "$BASE" ]]; then
+            if [[ $scope == guide ]] || bash .github/verified-merge.sh "$(git rev-parse HEAD^{tree})"; then
+              suite=guide
+            fi
           fi
           echo "suite=$suite" | tee -a "$GITHUB_OUTPUT"
+          test -n "$FINGERPRINT"
+          echo "fingerprint=$FINGERPRINT" >> "$GITHUB_OUTPUT"
 
   guide:
     needs: scope
@@ -65,15 +78,16 @@ jobs:
       - &install
         name: Install pinned adapters and browser dependencies
         run: npm ci --ignore-scripts
-      # Only build writes. GitHub scopes PR writes to the PR merge ref;
-      # main never restores a pull request's proofs. No output bases or .hum/bin.
+      # Main never restores PR caches. Use the same inputs for a smaller
+      # publisher seed without preventing build from saving the full cache.
       - &restore-actions
         name: Restore checked Bazel actions
         id: actions
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/hum-actions
-          key: hum-actions-v1-${{ hashFiles('hum', 'host/build.sh', 'host/bazel.sh', '.bazelrc', '.bazelversion', 'MODULE.bazel', 'lib/**') }}
+          key: hum-actions-v1-${{ needs.scope.outputs.fingerprint }}
+          restore-keys: &publisher-key hum-publisher-v1-${{ needs.scope.outputs.fingerprint }}
       - &mount-actions
         name: Prepare the action cache for the unprivileged compiler container
         run: |
@@ -85,6 +99,12 @@ jobs:
         env:
           HUM_BROWSER: chrome
         run: ./hum test site
+      - name: Seed checked publisher actions on main
+        if: github.event_name == 'push' && steps.actions.outputs.cache-matched-key == '' && steps.actions.outputs.cache-primary-key != ''
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/hum-actions
+          key: *publisher-key
       - &pages
         uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
         if: github.ref == 'refs/heads/main'
@@ -224,7 +244,7 @@ jobs:
       - *pages
 
   platform:
-    needs: build
+    needs: [scope, build]
     runs-on: ubuntu-24.04
     timeout-minutes: 50
     steps:
@@ -298,7 +318,7 @@ jobs:
           if-no-files-found: error
 
   starters:
-    needs: build
+    needs: [scope, build]
     runs-on: ubuntu-24.04
     timeout-minutes: 50
     services:

@@ -324,6 +324,8 @@ Use this for small, self-contained apps. Each tab starts a new model. The worker
 
 The overview and developer guide are a [Hum app](site/src/main.rt). [GitHub Pages](https://hardt-llc.github.io/hum/) serves a static export, rebuilt by [GitHub Actions](https://github.com/Hardt-LLC/hum/actions/workflows/pages.yml) on each push to `main`.
 
+When a merge exactly matches a fully tested pull request from this repository, `main` rebuilds and tests the site, demos and downloads without repeating the entire suite. It never publishes a pull request’s artifacts. If the match cannot be verified, the full checks run. Guide-only edits keep their narrower checks. To run the full suite and produce the Linux board and CLI archives for a release, select **Run workflow** on `main`.
+
 To run the live app at [127.0.0.1:4321](http://127.0.0.1:4321/), use `./hum dev site` (or `npm run docs`) with the prerequisites below. Use `./hum dev site 4322` to change the port. To restart without recompiling, run `./hum serve site`.
 
 Try the **Update** tab or press `/` in the guide and search for `reset_on_submit`. The browser sends a Hum event, and Rattle updates the model and renders the next frame. The [guide component](site/src/docs.rt) reads [Markdown chapters](site/src/book/) embedded at compile time. [The counter listing](site/src/counter.txt) links to the actual example source. Rebuild after editing either one.
