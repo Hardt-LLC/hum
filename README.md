@@ -355,6 +355,8 @@ Watch covers the selected package, local libraries under `lib/`, the launcher an
 
 To reuse checked build steps across fresh workspaces, run `HUM_BAZEL_ACTION_CACHE=hum-actions ./hum test` with a separate Docker volume. With `HUM_LOCAL_RATTLE`, use an absolute directory instead. Bazel matches actions by their inputs and runs the tests again. Use only caches from trusted builds with the same toolchain. The optional cache can grow by several GiB; removing it makes the next fresh build cold.
 
+For repeated edits on [local x86-64 Linux](https://hardt-llc.github.io/hum/docs/native.html#local-rattle), set `HUM_BAZEL_SERVER=1` alongside `HUM_LOCAL_RATTLE`. The project launcher and Linux CLI can then reuse Bazel’s in-memory analysis in the same workspace. A server started by Hum exits after 60 idle seconds. Run `bazel shutdown` in that workspace to stop it sooner. Docker builds still use one process per command.
+
 The development server listens on loopback without authentication by default. Don't put it behind a public proxy. To talk to a worker over stdin and stdout without HTTP, run `./hum worker examples/counter`.
 
 ### Tests

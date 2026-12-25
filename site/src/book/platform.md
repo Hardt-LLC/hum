@@ -71,6 +71,8 @@ Use an unchanged checkout and a new filename in an existing physical directory. 
 
 Inside an editable project with the toolchain configured, run `../hum dev 4317`. For a SQL starter, first set its database and any required keys. The compiled CLI checks the project, watches `app`, `lib` and workspace inputs, and starts a checked revision on loopback. A newer edit cancels an outdated check. The running child uses the executable that passed, even if another terminal runs `build`.
 
+For faster checks between saves, run `HUM_BAZEL_SERVER=1 ../hum dev 4317` to reuse Bazel’s in-memory analysis. A server started by Hum shuts down after 60 idle seconds, or you can run `bazel shutdown` in the workspace. Without this option Hum starts a fresh Bazel process for each check.
+
 During a check or after a failure, the port serves a `503` diagnostic page instead of the last app. The page refreshes every two seconds. A failed check shows a bounded hint and a source location when available, not raw compiler output. Use `../hum check` in a trusted terminal for the full report. Save a fix to restart. The app itself is not proxied or injected with a reload script; refresh an already open app page manually. Ctrl-C stops the watcher and app. In-memory state resets on restart. Use a disposable development database because startup applies migrations.
 
 `../hum serve` runs the last published build without watching. The portable project launcher’s `./hum watch` is a different workflow: it keeps the previous app serving on compilation failure.

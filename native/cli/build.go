@@ -78,13 +78,15 @@ func checkedBuild(check bool, run func(*exec.Cmd) error, publish func(string) er
 	if check {
 		op = "test"
 	}
-	// Match the short-lived JVM in host/build.sh, including for rebuilds on save.
-	args := []string{
-		"--batch", "--host_jvm_args=-Xmx900m", "--host_jvm_args=-XX:ActiveProcessorCount=4",
-		"--host_jvm_args=-XX:CompileThresholdScaling=10", "--host_jvm_args=-XX:+UseSerialGC",
-		op, "--lockfile_mode=off", "--symlink_prefix=" + filepath.Join(stage, "hum-"),
-		"--override_module=rattle=" + rattle, "//app",
+	// Keep startup flags identical to host/bazel.sh so both launchers can
+	// share a single local workspace server across edits.
+	args := []string{"--host_jvm_args=-Xmx900m", "--host_jvm_args=-XX:ActiveProcessorCount=4"}
+	if os.Getenv("HUM_BAZEL_SERVER") == "1" {
+		args = append(args, "--max_idle_secs=60", "--shutdown_on_low_sys_mem")
+	} else {
+		args = append(args, "--batch", "--host_jvm_args=-XX:CICompilerCount=2", "--host_jvm_args=-XX:+UseSerialGC")
 	}
+	args = append(args, op, "--lockfile_mode=off", "--symlink_prefix="+filepath.Join(stage, "hum-"), "--override_module=rattle="+rattle, "//app")
 	if cache := os.Getenv("HUM_BAZEL_ACTION_CACHE"); cache != "" {
 		if !filepath.IsAbs(cache) {
 			return errors.New("HUM_BAZEL_ACTION_CACHE must be an absolute directory for local builds")

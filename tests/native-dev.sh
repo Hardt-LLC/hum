@@ -13,6 +13,7 @@ cd "$work"
 cd board
 /tools/hum doctor
 cp app/src/main.rt ../original
+export HUM_BAZEL_SERVER=1
 /tools/hum dev 15424 > ../log 2>&1 & pid=$!
 request() {
     exec 3<>/dev/tcp/127.0.0.1/15424 || return 1
@@ -33,6 +34,10 @@ expect() {
 }
 # This fresh workspace has no cached Rattle proofs, even on a warm Bazel volume.
 expect / 200 '/tasks' 600
+# The project launcher and the installed CLI should see one workspace server,
+# even after a failed check. Batch mode would stop it on the next edit.
+server=$(bash host/bazel.sh info server_pid)
+[[ $server =~ ^[1-9][0-9]*$ ]]
 printf '\nfn broken(secret_do_not_echo {\n' >> app/src/main.rt
 expect / 503 'Check failed:'
 if grep -Fq secret_do_not_echo ../response; then exit 1; fi
@@ -41,6 +46,7 @@ if grep -Fq secret_do_not_echo ../response; then exit 1; fi
 sed '/app.read("\/", home);/a\    app.read("/revision", |_, _| Response::text(200, "updated after error"));' ../original > ../next
 mv ../next app/src/main.rt
 expect /revision 200 'updated after error'
+test "$(bash host/bazel.sh info server_pid)" = "$server"
 kill -TERM "$pid"; wait "$pid"; pid=
 if request /revision >/dev/null 2>&1; then exit 1; fi
 if compgen -G '.hum/bin/app/.dev-*' >/dev/null; then exit 1; fi
@@ -75,4 +81,5 @@ tar -xzf ../board.tar.gz -C ../release
     ./app routes --json | grep -F 'revision' >/dev/null
 )
 if /tools/hum pack ../board.tar.gz; then echo 'Overwrote archive.' >&2; exit 1; fi
+bazel shutdown
 echo 'Project scripts, failure status, deployment notices, checksum and executable passed.'
