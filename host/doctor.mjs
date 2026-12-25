@@ -48,4 +48,6 @@ for (const [feature, names] of [['postgres', ['pg', 'pg-protocol']], ['identity'
 }
 if (!process.exitCode) report('INFO', generator
   ? 'Run ./hum new --list to choose a starter.'
-  : 'Run ./hum watch to serve this project on loopback.');
+  : existsSync('host/triage-preview.mjs')
+    ? 'Run ./hum preview for a private local inbox with disposable data.'
+    : 'Run ./hum watch to serve this project on loopback.');

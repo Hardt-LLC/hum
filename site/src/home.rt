@@ -1,23 +1,27 @@
 use crate::{Msg, Site, Ui, listing};
 use hum::{Attr, Tag::*};
 
-pub const INTRO: &str = "Serve HTML and JSON from one Rattle program. Build a native Linux server without Node.js or npm.";
+pub const INTRO: &str = "Hum is an experimental Rattle web framework for coding agents. Start with a private team inbox and check who can read and edit requests.";
 
 pub fn view(ui: &mut Ui, site: &Site<'_>) {
     ui.el(Main).attr(Attr::Id, "main").with(|ui| {
         ui.el(Section).class("hero").attr(Attr::AriaLabelledBy, "headline").with(|ui| {
             ui.el(Div).with(|ui| {
                 ui.el(H1).attr(Attr::Id, "headline").with(|ui| {
-                    ui.text("Sites and APIs,");
+                    ui.text("Build a web app");
                     ui.el(Br).empty();
-                    ui.text("written in ");
-                    ui.el(Em).text("Rattle.");
+                    ui.text("with ");
+                    ui.el(Em).text("your agent.");
                 });
-                ui.el(P).text(INTRO);
+                ui.el(P).with(|ui| {
+                    ui.text("Hum is a web framework for Rattle. Open the ");
+                    ui.el(A).href("./hum-triage.tar.gz").attr(Attr::Download, "").text("team inbox starter");
+                    ui.text(" in your coding agent and ask:");
+                });
                 ui.el(Div).class("actions").with(|ui| {
-                    ui.el(A).class("primary forward").href("./docs/http.html").text("Build a server");
-                    let demo = if site.offline { "./try/dispatch/" } else { "https://hardt-llc.github.io/hum/try/dispatch/" };
-                    ui.el(A).class("start").href(demo).text("Try Dispatch");
+                    ui.el(Span).class("prompt").text("Read AGENTS.md. Make a private support inbox for my team. Show me a local preview with sample data. Check that other teams can’t read or edit our requests.");
+                    ui.el(Button).class("primary copy").attr(Attr::Type, "button").text("Copy prompt");
+                    ui.el(A).class("start").href("./docs/index.html#private").text("Setup guide");
                 });
             });
             ui.image("./assets/hummingbird.webp", "An engraved hummingbird with a copper throat in front of a sound wave.")
@@ -27,6 +31,9 @@ pub fn view(ui: &mut Ui, site: &Site<'_>) {
             ui.el(Div).class("step").with(|ui| {
                 ui.el(H2).attr(Attr::Id, "server-title").text("One list, two clients");
                 ui.el(P).text("Add a task in the browser. Mark it complete with curl. Both use the same board, and the form works without JavaScript.");
+                ui.el(A).class("forward").href("./docs/http.html").text("Build a server");
+                let demo = if site.offline { "./try/dispatch/" } else { "https://hardt-llc.github.io/hum/try/dispatch/" };
+                ui.el(A).class("forward").href(demo).text("Try Dispatch");
                 ui.el(A).class("forward").href("./docs/native.html#project").text("Run without Node.js");
                 ui.el(A).class("forward").href("./docs/openapi.html").text("Publish the API reference");
                 ui.el(A).class("forward").href("./docs/first-app.html#admin").text("Generate an API and admin screens");

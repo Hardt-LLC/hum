@@ -1,6 +1,20 @@
 # Hum
 
-**Hum for Rattle** is an experimental web framework for [Rattle](https://github.com/anthropics/rattle). Serve HTML pages and JSON APIs from one `.rt` program. Or build a message-driven interface that runs on the server or in a browser tab.
+**Hum** is an experimental [Rattle](https://github.com/anthropics/rattle) web framework for people building with coding agents. Describe what the app should do and who can use it. The private inbox starter gives the agent local instructions and checks access before showing a preview.
+
+## Ask for a private team inbox
+
+[Download the starter](https://hardt-llc.github.io/hum/hum-triage.tar.gz), unpack it into a new folder and open that folder in your coding agent. Try this in your own language:
+
+> Read AGENTS.md. Make a private inbox for our team’s support requests. Show me a local preview with sample data. Check that another team can’t read or edit our requests, and tell me what you tested.
+
+The agent runs `./hum doctor` and `./hum preview` in the project. Open the local link, create a throwaway account and workspace, then add a sample request. Ctrl+C discards the preview. Don’t share passwords, real requests or production credentials. [Setup guide](https://hardt-llc.github.io/hum/docs/index.html#private) · [What the checks cover](https://hardt-llc.github.io/hum/docs/triage.html#preview)
+
+From this checkout, `./hum new --triage ../inbox` creates the same project with [AGENTS.md](AGENTS.md). In that project, `./hum preview --check` rebuilds, tests the sample inbox over HTTP and exits. Require exit code zero and JSON `ok: true`. A failure stops the preview. Test any new routes separately. Other starters and ordinary development commands do not run this gate.
+
+## Build directly in Rattle
+
+Serve HTML and JSON from one `.rt` program, or build a message-driven interface that runs on the server or in a browser tab.
 
 [Try Dispatch](https://hardt-llc.github.io/hum/try/dispatch/) · [Build a server](https://hardt-llc.github.io/hum/docs/http.html) · [From Gin and Axum](https://hardt-llc.github.io/hum/docs/gin.html) · [Explore 14 examples](https://hardt-llc.github.io/hum/#examples) · [Read the guide](https://hardt-llc.github.io/hum/docs/)
 

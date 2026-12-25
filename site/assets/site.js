@@ -8,12 +8,12 @@ let clearFeedback;
 root.addEventListener('click', async event => {
   const button = event.target.closest('.copy');
   if (!button) return;
-  const code = button.parentElement.querySelector('code');
+  const source = button.parentElement.querySelector('code, .prompt');
   try {
-    await navigator.clipboard.writeText(code.textContent);
+    await navigator.clipboard.writeText(source.textContent);
     feedback.textContent = 'Copied to clipboard';
   } catch {
-    window.getSelection().selectAllChildren(code);
+    window.getSelection().selectAllChildren(source);
     feedback.textContent = 'Text selected. Use your device’s Copy command.';
   }
   clearTimeout(clearFeedback);

@@ -86,9 +86,9 @@ func pack(output, root string, kind archiveKind, members archiveFiles) {
 }
 
 type appSpec struct {
-	Archive             string
-	Files, Embed, Tests []string
-	Native              string
+	Archive                      string
+	Files, Embed, Tests, Project []string
+	Native                       string
 }
 type starterCatalog struct {
 	CLI  []string
@@ -174,6 +174,9 @@ func archives(output, stage string, assets, chapters []string) {
 			path := filepath.Join("tests", file)
 			cli[path] = member{source: path}
 		}
+		for _, file := range app.Project {
+			cli[file] = member{source: file}
+		}
 	}
 	pack(filepath.Join(output, "hum-cli.tar.gz"), ".", repositoryArchive, cli)
 	source := inputSet(append(fileList("site/source.files"), assets...))
@@ -212,6 +215,9 @@ func archives(output, stage string, assets, chapters []string) {
 			for _, file := range app.Tests {
 				src := "tests/" + file
 				files[src] = member{source: src}
+			}
+			for _, file := range app.Project {
+				files[file] = cli[file]
 			}
 			for _, embed := range app.Embed {
 				src := filepath.Join("examples", name, "src", embed)
