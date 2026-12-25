@@ -1,14 +1,20 @@
 # Build a shift handoff app
 
-Dispatch lets two shifts share a list of notes. Write a note in a plain HTML form, resolve it from a JSON client, then reload the page to see the result. Both clients use the same Rattle router and SQL tables.
+Dispatch lets two shifts share a list of notes. The HTML form and JSON API use the same Rattle router and SQL tables. Try both in one browser tab, then run a server to share notes between clients.
 
-## Try the app {#demo}
+## Try a SQL rollback in your browser {#demo}
 
-[Open Dispatch](https://hardt-llc.github.io/hum/try/dispatch/). Add a handoff and select **Resolve**. Choose **View JSON** and find the note’s ID and status. Go back to reopen it or remove it. You can try this offline after the first render.
+[Open Dispatch](https://hardt-llc.github.io/hum/try/dispatch/) in another tab and expand **Try the JSON API** above the board. Use the example note. Check your work with **View JSON** rather than reloading: a reload clears the demo database.
 
-Open **Try the JSON API** above the board. Edit the example note, create it and try changing two IDs at once. The second ID does not exist. Look at the saved status after the `409`, then send just the valid change. The demo reads the list again in a new transaction after each step. It does not infer the result from the response code.
+1. Select **Create a note**. `POST /api/notes` returns `201`. Look for the new note’s ID and its `open` status.
+2. Select **Try both changes**. One `PATCH /api/notes` tries to resolve your note and a second note that doesn’t exist. Expect `409`. The demo runs `GET /api/notes` in a new transaction: your note is still `open`.
+3. Select **Resolve this note**. With only the valid ID, the request returns `204` with no body. Choose **View JSON** and find the same ID with `"status": "resolved"`.
 
-To write your own requests, open **API console**. Choose `POST` and `/api/notes`, edit the example JSON and select **Run request**. The `201` response contains the new note’s ID. Choose `PATCH` and `/api/notes/:id`, enter that ID and run `{"status":"resolved"}`. A `204` has no body; the board shows the saved change. Use `GET /api/notes` to read it back, or `DELETE /api/notes/:id` to remove the resolved note.
+Choose **Back to handoff** and select **Reopen** on your note. Check **View JSON** again: the form changed the status back to `open`. You can do this offline after the first render, or [try the rollback with curl](#batch) on a local server.
+
+## Send your own JSON requests {#console}
+
+Open **API console** above the board. Choose `POST` and `/api/notes`, edit the example JSON and select **Run request**. The `201` response contains the new note’s ID. Choose `PATCH` and `/api/notes/:id`, enter that ID and run `{"status":"resolved"}`. A `204` has no body; the board shows the saved change. Use `GET /api/notes` to read it back, or `DELETE /api/notes/:id` to remove the resolved note.
 
 Try a missing brace or an unsupported method for the selected route. You’ll see the router’s error without losing your draft. Each editable request keeps its own body when you switch routes or methods; **Restore example** replaces only the selected body. Requests are limited to 4 KiB of UTF-8 JSON. There’s no URL, authorization header or token to enter.
 
@@ -65,9 +71,10 @@ The app reserves a fresh ID and inserts the row in one [request transaction](sql
 
 ## Change several notes or none {#batch}
 
-`PATCH /api/notes` accepts 1–16 distinct IDs, each with a new status. On a fresh board, compare the result of these two requests:
+`PATCH /api/notes` accepts 1–16 distinct IDs, each with a new status. Start a fresh [native](#native) or [hosted](#start) board. In a second terminal, compare the saved rows after each request:
 
 ```
+base=http://127.0.0.1:4317/api/notes
 curl -i -X PATCH --json '[{"id":2,"status":"resolved"},{"id":99,"status":"resolved"}]' "$base"
 curl "$base"
 curl -i -X PATCH --json '[{"id":2,"status":"resolved"},{"id":3,"status":"resolved"}]' "$base"
