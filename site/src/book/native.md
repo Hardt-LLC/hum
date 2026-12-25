@@ -6,7 +6,7 @@ Run a website and JSON API directly over TCP. The compiled Rattle process accept
 
 Need a database instead of an in-memory board? The [Linux CLI bundle](platform.html#run) includes the On-call incident desk, SQLite and an optional browser gateway. It runs without a shell or a separate driver installation.
 
-On a trusted **x86-64-v3 Linux** machine, download the [board executable and licenses](https://github.com/Hardt-LLC/hum/releases/download/v0.1.0-alpha.31/hum-board-linux-amd64.tar.gz) and [SHA256SUMS](https://github.com/Hardt-LLC/hum/releases/download/v0.1.0-alpha.31/SHA256SUMS) into an empty directory. This is the prebuilt archive, not the [editable starter](../hum-native-server.tar.gz). As an unprivileged user, check the archive before extracting it:
+On a trusted **x86-64-v3 Linux** machine, download the [board executable and licenses](https://github.com/Hardt-LLC/hum/releases/download/v0.1.0-alpha.32/hum-board-linux-amd64.tar.gz) and [SHA256SUMS](https://github.com/Hardt-LLC/hum/releases/download/v0.1.0-alpha.32/SHA256SUMS) into an empty directory. This is the prebuilt archive, not the [editable starter](../hum-native-server.tar.gz). As an unprivileged user, check the archive before extracting it:
 
 ```sh
 sha256sum --check --ignore-missing SHA256SUMS &&
