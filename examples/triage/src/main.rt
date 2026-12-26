@@ -222,7 +222,8 @@ fn workspace_access(method: &str, pattern: &str) -> Access {
     let method = if method == "HEAD" { "GET" } else { method };
     match (method, pattern) {
         ("GET", "/") => Access::Welcome,
-        ("GET", "/api/workspaces") |
+        // Native mounts the embedded stylesheet on this router after registration.
+        ("GET", "/api/workspaces" | "/app.css") |
         ("POST", "/workspaces" | "/api/workspaces" |
                  "/workspaces/:team/accept" | "/api/workspaces/:team/accept") => Access::Account,
 

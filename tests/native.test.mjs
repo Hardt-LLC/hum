@@ -1026,6 +1026,8 @@ test('native PostgreSQL binds text, rolls back refused moves and checks history 
     const {path, alice, bot} = await nativeKeys(t);
     const port = await startNative(t, 2, 'triage', undefined, socket, 2, path, 1);
     assert.equal((await exchange(port, 'GET', '', '', '/app.css')).status, 401);
+    assert.equal((await exchange(port, 'HEAD', '', '', '/app.css')).status, 401);
+    assert.equal((await exchange(port, 'HEAD', bearer(alice), '', '/app.css')).status, 200);
     assert.equal((await exchange(port, 'GET', bearer(alice), '', '/app.css')).body, await readFile('examples/triage/app.css','utf8'));
     const api = async (key, suffix, status, data, method = data ? 'POST' : 'GET') => {
       const body = data ? JSON.stringify(data) : '';
