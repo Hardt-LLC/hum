@@ -1,7 +1,7 @@
 //! One router and one state per process. Both transports share the route table,
 //! checked input, policy layers and response construction.
 use crate::{Data, Json, Route, View, dispatch, json, route, view, wire};
-use crate::middleware::{After, AuditEvent, Guard, Layer, Layers, OnError, Provider, RateLimit, ReadCache, valid_role};
+use crate::middleware::{After, AuditEvent, Guard, Layer, Layers, OnError, Provider, RateLimit, ReadCache, RouteProvider, valid_role};
 use std::borrow::CowStr;
 use std::collections::HashMap;
 use std::io::{self, Write};
@@ -18,9 +18,27 @@ enum Body {
 }
 
 /// An owned, validated value supplied by application middleware.
-/// Text is limited to 1,024 UTF-8 bytes; none of these values grants authority.
+/// Text and flat rows have a 1,024-byte payload limit. No value changes the caller.
 #[derive(Debug, PartialEq, Eq)]
-pub enum ContextValue { Text(String), U32(u32), Bool(bool) }
+pub enum ContextValue { Text(String), U32(u32), Bool(bool), Row(Json) }
+
+// Bound work and storage without serializing a database result or copying its fields.
+fn valid_row(row: &Json) -> bool {
+    let Json::Object(fields) = row else { return false; };
+    if fields.len() > 16 { return false; }
+    let mut bytes = 0;
+    for (i, (name, value)) in fields.iter().enumerate() {
+        bytes += name.len() + match value {
+            Json::String(text) => text.len(),
+            Json::Number(n) => n.as_str().len(),
+            Json::Null | Json::Bool(true) => 4,
+            Json::Bool(false) => 5,
+            _ => return false,
+        };
+        if bytes > 1024 || fields[..i].iter().any(|(key, _)| key == name) { return false; }
+    }
+    true
+}
 
 /// Middleware values for this dispatch only. An unused context allocates nothing.
 pub struct Context {
@@ -44,8 +62,14 @@ impl Context {
         match self.get(key) { Some(ContextValue::Bool(value)) => Some(*value), _ => None }
     }
 
+    pub fn row(&self, key: &str) -> Option<&Json> {
+        match self.get(key) { Some(ContextValue::Row(value)) => Some(value), _ => None }
+    }
+
     fn insert(&mut self, key: &'static str, value: ContextValue) -> Option<Response> {
-        if self.values.len() >= 16 || self.get(key).is_some() || matches!(&value, ContextValue::Text(text) if text.len() > 1024) {
+        if self.values.len() >= 16 || self.get(key).is_some() ||
+           matches!(&value, ContextValue::Text(text) if text.len() > 1024) ||
+           matches!(&value, ContextValue::Row(row) if !valid_row(row)) {
             return Some(Response::error(500, "Invalid middleware context"));
         }
         self.values.push((key, value));
@@ -507,6 +531,12 @@ impl<S> Router<S> {
         self.current_layers().provide(key, derive);
     }
 
+    /// Like provide, with the selected registration pattern, not the request path.
+    /// Err stops entry; Ok(None) allows the request without publishing a value.
+    pub fn provide_route(&mut self, key: &'static str, derive: RouteProvider<S>) {
+        self.current_layers().provide_route(key, derive);
+    }
+
     /// Require a trusted user, a browser or native session, or mapped roles. At the root
     /// this covers every endpoint; inside a scope it covers subsequent registrations.
     pub fn require(&mut self, policy: Policy) {
@@ -742,9 +772,9 @@ impl<S> Routes<S> {
         let mut request = Request { method, route, params, user: caller.user.to_string(), roles: caller.roles.to_string(),
             subject: caller.subject.to_string(), session: caller.session, request_id: id.to_string(), body, context: Context { values: Vec::new() } };
         let (mut response, denied) = match &endpoint.action {
-            Action::Read(action) => state.read(|s| endpoint.invoke(&self.global.entries, Call::Read(s, action), &mut request)),
+            Action::Read(action) => state.read(|s| endpoint.invoke(&self.global.entries, Call::Read(s, action), &mut request, pattern)),
             Action::Write(action) => state.write(|s| {
-                let (response, denied) = endpoint.invoke(&self.global.entries, Call::Write(s, action), &mut request);
+                let (response, denied) = endpoint.invoke(&self.global.entries, Call::Write(s, action), &mut request, pattern);
                 // A second writer must not publish a newer value before this one.
                 (on_write(response), denied)
             }),
@@ -760,7 +790,7 @@ impl<S> Routes<S> {
 
 impl<S> Endpoint<S> {
     // Keep guards, handler and after hooks on the same borrow, including on denial.
-    fn invoke(&self, global: &[Layer<S>], mut call: Call<'_, S>, request: &mut Request) -> (Response, bool) {
+    fn invoke(&self, global: &[Layer<S>], mut call: Call<'_, S>, request: &mut Request, pattern: &str) -> (Response, bool) {
         if global.is_empty() && self.layers.entries.is_empty() { return (call.handle(request), false); }
         let layers = global.iter().chain(self.layers.entries.iter());
         let mut remaining = global.len() + self.layers.entries.len();
@@ -774,6 +804,11 @@ impl<S> Endpoint<S> {
                 Layer::Limit(limit) => if limit.admits(request.user()) { None } else { Some(Response::error(429, "Too many requests")) },
                 Layer::Provide(key, derive) => match derive(call.state(), request) {
                     Ok(value) => request.context.insert(*key, value),
+                    Err(response) => Some(response),
+                },
+                Layer::ProvideRoute(key, derive) => match derive(call.state(), request, pattern) {
+                    Ok(Some(value)) => request.context.insert(*key, value),
+                    Ok(None) => None,
                     Err(response) => Some(response),
                 },
             };

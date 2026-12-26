@@ -19,6 +19,7 @@ pub(crate) type Guard<S> = fn(&S, &Request) -> Option<Response>;
 pub(crate) type After<S> = fn(&S, &Request, Response) -> Response;
 pub(crate) type OnError<S> = fn(&S, &Request, &Response) -> Option<Response>;
 pub(crate) type Provider<S> = fn(&S, &Request) -> Result<ContextValue, Response>;
+pub(crate) type RouteProvider<S> = fn(&S, &Request, &str) -> Result<Option<ContextValue>, Response>;
 type Audit = fn(AuditEvent<'_>);
 
 pub(crate) enum Layer<S> {
@@ -28,6 +29,7 @@ pub(crate) enum Layer<S> {
     Require(Policy),
     Limit(RateLimit),
     Provide(&'static str, Provider<S>),
+    ProvideRoute(&'static str, RouteProvider<S>),
 }
 
 impl<S> Clone for Layer<S> {
@@ -39,6 +41,7 @@ impl<S> Clone for Layer<S> {
             Self::Require(policy) => Self::Require(*policy),
             Self::Limit(limit) => Self::Limit(limit.clone()),
             Self::Provide(key, derive) => Self::Provide(*key, *derive),
+            Self::ProvideRoute(key, derive) => Self::ProvideRoute(*key, *derive),
         }
     }
 }
@@ -78,9 +81,18 @@ impl<S> Layers<S> {
     }
 
     pub fn provide(&mut self, key: &'static str, derive: Provider<S>) {
-        assert!(!key.is_empty() && key.len() <= 64, "expected a context key of 1 to 64 bytes");
+        check_key(key);
         self.entries.push(Layer::Provide(key, derive));
     }
+
+    pub fn provide_route(&mut self, key: &'static str, derive: RouteProvider<S>) {
+        check_key(key);
+        self.entries.push(Layer::ProvideRoute(key, derive));
+    }
+}
+
+fn check_key(key: &str) {
+    assert!(!key.is_empty() && key.len() <= 64, "expected a context key of 1 to 64 bytes");
 }
 
 pub(crate) fn valid_role(role: &str) -> bool {

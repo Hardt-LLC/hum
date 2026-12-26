@@ -41,11 +41,6 @@ pub(super) fn start(db: &mut Database, req: &Request, team: u32) -> Result<(), R
     db.execute("INSERT INTO triage_subscriptions(team_id,plan,status,revision) VALUES (?,'starter','active',1)", vec![Json::u32(team)])?;
     subscription_event(db, req, team, "Subscription started")
 }
-fn owner(db: &Database, req: &Request) -> Result<u32, Response> {
-    let space = workspace(db, req)?;
-    if txt(&space, "role") != "owner" { return Err(err(req, 403, "Only the workspace owner can change a subscription or record payments.")); }
-    Ok(num(&space, "id"))
-}
 fn stale(req: &Request) -> Response { err(req, 409, "Billing changed. Reload workspace billing before submitting again.") }
 fn advance(db: &mut Database, req: &Request, team: u32, row: &Json, expected: u32, plan: &str, status: &str) -> Result<(), Response> {
     let rev = Revision::advance(num(row, "revision"), expected).map_err(|_| stale(req))?;
@@ -67,7 +62,7 @@ impl<'a> Bind<'a> for Subscription<'a> {
     }
 }
 pub(super) fn change_subscription(db: &mut Database, req: &Request) -> Reply {
-    let team = owner(db, req)?;
+    let team = team_id(req)?;
     let input = bind::<Subscription>(req)?;
     let row = state(db, req, team)?;
     if input.revision != num(&row, "revision") { return Err(stale(req)); }
@@ -141,17 +136,17 @@ fn record_payment(db: &mut Database, req: &Request, team: u32, entry: &Authoriza
     Ok(receipt(req, team))
 }
 pub(super) fn authorize(db: &mut Database, req: &Request) -> Reply {
-    let team = owner(db, req)?;
+    let team = team_id(req)?;
     let input = bind::<Authorization>(req)?;
     record_payment(db, req, team, &input, input.reference, Operation::Authorize)
 }
 pub(super) fn settle(db: &mut Database, req: &Request) -> Reply {
-    let team = owner(db, req)?;
+    let team = team_id(req)?;
     let input = bind::<Settlement>(req)?;
     record_payment(db, req, team, &input.entry, input.payment, input.operation)
 }
 pub(super) fn activate_team(db: &mut Database, req: &Request) -> Reply {
-    let team = owner(db, req)?;
+    let team = team_id(req)?;
     let input = bind::<TeamActivation>(req)?;
     record_payment(db, req, team, &input.entry, input.payment, Operation::ActivateTeam)
 }
@@ -159,8 +154,8 @@ macro_rules! history_sql {
     ($filter:literal) => { concat!("SELECT revision,actor,event,plan,status,payment,reference,cents,authorized,captured,refunded,authorized - captured AS uncaptured,captured - refunded AS outstanding,recorded FROM triage_billing_activity WHERE team_id = ? AND revision < ?", $filter, " ORDER BY revision DESC LIMIT 13") };
 }
 pub(super) fn show(db: &Database, req: &Request) -> Reply {
-    let space = manager(db, req)?;
-    let team = num(&space, "id");
+    let space = workspace(req)?;
+    let team = num(space, "id");
     let cursor = before(req, &["before", "payment"])?;
     let q = req.query();
     let payment = if q.get("payment").is_some() { Some(q.single("payment").filter(|v| valid_reference(v)).ok_or_else(|| err(req, 400, "Use one valid payment reference."))?) } else { None };
@@ -173,5 +168,5 @@ pub(super) fn show(db: &Database, req: &Request) -> Reply {
         let mut fields = summary(&row);
         fields.push(("revision", Json::u32(num(&row, "revision")))); fields.push(("activity", Json::Array(log))); fields.push(("next_before", next_json(next)));
         Ok(Response::json(200, Json::object(fields)))
-    } else { Ok(pages::billing_page(req, &space, &row, &log, next, payment)) }
+    } else { Ok(pages::billing_page(req, space, &row, &log, next, payment)) }
 }

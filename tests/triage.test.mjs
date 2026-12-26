@@ -339,6 +339,18 @@ test('delegated access is local, revocable and recorded with the authenticated a
     }
     assert.equal((await post('grant', 'bob', bob)).status, 403);
     assert.equal((await post('grant', 'bob', alice)).status, 204);
+    // HEAD borrows the GET route. A billing read grant must not grant a
+    // billing write, even with forged authority or invalid handler input.
+    for (const root of [team, team.slice(4)]) {
+      for (const [who, status] of [[alice,200],[bob,200],[kim,403]]) {
+        assert.equal((await app.request(root + '/billing', {...who, method:'HEAD'})).status, status);
+        assert.equal((await app.request(root + '/members', {...who, method:'HEAD'})).status, 200);
+      }
+      const forged = {headers:{...bob.headers, 'X-Hum-User':'alice', 'X-Hum-Roles':'owner'}};
+      const change = root + '/billing/subscription?role=owner';
+      const denied = root === team ? await app.json('POST', change, {}, forged) : await app.form(change, {}, forged);
+      assert.equal(denied.status, 403);
+    }
     for (const action of ['grant','revoke','remove']) assert.equal((await post(action, 'alice', alice)).status, 409);
     assert.equal((await post('grant', 'kim', bob)).status, 403);
     assert.equal((await post('revoke', 'bob', bob)).status, 403);
@@ -358,6 +370,8 @@ test('delegated access is local, revocable and recorded with the authenticated a
     assert.ok(!(await json(await app.request(team + '/members', kim))).members.some(m => m.account === 'pending'));
     assert.equal((await post('remove', 'kim', bob)).status, 204);
     assert.equal((await post('revoke', 'bob', alice)).status, 204);
+    assert.equal((await app.request(team + '/billing', {...bob, method:'HEAD'})).status, 403);
+    assert.equal((await app.request(team + '/billing', {...kim, method:'HEAD'})).status, 404);
     const denied = await app.form(team.slice(4) + '/cancel', {account:'pending'}, bob);
     assert.equal(denied.status, 403);
     assert.equal((await app.request(team + '/admin', bob)).status, 403);

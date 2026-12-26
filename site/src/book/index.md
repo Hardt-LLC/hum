@@ -14,7 +14,7 @@ The agent should check [what your computer needs](#prerequisites) and run the [p
 
 **Try it yourself.** Open the local link your agent gives you on the same computer. Create a throwaway account and a workspace. Add a sample request, assign it to yourself and close it. Ask the agent which checks passed and what it didn’t test. Stopping the preview discards the accounts and requests.
 
-**Ask for a change.** For example: “Add a monthly report to each team’s inbox. Show me that another team can’t open our report, even with the link.” Hum checks new team pages and APIs before showing the preview. If it can’t open an example report as its owner, it stops. Ask the agent to supply a made-up example and test that the report totals are correct.
+**Ask for a change.** Try “Add a monthly report to my inbox.” In this starter, [new pages and actions are for the workspace owner only](triage.html#access), even if you forget to say so. Existing shared issues and comments stay shared. To share the report, say “Let everyone on my team see the report, but keep downloads just for me. Test both links as a teammate and as someone outside the team.”
 
 **When the change edits data**, try: “Let us delete a comment. Show me that deleting comment 1 leaves another team’s comment 1 untouched.” The agent provides [sample inputs](triage.html#preview-writes). Hum tries the action with temporary accounts, checks which records would change and undoes the trial. It won’t open the preview if it can’t check the action.
 
