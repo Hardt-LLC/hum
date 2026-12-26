@@ -340,6 +340,25 @@ For a non-null, unique integer key, use `.page(Keyset::Id(ID, after_id), Order::
 
 `page` supplies the order and limit; do not combine it with `order_by` or `limit`. Page sizes are 1–256 and the bound limit and cursor values count toward the 64-parameter maximum. Use non-null, immutable key columns with a unique final ID **in the result**, not just in one input table. For example, page a one-to-many join by the child ID, not the repeated parent ID. The builder checks ownership but cannot inspect a live uniqueness constraint. Index the ordering columns. Pages are separate requests, not one frozen snapshot: new rows before a cursor do not shift a later page, but changes to key values can move rows across it.
 
+## Limit a request to one workspace {#row-scope}
+
+The [Triage starter](triage.html#access) does this for you on workspace routes. For another SQL app, first verify membership and the required role in a root route provider. Only then call `db.scope_workspace("workspaces", verified_id)?;` with your root table name and its positive integer ID. This sets a row filter, **not** a permission check. Never trust an ID from a form or URL without checking access.
+
+The scope lasts for the rest of the request transaction. It uses `workspaces.id` on the named table and `team_id` everywhere else. Give each child table a non-null integer `team_id` and include it in local keys, foreign keys and uniqueness constraints. The following calls assume the provider already verified the caller and set the scope:
+
+```rt Read and update one team's notes
+let counts = db.query("SELECT COUNT(*) AS total FROM notes", vec![])?;
+db.execute("INSERT INTO notes(id,body) VALUES (?,?)", vec![Json::u32(id), Json::string(body)])?;
+db.execute("UPDATE notes SET body = ? WHERE id = ?", vec![Json::string(edit), Json::u32(id)])?;
+```
+
+- Hum binds the workspace ID on each table before joins, aggregates, ordering and limits. Use simple lowercase table and column names, `JOIN` or `LEFT JOIN` with `ON`, and parenthesized `SELECT` subqueries. Bind input with `?`.
+- Inserts use an explicit column list **without** `team_id` and either `VALUES` or `SELECT`. Hum supplies the ID on each row. `ON CONFLICT(team_id, …) DO NOTHING` can handle a local duplicate. Create the root row before setting a scope.
+- Updates and deletes need a `WHERE` clause. Hum groups it before adding the workspace filter, even with `OR`. A scope cannot be changed, and ownership columns cannot be reassigned.
+- The same rules apply to static SQL, typed builders and each statement in a batch. Generated bindings count toward the [statement limits](#transactions). Unsupported forms such as comma joins, derived tables, `UNION`, `UPDATE FROM` and conflict updates fail the transaction, even if the handler ignores the error. Simplify the SQL rather than removing the provider.
+
+This is an application guard for accidental omissions, not database row-level security. Review schema changes, functions, views, triggers, cascades and any code that runs before authorization or on a different connection. Unscoped apps, account directories and migrations do not inherit a workspace filter.
+
 ## Match a tenant and its local key {#tenant-joins}
 
 A feature note belongs to the pair `(brand_id, item_id)`. Joining only on `item_id` would return another brand's note. Combine two typed equalities with `.and(...)` to place **both** in the join's `ON` clause:

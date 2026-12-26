@@ -259,6 +259,7 @@ fn authorize_workspace(db: &Database, req: &Request, pattern: &str) -> Result<Op
         Access::Owner if txt(&space, "role") != "owner" => return Err(err(req, 403, "Only the workspace owner can do that.")),
         _ => {}
     }
+    db.scope_workspace("triage_workspaces", num(&space, "id"))?;
     Ok(Some(ContextValue::Row(space)))
 }
 fn manages(space: &Json) -> bool { matches!(txt(space, "role"), "owner" | "admin") }
@@ -284,18 +285,19 @@ fn new_workspace(db: &mut Database, req: &Request) -> Reply {
     let rows = db.query("SELECT next_id - 1 AS id FROM triage_sequence LIMIT 1", vec![])?;
     let team = num(&rows[0], "id");
     db.execute("INSERT INTO triage_workspaces(id,name,next_issue,seats) VALUES (?,?,1,1)", vec![Json::u32(team), Json::string(input.name)])?;
-    db.execute("INSERT INTO triage_members(team_id,account,role) VALUES (?,?,'owner')", vec![Json::u32(team), Json::string(user)])?;
-    admin_event(db, req, team, "Workspace created", user)?;
-    billing::start(db, req, team)?;
+    db.scope_workspace("triage_workspaces", team)?;
+    db.execute("INSERT INTO triage_members(account,role) VALUES (?,'owner')", vec![Json::string(user)])?;
+    admin_event(db, req, "Workspace created", user)?;
+    billing::start(db, req)?;
     if api(req) { Ok(Response::json(201, Json::object(vec![("id", Json::u32(team)), ("name", Json::string(input.name)), ("role", Json::string("owner"))]))) }
     else { Ok(Response::redirect(&workspace_path(team))) }
 }
 // Keep attribution after removal; both identities are full account IDs, never display names.
-fn admin_event(db: &mut Database, req: &Request, team: u32, event: &str, subject: &str) -> Result<(), Response> {
-    if db.execute("UPDATE triage_workspaces SET admin_revision = admin_revision + 1 WHERE id = ? AND admin_revision < 2147483646", vec![Json::u32(team)])? != 1 {
+fn admin_event(db: &mut Database, req: &Request, event: &str, subject: &str) -> Result<(), Response> {
+    if db.execute("UPDATE triage_workspaces SET admin_revision = admin_revision + 1 WHERE admin_revision < 2147483646", vec![])? != 1 {
         return Err(err(req, 409, "No administrative activity numbers remain."));
     }
-    if db.execute("INSERT INTO triage_admin_activity(team_id,revision,actor,event,subject,recorded) SELECT id,admin_revision,?,?,?,CAST(CURRENT_TIMESTAMP AS TEXT) FROM triage_workspaces WHERE id = ?", vec![Json::string(account(req)?), Json::string(event), Json::string(subject), Json::u32(team)])? != 1 {
+    if db.execute("INSERT INTO triage_admin_activity(revision,actor,event,subject,recorded) SELECT admin_revision,?,?,?,CAST(CURRENT_TIMESTAMP AS TEXT) FROM triage_workspaces", vec![Json::string(account(req)?), Json::string(event), Json::string(subject)])? != 1 {
         return Err(err(req, 500, "Could not record the administrative change."));
     }
     Ok(())
@@ -307,7 +309,7 @@ fn change_seat(db: &mut Database, req: &Request, space: &Json, change: SeatChang
         SeatChange::Reserve => quota.reserve(1).ok_or_else(|| err(req, 409, "All 24 team seats are reserved. Cancel an unused invitation first."))?,
         SeatChange::Release => quota.release(1).filter(|q| q.used() >= 1).ok_or_else(|| err(req, 409, "The owner's seat must remain reserved."))?,
     };
-    if db.execute("UPDATE triage_workspaces SET seats = ? WHERE id = ? AND seats = ?", vec![Json::u32(next.used()), Json::u32(num(space, "id")), Json::u32(quota.used())])? != 1 {
+    if db.execute("UPDATE triage_workspaces SET seats = ? WHERE seats = ?", vec![Json::u32(next.used()), Json::u32(quota.used())])? != 1 {
         return Err(err(req, 409, "The seat count changed. Reload workspace admin before trying again."));
     }
     Ok(())
@@ -319,10 +321,10 @@ fn delegate(db: &mut Database, req: &Request, grant: bool) -> Reply {
     let team = team_id(req)?;
     let who = bind::<Recipient>(req)?.account;
     let (old, new, event) = if grant { (0, 1, "Admin access granted") } else { (1, 0, "Admin access revoked") };
-    if db.execute("UPDATE triage_members SET delegated = ? WHERE team_id = ? AND account = ? AND role = 'member' AND delegated = ?", vec![Json::u32(new), Json::u32(team), Json::string(who), Json::u32(old)])? != 1 {
+    if db.execute("UPDATE triage_members SET delegated = ? WHERE account = ? AND role = 'member' AND delegated = ?", vec![Json::u32(new), Json::string(who), Json::u32(old)])? != 1 {
         return Err(err(req, 409, if grant { "Choose an accepted member who is not already an admin." } else { "Choose a delegated workspace admin." }));
     }
-    admin_event(db, req, team, event, who)?;
+    admin_event(db, req, event, who)?;
     Ok(admin_receipt(req, team))
 }
 fn invite(db: &mut Database, req: &Request) -> Reply {
@@ -330,10 +332,10 @@ fn invite(db: &mut Database, req: &Request) -> Reply {
     let team = num(space, "id");
     let who = bind::<Recipient>(req)?.account;
     change_seat(db, req, space, SeatChange::Reserve)?;
-    if db.execute("INSERT INTO triage_members(team_id,account,role) VALUES (?,?,'invited') ON CONFLICT(team_id,account) DO NOTHING", vec![Json::u32(team), Json::string(who)])? != 1 {
+    if db.execute("INSERT INTO triage_members(account,role) VALUES (?,'invited') ON CONFLICT(team_id,account) DO NOTHING", vec![Json::string(who)])? != 1 {
         return Err(err(req, 409, "This account already has a seat or an invitation."));
     }
-    admin_event(db, req, team, "Invitation sent", who)?;
+    admin_event(db, req, "Invitation sent", who)?;
     if api(req) { Ok(Response::json(201, Json::object(vec![("account", Json::string(who)), ("role", Json::string("invited"))]))) }
     else { Ok(admin_receipt(req, team)) }
 }
@@ -341,11 +343,11 @@ fn cancel(db: &mut Database, req: &Request) -> Reply {
     let space = workspace(req)?;
     let team = num(space, "id");
     let who = bind::<Recipient>(req)?.account;
-    if db.execute("DELETE FROM triage_members WHERE team_id = ? AND account = ? AND role = 'invited'", vec![Json::u32(team), Json::string(who)])? != 1 {
+    if db.execute("DELETE FROM triage_members WHERE account = ? AND role = 'invited'", vec![Json::string(who)])? != 1 {
         return Err(err(req, 404, "Pending invitation not found."));
     }
     change_seat(db, req, space, SeatChange::Release)?;
-    admin_event(db, req, team, "Invitation canceled", who)?;
+    admin_event(db, req, "Invitation canceled", who)?;
     Ok(admin_receipt(req, team))
 }
 fn remove_member(db: &mut Database, req: &Request) -> Reply {
@@ -354,10 +356,10 @@ fn remove_member(db: &mut Database, req: &Request) -> Reply {
     let who = bind::<Recipient>(req)?.account;
     // Do not orphan open work, delete an owner, or rewrite past activity. The
     // composite foreign key also protects against a simultaneous reassignment.
-    let changed = db.execute("DELETE FROM triage_members WHERE team_id = ? AND account = ? AND role = 'member' AND delegated = 0 AND NOT EXISTS (SELECT 1 FROM triage_issues WHERE team_id = ? AND assignee = ? LIMIT 1)", vec![Json::u32(team), Json::string(who), Json::u32(team), Json::string(who)])?;
+    let changed = db.execute("DELETE FROM triage_members WHERE account = ? AND role = 'member' AND delegated = 0 AND NOT EXISTS (SELECT 1 FROM triage_issues WHERE assignee = ? LIMIT 1)", vec![Json::string(who), Json::string(who)])?;
     if changed != 1 { return Err(err(req, 409, "Only ordinary members with no assigned issues can be removed. Clear assignments and revoke any admin access first.")); }
     change_seat(db, req, space, SeatChange::Release)?;
-    admin_event(db, req, team, "Member removed", who)?;
+    admin_event(db, req, "Member removed", who)?;
     Ok(admin_receipt(req, team))
 }
 fn accept(db: &mut Database, req: &Request) -> Reply {
@@ -367,23 +369,24 @@ fn accept(db: &mut Database, req: &Request) -> Reply {
     if db.execute("UPDATE triage_members SET role = 'member' WHERE team_id = ? AND account = ? AND role = 'invited'", vec![Json::u32(team), Json::string(who)])? != 1 {
         return Err(err(req, 404, "Pending invitation not found."));
     }
-    admin_event(db, req, team, "Invitation accepted", who)?;
+    db.scope_workspace("triage_workspaces", team)?;
+    admin_event(db, req, "Invitation accepted", who)?;
     if api(req) { Ok(Response::empty(204)) } else { Ok(Response::redirect(&workspace_path(team))) }
 }
-fn roster(db: &Database, team: u32, pending: bool) -> Result<Vec<Json>, Response> {
-    db.query("SELECT account,CASE WHEN delegated = 1 THEN 'admin' ELSE role END AS role FROM triage_members WHERE team_id = ? AND (? = 1 OR role <> 'invited') ORDER BY account LIMIT 24", vec![Json::u32(team), Json::u32(if pending { 1 } else { 0 })])
+fn roster(db: &Database, pending: bool) -> Result<Vec<Json>, Response> {
+    db.query("SELECT account,CASE WHEN delegated = 1 THEN 'admin' ELSE role END AS role FROM triage_members WHERE ? = 1 OR role <> 'invited' ORDER BY account LIMIT 24", vec![Json::u32(if pending { 1 } else { 0 })])
 }
 fn members(db: &Database, req: &Request) -> Reply {
     let space = workspace(req)?;
-    let rows = roster(db, num(space, "id"), api(req) && manages(space))?;
+    let rows = roster(db, api(req) && manages(space))?;
     if api(req) { Ok(Response::json(200, Json::object(vec![("members", Json::Array(rows))]))) } else { Ok(pages::members(req, space, &rows)) }
 }
 fn dashboard(db: &Database, req: &Request) -> Reply {
     let space = workspace(req)?;
     let team = num(space, "id");
     let cursor = before(req, &["before"])?;
-    let people = roster(db, team, true)?;
-    let mut log = db.query("SELECT revision,actor,event,subject,recorded FROM triage_admin_activity WHERE team_id = ? AND revision < ? ORDER BY revision DESC LIMIT 13", vec![Json::u32(team), Json::u32(cursor)])?;
+    let people = roster(db, true)?;
+    let mut log = db.query("SELECT revision,actor,event,subject,recorded FROM triage_admin_activity WHERE revision < ? ORDER BY revision DESC LIMIT 13", vec![Json::u32(cursor)])?;
     let next = next_page(&mut log, "revision");
     if api(req) { Ok(Response::json(200, Json::object(vec![("id", Json::u32(team)), ("name", Json::string(txt(space, "name"))), ("role", Json::string(txt(space, "role"))), ("seats_used", Json::u32(num(space, "seats"))), ("seat_limit", Json::u32(SEAT_LIMIT)), ("members", Json::Array(people)), ("activity", Json::Array(log)), ("next_before", next_json(next))]))) }
     else { Ok(pages::dashboard(req, space, &people, &log, next)) }
@@ -415,13 +418,13 @@ fn title_pattern(term: &str) -> Json {
 // tests titles within that range before LIMIT; ordinary browsing never runs LIKE.
 macro_rules! queue_sql {
     ($filter:literal) => { (queue_sql!($filter, ""), queue_sql!($filter, " AND lower(title) LIKE lower(?) ESCAPE '!'")) };
-    ($filter:literal, $search:literal) => { concat!("SELECT id,title,status,assignee,revision FROM triage_issues WHERE team_id = ? AND id < ?", $filter, $search, " ORDER BY id DESC LIMIT 13") };
+    ($filter:literal, $search:literal) => { concat!("SELECT id,title,status,assignee,revision FROM triage_issues WHERE id < ?", $filter, $search, " ORDER BY id DESC LIMIT 13") };
 }
 fn queue(db: &Database, req: &Request) -> Reply {
     let space = workspace(req)?;
     let cursor = before(req, &["status", "scope", "q", "before"])?;
     let filters = InboxFilters::read(req)?;
-    let mut params = vec![Json::u32(num(space, "id")), Json::u32(cursor)];
+    let mut params = vec![Json::u32(cursor)];
     if filters.status != "all" { params.push(Json::string(filters.status)); }
     if filters.scope == "mine" { params.push(Json::string(account(req)?)); }
     let (browse, search) = match (filters.status == "all", filters.scope) {
@@ -435,31 +438,30 @@ fn queue(db: &Database, req: &Request) -> Reply {
     let sql = if filters.term.is_empty() { browse } else { params.push(title_pattern(filters.term)); search };
     let mut rows = db.query(sql, params)?;
     let next = next_page(&mut rows, "id");
-    let meter = billing::state(db, req, num(space, "id"))?;
+    let meter = billing::state(db, req)?;
     if api(req) { Ok(Response::json(200, Json::object(vec![("issues", Json::Array(rows)), ("next_before", next_json(next)), ("usage", billing::usage(&meter))]))) }
     else { Ok(pages::queue(req, space, &rows, next, &filters, &meter)) }
 }
-fn issue_row(db: &Database, req: &Request, team: u32, issue: u32) -> Result<Json, Response> {
-    db.query("SELECT id,title,details,reporter,status,assignee,revision FROM triage_issues WHERE team_id = ? AND id = ?", vec![Json::u32(team), Json::u32(issue)])?.pop().ok_or_else(|| err(req, 404, "Issue not found."))
+fn issue_row(db: &Database, req: &Request, issue: u32) -> Result<Json, Response> {
+    db.query("SELECT id,title,details,reporter,status,assignee,revision FROM triage_issues WHERE id = ?", vec![Json::u32(issue)])?.pop().ok_or_else(|| err(req, 404, "Issue not found."))
 }
 fn detail(db: &Database, req: &Request) -> Reply {
     let space = workspace(req)?;
-    let team = num(space, "id");
     let issue = id(req, "issue")?;
-    let row = issue_row(db, req, team, issue)?;
-    let mut log = db.query("SELECT revision,actor,event,status,assignee,recorded FROM triage_activity WHERE team_id = ? AND issue_id = ? AND revision < ? ORDER BY revision DESC LIMIT 13", vec![Json::u32(team), Json::u32(issue), Json::u32(before(req, &["before"])?)])?;
+    let row = issue_row(db, req, issue)?;
+    let mut log = db.query("SELECT revision,actor,event,status,assignee,recorded FROM triage_activity WHERE issue_id = ? AND revision < ? ORDER BY revision DESC LIMIT 13", vec![Json::u32(issue), Json::u32(before(req, &["before"])?)])?;
     let next = next_page(&mut log, "revision");
     if api(req) { Ok(Response::json(200, Json::object(vec![("issue", row), ("activity", Json::Array(log)), ("next_before", next_json(next))]))) }
-    else { Ok(pages::detail(req, space, &row, &roster(db, team, false)?, &log, next)) }
+    else { Ok(pages::detail(req, space, &row, &roster(db, false)?, &log, next)) }
 }
 fn discussion(db: &Database, req: &Request) -> Reply {
     let space = workspace(req)?;
-    let team = num(space, "id"); let issue = id(req, "issue")?;
-    let row = db.query("SELECT id,title FROM triage_issues WHERE team_id = ? AND id = ?", vec![Json::u32(team), Json::u32(issue)])?.pop().ok_or_else(|| err(req, 404, "Issue not found."))?;
+    let issue = id(req, "issue")?;
+    let row = db.query("SELECT id,title FROM triage_issues WHERE id = ?", vec![Json::u32(issue)])?.pop().ok_or_else(|| err(req, 404, "Issue not found."))?;
     show_discussion(db, req, space, &row, before(req, &["before"])?, None)
 }
 fn show_discussion(db: &Database, req: &Request, space: &Json, row: &Json, cursor: u32, draft: Option<&str>) -> Reply {
-    let mut rows = db.query("SELECT id,author,body,recorded FROM triage_comments WHERE team_id = ? AND issue_id = ? AND id < ? ORDER BY id DESC LIMIT 13", vec![Json::u32(num(space, "id")), Json::u32(num(row, "id")), Json::u32(cursor)])?;
+    let mut rows = db.query("SELECT id,author,body,recorded FROM triage_comments WHERE issue_id = ? AND id < ? ORDER BY id DESC LIMIT 13", vec![Json::u32(num(row, "id")), Json::u32(cursor)])?;
     let next = next_page(&mut rows, "id");
     if api(req) { Ok(Response::json(200, Json::object(vec![("comments", Json::Array(rows)), ("next_before", next_json(next))]))) }
     else { Ok(pages::discussion(req, space, row, &rows, next, draft)) }
@@ -472,7 +474,7 @@ fn append_comment(db: &mut Database, req: &Request) -> Reply {
     let team = num(space, "id"); let issue = id(req, "issue")?;
     // A missing issue is not an empty thread. Its composite key also scopes
     // number allocation, so another workspace's traffic cannot affect this one.
-    let row = db.query("SELECT i.id,i.title,COALESCE((SELECT MAX(c.id) FROM triage_comments c WHERE c.team_id = i.team_id AND c.issue_id = i.id),0) AS last_id FROM triage_issues i WHERE i.team_id = ? AND i.id = ?", vec![Json::u32(team), Json::u32(issue)])?.pop().ok_or_else(|| err(req, 404, "Issue not found."))?;
+    let row = db.query("SELECT i.id,i.title,COALESCE((SELECT MAX(c.id) FROM triage_comments c WHERE c.issue_id = i.id),0) AS last_id FROM triage_issues i WHERE i.id = ?", vec![Json::u32(issue)])?.pop().ok_or_else(|| err(req, 404, "Issue not found."))?;
     let author = account(req)?;
     let note = if api(req) { req.bind_json::<Comment>()? } else {
         let form = req.form().ok_or_else(|| err(req, 415, "Submit the comment as a form."))?;
@@ -487,35 +489,35 @@ fn append_comment(db: &mut Database, req: &Request) -> Reply {
     let last = num(&row, "last_id");
     if last >= MAX - 1 { return Err(comment_error(req, 409, "No comment numbers remain on this issue.")); }
     let n = last + 1;
-    if db.execute("INSERT INTO triage_comments(team_id,issue_id,id,author,body,recorded) VALUES (?,?,?,?,?,CAST(CURRENT_TIMESTAMP AS TEXT)) ON CONFLICT(team_id,issue_id,id) DO NOTHING", vec![Json::u32(team), Json::u32(issue), Json::u32(n), Json::string(author), Json::String(note.body)])? != 1 {
+    if db.execute("INSERT INTO triage_comments(issue_id,id,author,body,recorded) VALUES (?,?,?,?,CAST(CURRENT_TIMESTAMP AS TEXT)) ON CONFLICT(team_id,issue_id,id) DO NOTHING", vec![Json::u32(issue), Json::u32(n), Json::string(author), Json::String(note.body)])? != 1 {
         return Err(comment_error(req, 409, pages::COMMENT_CONFLICT));
     }
     if api(req) {
-        let row = db.query("SELECT id,author,body,recorded FROM triage_comments WHERE team_id = ? AND issue_id = ? AND id = ?", vec![Json::u32(team), Json::u32(issue), Json::u32(n)])?.pop().ok_or_else(|| err(req, 500, "Could not read the saved comment."))?;
+        let row = db.query("SELECT id,author,body,recorded FROM triage_comments WHERE issue_id = ? AND id = ?", vec![Json::u32(issue), Json::u32(n)])?.pop().ok_or_else(|| err(req, 500, "Could not read the saved comment."))?;
         Ok(Response::json(201, row))
     } else { Ok(Response::redirect(&format!("{}/comments#comments", issue_path(team, issue)))) }
 }
-fn record(db: &mut Database, team: u32, issue: u32, who: &str, event: &str, opened: Json) -> Result<(), Response> {
+fn record(db: &mut Database, issue: u32, who: &str, event: &str, opened: Json) -> Result<(), Response> {
     // Openings use the meter's timestamp even if the month changed during the write.
-    let rows = db.execute("INSERT INTO triage_activity(team_id,issue_id,revision,actor,event,status,assignee,recorded) SELECT team_id,id,revision,?,?,status,assignee,COALESCE(?,CAST(CURRENT_TIMESTAMP AS TEXT)) FROM triage_issues WHERE team_id = ? AND id = ?", vec![Json::string(who), Json::string(event), opened, Json::u32(team), Json::u32(issue)])?;
+    let rows = db.execute("INSERT INTO triage_activity(issue_id,revision,actor,event,status,assignee,recorded) SELECT id,revision,?,?,status,assignee,COALESCE(?,CAST(CURRENT_TIMESTAMP AS TEXT)) FROM triage_issues WHERE id = ?", vec![Json::string(who), Json::string(event), opened, Json::u32(issue)])?;
     if rows != 1 { return Err(Response::error(500, "Could not record the issue revision.")); }
     Ok(())
 }
 fn receipt(db: &Database, req: &Request, team: u32, issue: u32, code: u16) -> Reply {
-    if api(req) { Ok(Response::json(code, issue_row(db, req, team, issue)?)) } else { Ok(Response::redirect(&issue_path(team, issue))) }
+    if api(req) { Ok(Response::json(code, issue_row(db, req, issue)?)) } else { Ok(Response::redirect(&issue_path(team, issue))) }
 }
 fn new_issue(db: &mut Database, req: &Request) -> Reply {
     let team = team_id(req)?;
     let d = bind::<Draft>(req)?;
-    let opened = billing::reserve_issue(db, req, team)?;
-    if db.execute("UPDATE triage_workspaces SET next_issue = next_issue + 1 WHERE id = ? AND next_issue < 2147483647", vec![Json::u32(team)])? != 1 {
+    let opened = billing::reserve_issue(db, req)?;
+    if db.execute("UPDATE triage_workspaces SET next_issue = next_issue + 1 WHERE next_issue < 2147483647", vec![])? != 1 {
         return Err(err(req, 409, "No issue numbers remain in this workspace."));
     }
-    let seq = db.query("SELECT next_issue - 1 AS id FROM triage_workspaces WHERE id = ?", vec![Json::u32(team)])?;
+    let seq = db.query("SELECT next_issue - 1 AS id FROM triage_workspaces", vec![])?;
     let issue = num(&seq[0], "id");
     let who = account(req)?;
-    db.execute("INSERT INTO triage_issues(team_id,id,title,details,reporter,status,revision) VALUES (?,?,?,?,?,'open',1)", vec![Json::u32(team), Json::u32(issue), Json::string(d.title), Json::String(d.details), Json::string(who)])?;
-    record(db, team, issue, who, "Opened the issue", opened)?;
+    db.execute("INSERT INTO triage_issues(id,title,details,reporter,status,revision) VALUES (?,?,?,?,'open',1)", vec![Json::u32(issue), Json::string(d.title), Json::String(d.details), Json::string(who)])?;
+    record(db, issue, who, "Opened the issue", opened)?;
     receipt(db, req, team, issue, 201)
 }
 fn submitted(req: &Request, reply: Reply) -> Response {
@@ -526,11 +528,11 @@ fn update(db: &mut Database, req: &Request) -> Response { submitted(req, change(
 fn change(db: &mut Database, req: &Request) -> Reply {
     let team = team_id(req)?;
     let issue = id(req, "issue")?;
-    let row = issue_row(db, req, team, issue)?;
+    let row = issue_row(db, req, issue)?;
     let edit = bind::<Edit>(req)?;
     if edit.revision != num(&row, "revision") || edit.revision >= MAX - 1 { return Err(pages::stale(req)); }
     if txt(&row, "status") == "closed" && edit.status == "active" { return Err(err(req, 422, "Reopen a resolved issue before moving it into progress.")); }
-    if !edit.assignee.is_empty() && db.query("SELECT 1 AS present FROM triage_members WHERE team_id = ? AND account = ? AND role IN ('member','owner')", vec![Json::u32(team), Json::string(edit.assignee)])?.is_empty() {
+    if !edit.assignee.is_empty() && db.query("SELECT 1 AS present FROM triage_members WHERE account = ? AND role IN ('member','owner')", vec![Json::string(edit.assignee)])?.is_empty() {
         return Err(err(req, 422, "Assign this issue to an active workspace member."));
     }
     let event = if txt(&row, "status") != edit.status {
@@ -539,8 +541,8 @@ fn change(db: &mut Database, req: &Request) -> Reply {
     else if txt(&row, "title") != edit.draft.title || txt(&row, "details") != edit.draft.details { "Edited issue details" }
     else { return receipt(db, req, team, issue, 200); };
     let assignee = if edit.assignee.is_empty() { Json::Null } else { Json::string(edit.assignee) };
-    let changed = db.execute("UPDATE triage_issues SET title = ?, details = ?, status = ?, assignee = ?, revision = revision + 1 WHERE team_id = ? AND id = ? AND revision = ? AND revision < 2147483646", vec![Json::string(edit.draft.title), Json::String(edit.draft.details), Json::string(edit.status), assignee, Json::u32(team), Json::u32(issue), Json::u32(edit.revision)])?;
+    let changed = db.execute("UPDATE triage_issues SET title = ?, details = ?, status = ?, assignee = ?, revision = revision + 1 WHERE id = ? AND revision = ? AND revision < 2147483646", vec![Json::string(edit.draft.title), Json::String(edit.draft.details), Json::string(edit.status), assignee, Json::u32(issue), Json::u32(edit.revision)])?;
     if changed != 1 { return Err(pages::stale(req)); }
-    record(db, team, issue, account(req)?, event, Json::Null)?;
+    record(db, issue, account(req)?, event, Json::Null)?;
     receipt(db, req, team, issue, 200)
 }

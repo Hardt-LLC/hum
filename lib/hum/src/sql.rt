@@ -1,4 +1,9 @@
 //! One revocable handle per dispatch, over the worker pipe or a native session.
+mod scope;
+#[cfg(test)]
+mod scope_tests;
+
+use std::borrow::CowStr;
 use crate::{Json, Response, Router};
 use crate::jobs::{Dispatcher, Job, JOB_MIGRATIONS};
 use crate::query::{Assignment, Migration, Model, Predicate, Select, Statement, Table};
@@ -24,16 +29,38 @@ pub struct Database {
     pub(crate) backend: Backend,
     pub(crate) read_only: bool,
     pub(crate) calls: Cell<u32>,
+    workspace: Cell<Option<scope::Workspace>>,
 }
 
 impl Database {
-    pub fn new() -> Self { Self { blocked: Rc::new(Cell::new(true)), backend: Backend::Hosted, read_only: true, calls: Cell::new(0) } }
+    pub fn new() -> Self { Self::handle(Rc::new(Cell::new(true)), Backend::Hosted, true) }
+
+    pub(crate) fn handle(blocked: Rc<Cell<bool>>, backend: Backend, read_only: bool) -> Self {
+        Self { blocked, backend, read_only, calls: Cell::new(0), workspace: Cell::new(None) }
+    }
+
+    /// After authorization, restrict the rest of this transaction to root.id
+    /// and team_id on every other table. The scope cannot be changed or cleared.
+    pub fn scope_workspace(&self, root: &'static str, team: u32) -> Result<(), Response> {
+        if !self.blocked.get() && self.workspace.get().is_none() {
+            if let Some(scope) = scope::Workspace::new(root, team) {
+                self.workspace.set(Some(scope));
+                return Ok(());
+            }
+        }
+        self.blocked.set(true);
+        Err(sql_error())
+    }
 
     // Leave the capability blocked until the specific operation has validated its reply.
-    fn charge(&self, write: bool, sql: &str, params: &[Json]) -> Option<()> {
+    fn prepare<'a>(&self, write: bool, sql: &'a str, params: &mut Vec<Json>) -> Option<CowStr<'a>> {
         if self.blocked.replace(true) { return None; }
-        self.calls.set(crate::dispatch::statement(self.calls.get(), self.read_only, write, sql.len(), params.len())?);
-        Some(())
+        let source: CowStr<'a> = match self.workspace.get() {
+            Some(scope) => scope.compile(sql, params, write)?.into(),
+            None => sql.into(),
+        };
+        self.calls.set(crate::dispatch::statement(self.calls.get(), self.read_only, write, source.len(), params.len())?);
+        Some(source)
     }
 
     fn call(&self, op: &str, sql: &str, params: Vec<Json>) -> Option<Json> {
@@ -61,12 +88,12 @@ impl Database {
         Json::parse(payload.strip_suffix('\n')?)
     }
 
-    fn read_rows(&self, sql: &str, params: Vec<Json>) -> Option<Vec<Json>> {
-        self.charge(false, sql, &params)?;
+    fn read_rows(&self, sql: &str, mut params: Vec<Json>) -> Option<Vec<Json>> {
+        let sql = self.prepare(false, sql, &mut params)?;
         let rows = if let Backend::Postgres(lease) = &self.backend {
-            lease.query(self.read_only, sql, &params)?
+            lease.query(self.read_only, &sql, &params)?
         } else {
-            let Json::Array(rows) = self.call("query", sql, params)? else { return None; };
+            let Json::Array(rows) = self.call("query", &sql, params)? else { return None; };
             rows
         };
         if rows.len() > 256 { return None; }
@@ -74,11 +101,11 @@ impl Database {
         Some(rows)
     }
 
-    fn write_rows(&mut self, sql: &str, params: Vec<Json>, typed: bool) -> Result<u32, Response> {
-        self.charge(true, sql, &params).ok_or_else(sql_error)?;
+    fn write_rows(&mut self, sql: &str, mut params: Vec<Json>, typed: bool) -> Result<u32, Response> {
+        let sql = self.prepare(true, sql, &mut params).ok_or_else(sql_error)?;
         let count = if let Backend::Postgres(lease) = &self.backend {
-            lease.execute(sql, &params, typed)
-        } else { self.call("execute", sql, params).and_then(|value| value.as_u32()) };
+            lease.execute(&sql, &params, typed)
+        } else { self.call("execute", &sql, params).and_then(|value| value.as_u32()) };
         let count = count.ok_or_else(sql_error)?;
         self.blocked.set(false);
         Ok(count)
@@ -109,8 +136,24 @@ impl Database {
         Ok(counts)
     }
 
-    fn batch(&self, writes: &[(&'static str, Vec<Json>)]) -> Option<Vec<u32>> {
+    fn batch(&self, writes: &[(&str, Vec<Json>)]) -> Option<Vec<u32>> {
         if writes.is_empty() || writes.len() > 16 { return None; }
+        let Some(scope) = self.workspace.get() else { return self.send_batch(writes); };
+        // Validate the entire pipeline before issuing any mutation. Caller-owned
+        // arguments stay unchanged, even if a later statement is rejected.
+        let mut sources = Vec::with_capacity(writes.len());
+        let mut scoped = Vec::with_capacity(writes.len());
+        for (sql, values) in writes {
+            if values.len() >= 64 { return None; }
+            let mut params = values.clone();
+            sources.push(scope.compile(sql, &mut params, true)?);
+            scoped.push(("", params));
+        }
+        for (entry, sql) in scoped.iter_mut().zip(sources.iter()) { entry.0 = sql.as_str(); }
+        self.send_batch(&scoped)
+    }
+
+    fn send_batch(&self, writes: &[(&str, Vec<Json>)]) -> Option<Vec<u32>> {
         for (sql, params) in writes {
             self.calls.set(crate::dispatch::statement(self.calls.get(), self.read_only, true, sql.len(), params.len())?);
         }
@@ -261,9 +304,8 @@ impl Router<Database> {
         // The dispatch retains the revocation handle even if a handler moves
         // the Database out of &mut state. Never reactivate a previous handle.
         let guard = Rc::new(Cell::new(false));
-        self.state.blocked = guard.clone();
-        self.state.calls.set(0);
-        self.state.read_only = matches!(request.split_once('\t'), Some(("GET" | "HEAD" | "OPTIONS", _)));
+        let read_only = matches!(request.split_once('\t'), Some(("GET" | "HEAD" | "OPTIONS", _)));
+        self.state = Database::handle(guard.clone(), Backend::Hosted, read_only);
         let response = match request.split_once('\t') {
             Some((op @ ("TICK" | "RESERVE" | "PERFORM"), args)) =>
                 jobs.and_then(|dispatcher| dispatcher.command(&mut self.state, op, args)),

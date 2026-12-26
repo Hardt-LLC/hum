@@ -1,0 +1,78 @@
+use super::scope::Workspace;
+use crate::{Database, Json, Response, Router};
+
+#[test]
+fn unsupported_sources_and_changes_of_ownership_are_rejected() {
+    assert!(Workspace::new("spaces", 0).is_none());
+    assert!(Workspace::new("main.spaces", 1).is_none());
+    let scope = Workspace::new("spaces", 7).unwrap();
+    for sql in [
+        "SELECT * FROM notes, contacts", "SELECT * FROM notes n, contacts c",
+        "SELECT * FROM notes n JOIN contacts c ON c.id = n.id, other o",
+        "SELECT * FROM main.notes", "SELECT * FROM 'notes'", "SELECT * FROM (SELECT * FROM notes) n",
+        "SELECT * FROM notes WHERE id IN other", "SELECT * FROM notes WHERE id NOT IN main.other",
+        "SELECT * FROM notes UNION SELECT * FROM other", "SELECT * FROM notes /* WHERE */",
+        "SELECT * FROM notes WHERE id = 1; SELECT * FROM other", "SELECT * FROM notes WHERE name = 'unfinished",
+        "SELECT * FROM notes WHERE id IN (TABLE other)", "SELECT * FROM notes WHERE id = (SELECT id FROM other, notes)",
+        "SELECT * FROM notes WHERE id IN (SELECT id FROM other) OR id IN other",
+        "SELECT * FROM notes WHERE EXISTS (SELECT 1 FROM other WHERE id IN third)",
+        "SELECT * FROM notes WHERE id = ?1", "SELECT * FROM notes WHERE id = ?",
+    ] { assert!(scope.compile(sql, &mut vec![], false).is_none(), "{}", sql); }
+    for sql in [
+        "UPDATE notes SET team_id = 2 WHERE id = 1", "UPDATE notes SET title = 'a', TEAM_ID = 2 WHERE id = 1",
+        "UPDATE spaces SET id = 2 WHERE id = 7", "UPDATE spaces SET rowid = 2 WHERE id = 7",
+        "UPDATE notes SET (title,team_id) = ('a',2) WHERE id = 1", "UPDATE notes SET title = other.name FROM other WHERE id = 1",
+        "UPDATE OR REPLACE notes SET id = 4 WHERE id = 1", "DELETE FROM notes USING other WHERE id = 1",
+        "DELETE FROM notes WHERE id = 1) OR (1 = 1", "DELETE FROM notes WHERE id = 1 -- ignored",
+        "DELETE FROM notes WHERE id = 1 RETURNING id", "DELETE FROM notes", "UPDATE notes SET title = 'all'",
+        "INSERT INTO notes(team_id,id) VALUES (2,1)", "INSERT INTO spaces(name) VALUES ('other')",
+        "INSERT INTO plans(rowid,name) VALUES (2,'other')", "INSERT INTO plans(_rowid_,name) VALUES (2,'other')",
+        "UPDATE plans SET oid = 2 WHERE id = 1", "INSERT INTO notes(id) SELECT id FROM notes UNION SELECT id FROM other",
+        "INSERT OR REPLACE INTO notes(id) VALUES (1)", "INSERT INTO notes(id) VALUES (1) ON CONFLICT(id) DO NOTHING",
+        "INSERT INTO notes(id) VALUES (1) ON CONFLICT(team_id,id) DO UPDATE SET team_id = 2",
+    ] { assert!(scope.compile(sql, &mut vec![], true).is_none(), "{}", sql); }
+}
+
+#[test]
+fn workspace_slots_share_the_binding_budget_and_follow_nested_inputs() {
+    let scope = Workspace::new("spaces", 7).unwrap();
+    let mut args = vec![Json::u32(1), Json::u32(2), Json::u32(3)];
+    scope.compile("SELECT ?, (SELECT COUNT(*) FROM replies WHERE id = ?) AS n, 'it''s ?' AS label FROM notes WHERE id = ?", &mut args, false).unwrap();
+    assert_eq!(Json::Array(args).encode(), "[1,7,2,7,3]");
+    let mut args = vec![Json::u32(1), Json::u32(2)];
+    scope.compile("INSERT INTO notes(id) VALUES (?),(?)", &mut args, true).unwrap();
+    assert_eq!(Json::Array(args).encode(), "[7,1,7,2]");
+    for n in [63,64] {
+        let sql = format!("SELECT id FROM notes WHERE id IN (?{})", ",?".repeat(n-1));
+        assert_eq!(scope.compile(&sql, &mut vec![Json::u32(1); n], false).is_some(), n == 63);
+    }
+}
+
+#[test]
+fn ignored_scope_changes_and_unsafe_batches_cannot_commit_or_taint_the_next_request() {
+    let mut app = Router::new(Database::new());
+    app.post("/switch", |db, _| {
+        assert!(db.scope_workspace("spaces", 1).is_ok());
+        let _ = db.scope_workspace("spaces", 2);
+        Response::empty(204)
+    });
+    app.post("/batch", |db, _| {
+        assert!(db.scope_workspace("spaces", 1).is_ok());
+        let _ = db.execute_batch(&[("UPDATE notes SET team_id = 2 WHERE id = 1", vec![])]);
+        Response::empty(204)
+    });
+    app.post("/builder", |db, _| {
+        assert!(db.scope_workspace("spaces", 1).is_ok());
+        let notes = crate::query::Table::new("notes");
+        let _ = db.insert(notes, vec![notes.integer("team_id").set(2)]);
+        Response::empty(204)
+    });
+    app.post("/next", |db, _| {
+        assert!(db.scope_workspace("spaces", 2).is_ok());
+        Response::empty(204)
+    });
+    assert_eq!(app.sql_request("POST\t/switch\t\t\t", None).status(), 500);
+    assert_eq!(app.sql_request("POST\t/batch\t\t\t", None).status(), 500);
+    assert_eq!(app.sql_request("POST\t/builder\t\t\t", None).status(), 500);
+    assert_eq!(app.sql_request("POST\t/next\t\t\t", None).status(), 204);
+}

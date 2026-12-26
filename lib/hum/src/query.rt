@@ -69,7 +69,7 @@ pub enum Migration<'a> {
 
 // PostgreSQL folds unquoted names and truncates them after 63 bytes. Admit
 // one canonical spelling so ownership and duplicate checks match both engines.
-fn identifier(s: &str) -> bool {
+pub(crate) fn identifier(s: &str) -> bool {
     let mut bytes = s.bytes();
     s.len() <= 63 && bytes.next().map_or(false, |b| b.is_ascii_lowercase() || b == b'_') &&
         bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_') &&

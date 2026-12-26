@@ -9,8 +9,8 @@ pub(super) const TEAM_CAPTURE_CENTS: u32 = 2500;
 pub(super) fn limit(plan: &str) -> u32 {
     match plan { "starter" => 20, "team" => 200, "legacy" => MAX - 1, _ => 0 }
 }
-pub(super) fn state(db: &Database, req: &Request, team: u32) -> Result<Json, Response> {
-    let row = db.query("SELECT s.plan,s.status,s.revision,CAST(CURRENT_TIMESTAMP AS TEXT) AS opened,SUBSTRING(CAST(CURRENT_TIMESTAMP AS TEXT),1,7) AS period,COALESCE(u.issues_used,0) AS issues_used FROM triage_subscriptions s LEFT JOIN triage_usage u ON u.team_id = s.team_id AND u.period = SUBSTRING(CAST(CURRENT_TIMESTAMP AS TEXT),1,7) WHERE s.team_id = ?", vec![Json::u32(team)])?.pop().ok_or_else(|| err(req, 500, "Workspace subscription is missing."))?;
+pub(super) fn state(db: &Database, req: &Request) -> Result<Json, Response> {
+    let row = db.query("SELECT s.plan,s.status,s.revision,CAST(CURRENT_TIMESTAMP AS TEXT) AS opened,SUBSTRING(CAST(CURRENT_TIMESTAMP AS TEXT),1,7) AS period,COALESCE(u.issues_used,0) AS issues_used FROM triage_subscriptions s LEFT JOIN triage_usage u ON u.team_id = s.team_id AND u.period = SUBSTRING(CAST(CURRENT_TIMESTAMP AS TEXT),1,7)", vec![])?.pop().ok_or_else(|| err(req, 500, "Workspace subscription is missing."))?;
     if txt(&row, "period").as_bytes().get(4) != Some(&b'-') { return Err(err(req, 500, "Configure ISO dates for issue metering.")); }
     Ok(row)
 }
@@ -19,32 +19,32 @@ fn summary(row: &Json) -> Vec<(&'static str, Json)> {
     vec![("plan", Json::string(plan)), ("status", Json::string(txt(row, "status"))), ("period", Json::string(txt(row, "period"))), ("issues_used", Json::u32(num(row, "issues_used"))), ("issue_limit", Json::u32(limit(plan)))]
 }
 pub(super) fn usage(row: &Json) -> Json { Json::object(summary(row)) }
-pub(super) fn reserve_issue(db: &mut Database, req: &Request, team: u32) -> Result<Json, Response> {
-    let row = state(db, req, team)?;
+pub(super) fn reserve_issue(db: &mut Database, req: &Request) -> Result<Json, Response> {
+    let row = state(db, req)?;
     if txt(&row, "status") != "active" { return Err(err(req, 409, "Issue intake is paused. Ask the workspace owner to reactivate the subscription.")); }
     let used = num(&row, "issues_used");
     let next = Quota::new(used, limit(txt(&row, "plan"))).and_then(|q| q.reserve(1)).ok_or_else(|| err(req, 409, "This month's issue allowance is full. Change plans or wait for the next month."))?;
     let period = txt(&row, "period");
     let n = if used == 0 {
-        db.execute("INSERT INTO triage_usage(team_id,period,issues_used) VALUES (?,?,?) ON CONFLICT(team_id,period) DO NOTHING", vec![Json::u32(team), Json::string(period), Json::u32(next.used())])?
+        db.execute("INSERT INTO triage_usage(period,issues_used) VALUES (?,?) ON CONFLICT(team_id,period) DO NOTHING", vec![Json::string(period), Json::u32(next.used())])?
     } else {
-        db.execute("UPDATE triage_usage SET issues_used = ? WHERE team_id = ? AND period = ? AND issues_used = ?", vec![Json::u32(next.used()), Json::u32(team), Json::string(period), Json::u32(used)])?
+        db.execute("UPDATE triage_usage SET issues_used = ? WHERE period = ? AND issues_used = ?", vec![Json::u32(next.used()), Json::string(period), Json::u32(used)])?
     };
     if n != 1 { return Err(err(req, 409, "Another issue took this unit. Reload the inbox before submitting again.")); }
     Ok(Json::string(txt(&row, "opened")))
 }
-fn subscription_event(db: &mut Database, req: &Request, team: u32, event: &str) -> Result<(), Response> {
-    if db.execute("INSERT INTO triage_billing_activity(team_id,revision,actor,event,plan,status,recorded) SELECT team_id,revision,?,?,plan,status,CAST(CURRENT_TIMESTAMP AS TEXT) FROM triage_subscriptions WHERE team_id = ?", vec![Json::string(account(req)?), Json::string(event), Json::u32(team)])? != 1 { return Err(err(req, 500, "Could not record the subscription change.")); }
+fn subscription_event(db: &mut Database, req: &Request, event: &str) -> Result<(), Response> {
+    if db.execute("INSERT INTO triage_billing_activity(revision,actor,event,plan,status,recorded) SELECT revision,?,?,plan,status,CAST(CURRENT_TIMESTAMP AS TEXT) FROM triage_subscriptions", vec![Json::string(account(req)?), Json::string(event)])? != 1 { return Err(err(req, 500, "Could not record the subscription change.")); }
     Ok(())
 }
-pub(super) fn start(db: &mut Database, req: &Request, team: u32) -> Result<(), Response> {
-    db.execute("INSERT INTO triage_subscriptions(team_id,plan,status,revision) VALUES (?,'starter','active',1)", vec![Json::u32(team)])?;
-    subscription_event(db, req, team, "Subscription started")
+pub(super) fn start(db: &mut Database, req: &Request) -> Result<(), Response> {
+    db.execute("INSERT INTO triage_subscriptions(plan,status,revision) VALUES ('starter','active',1)", vec![])?;
+    subscription_event(db, req, "Subscription started")
 }
 fn stale(req: &Request) -> Response { err(req, 409, "Billing changed. Reload workspace billing before submitting again.") }
-fn advance(db: &mut Database, req: &Request, team: u32, row: &Json, expected: u32, plan: &str, status: &str) -> Result<(), Response> {
+fn advance(db: &mut Database, req: &Request, row: &Json, expected: u32, plan: &str, status: &str) -> Result<(), Response> {
     let rev = Revision::advance(num(row, "revision"), expected).map_err(|_| stale(req))?;
-    if rev.next() >= MAX || db.execute("UPDATE triage_subscriptions SET revision = ?,plan = ?,status = ? WHERE team_id = ? AND revision = ?", vec![Json::u32(rev.next()), Json::string(plan), Json::string(status), Json::u32(team), Json::u32(rev.observed())])? != 1 { return Err(stale(req)); }
+    if rev.next() >= MAX || db.execute("UPDATE triage_subscriptions SET revision = ?,plan = ?,status = ? WHERE revision = ?", vec![Json::u32(rev.next()), Json::string(plan), Json::string(status), Json::u32(rev.observed())])? != 1 { return Err(stale(req)); }
     Ok(())
 }
 fn receipt(req: &Request, team: u32) -> Response {
@@ -64,14 +64,14 @@ impl<'a> Bind<'a> for Subscription<'a> {
 pub(super) fn change_subscription(db: &mut Database, req: &Request) -> Reply {
     let team = team_id(req)?;
     let input = bind::<Subscription>(req)?;
-    let row = state(db, req, team)?;
+    let row = state(db, req)?;
     if input.revision != num(&row, "revision") { return Err(stale(req)); }
     let old = txt(&row, "plan");
     if input.plan == "legacy" && old != "legacy" { return Err(err(req, 409, "Legacy capacity is reserved for upgraded workspaces.")); }
     if Quota::new(num(&row, "issues_used"), limit(input.plan)).is_none() { return Err(err(req, 409, "This month's issue usage exceeds the selected plan. Choose a larger plan or change it next month.")); }
     if old != input.plan || txt(&row, "status") != input.status {
-        advance(db, req, team, &row, input.revision, input.plan, input.status)?;
-        subscription_event(db, req, team, "Subscription changed")?;
+        advance(db, req, &row, input.revision, input.plan, input.status)?;
+        subscription_event(db, req, "Subscription changed")?;
     }
     Ok(receipt(req, team))
 }
@@ -106,31 +106,31 @@ impl<'a> Bind<'a> for TeamActivation<'a> {
         Ok(Self { entry, payment: reference(&f, "payment")? })
     }
 }
-fn balance(db: &Database, req: &Request, team: u32, payment: &str) -> Result<Payment, Response> {
-    let row = db.query("SELECT authorized,captured,refunded FROM triage_billing_activity WHERE team_id = ? AND payment = ? ORDER BY revision DESC LIMIT 1", vec![Json::u32(team), Json::string(payment)])?.pop().ok_or_else(|| {
+fn balance(db: &Database, req: &Request, payment: &str) -> Result<Payment, Response> {
+    let row = db.query("SELECT authorized,captured,refunded FROM triage_billing_activity WHERE payment = ? ORDER BY revision DESC LIMIT 1", vec![Json::string(payment)])?.pop().ok_or_else(|| {
         let message = "Payment authorization not found in this workspace.";
         if api(req) { Response::error(404, message) } else { pages::notice(req, 404, message, false) }
     })?;
     Payment::new(num(&row, "authorized"), num(&row, "captured"), num(&row, "refunded")).ok_or_else(|| err(req, 500, "Invalid stored payment totals."))
 }
 fn record_payment(db: &mut Database, req: &Request, team: u32, entry: &Authorization, payment: &str, operation: Operation) -> Reply {
-    let row = state(db, req, team)?;
+    let row = state(db, req)?;
     let plan = txt(&row, "plan"); let status = txt(&row, "status");
     let (plan, status, event, next) = match operation {
         Operation::Authorize => (plan, status, "Payment authorized", Some(Payment::authorize(entry.cents))),
-        Operation::Capture => (plan, status, "Payment captured", balance(db, req, team, payment)?.capture(entry.cents)),
-        Operation::Refund => (plan, status, "Payment refunded", balance(db, req, team, payment)?.refund(entry.cents)),
+        Operation::Capture => (plan, status, "Payment captured", balance(db, req, payment)?.capture(entry.cents)),
+        Operation::Refund => (plan, status, "Payment refunded", balance(db, req, payment)?.refund(entry.cents)),
         Operation::ActivateTeam => {
             if plan != "starter" { return Err(err(req, 409, "Paid Team activation is only available on Starter. No capture was recorded.")); }
-            ("team", "active", "Team activated with capture", balance(db, req, team, payment)?.capture(entry.cents))
+            ("team", "active", "Team activated with capture", balance(db, req, payment)?.capture(entry.cents))
         }
     };
     let sums = next.ok_or_else(|| err(req, 409, "The amount exceeds the remaining authorization or refundable balance."))?;
-    advance(db, req, team, &row, entry.revision, plan, status)?;
+    advance(db, req, &row, entry.revision, plan, status)?;
     // Reference uniqueness covers all operations, even across two authorizations
     // and after the client has fetched a fresh revision. Refunds never free
     // capture capacity: both lifetime counters come from the verified model.
-    if db.execute("INSERT INTO triage_billing_activity(team_id,revision,actor,event,plan,status,payment,reference,cents,authorized,captured,refunded,recorded) SELECT team_id,revision,?,?,plan,status,?,?,?,?,?,?,CAST(CURRENT_TIMESTAMP AS TEXT) FROM triage_subscriptions WHERE team_id = ? ON CONFLICT(team_id,reference) DO NOTHING", vec![Json::string(account(req)?), Json::string(event), Json::string(payment), Json::string(entry.reference), Json::u32(entry.cents), Json::u32(sums.authorized()), Json::u32(sums.captured()), Json::u32(sums.refunded()), Json::u32(team)])? != 1 {
+    if db.execute("INSERT INTO triage_billing_activity(revision,actor,event,plan,status,payment,reference,cents,authorized,captured,refunded,recorded) SELECT revision,?,?,plan,status,?,?,?,?,?,?,CAST(CURRENT_TIMESTAMP AS TEXT) FROM triage_subscriptions WHERE revision = ? ON CONFLICT(team_id,reference) DO NOTHING", vec![Json::string(account(req)?), Json::string(event), Json::string(payment), Json::string(entry.reference), Json::u32(entry.cents), Json::u32(sums.authorized()), Json::u32(sums.captured()), Json::u32(sums.refunded()), Json::u32(entry.revision + 1)])? != 1 {
         return Err(err(req, 409, "This external transaction reference has already been recorded in the workspace."));
     }
     Ok(receipt(req, team))
@@ -151,19 +151,18 @@ pub(super) fn activate_team(db: &mut Database, req: &Request) -> Reply {
     record_payment(db, req, team, &input.entry, input.payment, Operation::ActivateTeam)
 }
 macro_rules! history_sql {
-    ($filter:literal) => { concat!("SELECT revision,actor,event,plan,status,payment,reference,cents,authorized,captured,refunded,authorized - captured AS uncaptured,captured - refunded AS outstanding,recorded FROM triage_billing_activity WHERE team_id = ? AND revision < ?", $filter, " ORDER BY revision DESC LIMIT 13") };
+    ($filter:literal) => { concat!("SELECT revision,actor,event,plan,status,payment,reference,cents,authorized,captured,refunded,authorized - captured AS uncaptured,captured - refunded AS outstanding,recorded FROM triage_billing_activity WHERE revision < ?", $filter, " ORDER BY revision DESC LIMIT 13") };
 }
 pub(super) fn show(db: &Database, req: &Request) -> Reply {
     let space = workspace(req)?;
-    let team = num(space, "id");
     let cursor = before(req, &["before", "payment"])?;
     let q = req.query();
     let payment = if q.get("payment").is_some() { Some(q.single("payment").filter(|v| valid_reference(v)).ok_or_else(|| err(req, 400, "Use one valid payment reference."))?) } else { None };
-    let mut params = vec![Json::u32(team), Json::u32(cursor)];
+    let mut params = vec![Json::u32(cursor)];
     let sql = if let Some(key) = payment { params.push(Json::string(key)); history_sql!(" AND payment = ?") } else { history_sql!("") };
     let mut log = db.query(sql, params)?;
     let next = next_page(&mut log, "revision");
-    let row = state(db, req, team)?;
+    let row = state(db, req)?;
     if api(req) {
         let mut fields = summary(&row);
         fields.push(("revision", Json::u32(num(&row, "revision")))); fields.push(("activity", Json::Array(log))); fields.push(("next_before", next_json(next)));

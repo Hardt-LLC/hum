@@ -1,0 +1,251 @@
+//! A closed subset of Hum SQL. Only `source` can consume a table in a read;
+//! every other source shape is rejected, never passed through as raw SQL.
+use crate::Json;
+
+#[derive(Clone, Copy)]
+pub(super) struct Workspace {
+    root: &'static str,
+    team: u32,
+}
+
+impl Workspace {
+    pub(super) fn new(root: &'static str, team: u32) -> Option<Self> {
+        (team != 0 && crate::query::identifier(root)).then_some(Self { root, team })
+    }
+
+    fn key(self, table: &str) -> &'static str { if table == self.root { "id" } else { "team_id" } }
+
+    pub(super) fn compile(self, sql: &str, params: &mut Vec<Json>, write: bool) -> Option<String> {
+        if sql.len() > 8192 || params.len() >= 64 { return None; }
+        let input = sql.trim();
+        let input = input.strip_suffix(';').unwrap_or(input).trim_end();
+        let mut p = Parser { scope: self, input, token: lex(input)?, out: String::with_capacity(input.len() + 64), params, slot: 0 };
+        if !write { p.select(0, false)?; }
+        else if p.at("insert") { p.insert()?; }
+        else { p.mutate()?; }
+        if p.token.is_empty() && p.slot == p.params.len() && p.out.len() <= 8192 { Some(p.out) } else { None }
+    }
+}
+
+// Only simple identifiers and ordinary single-quoted strings. In particular,
+// comments, quoted table names, numbered slots and extra statements are not SQL
+// in this dialect. Do not interpret keywords or placeholders inside a string.
+fn lex(input: &str) -> Option<&str> {
+    let b = input.as_bytes();
+    let Some(&first) = b.first() else { return Some(""); };
+    let mut end = 1;
+    match first {
+        b'\'' => loop {
+            match *b.get(end)? {
+                b'\'' if b.get(end+1) == Some(&b'\'') => end += 2,
+                b'\'' => { end += 1; break; }
+                b'\\' | 0 => return None,
+                _ => end += 1,
+            }
+        },
+        b'a'..=b'z' | b'A'..=b'Z' | b'_' | b'0'..=b'9' => {
+            while end < b.len() && (b[end].is_ascii_alphanumeric() || b[end] == b'_') { end += 1; }
+            if b.get(end) == Some(&b'\'') { return None; }
+        }
+        b'?' if b.get(1).is_some_and(|c| c.is_ascii_digit() || *c == b'?') => return None,
+        b'-' if input.starts_with("--") => return None,
+        b'/' if input.starts_with("/*") => return None,
+        b'(' | b')' | b',' | b'.' | b'?' | b'=' | b'<' | b'>' | b'!' | b'+' | b'-' | b'*' | b'/' | b'%' | b'|' => {}
+        _ => return None,
+    }
+    Some(&input[..end])
+}
+
+struct Parser<'a, 'p> {
+    scope: Workspace,
+    input: &'a str,
+    token: &'a str,
+    out: String,
+    params: &'p mut Vec<Json>,
+    slot: usize,
+}
+
+impl<'a> Parser<'a, '_> {
+    fn at(&self, s: &str) -> bool { self.token.eq_ignore_ascii_case(s) }
+    fn one_of(&self, words: &[&str]) -> bool { words.iter().any(|s| self.at(s)) }
+
+    fn take(&mut self) -> Option<()> {
+        if self.token.is_empty() { return None; }
+        if self.token == "?" {
+            if self.slot == self.params.len() { return None; }
+            self.slot += 1;
+        }
+        let tail = &self.input[self.token.len()..];
+        let rest = tail.trim_start_matches(|c| matches!(c, ' ' | '\t' | '\n' | '\r'));
+        self.out.push_str(&self.input[..self.input.len() - rest.len()]);
+        self.input = rest;
+        self.token = lex(rest)?;
+        Some(())
+    }
+
+    fn expect(&mut self, word: &str) -> Option<()> {
+        if !self.at(word) { return None; }
+        self.take()
+    }
+
+    fn name(&mut self) -> Option<&'a str> {
+        let name = self.token;
+        if !crate::query::identifier(name) { return None; }
+        self.take()?;
+        Some(name)
+    }
+
+    fn bind(&mut self) -> Option<()> {
+        if self.params.len() == 64 { return None; }
+        self.params.insert(self.slot, Json::u32(self.scope.team));
+        self.slot += 1;
+        self.out.push('?');
+        Some(())
+    }
+
+    fn predicate(&mut self, table: &str) -> Option<()> {
+        self.out.push_str(table);
+        self.out.push('.');
+        self.out.push_str(self.scope.key(table));
+        self.out.push_str(" = ");
+        self.bind()
+    }
+
+    // Wrap each source separately, before aggregates, LIMIT and outer joins.
+    // The original name remains a valid qualifier unless the app supplied an alias.
+    fn source(&mut self) -> Option<()> {
+        self.out.push_str("(SELECT * FROM ");
+        let table = self.name()?;
+        self.out.push_str(" WHERE ");
+        self.predicate(table)?;
+        self.out.push_str(") ");
+        if self.at("as") { self.take()?; self.name()?; }
+        else if !self.boundary() && crate::query::identifier(self.token) { self.name()?; }
+        else { self.out.push_str("AS "); self.out.push_str(table); self.out.push(' '); }
+        Some(())
+    }
+
+    fn boundary(&self) -> bool {
+        self.one_of(&["from", "join", "left", "inner", "on", "where", "group", "having", "order", "limit", "offset"])
+    }
+
+    fn select(&mut self, depth: u8, inserting: bool) -> Option<()> {
+        self.expect("select")?;
+        if self.at("distinct") { self.take()?; }
+        if inserting { self.bind()?; self.out.push(','); }
+        self.list(depth)?;
+        self.expect("from")?;
+        self.source()?;
+        while self.one_of(&["join", "left", "inner"]) {
+            if !self.at("join") { self.take()?; }
+            self.expect("join")?;
+            self.source()?;
+            self.expect("on")?;
+            self.expr(depth)?;
+        }
+        if self.at("where") { self.take()?; self.expr(depth)?; }
+        if self.at("group") { self.take()?; self.expect("by")?; self.list(depth)?; }
+        if self.at("having") { self.take()?; self.expr(depth)?; }
+        if self.at("order") { self.take()?; self.expect("by")?; self.list(depth)?; }
+        if self.at("limit") { self.take()?; self.expr(depth)?; }
+        if self.at("offset") { self.take()?; self.expr(depth)?; }
+        Some(())
+    }
+
+    fn list(&mut self, depth: u8) -> Option<()> {
+        self.expr(depth)?;
+        while self.token == "," { self.take()?; self.expr(depth)?; }
+        Some(())
+    }
+
+    // Leave scalar type checking to the engine. Consume one expression, not
+    // another source, assignment or clause. SQLite's `IN table` is a subquery.
+    fn expr(&mut self, depth: u8) -> Option<()> {
+        if depth > 32 { return None; }
+        let start = self.input.len();
+        while !matches!(self.token, "" | ")" | ",") && !self.boundary() {
+            if self.token == "(" {
+                self.take()?;
+                if self.at("select") { self.select(depth + 1, false)?; }
+                else { self.list(depth + 1)?; }
+                self.expect(")")?;
+                continue;
+            }
+            if self.one_of(&["select", "table", "with", "union", "intersect", "except", "insert", "update", "delete",
+                              "into", "returning", "using", "values", "set", "conflict", "window", "for"]) { return None; }
+            let next = self.input[self.token.len()..].trim_start_matches(|c| matches!(c, ' ' | '\t' | '\n' | '\r'));
+            if self.at("in") && !next.starts_with('(') { return None; }
+            if next.starts_with('(') && (self.token.as_bytes()[0].is_ascii_alphabetic() || self.token.starts_with('_')) &&
+                !self.one_of(&["in", "exists", "not", "and", "or", "when", "then", "else", "cast", "coalesce", "nullif",
+                               "lower", "upper", "length", "substring", "substr", "trim", "abs", "count", "sum", "hum_sum", "min", "max", "avg"]) { return None; }
+            self.take()?;
+        }
+        (start != self.input.len()).then_some(())
+    }
+
+    // SQLite exposes an INTEGER PRIMARY KEY under these alternate names.
+    // A second spelling in an INSERT could override the supplied workspace ID.
+    fn writable(&mut self, key: &str) -> Option<()> {
+        let column = self.name()?;
+        (column != key && !matches!(column, "rowid" | "_rowid_" | "oid")).then_some(())
+    }
+
+    fn mutate(&mut self) -> Option<()> {
+        let update = self.at("update");
+        if update { self.take()?; } else { self.expect("delete")?; self.expect("from")?; }
+        let table = self.name()?;
+        if update {
+            self.expect("set")?;
+            loop {
+                self.writable(self.scope.key(table))?;
+                self.expect("=")?;
+                self.expr(0)?;
+                if self.token != "," { break; }
+                self.take()?;
+            }
+        }
+        self.expect("where")?;
+        self.out.push('(');
+        self.expr(0)?;
+        self.out.push_str(") AND ");
+        self.predicate(table)
+    }
+
+    fn insert(&mut self) -> Option<()> {
+        self.expect("insert")?;
+        self.expect("into")?;
+        if self.name()? == self.scope.root { return None; }
+        self.expect("(")?;
+        self.out.push_str("team_id,");
+        loop {
+            self.writable("team_id")?;
+            if self.token != "," { break; }
+            self.take()?;
+        }
+        self.expect(")")?;
+        if self.at("select") { self.select(0, true)?; }
+        else {
+            self.expect("values")?;
+            loop {
+                self.expect("(")?;
+                self.bind()?;
+                self.out.push(',');
+                self.list(0)?;
+                self.expect(")")?;
+                if self.token != "," { break; }
+                self.take()?;
+            }
+        }
+        if self.at("on") {
+            self.take()?;
+            self.expect("conflict")?;
+            self.expect("(")?;
+            self.expect("team_id")?;
+            while self.token == "," { self.take()?; self.name()?; }
+            self.expect(")")?;
+            self.expect("do")?;
+            self.expect("nothing")?;
+        }
+        Some(())
+    }
+}
