@@ -8,6 +8,8 @@
 
 > Read AGENTS.md. Make a private inbox for our team’s support requests. Show me a local preview with sample data. Check that another team can’t read or edit our requests, and tell me what you tested.
 
+In the private inbox starter, [new workspace pages and actions are owner-only by default](https://hardt-llc.github.io/hum/docs/triage.html#access). Tell the agent when to share one: “Let everyone on my team see the monthly report, but keep the download just for me.” Existing shared issues and comments stay shared.
+
 The agent runs `./hum doctor` and `./hum preview` in the project. Open the local link, create a throwaway account and workspace, then add a sample request. Ctrl+C discards the preview. Don’t share passwords, real requests or production credentials. [Setup guide](https://hardt-llc.github.io/hum/docs/index.html#private) · [What the checks cover](https://hardt-llc.github.io/hum/docs/triage.html#preview)
 
 From this checkout, `./hum new --triage ../inbox` creates the same project with [AGENTS.md](AGENTS.md). In that project, `./hum preview --check` rebuilds, checks the running app over HTTP and exits. Require exit code zero and JSON `ok: true`. Check `workspaceReads` and `workspaceWrites` for new routes, even without OpenAPI. The agent supplies [dummy inputs for new writes](https://hardt-llc.github.io/hum/docs/triage.html#preview-writes). Hum checks which team’s rows would change and rolls back each trial. Missing examples or failed checks stop the preview. Other starters and ordinary development commands do not run this gate.

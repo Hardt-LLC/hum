@@ -18,7 +18,12 @@ This is Rattle's Rust dialect, not Cargo. Use `./hum` in the project root. Follo
 - `app/src/pages.rt` and `app/app.css`: server-rendered forms and styling. Use `ui.text` for user content. `app/src/billing.rt` handles subscription and payment records, not a live payment processor.
 - `tests/triage.test.mjs`: HTTP examples with disposable data. `lib/hum/src/` and `host/` are framework code. Do not change authentication, the preview checks or the toolchain to make an app edit pass.
 
-Use the verified caller. Resolve `workspace(db, req)` before reading or changing team data, and `manager` or the explicit owner check for privileged actions. Scope every record lookup to the authorized team **and** record ID. Check HTML, JSON, lists, details and any new downloads on the server. Hiding a button is not authorization. Keep revision checks and the activity write in the same transaction.
+## Keep new features private
+
+- New workspace routes are **owner-only**, even for delegated admins. If the person doesn’t say who else needs access, keep that default and tell them. For example, “add a sales report” does not grant staff access. Ask before widening access.
+- Register each page, API and download with `:team`. The root `provide_route("workspace", authorize_workspace)` checks the current account and workspace role before the handler. Don’t remove it, bypass it or add a public exception. A route without `:team` is not a shortcut to public access.
+- If the person approves sharing, add only the exact method and full registered pattern to `workspace_access`: `Access::Manager` for the owner and delegated admins, `Access::Member` for all accepted members. Treat HTML and API routes, reads and writes separately. Never match a URL prefix or use a client-supplied role. Test both the allowed action and the nearest action that should stay private.
+- Use `let team = team_id(req)?;` or `let space = workspace(req)?;` for the verified workspace. No second membership query is needed. The guard does **not** rewrite SQL. Bind `team` in every query, including lists, joins, updates and deletes. For a single record also bind its ID. Keep revision checks and the activity write in the same transaction. Hiding a button is not authorization.
 
 ## Check and hand back
 

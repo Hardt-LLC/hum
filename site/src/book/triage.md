@@ -22,9 +22,30 @@ Create a throwaway account and workspace in your browser. The checks use their o
 
 **For coding agents.** Run `./hum preview --check` to rebuild, run the same checks and exit. Require a successful exit and a JSON result with `ok: true`. Review `workspaceReads` for GET patterns and `workspaceWrites` for method and pattern pairs. On failure, inspect `failed` and, when present, `method`, `route` and `reason`. A build failure can stop before JSON is available. Do not use a previous binary or start an anonymous server instead.
 
+## Who can use a new feature? {#access}
+
+**Only the workspace owner, unless you choose to share it.** For example, if you ask for a sales report, a teammate can still work on issues but cannot open the new report, even with its link. This includes delegated admins. To share just the page, tell your agent: “Let everyone on my team read the report. Keep the download and any changes just for me. Show me that you tested all three.”
+
+This default applies to **new routes in the current Triage starter**, on both hosted and native servers. Adding a field to an existing shared response does not make the field private. Other starters and older projects do not automatically gain these rules.
+
+**For coding agents.** Register a route with `:team` in `app/src/main.rt`. For example, this issue count is owner-only without a permission check in the handler:
+
+```rt Count issues in the authorized workspace
+app.try_read("/api/workspaces/:team/report", |db, req| {
+    let team = team_id(req)?;
+    let mut rows = db.query("SELECT COUNT(*) AS total FROM triage_issues WHERE team_id = ?", vec![Json::u32(team)])?;
+    Ok(Response::json(200, rows.pop().unwrap()))
+});
+```
+
+- The root [route provider](http.html#context) checks the verified account and current membership before the handler. `team_id(req)?` and `workspace(req)?` reuse that result. Always bind the team in SQL; the router cannot filter your rows.
+- For approved sharing only, add the exact method and registered pattern to `workspace_access`. Use `Access::Member` for accepted members or `Access::Manager` for the owner and delegated admins. HEAD follows GET. A read grant does not open writes, downloads or the corresponding HTML or API route.
+- New routes without `:team` are denied. The built-in welcome page, account directory, workspace creation and invitation acceptance have separate rules. Only the named invitee can accept a pending invitation.
+- Test the owner, member and delegated admin separately. The preview checks workspace isolation; it cannot infer who inside a workspace should have access.
+
 ## Check a new workspace page or API {#preview-reads}
 
-Hum asks the running SQL worker for its registered GET routes, including groups and routes without OpenAPI. The home page and workspace directory have separate checks. All other app GETs in this private starter must include `:team`. The preview supplies the test workspace and `:issue` numbers. Both owners must get 200 on their own sample and the request must reach the intended pattern. Return 404 to a nonmember. Keep the membership lookup and team filter in your handler.
+Hum asks the running SQL worker for its registered GET routes, including groups and routes without OpenAPI. The home page and workspace directory have separate checks. All other app GETs in this private starter must include `:team`. The preview supplies the test workspace and `:issue` numbers. Both owners must get 200 on their own sample and the request must reach the intended pattern. The [workspace access check](#access) returns 404 to a nonmember before the handler runs.
 
 If a new route needs more path parameters, create `app/preview.json` in the generated project (`examples/triage/preview.json` in a Hum checkout). For example, after registering a monthly report:
 

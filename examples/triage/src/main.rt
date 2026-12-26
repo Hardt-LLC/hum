@@ -43,6 +43,8 @@ fn main() -> std::io::Result<()> {
             Ok(ContextValue::Text(format!("{}{}", NATIVE_PREFIX, user)))
         });
     }
+    // Root policy covers every registration, including new routes outside these groups.
+    app.provide_route("workspace", authorize_workspace);
     app.try_read("/", home);
     app.try_read("/api/workspaces", home);
     for root in ["/workspaces", "/api/workspaces"] {
@@ -212,18 +214,58 @@ impl<'a> Bind<'a> for Edit<'a> {
     }
 }
 
-// Always resolve the verified caller's accepted membership before touching any issue or roster.
-fn workspace(db: &Database, req: &Request) -> Result<Json, Response> {
+enum Access { Welcome, Account, Member, Manager, Owner }
+
+// Grant broader access only to exact method + registered pattern pairs.
+// A new action, including a new verb on a shared page, is owner-only.
+fn workspace_access(method: &str, pattern: &str) -> Access {
+    let method = if method == "HEAD" { "GET" } else { method };
+    match (method, pattern) {
+        ("GET", "/") => Access::Welcome,
+        // Native mounts the embedded stylesheet on this router after registration.
+        ("GET", "/api/workspaces" | "/app.css") |
+        ("POST", "/workspaces" | "/api/workspaces" |
+                 "/workspaces/:team/accept" | "/api/workspaces/:team/accept") => Access::Account,
+
+        ("GET", "/workspaces/:team" | "/api/workspaces/:team/issues" |
+                "/workspaces/:team/members" | "/api/workspaces/:team/members" |
+                "/workspaces/:team/issues/:issue" | "/api/workspaces/:team/issues/:issue" |
+                "/workspaces/:team/issues/:issue/comments" | "/api/workspaces/:team/issues/:issue/comments") |
+        ("POST", "/workspaces/:team/issues" | "/api/workspaces/:team/issues" |
+                 "/workspaces/:team/issues/:issue/comments" | "/api/workspaces/:team/issues/:issue/comments" |
+                 "/workspaces/:team/issues/:issue/edit") |
+        ("PATCH", "/api/workspaces/:team/issues/:issue") => Access::Member,
+
+        ("GET", "/workspaces/:team/admin" | "/api/workspaces/:team/admin" |
+                "/workspaces/:team/billing" | "/api/workspaces/:team/billing") |
+        ("POST", "/workspaces/:team/invites" | "/api/workspaces/:team/invites" |
+                 "/workspaces/:team/cancel" | "/api/workspaces/:team/cancel" |
+                 "/workspaces/:team/remove" | "/api/workspaces/:team/remove") => Access::Manager,
+        _ => Access::Owner,
+    }
+}
+
+fn authorize_workspace(db: &Database, req: &Request, pattern: &str) -> Result<Option<ContextValue>, Response> {
+    let access = workspace_access(req.method(), pattern);
+    if matches!(access, Access::Welcome) { return Ok(None); }
     let user = account(req)?;
-    db.query("SELECT w.id,w.name,w.seats,CASE WHEN m.delegated = 1 THEN 'admin' ELSE m.role END AS role FROM triage_members m JOIN triage_workspaces w ON w.id = m.team_id WHERE m.account = ? AND m.team_id = ? AND m.role IN ('owner','member')", vec![Json::string(user), Json::u32(id(req, "team")?)])?.pop()
-        .ok_or_else(|| err(req, 404, "Workspace not found."))
+    // Acceptance checks the named invitee atomically in its conditional UPDATE.
+    if matches!(access, Access::Account) { return Ok(None); }
+    if req.params().get("team").is_none() { return Err(err(req, 404, "Workspace not found.")); }
+    let space = db.query("SELECT w.id,w.name,w.seats,CASE WHEN m.delegated = 1 THEN 'admin' ELSE m.role END AS role FROM triage_members m JOIN triage_workspaces w ON w.id = m.team_id WHERE m.account = ? AND m.team_id = ? AND m.role IN ('owner','member')", vec![Json::string(user), Json::u32(id(req, "team")?)])?.pop()
+        .ok_or_else(|| err(req, 404, "Workspace not found."))?;
+    match access {
+        Access::Manager if !manages(&space) => return Err(err(req, 403, "Workspace administration requires owner or admin access.")),
+        Access::Owner if txt(&space, "role") != "owner" => return Err(err(req, 403, "Only the workspace owner can do that.")),
+        _ => {}
+    }
+    Ok(Some(ContextValue::Row(space)))
 }
 fn manages(space: &Json) -> bool { matches!(txt(space, "role"), "owner" | "admin") }
-fn manager(db: &Database, req: &Request) -> Result<Json, Response> {
-    let space = workspace(db, req)?;
-    if !manages(&space) { return Err(err(req, 403, "Workspace administration requires owner or admin access.")); }
-    Ok(space)
+fn workspace(req: &Request) -> Result<&Json, Response> {
+    req.context().row("workspace").ok_or_else(|| err(req, 404, "Workspace not found."))
 }
+fn team_id(req: &Request) -> Result<u32, Response> { Ok(num(workspace(req)?, "id")) }
 fn home(db: &Database, req: &Request) -> Reply {
     if account_id(req).is_none() && !api(req) { return Ok(pages::welcome(req)); }
     let user = account(req)?;
@@ -274,9 +316,7 @@ fn admin_receipt(req: &Request, team: u32) -> Response {
     if api(req) { Response::empty(204) } else { Response::redirect(&format!("{}/admin", workspace_path(team))) }
 }
 fn delegate(db: &mut Database, req: &Request, grant: bool) -> Reply {
-    let space = workspace(db, req)?;
-    if txt(&space, "role") != "owner" { return Err(err(req, 403, "Only the owner can grant or revoke workspace admin access.")); }
-    let team = num(&space, "id");
+    let team = team_id(req)?;
     let who = bind::<Recipient>(req)?.account;
     let (old, new, event) = if grant { (0, 1, "Admin access granted") } else { (1, 0, "Admin access revoked") };
     if db.execute("UPDATE triage_members SET delegated = ? WHERE team_id = ? AND account = ? AND role = 'member' AND delegated = ?", vec![Json::u32(new), Json::u32(team), Json::string(who), Json::u32(old)])? != 1 {
@@ -286,10 +326,10 @@ fn delegate(db: &mut Database, req: &Request, grant: bool) -> Reply {
     Ok(admin_receipt(req, team))
 }
 fn invite(db: &mut Database, req: &Request) -> Reply {
-    let space = manager(db, req)?;
-    let team = num(&space, "id");
+    let space = workspace(req)?;
+    let team = num(space, "id");
     let who = bind::<Recipient>(req)?.account;
-    change_seat(db, req, &space, SeatChange::Reserve)?;
+    change_seat(db, req, space, SeatChange::Reserve)?;
     if db.execute("INSERT INTO triage_members(team_id,account,role) VALUES (?,?,'invited') ON CONFLICT(team_id,account) DO NOTHING", vec![Json::u32(team), Json::string(who)])? != 1 {
         return Err(err(req, 409, "This account already has a seat or an invitation."));
     }
@@ -298,25 +338,25 @@ fn invite(db: &mut Database, req: &Request) -> Reply {
     else { Ok(admin_receipt(req, team)) }
 }
 fn cancel(db: &mut Database, req: &Request) -> Reply {
-    let space = manager(db, req)?;
-    let team = num(&space, "id");
+    let space = workspace(req)?;
+    let team = num(space, "id");
     let who = bind::<Recipient>(req)?.account;
     if db.execute("DELETE FROM triage_members WHERE team_id = ? AND account = ? AND role = 'invited'", vec![Json::u32(team), Json::string(who)])? != 1 {
         return Err(err(req, 404, "Pending invitation not found."));
     }
-    change_seat(db, req, &space, SeatChange::Release)?;
+    change_seat(db, req, space, SeatChange::Release)?;
     admin_event(db, req, team, "Invitation canceled", who)?;
     Ok(admin_receipt(req, team))
 }
 fn remove_member(db: &mut Database, req: &Request) -> Reply {
-    let space = manager(db, req)?;
-    let team = num(&space, "id");
+    let space = workspace(req)?;
+    let team = num(space, "id");
     let who = bind::<Recipient>(req)?.account;
     // Do not orphan open work, delete an owner, or rewrite past activity. The
     // composite foreign key also protects against a simultaneous reassignment.
     let changed = db.execute("DELETE FROM triage_members WHERE team_id = ? AND account = ? AND role = 'member' AND delegated = 0 AND NOT EXISTS (SELECT 1 FROM triage_issues WHERE team_id = ? AND assignee = ? LIMIT 1)", vec![Json::u32(team), Json::string(who), Json::u32(team), Json::string(who)])?;
     if changed != 1 { return Err(err(req, 409, "Only ordinary members with no assigned issues can be removed. Clear assignments and revoke any admin access first.")); }
-    change_seat(db, req, &space, SeatChange::Release)?;
+    change_seat(db, req, space, SeatChange::Release)?;
     admin_event(db, req, team, "Member removed", who)?;
     Ok(admin_receipt(req, team))
 }
@@ -334,19 +374,19 @@ fn roster(db: &Database, team: u32, pending: bool) -> Result<Vec<Json>, Response
     db.query("SELECT account,CASE WHEN delegated = 1 THEN 'admin' ELSE role END AS role FROM triage_members WHERE team_id = ? AND (? = 1 OR role <> 'invited') ORDER BY account LIMIT 24", vec![Json::u32(team), Json::u32(if pending { 1 } else { 0 })])
 }
 fn members(db: &Database, req: &Request) -> Reply {
-    let space = workspace(db, req)?;
-    let rows = roster(db, num(&space, "id"), api(req) && manages(&space))?;
-    if api(req) { Ok(Response::json(200, Json::object(vec![("members", Json::Array(rows))]))) } else { Ok(pages::members(req, &space, &rows)) }
+    let space = workspace(req)?;
+    let rows = roster(db, num(space, "id"), api(req) && manages(space))?;
+    if api(req) { Ok(Response::json(200, Json::object(vec![("members", Json::Array(rows))]))) } else { Ok(pages::members(req, space, &rows)) }
 }
 fn dashboard(db: &Database, req: &Request) -> Reply {
-    let space = manager(db, req)?;
-    let team = num(&space, "id");
+    let space = workspace(req)?;
+    let team = num(space, "id");
     let cursor = before(req, &["before"])?;
     let people = roster(db, team, true)?;
     let mut log = db.query("SELECT revision,actor,event,subject,recorded FROM triage_admin_activity WHERE team_id = ? AND revision < ? ORDER BY revision DESC LIMIT 13", vec![Json::u32(team), Json::u32(cursor)])?;
     let next = next_page(&mut log, "revision");
-    if api(req) { Ok(Response::json(200, Json::object(vec![("id", Json::u32(team)), ("name", Json::string(txt(&space, "name"))), ("role", Json::string(txt(&space, "role"))), ("seats_used", Json::u32(num(&space, "seats"))), ("seat_limit", Json::u32(SEAT_LIMIT)), ("members", Json::Array(people)), ("activity", Json::Array(log)), ("next_before", next_json(next))]))) }
-    else { Ok(pages::dashboard(req, &space, &people, &log, next)) }
+    if api(req) { Ok(Response::json(200, Json::object(vec![("id", Json::u32(team)), ("name", Json::string(txt(space, "name"))), ("role", Json::string(txt(space, "role"))), ("seats_used", Json::u32(num(space, "seats"))), ("seat_limit", Json::u32(SEAT_LIMIT)), ("members", Json::Array(people)), ("activity", Json::Array(log)), ("next_before", next_json(next))]))) }
+    else { Ok(pages::dashboard(req, space, &people, &log, next)) }
 }
 struct InboxFilters<'a> { status: &'a str, scope: &'a str, term: &'a str }
 impl<'a> InboxFilters<'a> {
@@ -378,10 +418,10 @@ macro_rules! queue_sql {
     ($filter:literal, $search:literal) => { concat!("SELECT id,title,status,assignee,revision FROM triage_issues WHERE team_id = ? AND id < ?", $filter, $search, " ORDER BY id DESC LIMIT 13") };
 }
 fn queue(db: &Database, req: &Request) -> Reply {
-    let space = workspace(db, req)?;
+    let space = workspace(req)?;
     let cursor = before(req, &["status", "scope", "q", "before"])?;
     let filters = InboxFilters::read(req)?;
-    let mut params = vec![Json::u32(num(&space, "id")), Json::u32(cursor)];
+    let mut params = vec![Json::u32(num(space, "id")), Json::u32(cursor)];
     if filters.status != "all" { params.push(Json::string(filters.status)); }
     if filters.scope == "mine" { params.push(Json::string(account(req)?)); }
     let (browse, search) = match (filters.status == "all", filters.scope) {
@@ -395,28 +435,28 @@ fn queue(db: &Database, req: &Request) -> Reply {
     let sql = if filters.term.is_empty() { browse } else { params.push(title_pattern(filters.term)); search };
     let mut rows = db.query(sql, params)?;
     let next = next_page(&mut rows, "id");
-    let meter = billing::state(db, req, num(&space, "id"))?;
+    let meter = billing::state(db, req, num(space, "id"))?;
     if api(req) { Ok(Response::json(200, Json::object(vec![("issues", Json::Array(rows)), ("next_before", next_json(next)), ("usage", billing::usage(&meter))]))) }
-    else { Ok(pages::queue(req, &space, &rows, next, &filters, &meter)) }
+    else { Ok(pages::queue(req, space, &rows, next, &filters, &meter)) }
 }
 fn issue_row(db: &Database, req: &Request, team: u32, issue: u32) -> Result<Json, Response> {
     db.query("SELECT id,title,details,reporter,status,assignee,revision FROM triage_issues WHERE team_id = ? AND id = ?", vec![Json::u32(team), Json::u32(issue)])?.pop().ok_or_else(|| err(req, 404, "Issue not found."))
 }
 fn detail(db: &Database, req: &Request) -> Reply {
-    let space = workspace(db, req)?;
-    let team = num(&space, "id");
+    let space = workspace(req)?;
+    let team = num(space, "id");
     let issue = id(req, "issue")?;
     let row = issue_row(db, req, team, issue)?;
     let mut log = db.query("SELECT revision,actor,event,status,assignee,recorded FROM triage_activity WHERE team_id = ? AND issue_id = ? AND revision < ? ORDER BY revision DESC LIMIT 13", vec![Json::u32(team), Json::u32(issue), Json::u32(before(req, &["before"])?)])?;
     let next = next_page(&mut log, "revision");
     if api(req) { Ok(Response::json(200, Json::object(vec![("issue", row), ("activity", Json::Array(log)), ("next_before", next_json(next))]))) }
-    else { Ok(pages::detail(req, &space, &row, &roster(db, team, false)?, &log, next)) }
+    else { Ok(pages::detail(req, space, &row, &roster(db, team, false)?, &log, next)) }
 }
 fn discussion(db: &Database, req: &Request) -> Reply {
-    let space = workspace(db, req)?;
-    let team = num(&space, "id"); let issue = id(req, "issue")?;
+    let space = workspace(req)?;
+    let team = num(space, "id"); let issue = id(req, "issue")?;
     let row = db.query("SELECT id,title FROM triage_issues WHERE team_id = ? AND id = ?", vec![Json::u32(team), Json::u32(issue)])?.pop().ok_or_else(|| err(req, 404, "Issue not found."))?;
-    show_discussion(db, req, &space, &row, before(req, &["before"])?, None)
+    show_discussion(db, req, space, &row, before(req, &["before"])?, None)
 }
 fn show_discussion(db: &Database, req: &Request, space: &Json, row: &Json, cursor: u32, draft: Option<&str>) -> Reply {
     let mut rows = db.query("SELECT id,author,body,recorded FROM triage_comments WHERE team_id = ? AND issue_id = ? AND id < ? ORDER BY id DESC LIMIT 13", vec![Json::u32(num(space, "id")), Json::u32(num(row, "id")), Json::u32(cursor)])?;
@@ -428,8 +468,8 @@ fn comment_error(req: &Request, code: u16, message: &str) -> Response {
     if api(req) { Response::error(code, message) } else { pages::comment_problem(req, code, message) }
 }
 fn append_comment(db: &mut Database, req: &Request) -> Reply {
-    let space = workspace(db, req)?;
-    let team = num(&space, "id"); let issue = id(req, "issue")?;
+    let space = workspace(req)?;
+    let team = num(space, "id"); let issue = id(req, "issue")?;
     // A missing issue is not an empty thread. Its composite key also scopes
     // number allocation, so another workspace's traffic cannot affect this one.
     let row = db.query("SELECT i.id,i.title,COALESCE((SELECT MAX(c.id) FROM triage_comments c WHERE c.team_id = i.team_id AND c.issue_id = i.id),0) AS last_id FROM triage_issues i WHERE i.team_id = ? AND i.id = ?", vec![Json::u32(team), Json::u32(issue)])?.pop().ok_or_else(|| err(req, 404, "Issue not found."))?;
@@ -440,7 +480,7 @@ fn append_comment(db: &mut Database, req: &Request) -> Reply {
         // It is a precondition, never the source of authority or attribution.
         if form.single("form_account") != Some(author) { return Err(err(req, 409, pages::ACCOUNT_CHANGED)); }
         match req.bind_form::<CommentForm>().map_err(|e| pages::comment_problem(req, e.status(), COMMENT_HINT))? {
-            CommentForm::Review(draft) => return show_discussion(db, req, &space, &row, MAX, Some(draft)),
+            CommentForm::Review(draft) => return show_discussion(db, req, space, &row, MAX, Some(draft)),
             CommentForm::Post(note) => note,
         }
     };
@@ -465,8 +505,7 @@ fn receipt(db: &Database, req: &Request, team: u32, issue: u32, code: u16) -> Re
     if api(req) { Ok(Response::json(code, issue_row(db, req, team, issue)?)) } else { Ok(Response::redirect(&issue_path(team, issue))) }
 }
 fn new_issue(db: &mut Database, req: &Request) -> Reply {
-    let space = workspace(db, req)?;
-    let team = num(&space, "id");
+    let team = team_id(req)?;
     let d = bind::<Draft>(req)?;
     let opened = billing::reserve_issue(db, req, team)?;
     if db.execute("UPDATE triage_workspaces SET next_issue = next_issue + 1 WHERE id = ? AND next_issue < 2147483647", vec![Json::u32(team)])? != 1 {
@@ -485,8 +524,7 @@ fn submitted(req: &Request, reply: Reply) -> Response {
 }
 fn update(db: &mut Database, req: &Request) -> Response { submitted(req, change(db, req)) }
 fn change(db: &mut Database, req: &Request) -> Reply {
-    let space = workspace(db, req)?;
-    let team = num(&space, "id");
+    let team = team_id(req)?;
     let issue = id(req, "issue")?;
     let row = issue_row(db, req, team, issue)?;
     let edit = bind::<Edit>(req)?;

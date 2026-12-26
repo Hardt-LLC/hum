@@ -1091,6 +1091,72 @@ fn scoped_context_runs_before_binding_and_unwinds_without_lending_authority() {
 }
 
 #[test]
+fn route_provider_protects_unannotated_handlers_by_registered_pattern_and_method() {
+    use crate::Json;
+    let mut app = Router::new(0u32);
+    app.group("/teams/:team", |team| {
+        team.read("/about", |_, req| Response::empty(if req.context().row("team").is_none() { 200 } else { 409 }));
+        team.read("/:page", |_, req| {
+            let row = req.context().row("team").unwrap();
+            Response::text(200, row.get("name").unwrap().as_str().unwrap())
+        });
+    });
+    app.provide_route("team", |_, req, pattern| {
+        if pattern == "/teams/:team/about" && matches!(req.method(), "GET" | "HEAD") {
+            return Ok(None);
+        }
+        let team = req.params().single("team").unwrap();
+        if req.user() != Some(team) { return Err(Response::empty(404)); }
+        Ok(Some(ContextValue::Row(Json::object(vec![("name", Json::string(team))]))))
+    });
+    // The same URL is public for a read, but not a write. A capture value
+    // that happens to spell "about" must not grant access either.
+    app.post("/teams/:team/about", |total, _| { *total += 1; Response::empty(204) });
+    app.group("/teams/:team", |team| {
+        team.delete("/:page", |total, _| { *total += 1; Response::empty(204) });
+    });
+    assert_eq!(app.handle("GET", "/teams/lee/about", "", "").status(), 200);
+    assert_eq!(app.handle("HEAD", "/teams/lee/report?team=lee", "", "").status(), 404);
+    assert_eq!(app.receive("GET\t/teams/lee/report\tlee\t\t").unwrap().body(), "lee");
+    assert_eq!(app.receive("GET\t/teams/sam/report\tlee\t\t").unwrap().status(), 404);
+    assert_eq!(app.handle("POST", "/teams/lee/about", "", "").status(), 404);
+    assert_eq!(app.handle("DELETE", "/teams/lee/about", "", "").status(), 404);
+    assert_eq!(app.state, 0);
+    assert_eq!(app.receive("DELETE\t/teams/lee/about\tlee\t\t").unwrap().status(), 204);
+    assert_eq!(app.state, 1);
+}
+
+#[test]
+fn invalid_or_shadowed_rows_stop_dispatch_before_writes() {
+    use crate::Json;
+    let mut app = Router::new(0u32);
+    app.provide_route("record", |_, req, _| {
+        let row = match req.path() {
+            "/nested" => Json::object(vec![("list", Json::Array(vec![]))]),
+            "/duplicate" => Json::Object(vec![("id".to_string(), Json::u32(1)), ("id".to_string(), Json::u32(2))]),
+            "/wide" => Json::Object((0..17).map(|n| (n.to_string(), Json::Null)).collect()),
+            _ => Json::object(vec![("id", Json::string(req.text().unwrap()))]),
+        };
+        Ok(Some(ContextValue::Row(row)))
+    });
+    app.post("/:item", |count, req| {
+        *count += 1;
+        Response::text(200, req.context().row("record").unwrap().get("id").unwrap().as_str().unwrap())
+    });
+    app.group("/shadow", |group| {
+        group.provide("record", |_, _| Ok(ContextValue::U32(1)));
+        group.post("/", |count, _| { *count += 1; Response::empty(204) });
+    });
+    for path in ["/nested", "/duplicate", "/wide", "/shadow"] {
+        assert_eq!(app.handle("POST", path, "text/plain", "1").status(), 500);
+    }
+    assert_eq!(app.handle("POST", "/oversized", "text/plain", &"é".repeat(512)).status(), 500);
+    let limit = "é".repeat(511);
+    assert_eq!(app.handle("POST", "/accepted", "text/plain", &limit).body(), limit.as_str());
+    assert_eq!(app.state, 1);
+}
+
+#[test]
 fn context_rejects_overflow_and_shadowing_before_the_handler() {
     let mut app = Router::new(0u32);
     app.provide("tag", |_, req| Ok(ContextValue::Text(req.text().unwrap_or("").to_string())));
