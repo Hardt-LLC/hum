@@ -70,7 +70,7 @@ impl Database {
         payload.push(',');
         crate::json::write_string(&mut payload, sql);
         payload.push(',');
-        Json::Array(params).write_to(&mut payload);
+        crate::json::write_array(&mut payload, &params, crate::json::Output::Full);
         payload.push_str("]\n");
         self.exchange(payload)
     }
@@ -164,7 +164,7 @@ impl Database {
             payload.push('[');
             crate::json::write_string(&mut payload, sql);
             payload.push(',');
-            crate::json::write_array(&mut payload, params);
+            crate::json::write_array(&mut payload, params, crate::json::Output::Full);
             payload.push(']');
             if payload.len() > MAX_BYTES + 2 { return None; }
         }

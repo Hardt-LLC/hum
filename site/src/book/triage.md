@@ -282,6 +282,10 @@ If simultaneous posts conflict, choose **Review latest with draft**. This shows 
 
 ## Call the protected JSON API {#api}
 
+Hiding a note on the page doesn’t mean it’s absent from the data sent to the browser. Try asking your agent: “Show the request number and status to teammates. Put a made-up marker in the staff note and check that it never appears in their page, API response or download.”
+
+Hum [omits private JSON fields](http.html#private-fields) such as `internal_notes` and `accessToken` even inside lists. It cannot recognize a staff note copied into a public description. Use sample data and check the actual responses.
+
 Use the [native machine-key walkthrough](#native) for a native deployment. On the hosted server, use a signed-in client, the [release proxy](deployment.html#release), or configure [bearer access keys](state.html#keys) **instead of** local accounts for a separate API installation. To try keys, stop the server first, run `./hum key operator .hum/data/triage.keys` and save the printed key privately. Start with `HUM_KEYS=.hum/data/triage.keys HUM_DATABASE=.hum/data/key-inbox.sqlite ./hum serve`. In Bash:
 
 ```bash

@@ -12,6 +12,8 @@ In the private inbox starter, [new workspace pages and actions are owner-only by
 
 Workspace queries in this starter [automatically use the selected team](https://hardt-llc.github.io/hum/docs/sql.html#row-scope). If you own two inboxes, a report for one won’t count the other’s requests just because the agent forgot a filter.
 
+Hum also [omits common credential and internal fields from JSON responses](https://hardt-llc.github.io/hum/docs/http.html#private-fields). It checks field names, not the contents of notes. Tell the agent exactly what to share: “Show teammates the request number and status. Keep staff notes out of the page, API and downloads.”
+
 The agent runs `./hum doctor` and `./hum preview` in the project. Open the local link, create a throwaway account and workspace, then add a sample request. Ctrl+C discards the preview. Don’t share passwords, real requests or production credentials. [Setup guide](https://hardt-llc.github.io/hum/docs/index.html#private) · [What the checks cover](https://hardt-llc.github.io/hum/docs/triage.html#preview)
 
 From this checkout, `./hum new --triage ../inbox` creates the same project with [AGENTS.md](AGENTS.md). In that project, `./hum preview --check` rebuilds, checks the running app over HTTP and exits. Require exit code zero and JSON `ok: true`. Check `workspaceReads` and `workspaceWrites` for new routes, even without OpenAPI. The agent supplies [dummy inputs for new writes](https://hardt-llc.github.io/hum/docs/triage.html#preview-writes). Hum checks which team’s rows would change and rolls back each trial. Missing examples or failed checks stop the preview. Other starters and ordinary development commands do not run this gate.

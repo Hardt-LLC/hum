@@ -246,15 +246,17 @@ impl Response {
         Self::new(status, "text", text.to_string())
     }
 
+    /// Omit reserved credential and internal field names at every object depth.
+    /// Still select public fields explicitly: values and free text are not scanned.
     pub fn json(status: u16, value: Json) -> Self {
-        Self::new(status, "json", value.into_encoded())
+        Self::new(status, "json", value.into_response_body())
     }
 
     /// JSON intended to be pasted into a form. JSON already escapes C0;
     /// escape DEL and C1 too, rather than relaxing the form decoder.
     pub fn json_for_form(status: u16, value: Json) -> Self {
         use std::fmt::Write as FmtWrite;
-        let body = value.encode();
+        let body = value.into_response_body();
         let mut escaped = String::new();
         let mut start = 0;
         for (i, c) in body.char_indices() {

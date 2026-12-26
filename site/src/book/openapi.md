@@ -63,6 +63,8 @@ The operation includes `400` for malformed input and invalid path or query field
 
 A JSON success needs a `2xx` status that permits a body (not `204` or `205`). For a mutation with no representation, use `=> no_content, handler`. `Ok(())` produces an empty `204` and its OpenAPI response has no `content` member. This is distinct from a JSON response containing `null`.
 
+[Private JSON fields](http.html#private-fields) are omitted from response `properties` and `required`, including nested objects, just as they are from the reply. Request schemas are unchanged: a sign-in form can still require `password`. Prefer separate input and output types so private data never enters the response object.
+
 If a handler also returns plain text for a status already documented as JSON, use `open.also_response(422, "text/plain", ApiSchema::String, "Invalid fields or unavailable service")`. This sets the shared description and adds the text schema without dropping the JSON binding error. The other supported additional types are `text/html` and `application/octet-stream`. Register each status and each representation only once.
 
 Use `json:` for nested lists. A query string or URL-encoded form can bind scalars and repeated scalars, not arrays of arrays. Hum rejects incompatible declarations at startup, including `body:` routes that promise both formats.

@@ -9,6 +9,63 @@ const MAX_DEPTH: usize = 32;
 // objects still use a set so untrusted input cannot force quadratic work.
 const SMALL_OBJECT: usize = 8;
 
+/// Only the application response crosses the disclosure boundary. SQL, stored
+/// state, request schemas and general-purpose JSON encoding keep all fields.
+#[derive(Clone, Copy)]
+pub(crate) enum Output { Full, Response }
+
+impl Output {
+    pub(crate) fn hides(self, name: &str) -> bool {
+        if matches!(self, Self::Full) || name.len() < 3 { return false; }
+        let mut previous = "";
+        for part in name.split(|c: char| !c.is_ascii_alphabetic()) {
+            if part.is_empty() { continue; }
+            // Check the whole component first (including mixed case like "toKen"),
+            // then split camelCase and acronym boundaries such as "SSOToken".
+            if private_word(previous, part) { return true; }
+            let bytes = part.as_bytes();
+            let mut start = 0;
+            for i in 1..bytes.len() {
+                if bytes[i].is_ascii_uppercase() && (bytes[i-1].is_ascii_lowercase() ||
+                    bytes.get(i+1).is_some_and(|b| b.is_ascii_lowercase())) {
+                    let word = &part[start..i];
+                    if private_word(previous, word) { return true; }
+                    previous = word;
+                    start = i;
+                }
+            }
+            let last = &part[start..];
+            if start != 0 && private_word(previous, last) { return true; }
+            previous = last;
+        }
+        false
+    }
+}
+
+// Match words, not substrings ("secretary" and "authorized" are public).
+// Only fold short ASCII words. Long identifiers still get split into words.
+fn private_word(previous: &str, word: &str) -> bool {
+    let mut lower = [0u8; 16];
+    if word.len() > lower.len() { return false; }
+    for (i, b) in word.bytes().enumerate() { lower[i] = b.to_ascii_lowercase(); }
+    match &lower[..word.len()] {
+        b"password" | b"passwd" | b"pwd" | b"passphrase" | b"passcode" | b"passwordhash" | b"passworddigest" |
+        b"hashedpassword" | b"passwordsalt" | b"token" | b"tokens" | b"accesstoken" | b"refreshtoken" |
+        b"authtoken" | b"idtoken" | b"resettoken" | b"sessiontoken" | b"tokenhash" | b"jwt" | b"bearer" |
+        b"csrf" | b"xsrf" | b"otp" | b"totp" |
+        b"secret" | b"secrets" | b"secretkey" | b"clientsecret" | b"credential" | b"credentials" |
+        b"apikey" | b"accesskey" | b"authkey" | b"privatekey" | b"signingkey" | b"sessionkey" | b"sessionid" |
+        b"authorization" | b"cookie" | b"cookies" | b"setcookie" |
+        b"private" | b"internal" | b"admin" | b"adminonly" | b"isadmin" | b"superuser" | b"issuperuser" |
+        b"isstaff" | b"staffonly" | b"delegated" => true,
+        b"key" => ["api", "access", "auth", "signing", "session"].iter().any(|s| previous.eq_ignore_ascii_case(s)),
+        b"id" => previous.eq_ignore_ascii_case("session"),
+        b"staff" => previous.eq_ignore_ascii_case("is"),
+        b"only" => previous.eq_ignore_ascii_case("staff"),
+        _ => false,
+    }
+}
+
 /// The original spelling of a JSON number; only validated text gets stored.
 #[derive(Clone)]
 pub struct JsonNumber(NumberText);
@@ -93,19 +150,21 @@ impl Json {
         if reader.rest.is_empty() { Some(value) } else { None }
     }
 
-    pub(crate) fn into_encoded(self) -> std::borrow::CowStr<'static> {
+    pub(crate) fn into_response_body(self) -> std::borrow::CowStr<'static> {
         match self {
             Self::Number(number) => number.into_string().into(),
             Self::Null => "null".into(),
             Self::Bool(true) => "true".into(),
             Self::Bool(false) => "false".into(),
-            other => other.encode().into(),
+            other => other.encode_for(Output::Response).into(),
         }
     }
 
     /// Writes compact JSON. Even a manually assembled `Object` emits each name
     /// only once, using the same first-field-wins policy as `object` and `get`.
-    pub fn encode(&self) -> String {
+    pub fn encode(&self) -> String { self.encode_for(Output::Full) }
+
+    fn encode_for(&self, output: Output) -> String {
         let mut out = match self {
             Self::Null => return "null".to_string(),
             Self::Bool(value) => return if *value { "true".to_string() } else { "false".to_string() },
@@ -135,18 +194,18 @@ impl Json {
             },
             Self::Object(fields) => String::with_capacity(2 + fields.len().min(256) * 16),
         };
-        self.write_to(&mut out);
+        self.write_to(&mut out, output);
         out
     }
 
-    pub(crate) fn write_to(&self, out: &mut String) {
+    fn write_to(&self, out: &mut String, output: Output) {
         match self {
             Self::Null => out.push_str("null"),
             Self::Bool(value) => out.push_str(if *value { "true" } else { "false" }),
             Self::Number(number) => out.push_str(number.as_str()),
             Self::String(text) => write_string(out, text),
-            Self::Array(values) => write_array(out, values),
-            Self::Object(fields) => write_object(out, fields),
+            Self::Array(values) => write_array(out, values, output),
+            Self::Object(fields) => write_object(out, fields, output),
         }
     }
 
@@ -192,12 +251,12 @@ impl Json {
     }
 }
 
-pub(crate) fn write_array(out: &mut String, values: &[Json]) {
+pub(crate) fn write_array(out: &mut String, values: &[Json], output: Output) {
     out.push('[');
-    if !write_rows(out, values) {
+    if !write_rows(out, values, output) {
         for (i, value) in values.iter().enumerate() {
             if i != 0 { out.push(','); }
-            value.write_to(out);
+            value.write_to(out, output);
         }
     }
     out.push(']');
@@ -205,7 +264,7 @@ pub(crate) fn write_array(out: &mut String, values: &[Json]) {
 
 // Reuse the quoted names and separators of a repeated row shape. Check the
 // shape before allocating scratch space and bound it independently of row count.
-fn write_rows(out: &mut String, values: &[Json]) -> bool {
+fn write_rows(out: &mut String, values: &[Json], output: Output) -> bool {
     if values.len() < 4 { return false; }
     let Json::Object(keys) = &values[0] else { return false; };
     if keys.is_empty() || keys.len() > SMALL_OBJECT { return false; }
@@ -213,7 +272,10 @@ fn write_rows(out: &mut String, values: &[Json]) -> bool {
     if next.len() != keys.len() { return false; }
     let mut length = 0;
     for (i, (key, _)) in keys.iter().enumerate() {
-        if key.len() > 64 || key != &next[i].0 || keys[..i].iter().any(|(prior, _)| prior == key) { return false; }
+        // Only cache prefixes when every column is visible. Mixed shapes and
+        // rows with hidden columns go through the ordinary object writer.
+        if key.len() > 64 || key != &next[i].0 || output.hides(key) ||
+            keys[..i].iter().any(|(prior, _)| prior == key) { return false; }
         length += key.len() + 4;
     }
     let mut names = String::with_capacity(length);
@@ -240,43 +302,42 @@ fn write_rows(out: &mut String, values: &[Json]) -> bool {
                     match field {
                         Json::String(text) => write_string(out, text),
                         Json::Number(n) => out.push_str(n.as_str()),
-                        _ => field.write_to(out),
+                        _ => field.write_to(out, output),
                     }
                 }
                 out.push('}');
                 continue;
             }
         }
-        value.write_to(out);
+        value.write_to(out, output);
     }
     true
 }
 
-fn write_object(out: &mut String, fields: &[(String, Json)]) {
+fn write_object(out: &mut String, fields: &[(String, Json)], output: Output) {
     out.push('{');
     if fields.len() <= SMALL_OBJECT {
+        let start = out.len();
         for (i, (key, value)) in fields.iter().enumerate() {
-            if i != 0 {
-                if fields[..i].iter().any(|(previous, _)| previous == key) { continue; }
-                out.push(',');
-            }
+            if output.hides(key) || fields[..i].iter().any(|(previous, _)| previous == key) { continue; }
+            if out.len() != start { out.push(','); }
             write_string(out, key);
             out.push(':');
-            value.write_to(out);
+            value.write_to(out, output);
         }
-    } else { write_large_object(out, fields); }
+    } else { write_large_object(out, fields, output); }
     out.push('}');
 }
 
 // Keep the hash table and its cleanup out of the recursive scalar path.
-fn write_large_object(out: &mut String, fields: &[(String, Json)]) {
+fn write_large_object(out: &mut String, fields: &[(String, Json)], output: Output) {
     let mut seen = HashSet::with_capacity(fields.len());
-    for (i, (key, value)) in fields.iter().enumerate() {
-        if !seen.insert(key.as_str()) { continue; }
-        if i != 0 { out.push(','); }
+    for (key, value) in fields {
+        if output.hides(key) || !seen.insert(key.as_str()) { continue; }
+        if seen.len() > 1 { out.push(','); }
         write_string(out, key);
         out.push(':');
-        value.write_to(out);
+        value.write_to(out, output);
     }
 }
 
@@ -543,7 +604,7 @@ mod tests {
             let number = text.parse::<i64>().unwrap();
             assert_eq!(parsed, Json::i64(number));
             assert_eq!(parsed.as_i64(), Some(number));
-            assert_eq!(parsed.into_encoded().as_ref(), text);
+            assert_eq!(parsed.into_response_body().as_ref(), text);
         }
         assert_ne!(Json::parse("-0").unwrap(), Json::u32(0));
         assert_eq!(Json::safe_decimal("-9007199254740991"), Some(Json::i64(-9007199254740991)));

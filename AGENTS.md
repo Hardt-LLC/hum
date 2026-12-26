@@ -27,6 +27,13 @@ This is Rattle's Rust dialect, not Cargo. Use `./hum` in the project root. Follo
 - Inside a workspace, write `SELECT COUNT(*) AS total FROM triage_issues` with `vec![]` to count only this team's issues. Hum restricts each source, update and delete. Keep the record ID and revision in `WHERE`, bind values and write activity in the same transaction. For inserts omit `team_id`: Hum supplies it. New tables need `team_id INTEGER NOT NULL` and workspace-local keys and references.
 - Use plain table names, explicit `JOIN ... ON` and simple `WHERE` clauses. Unsupported SQL (including `UNION`, comma joins, changing `team_id` or unfiltered deletes) fails the transaction. Simplify the statement; never bypass the guard. Test with matching issue numbers in two workspaces, even when both have the same owner.
 
+## Return only what the caller may see
+
+- Choose the public fields before writing the query or response. Use explicit columns and a small `Json::object` or `ApiObject`, not `SELECT *`, a request echo or an entire account record. A workspace grant does not make every field public.
+- `Response::json`, typed JSON routes and `Response::json_for_form` omit reserved fields even inside lists. Examples: `password_hash`, `accessToken`, `api_key`, `is_admin`, `internal_notes`. Use `internal_` for staff-only data. Never rename private values to get them through the filter.
+- This checks names, not values. Free text, HTML, logs, files, channel messages and `Json::encode()` are **not** filtered. Never put a credential in a message or send hand-encoded JSON as text.
+- Test with made-up markers. Inspect the actual response, including nested lists, downloads and errors, not just the visible page. Check that only the intended fields arrive and no private marker appears. Do not print the data in your report.
+
 ## Check and hand back
 
 1. Run `./hum preview --check` after a change to rebuild and run the sample access checks without leaving a server running. Require exit code zero **and** JSON with `ok: true`. If missing or failed, stop, report the failing step and fix the cause. Never present an old build as verified.

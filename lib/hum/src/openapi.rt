@@ -1,5 +1,6 @@
 //! Snapshot registered HTTP operations into an OpenAPI document and a read-only explorer.
 use crate::{Attr, Data, Json, Page, Response, Router, Tag::*};
+use crate::json::Output;
 use std::collections::{BTreeMap, HashSet};
 use std::borrow::CowStr;
 
@@ -46,7 +47,7 @@ impl ApiSchema {
         match self { Self::Array(item) => item.scalar(), _ => self.scalar() }
     }
 
-    fn schema(&self) -> Json {
+    fn schema(&self, output: Output) -> Json {
         let mut fields = Vec::new();
         let kind = match self {
             Self::String => "string",
@@ -73,16 +74,17 @@ impl ApiSchema {
             }
             Self::Nullable(item) => {
                 let null = Json::object(vec![("type", Json::string("null"))]);
-                return Json::object(vec![("anyOf", Json::Array(vec![item.schema(), null]))]);
+                return Json::object(vec![("anyOf", Json::Array(vec![item.schema(output), null]))]);
             }
-            Self::Array(items) => { fields.push(("items", items.schema())); "array" }
+            Self::Array(items) => { fields.push(("items", items.schema(output))); "array" }
             Self::Object(properties) => {
                 let mut names = HashSet::new();
                 let mut props = Vec::with_capacity(properties.len());
                 let mut required = Vec::new();
                 for (name, schema, mandatory) in properties {
                     assert!(names.insert(*name), "duplicate API schema property");
-                    props.push((name.to_string(), schema.schema()));
+                    if output.hides(name) { continue; }
+                    props.push((name.to_string(), schema.schema(output)));
                     if *mandatory { required.push(Json::string(name)); }
                 }
                 fields.push(("properties", Json::Object(props)));
@@ -269,7 +271,7 @@ fn template(pattern: &str, anonymous: bool) -> String {
 
 fn content(media: &[&str], schema: &ApiSchema) -> Json {
     Json::Object(media.iter().map(|name| {
-        (name.to_string(), Json::object(vec![("schema", schema.schema())]))
+        (name.to_string(), Json::object(vec![("schema", schema.schema(Output::Full))]))
     }).collect())
 }
 
@@ -277,8 +279,8 @@ fn parameter(name: &str, location: &str, annotation: Option<&Parameter>) -> Json
     let mut fields = vec![("name", Json::string(name)), ("in", Json::string(location))];
     let (required, schema) = if let Some(p) = annotation {
         fields.push(("description", Json::string(p.description)));
-        (p.required, p.schema.schema())
-    } else { (true, ApiSchema::String.schema()) };
+        (p.required, p.schema.schema(Output::Full))
+    } else { (true, ApiSchema::String.schema(Output::Full)) };
     fields.push(("required", Json::Bool(required)));
     fields.push(("schema", schema));
     Json::object(fields)
@@ -307,9 +309,9 @@ fn operation(pattern: &str, canonical: &str, metadata: Option<&ApiOperation>) ->
             let mut response = vec![("description", Json::string(spec.description))];
             if let Some(schema) = &spec.json {
                 let mut types = Vec::with_capacity(1 + spec.additional.len());
-                types.push((JSON[0].to_string(), Json::object(vec![("schema", schema.schema())])));
+                types.push((JSON[0].to_string(), Json::object(vec![("schema", schema.schema(Output::Response))])));
                 for (name, other) in &spec.additional {
-                    types.push((name.to_string(), Json::object(vec![("schema", other.schema())])));
+                    types.push((name.to_string(), Json::object(vec![("schema", other.schema(Output::Full))])));
                 }
                 response.push(("content", Json::Object(types)));
             }
@@ -614,6 +616,40 @@ mod tests {
             assert_eq!(reply.status(), 422);
             assert_eq!(text(&Json::parse(reply.body()).unwrap(), "field"), field);
         }
+    }
+
+    #[test]
+    fn a_typed_password_input_remains_required_but_response_properties_are_public_only() {
+        #[derive(crate::ApiInput)]
+        struct Login { password: String }
+
+        #[derive(crate::ApiObject)]
+        struct Account { id: u32, password: String, internal_notes: Option<String> }
+
+        fn login(_: &mut (), input: Login) -> Result<Vec<Account>, Response> {
+            Ok(vec![Account { id: 7, password: input.password, internal_notes: Some("staff".to_string()) }])
+        }
+
+        let mut app = Router::new(());
+        let op = crate::api_route!(app, post, "/login", "Login", json: Login => 200, Vec<Account>, login);
+        app.openapi("Accounts", "1", vec![op]);
+        let reply = app.handle("POST", "/login", "application/json", r#"{"password":"sample"}"#);
+        assert_eq!(reply.status(), 200);
+        assert_eq!(reply.body(), r#"[{"id":7}]"#);
+        assert_eq!(app.handle("POST", "/login", "application/json", "{}").status(), 422);
+
+        let spec = Json::parse(app.handle("GET", "/openapi.json", "", "").body()).unwrap();
+        let op = spec.get("paths").unwrap().get("/login").unwrap().get("post").unwrap();
+        fn schema(body: &Json) -> &Json { body.get("content").unwrap().get("application/json").unwrap().get("schema").unwrap() }
+        let input = schema(op.get("requestBody").unwrap());
+        assert!(input.get("properties").unwrap().get("password").is_some());
+        assert_eq!(input.get("required").unwrap().encode(), r#"["password"]"#);
+        let output = schema(op.get("responses").unwrap().get("200").unwrap()).get("items").unwrap();
+        assert_eq!(output.get("required").unwrap().encode(), r#"["id"]"#);
+        let props = output.get("properties").unwrap();
+        assert!(props.get("id").is_some());
+        assert!(props.get("password").is_none());
+        assert!(props.get("internal_notes").is_none());
     }
 
     #[derive(crate::ApiInput)]

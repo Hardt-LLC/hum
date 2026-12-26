@@ -58,6 +58,61 @@ fn binding_keeps_sources_distinct_and_rejects_ambiguous_or_coerced_input() {
 }
 
 #[test]
+fn json_responses_drop_private_subtrees_without_changing_input_or_storage() {
+    use crate::Json;
+    let mut app = Router::new(String::new());
+    app.post("/account", |saved, req| {
+        let row = req.json().unwrap();
+        *saved = row.encode();
+        Response::json(201, row.clone())
+    });
+    let body = r#"{"PASSWORD_HASH":"stored","name":"Lee","profile":{"refresh\u0054oken":"one","internal_notes":{"visible":"no"},"role":"admin"},"items":[[{"Api-Key":"two","id":7}]],"isAdmin":true}"#;
+    let response = app.handle("POST", "/account", "application/json", body);
+    assert_eq!(response.status(), 201);
+    assert_eq!(response.body(), r#"{"name":"Lee","profile":{"role":"admin"},"items":[[{"id":7}]]}"#);
+    assert_eq!(Json::parse(&app.state), Json::parse(body));
+}
+
+#[test]
+fn private_fields_stay_hidden_across_repeated_rows_and_form_exports() {
+    use crate::Json;
+    let row = Json::parse(r#"{"token":"x","label":"a\u0085b","detail":{"clientSecret":"x","ok":true}}"#).unwrap();
+    let mut rows = vec![row; 4];
+    rows.push(Json::parse(r#"{"adminNote":"x","private_key":"x","session_id":"x","is_staff":true}"#).unwrap());
+    let response = Response::json_for_form(200, Json::Array(rows));
+    let public = r#"{"label":"a\u0085b","detail":{"ok":true}}"#;
+    assert_eq!(response.body(), format!("[{},{},{},{},{{}}]", public, public, public, public));
+
+    // Public columns can reuse their quoted prefixes. The values in those
+    // columns and a later row with a different shape still need filtering.
+    let mut rows = vec![Json::parse(r#"{"account":{"name":"Lee","password":"x"}}"#).unwrap(); 4];
+    rows.push(Json::parse(r#"{"label":"last","secret":"x"}"#).unwrap());
+    let reply = Response::json(200, Json::Array(rows));
+    let account = r#"{"account":{"name":"Lee"}}"#;
+    assert_eq!(reply.body(), format!(r#"[{},{},{},{},{{"label":"last"}}]"#, account, account, account, account));
+}
+
+#[test]
+fn private_fields_in_large_and_duplicate_objects_never_reach_error_responses() {
+    use crate::Json;
+    let mut fields = Vec::new();
+    for key in ["password", "newPassword", "passphrase", "hashed_password", "PASSWORDHASH", "apiKey",
+                "ACCESS_TOKEN", "accessToken", "reset-token", "tokenHash", "credential", "sessionKey",
+                "private", "admin_only", "internalId", "is_admin", "admin", "authorization", "set-cookie",
+                "api.secret", "SSOToken", "toKen", "token", "token", "delegated", "csrf", "otp",
+                "customerAuthenticationAccessToken", "auth_key", "staffOnly", "isSuperuser"] {
+        fields.push((key.to_string(), Json::string("never return this")));
+    }
+    for key in ["id", "authorized", "author", "session", "role", "revision", "secretary", "tokenizer", "administration", "공개"] {
+        fields.push((key.to_string(), Json::Bool(true)));
+    }
+    fields.push(("id".to_string(), Json::Bool(false)));
+    let response = Response::json(422, Json::Object(fields));
+    assert_eq!(response.status(), 422);
+    assert_eq!(response.body(), r#"{"id":true,"authorized":true,"author":true,"session":true,"role":true,"revision":true,"secretary":true,"tokenizer":true,"administration":true,"공개":true}"#);
+}
+
+#[test]
 fn absent_fields_default_but_ambiguous_and_null_values_never_do() {
     struct PageSize { size: u32, q: String }
     impl<'a> Bind<'a> for PageSize {
