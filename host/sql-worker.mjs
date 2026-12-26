@@ -3,13 +3,18 @@ import { createInterface } from 'node:readline';
 import { openDatabase } from './database.mjs';
 
 const input = createInterface({input: process.stdin, crlfDelay: Infinity});
-let db;
+let db, trialResult;
 try {
   for await (const line of input) {
     if (!db) {
       const [database, steps, expectedFile, reviewed] = JSON.parse(line);
+      if (process.argv[2] === '--preview' && database === ':memory:') {
+        ({trialResult} = await import('./triage-samples.mjs'));
+      }
       db = await openDatabase(database, steps, undefined, expectedFile, reviewed);
       console.log(JSON.stringify({ready:true, file:db.file}));
+    } else if (trialResult && line.startsWith('trial\t')) {
+      console.log(trialResult(db, Number(line.slice(6))));
     } else if (line === 'commit' || line === 'rollback') {
       console.log(db.finish(line === 'commit') ? 'committed' : 'discarded');
     } else {

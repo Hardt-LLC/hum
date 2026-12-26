@@ -30,7 +30,7 @@ function lane(worker, waiting) {
   return {worker, waiting, tail: Promise.resolve(), pending: 0, snapshot: undefined};
 }
 
-export async function startEngine(worker, decodeReply, {database, expectedFiles, reviewedMigrations, readers = 0, writers = 1, startPeer, startWorker, shared, observeDependencies}) {
+export async function startEngine(worker, decodeReply, {database, preview, expectedFiles, reviewedMigrations, readers = 0, writers = 1, startPeer, startWorker, shared, observeDependencies}) {
   const writeQueue = [], readQueue = [];
   let queued = 0;
   const writer = lane(worker, writeQueue), all = [writer], writePool = [writer], readPool = [];
@@ -81,7 +81,9 @@ export async function startEngine(worker, decodeReply, {database, expectedFiles,
       }
       return;
     }
-    slot.sql = startWorker({command: process.execPath, args: [fileURLToPath(new URL('./sql-worker.mjs', import.meta.url))],
+    const args = [fileURLToPath(new URL('./sql-worker.mjs', import.meta.url))];
+    if (preview) args.push('--preview');
+    slot.sql = startWorker({command: process.execPath, args,
       frameTimeoutMs: worker.frameTimeoutMs, idleTimeoutMs: 0, env: {NODE_EXTRA_CA_CERTS: process.env.NODE_EXTRA_CA_CERTS}});
     slot.sql.closed.then(retire);
     const setup = [database, worker.migrations, expectedFiles?.database];
@@ -137,6 +139,7 @@ export async function startEngine(worker, decodeReply, {database, expectedFiles,
     if (!await active()) throw error(401, 'Session expired.');
     if (shared && !shared.available) throw unavailable();
     const {sql, pg} = slot;
+    const trial = !read && preview?.trial;
     const start = trace ? performance.now() : 0;
     let reply, next, refused, deliver, transaction = false;
     try {
@@ -185,7 +188,7 @@ export async function startEngine(worker, decodeReply, {database, expectedFiles,
 
       // Once dispatched, the socket no longer owns this write. Finalize a file
       // or validate a publication before commit; notify subscribers only after it.
-      if (!read && reply.status < 400) {
+      if (!read && !trial && reply.status < 400) {
         try {
           const action = prepare(reply);
           if (action) deliver = await action;
@@ -195,7 +198,12 @@ export async function startEngine(worker, decodeReply, {database, expectedFiles,
         const commit = !refused && reply.status < 400;
         const before = trace?.measureSql ? performance.now() : 0;
         try {
-          if (pg) {
+          if (trial) {
+            // The local preview inspects both successful and refused writes.
+            // It never commits a trial, saves a file or publishes an event.
+            trial.result = await sql.exchange(`trial\t${trial.team}\n`, decodeText);
+            if (!['unchanged', 'scoped', 'outside'].includes(trial.result)) throw unavailable();
+          } else if (pg) {
             const committed = await bounded(pg.finish(commit));
             if (!pg.conflicted && committed !== commit) throw unavailable();
           } else {
@@ -212,7 +220,7 @@ export async function startEngine(worker, decodeReply, {database, expectedFiles,
         } finally {
           if (trace?.measureSql) {
             trace.finishMs = performance.now() - before;
-            trace.finishOperation = commit ? 'commit' : 'rollback';
+            trace.finishOperation = commit && !trial ? 'commit' : 'rollback';
           }
         }
       } else if (next !== undefined && next !== committed) {

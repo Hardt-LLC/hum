@@ -10,7 +10,7 @@ import { test } from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
 import { testClient } from '../host/testing.mjs';
 import { openSql } from '../host/sql.mjs';
-import { workspaceReadPath } from '../host/triage-reads.mjs';
+import { previewWrite, trialResult, workspacePath } from '../host/triage-samples.mjs';
 
 const pkg = existsSync(new URL('../host/new.mjs', import.meta.url)) ? 'examples/triage' : 'app';
 const spaces = '/api/workspaces';
@@ -28,14 +28,58 @@ function fixture(t) {
 
 test('a report sample must fill exactly the extra captures and cannot choose the team or issue', () => {
   const report = '/api/workspaces/:team/issues/:issue/reports/:month';
-  assert.equal(workspaceReadPath(report, 2, 7, {month:'2026-01'}), '/api/workspaces/2/issues/7/reports/2026-01');
-  assert.equal(workspaceReadPath('/workspaces/:team/visits by day', 2, 7), '/workspaces/2/visits%20by%20day');
+  assert.equal(workspacePath(report, 2, 7, {month:'2026-01'}), '/api/workspaces/2/issues/7/reports/2026-01');
+  assert.equal(workspacePath('/workspaces/:team/visits by day', 2, 7), '/workspaces/2/visits%20by%20day');
   for (const fields of [undefined, null, {}, {month:'2026-01',team:'1'}, {month:'2026-01',issue:'3'},
     {month:'..'}, {month:'../admin'}, {month:'1?team=1'}, {month:'%2F'}, {month:['1']}, {month:''}]) {
-    assert.equal(workspaceReadPath(report, 2, 7, fields), null);
+    assert.equal(workspacePath(report, 2, 7, fields), null);
   }
-  assert.equal(workspaceReadPath('/workspaces/3/report', 2, 7), null);
-  assert.equal(workspaceReadPath('/workspaces/:team/reports/:constructor', 2, 7), null);
+  assert.equal(workspacePath('/workspaces/3/report', 2, 7), null);
+  assert.equal(workspacePath('/workspaces/:team/reports/:constructor', 2, 7), null);
+});
+
+test('a new write needs an explicit sample, never credentials, a custom URL or a weaker verdict', () => {
+  const path = '/api/workspaces/:team/issues/:issue/comments/:note';
+  const sample = {params:{note:'4'}, json:{revision:1, body:'Review'}};
+  const write = previewWrite(path, 5, 3, sample);
+  assert.equal(write.target, '/api/workspaces/5/issues/3/comments/4');
+  assert.deepEqual(write.data, {revision:1, body:'Review'});
+  assert.equal(previewWrite('/workspaces/:team/close', 5, 3, {form:{reason:'Test & review'}}).data.toString(),
+    'reason=Test+%26+review');
+  assert.equal(previewWrite('/api/workspaces/:team/clear', 5, 3, {}).data, undefined);
+  for (const unsafe of [undefined, [], null, {...sample, params:{note:'4', team:'2'}},
+    {...sample, headers:{Cookie:'test'}}, {...sample, url:'https://example.com'}, {...sample, status:404},
+    {...sample, form:{}}, {...sample, json:{team_id:8}}, {...sample, json:{issue:4}},
+    {...sample, json:{authorization:'test'}}, {...sample, json:[1]}, {...sample, json:{name:{bad:true}}}]) {
+    assert.equal(previewWrite(path, 5, 3, unsafe), null);
+  }
+});
+
+test('a trial rolls back and distinguishes a scoped write from a no-op, a transfer or a cross-team delete', t => {
+  const db = openSql(':memory:', [
+    {id:'notes',sql:'CREATE TABLE notes(team_id INTEGER, id INTEGER, body TEXT, PRIMARY KEY(team_id,id))'},
+    {id:'global',sql:'CREATE TABLE totals(n INTEGER)'},
+    {id:'seed',sql:"INSERT INTO notes VALUES (1,7,'A'), (2,7,'B')"},
+  ]);
+  t.after(() => db.close());
+  for (const [sql, expected] of [
+    ["UPDATE notes SET body='Done' WHERE team_id=1 AND id=7", 'scoped'],
+    ["UPDATE notes SET body='Done' WHERE id=7", 'outside'],
+    ['DELETE FROM notes WHERE id=7', 'outside'],
+    ['DELETE FROM notes WHERE team_id=2', 'outside'],
+    ['DELETE FROM notes WHERE team_id=1 AND id=7', 'scoped'],
+    ['UPDATE notes SET team_id=3 WHERE team_id=1', 'outside'],
+    ['INSERT INTO totals VALUES (4)', 'outside'],
+    ['UPDATE notes SET body=body WHERE id=7', 'unchanged'],
+  ]) {
+    db.begin(false);
+    assert.notEqual(db.request(JSON.stringify(['execute',sql,[]])), 'null');
+    assert.equal(trialResult(db, 1), expected, sql);
+    db.begin(true);
+    assert.deepEqual(JSON.parse(db.request('["query","SELECT body FROM notes ORDER BY team_id",[]]')), [{body:'A'},{body:'B'}]);
+    assert.equal(db.request('["query","SELECT n FROM totals",[]]'), '[]');
+    db.finish(true);
+  }
 });
 
 test('the private check reports workspace pages and APIs without treating writes as reads', {timeout:30000}, () => {
@@ -48,7 +92,12 @@ test('the private check reports workspace pages and APIs without treating writes
       assert.ok(report.workspaceReads.includes(root + path), `missing GET ${root + path}`);
     }
     assert.ok(!report.workspaceReads.includes(root + '/remove'));
+    for (const path of ['/remove', '/accept', '/billing/settle', '/issues', '/issues/:issue/comments']) {
+      assert.ok(report.workspaceWrites.includes('POST ' + root + path), `missing POST ${root + path}`);
+    }
   }
+  assert.ok(report.workspaceWrites.includes('PATCH /api/workspaces/:team/issues/:issue'));
+  assert.ok(report.workspaceWrites.includes('POST /workspaces/:team/issues/:issue/edit'));
   assert.doesNotMatch(result.stdout, /http:|password=|hum=|local\.|test-[0-9a-f]{16}/);
 });
 

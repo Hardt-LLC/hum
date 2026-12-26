@@ -3,7 +3,7 @@ import { resolve } from 'node:path';
 import * as sqlite from 'node:sqlite';
 import { existingFile, openSqliteFile } from './sqlite-file.mjs';
 
-import { appliedPrefix, changes, invalid, maxCalls, migrationsValid, parseCall, rowEncoder, staticStatement } from './database.mjs';
+import { appliedPrefix, changes, invalid, maxCalls, maxRows, migrationsValid, parseCall, rowEncoder, staticStatement } from './database.mjs';
 
 const {DatabaseSync, constants} = sqlite;
 const appId = 0x48756d33; // Hum3, deliberately incompatible with snapshot databases.
@@ -130,8 +130,31 @@ export function openSql(path, migrations, expectedFile, reviewed) {
     for (let i = 0; i < params.length; i++) if (typeof params[i] === 'number') params[i] = BigInt(params[i]);
     return mode === 'query' ? query(stmt, fields, params) : changes(stmt.run(...params).changes);
   }
+  // Only the local preview compares uncommitted rows with the same database
+  // after rollback. Never expose the database handle or read a durable store.
+  let scans;
+  function* memoryRows() {
+    if (path !== ':memory:') throw invalid();
+    if (!scans) {
+      scans = [];
+      for (const {name, type} of db.prepare('PRAGMA main.table_list').all()) {
+        if (name.startsWith('sqlite_') || name === 'hum_migrations' || type === 'view') continue;
+        if (type !== 'table') throw invalid();
+        const stmt = db.prepare(`SELECT * FROM main."${name.replaceAll('"', '""')}"`);
+        stmt.setReadBigInts(true);
+        scans.push([name, stmt]);
+      }
+    }
+    for (const [name, stmt] of scans) {
+      let count = 0;
+      for (const row of stmt.iterate()) {
+        if (++count > maxRows) throw invalid();
+        yield [name, row];
+      }
+    }
+  }
   return {
-    file,
+    file, memoryRows,
     begin(read) {
       if (!db || active || typeof read !== 'boolean') throw invalid();
       db.exec(read ? 'PRAGMA query_only=ON; BEGIN' : 'PRAGMA query_only=OFF; BEGIN IMMEDIATE');

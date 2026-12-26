@@ -317,13 +317,16 @@ impl Router<Database> {
             let request = line.strip_suffix('\n').ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Incomplete HTTP frame"))?;
             // A host-only request has no tabs. HTTP dispatch always sends at
             // least five fields and cannot ask for the private route table.
-            if request == "GET_ROUTES" {
+            if request == "PREVIEW_ROUTES" {
                 frame.clear();
                 frame.push('[');
                 for (method, path) in self.catalog() {
-                    if method != "GET" { continue; }
                     if frame.len() > 1 { frame.push(','); }
+                    frame.push('[');
+                    crate::json::write_string(&mut frame, method);
+                    frame.push(',');
                     crate::json::write_string(&mut frame, path);
+                    frame.push(']');
                 }
                 frame.push_str("]\n");
             } else {

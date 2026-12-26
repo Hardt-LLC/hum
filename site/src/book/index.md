@@ -16,6 +16,8 @@ The agent should check [what your computer needs](#prerequisites) and run the [p
 
 **Ask for a change.** For example: “Add a monthly report to each team’s inbox. Show me that another team can’t open our report, even with the link.” Hum checks new team pages and APIs before showing the preview. If it can’t open an example report as its owner, it stops. Ask the agent to supply a made-up example and test that the report totals are correct.
 
+**When the change edits data**, try: “Let us delete a comment. Show me that deleting comment 1 leaves another team’s comment 1 untouched.” The agent provides [sample inputs](triage.html#preview-writes). Hum tries the action with temporary accounts, checks which records would change and undoes the trial. It won’t open the preview if it can’t check the action.
+
 > Experimental. Use only trusted machines, code and build caches. Keep the preview local with sample data. Do not expose it to the internet or use it for real customers.
 
 ## Try it now {#try}

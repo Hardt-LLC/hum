@@ -47,7 +47,7 @@ export function renderDocument({title = 'Hum', lang = 'en', description, icon, s
   return `<!doctype html><html lang="${htmlEscape(lang)}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${htmlEscape(title)}</title>${meta}<link rel="icon" href="${htmlEscape(icon ?? 'data:,')}">${style}</head><body><div id="hum-root"${session}${visit}>${html}</div>${runtime}${client}</body></html>`;
 }
 
-export function createServer({ command, args = [], css, title = 'Hum', lang = 'en', proxy, log, instanceId, onReadRoutes,
+export function createServer({ command, args = [], css, title = 'Hum', lang = 'en', proxy, log, instanceId, preview,
   manifest, database, migrationsCompat, readers = 0, writers = 1, keys, identity, accounts, authMode, mailDir, sessionSeconds, redis, redisNamespace, jobRole,
   corsOrigins, requestsPerMinute, metrics = false, trustTraceparent = false, otlpTracesUrl, staticDir, uploadDir, s3, pageScript,
   maxSessions = 32, maxPerUser = proxy ? 6 : maxSessions, idleTimeoutMs = 15 * 60_000,
@@ -330,9 +330,10 @@ export function createServer({ command, args = [], css, title = 'Hum', lang = 'e
       if (previous && (mode !== 'http' || !worker.sameProtocol(previous))) throw error(503, 'HTTP worker protocol changed.');
       // Inspect the actual SQL worker before the engine can start scheduling
       // exchanges. No HTTP inspection endpoint or second build is involved.
-      if (onReadRoutes) {
-        if (!worker.migrations) throw error(503, 'Expected a SQL router for read inspection.');
-        onReadRoutes(await worker.exchange('GET_ROUTES\n', bytes => JSON.parse(bytes.toString('utf8'))));
+      if (preview) {
+        if (!worker.migrations || worker.jobs || database !== ':memory:')
+          throw error(503, 'Preview requires an in-memory SQL router without scheduled jobs.');
+        preview.routes(await worker.exchange('PREVIEW_ROUTES\n', bytes => JSON.parse(bytes.toString('utf8'))));
       }
       if (reviewedMigrations !== undefined && !worker.migrations) throw error(503, 'HUM_MIGRATIONS_COMPAT requires a SQL application.');
       const {shared, access} = previous && (initial.shared || initial.access?.open) ? services() : initial;
@@ -353,7 +354,7 @@ export function createServer({ command, args = [], css, title = 'Hum', lang = 'e
         let dependencies;
         const candidate = await httpApplication(worker, (reply, nonce, actor, get) => renderDocument({title: reply.title || title, lang,
           stylesheet: css ? '/app.css' : undefined, script: nonce ? '/app.js' : undefined, nonce, actor, get}, reply.body), pageCsp,
-          {database, reviewedMigrations, expectedFiles:storage?.files, readers, writers, startPeer:launch, startWorker:spawn, access, shared, jobRole, staticDir, uploadDir, s3, mailDir, keys, identity, accounts,
+          {database, preview, reviewedMigrations, expectedFiles:storage?.files, readers, writers, startPeer:launch, startWorker:spawn, access, shared, jobRole, staticDir, uploadDir, s3, mailDir, keys, identity, accounts,
             streams:streamSet, operations, admit, css, pageScript, pageKey, observeDependencies: value => { dependencies = value; }});
         const durable = (worker.migrations || worker.stored) && database && database !== ':memory:';
         const local = candidate.files.database || candidate.files.accounts;
