@@ -339,6 +339,31 @@ For a JSON batch that someone will paste into a form, `Response::json_for_form(s
 
 The response must fit in a 2 MiB worker frame, including JSON escaping, metadata and any [snapshot](state.html#commit). An oversized reply becomes a `500` error. A stored router rolls the model back. `run()` does not.
 
+## Keep private fields out of JSON {#private-fields}
+
+Start with the fields the caller is allowed to see. Select just those columns and build a small response object. Don’t send a complete account record and rely on the browser to hide parts of it.
+
+Hum also removes reserved field names from `Response::json`, `Response::json_for_form` and typed JSON routes. It omits the whole field, not just its value, on success and on error. This applies inside objects and arrays, including SQL result rows, on hosted and native servers. A field hidden from a member is also omitted for the owner.
+
+```rt A nested response
+let row = Json::object(vec![
+    ("id", Json::u32(7)),
+    ("internal_notes", Json::string("Sample staff note")),
+    ("accessToken", Json::string("Test marker")),
+]);
+Response::json(200, Json::object(vec![("items", Json::Array(vec![row]))]))
+```
+
+The client receives `{"items":[{"id":7}]}`. An object with no public fields becomes `{}`; array positions stay the same.
+
+**Which names?** Hum checks decoded ASCII words, ignoring case and recognizing separators and camel case. For example, `access_token`, `Access-Token` and `accessToken` all contain the word `token`. `tokenizer` does not. Use `internal_` for your own private fields, including names in another language.
+
+- Credential words include `password`, `passwd`, `pwd`, `passphrase`, `passcode`, `token`, `tokens`, `secret`, `secrets`, `credential`, `credentials`, `jwt`, `bearer`, `authorization`, `cookie`, `cookies`, `csrf`, `xsrf`, `otp` and `totp`. Common combinations include `passwordHash`, `api_key`, `access_key`, `auth_key`, `signing_key`, `session_key` and `session_id`.
+- Management words include `private`, `internal`, `admin`, `superuser` and `delegated`. `is_staff` and `staff_only` are also reserved. The field `role` is not reserved; only return it when authorized.
+- When upgrading, check response contracts and exports for these names. Even a count named `token_count` is omitted. [OpenAPI](openapi.html#api-route) excludes hidden response properties from both the field list and required names. Requests, stored values and `Json::encode()` keep their original data.
+
+**This is a name check, not a scan of the contents.** A password copied into `message`, a top-level string or an ordinary list of strings will still be sent. HTML, text, files, logs and channel messages are separate outputs. Test each one with dummy values. Do not bypass the check by renaming a secret or returning pre-encoded JSON as text.
+
 ## Group routes and apply middleware {#guards}
 
 Use `routes!` to give each path its methods and optional middleware. Import `hum::routes` and call it inside `main` or an existing group:
