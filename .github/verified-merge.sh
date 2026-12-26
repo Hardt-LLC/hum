@@ -31,7 +31,7 @@ read -r id attempt <<< "$run"
 # synthetic merge that checkout actually tested, including the base at the time.
 tested=$(gh api "$repo/actions/runs/$id/attempts/$attempt/jobs" | jq -er --arg pr "$number" '
     select(.total_count == (.jobs | length)) | .jobs |
-    select([.[] | select(.conclusion == "success") | .name] | sort == ["board","build","platform","scope","starters"]) |
+    select([.[] | select(.conclusion == "success") | .name] | sort == ["board","build","models","platform","scope","starters"]) |
     .[] | select(.name == "scope") | .steps[] | select(.conclusion == "success") |
     .name | capture("^Select checks for refs/pull/\($pr)/merge at (?<sha>[0-9a-f]{40})$").sha')
 [[ $tested =~ ^[0-9a-f]{40}$ ]] || exit 1

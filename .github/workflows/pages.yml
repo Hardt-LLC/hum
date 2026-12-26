@@ -26,14 +26,17 @@ jobs:
       pull-requests: read
     outputs:
       suite: ${{ steps.select.outputs.suite }}
+      checks: ${{ steps.select.outputs.checks }}
       fingerprint: ${{ steps.select.outputs.fingerprint }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           fetch-depth: 2
-      - name: Test merge verification guards
-        run: bash .github/verified-merge.test.sh
+      - name: Test scope and merge verification guards
+        run: |
+          bash .github/check-scope.test.sh
+          bash .github/verified-merge.test.sh
       # verified-merge.sh reads the immutable ref and checkout SHA from the job steps.
       - name: Select checks for ${{ github.ref }} at ${{ github.sha }}
         id: select
@@ -49,12 +52,18 @@ jobs:
           if [[ $FORCED != true && $BASE =~ ^[0-9a-f]{40}$ && $(git rev-parse HEAD^1) == "$BASE" ]] &&
              changes=$(git diff --no-renames --name-status "$BASE" HEAD) && [[ -n $changes ]] &&
              scope=$(bash .github/check-scope.sh <<< "$changes") &&
-             [[ $scope == guide || $GITHUB_EVENT_NAME == push ]] &&
+             [[ $scope != full || $GITHUB_EVENT_NAME == push ]] &&
              published=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/pages.yml/runs?branch=main&event=push&head_sha=$BASE&status=success&per_page=1" --jq '.workflow_runs[0].head_sha') &&
              [[ $published == "$BASE" ]]; then
-            if [[ $scope == guide ]] || bash .github/verified-merge.sh "$(git rev-parse HEAD^{tree})"; then
-              suite=guide
-            fi
+            case "$scope" in
+              guide|guide+http|guide+audit|guide+http+audit)
+                suite=guide
+                echo "checks=$scope" | tee -a "$GITHUB_OUTPUT" ;;
+              full)
+                if bash .github/verified-merge.sh "$(git rev-parse HEAD^{tree})"; then
+                  suite=guide
+                fi ;;
+            esac
           fi
           echo "suite=$suite" | tee -a "$GITHUB_OUTPUT"
           test -n "$FINGERPRINT"
@@ -99,6 +108,44 @@ jobs:
         env:
           HUM_BROWSER: chrome
         run: ./hum test site
+      - name: Install the packaged CLI for targeted checks
+        if: contains(needs.scope.outputs.checks, '+')
+        run: &install-cli |
+          export HOME="$RUNNER_TEMP/installer"
+          mkdir -m 700 "$HOME"
+          archive=.hum/site/hum-cli.tar.gz
+          python3 install-hum.py --archive "$archive" --sha256 "$(sha256sum "$archive" | cut -d' ' -f1)"
+          "$HOME/.local/bin/hum" new --list | grep -F -- --native
+      - name: Run the HTTP guide in a fresh server starter
+        if: contains(needs.scope.outputs.checks, '+http')
+        run: &http-guide |
+          app="$RUNNER_TEMP/labels"
+          "$RUNNER_TEMP/installer/.local/bin/hum" new --server "$app"
+          awk '/^## .*\{#api-route\}$/{section=1} section && /^```rt app\/src\/main.rt$/{code=1;next} code && /^```$/{exit} code' site/src/book/http.md > "$app/app/src/main.rt"
+          cd "$app"
+          ./hum build
+          node --input-type=module <<'NODE'
+          import {test} from 'node:test';
+          import assert from 'node:assert/strict';
+          import {testClient} from './host/testing.mjs';
+          test('a typed conflict agrees with the advertised contract', async t => {
+            const {form, request} = await testClient(t);
+            const create = () => form('/labels', {name:' Review '});
+            assert.equal((await create()).status, 201);
+            const duplicate = await create();
+            assert.equal(duplicate.status, 409);
+            const {paths} = await (await request('/openapi.json')).json();
+            assert.deepEqual(await duplicate.json(), {error: paths['/labels'].post.responses['409'].description});
+          });
+          NODE
+      - name: Check the offline audit and the packaged private preview
+        if: contains(needs.scope.outputs.checks, '+audit')
+        run: |
+          node --test tests/audit.test.mjs tests/new.test.mjs
+          "$RUNNER_TEMP/installer/.local/bin/hum" new --triage --ci "$RUNNER_TEMP/inbox"
+          cd "$RUNNER_TEMP/inbox"
+          ./hum preview --check > "$RUNNER_TEMP/preview.json"
+          jq -e '.ok == true' "$RUNNER_TEMP/preview.json"
       - name: Seed checked publisher actions on main
         if: github.event_name == 'push' && steps.actions.outputs.cache-matched-key == '' && steps.actions.outputs.cache-primary-key != ''
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -317,7 +364,7 @@ jobs:
           compression-level: 0
           if-no-files-found: error
 
-  starters:
+  models:
     needs: [scope, build]
     runs-on: ubuntu-24.04
     timeout-minutes: 50
@@ -333,13 +380,6 @@ jobs:
       - *mount-actions
       - name: Create the starter's disposable PostgreSQL database
         run: docker exec ${{ job.services.postgres.id }} createdb -U postgres hum_dispatch
-      - name: Build the starter as a standalone project
-        run: |
-          mkdir "$RUNNER_TEMP/starter"
-          tar -xzf .hum/site/hum-starter.tar.gz -C "$RUNNER_TEMP/starter"
-          cd "$RUNNER_TEMP/starter"
-          ./hum export
-          cmp .hum/bin/app/app .hum/export/app/app.elf
       - name: Check the standalone SQL starter and adapter installation
         run: |
           mkdir "$RUNNER_TEMP/dispatch"
@@ -362,40 +402,10 @@ jobs:
           ./hum migrate app --check
           ./hum migrate
           HUM_DATABASE=postgres://postgres:hum-ci-only@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/hum_dispatch ./hum migrate
-      - name: Install the packaged CLI and build the jobs starter
-        run: |
-          export HOME="$RUNNER_TEMP/installer"
-          mkdir -m 700 "$HOME"
-          archive=.hum/site/hum-cli.tar.gz
-          python3 install-hum.py --archive "$archive" --sha256 "$(sha256sum "$archive" | cut -d' ' -f1)"
-          "$HOME/.local/bin/hum" new --list | grep -F -- --native
-          "$HOME/.local/bin/hum" new --native "$RUNNER_TEMP/listener"
-          (cd "$RUNNER_TEMP/listener" && ./hum build)
-          "$HOME/.local/bin/hum" new --jobs "$RUNNER_TEMP/reports"
-          cd "$RUNNER_TEMP/reports"
-          ./hum build
-          ./hum migrate
+      - name: Install the packaged CLI
+        run: *install-cli
       - name: Run the HTTP guide in a fresh server starter
-        run: |
-          app="$RUNNER_TEMP/labels"
-          "$RUNNER_TEMP/installer/.local/bin/hum" new --server "$app"
-          awk '/^## .*\{#api-route\}$/{section=1} section && /^```rt app\/src\/main.rt$/{code=1;next} code && /^```$/{exit} code' site/src/book/http.md > "$app/app/src/main.rt"
-          cd "$app"
-          ./hum build
-          node --input-type=module <<'NODE'
-          import {test} from 'node:test';
-          import assert from 'node:assert/strict';
-          import {testClient} from './host/testing.mjs';
-          test('a typed conflict agrees with the advertised contract', async t => {
-            const {form, request} = await testClient(t);
-            const create = () => form('/labels', {name:' Review '});
-            assert.equal((await create()).status, 201);
-            const duplicate = await create();
-            assert.equal(duplicate.status, 409);
-            const {paths} = await (await request('/openapi.json')).json();
-            assert.deepEqual(await duplicate.json(), {error: paths['/labels'].post.responses['409'].description});
-          });
-          NODE
+        run: *http-guide
       - name: Generate and exercise an independent resource API
         run: |
           cd "$RUNNER_TEMP"
@@ -503,6 +513,54 @@ jobs:
             assert.equal((await json('POST','/notes',{task_id:(await task.json()).id,body:'OK'})).status,201);
           });
           NODE
+      # The legacy app embeds the old framework. Build it last so it cannot
+      # invalidate the shared Bazel proof cache between current starter builds.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: a09dd2888121eb104b2a57f1f65df46e2d642ed5 # v0.1.0-alpha.14
+          path: prior
+          persist-credentials: false
+      - name: Adopt an alpha.14 project and retain every historical migration
+        run: |
+          cd "$RUNNER_TEMP"
+          "$GITHUB_WORKSPACE/prior/hum" generate models legacy models.json
+          (cd legacy && sha256sum app/src/migrations/*.sql > ../original.sha256)
+          jq '.models[0] += {fields:["title:text","urgent:bool"],defaults:{urgent:false}}' models.json > legacy-next.json
+          "$RUNNER_TEMP/installer/.local/bin/hum" generate models legacy legacy-next.json --update --previous models.json --apply
+          cd legacy
+          sha256sum --check ../original.sha256
+          ./hum test
+
+  starters:
+    needs: [scope, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    steps:
+      - *checkout
+      - *node
+      - *install
+      - *download
+      - *extract
+      - *restore-actions
+      - *mount-actions
+      - name: Build the starter as a standalone project
+        run: |
+          mkdir "$RUNNER_TEMP/starter"
+          tar -xzf .hum/site/hum-starter.tar.gz -C "$RUNNER_TEMP/starter"
+          cd "$RUNNER_TEMP/starter"
+          ./hum export
+          cmp .hum/bin/app/app .hum/export/app/app.elf
+      - name: Install the packaged CLI
+        run: *install-cli
+      - name: Build the native and jobs starters
+        run: |
+          export HOME="$RUNNER_TEMP/installer"
+          "$HOME/.local/bin/hum" new --native "$RUNNER_TEMP/listener"
+          (cd "$RUNNER_TEMP/listener" && ./hum build)
+          "$HOME/.local/bin/hum" new --jobs "$RUNNER_TEMP/reports"
+          cd "$RUNNER_TEMP/reports"
+          ./hum build
+          ./hum migrate
       - name: Build and test the installed records API with its local library
         run: |
           "$RUNNER_TEMP/installer/.local/bin/hum" new --api --ci "$RUNNER_TEMP/records"
@@ -586,31 +644,15 @@ jobs:
           kill "$pid"; wait "$pid"; trap - EXIT
           start
           api "$base/api/tasks/3" | jq -e '.title == "Check restart"'
-      # The legacy app embeds the old framework. Build it last so it cannot
-      # invalidate the shared Bazel proof cache between current starter builds.
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: a09dd2888121eb104b2a57f1f65df46e2d642ed5 # v0.1.0-alpha.14
-          path: prior
-          persist-credentials: false
-      - name: Adopt an alpha.14 project and retain every historical migration
-        run: |
-          cd "$RUNNER_TEMP"
-          "$GITHUB_WORKSPACE/prior/hum" generate models legacy models.json
-          (cd legacy && sha256sum app/src/migrations/*.sql > ../original.sha256)
-          jq '.models[0] += {fields:["title:text","urgent:bool"],defaults:{urgent:false}}' models.json > legacy-next.json
-          "$RUNNER_TEMP/installer/.local/bin/hum" generate models legacy legacy-next.json --update --previous models.json --apply
-          cd legacy
-          sha256sum --check ../original.sha256
-          ./hum test
 
   deploy:
-    needs: [scope, guide, build, board, platform, starters]
+    needs: [scope, guide, build, board, platform, models, starters]
     if: >-
       github.ref == 'refs/heads/main' && !cancelled() && needs.scope.result == 'success' &&
       ((needs.scope.outputs.suite == 'guide' && needs.guide.result == 'success') ||
        (needs.scope.outputs.suite == 'full' && needs.build.result == 'success' &&
-        needs.board.result == 'success' && needs.platform.result == 'success' && needs.starters.result == 'success'))
+        needs.board.result == 'success' && needs.platform.result == 'success' &&
+        needs.models.result == 'success' && needs.starters.result == 'success'))
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
