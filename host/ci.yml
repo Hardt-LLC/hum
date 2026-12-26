@@ -21,6 +21,7 @@ jobs:
         with:
           node-version: 24
           package-manager-cache: false
+      - run: ./hum audit
       - name: Restore optional runtime adapters
         if: hashFiles('host/package-lock.json') != ''
         run: npm ci --prefix host --ignore-scripts
