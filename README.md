@@ -10,7 +10,7 @@
 
 The agent runs `./hum doctor` and `./hum preview` in the project. Open the local link, create a throwaway account and workspace, then add a sample request. Ctrl+C discards the preview. Don’t share passwords, real requests or production credentials. [Setup guide](https://hardt-llc.github.io/hum/docs/index.html#private) · [What the checks cover](https://hardt-llc.github.io/hum/docs/triage.html#preview)
 
-From this checkout, `./hum new --triage ../inbox` creates the same project with [AGENTS.md](AGENTS.md). In that project, `./hum preview --check` rebuilds, tests the sample inbox over HTTP and exits. Require exit code zero and JSON `ok: true`. A failure stops the preview. Test any new routes separately. Other starters and ordinary development commands do not run this gate.
+From this checkout, `./hum new --triage ../inbox` creates the same project with [AGENTS.md](AGENTS.md). In that project, `./hum preview --check` rebuilds, checks the running app over HTTP and exits. Require exit code zero and JSON `ok: true`. The `workspaceReads` list includes new team pages and APIs, even without OpenAPI. If Hum can’t check a read, it won’t open the preview. Test new writes and filter combinations separately. Other starters and ordinary development commands do not run this gate.
 
 ## Build directly in Rattle
 

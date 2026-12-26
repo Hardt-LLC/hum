@@ -20,7 +20,7 @@
     "jobs": {"archive":"jobs", "native":"native-jobs"},
     "fieldnotes": {"archive":"fieldnotes", "files":["app.css"]},
     "relay": {"archive":"relay", "files":["app.css","app.js"], "embed":["app.css","app.js"], "tests":["relay.test.mjs"], "native":"native-relay"},
-    "triage": {"archive":"triage", "files":["app.css","src/pages.rt","src/billing.rt"], "embed":["app.css"], "tests":["triage.test.mjs"], "project":["AGENTS.md","host/triage-preview.mjs"], "native":"native-triage"},
+    "triage": {"archive":"triage", "files":["app.css","src/pages.rt","src/billing.rt"], "embed":["app.css"], "tests":["triage.test.mjs"], "project":["AGENTS.md","host/triage-preview.mjs","host/triage-reads.mjs"], "native":"native-triage"},
     "oncall": {"archive":"oncall", "files":["app.css"], "embed":["app.css"], "tests":["oncall.test.mjs"], "native":"native-oncall"},
     "roster": {"files":["app.css","src/pages.rt"], "embed":["app.css"], "native":"native-roster"},
     "native": {"native":"native"}

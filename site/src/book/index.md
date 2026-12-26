@@ -14,7 +14,7 @@ The agent should check [what your computer needs](#prerequisites) and run the [p
 
 **Try it yourself.** Open the local link your agent gives you on the same computer. Create a throwaway account and a workspace. Add a sample request, assign it to yourself and close it. Ask the agent which checks passed and what it didn’t test. Stopping the preview discards the accounts and requests.
 
-**Ask for a change.** For example: “Let me filter by overdue requests. Keep the same team permissions and test that the filter never returns another team’s requests.” Ask for a fresh preview after each change. The built-in checks cover the starter, not every feature an agent might add.
+**Ask for a change.** For example: “Add a monthly report to each team’s inbox. Show me that another team can’t open our report, even with the link.” Hum checks new team pages and APIs before showing the preview. If it can’t open an example report as its owner, it stops. Ask the agent to supply a made-up example and test that the report totals are correct.
 
 > Experimental. Use only trusted machines, code and build caches. Keep the preview local with sample data. Do not expose it to the internet or use it for real customers.
 
