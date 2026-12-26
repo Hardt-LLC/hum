@@ -76,7 +76,7 @@ impl Lane {
         let Some(conn) = idle.take() else { return unavailable(); };
         let lease = Rc::new(Lease(Cell::new(Some(conn))));
         let guard = Rc::new(Cell::new(false));
-        let mut db = Database { blocked: guard.clone(), read_only, calls: Cell::new(0), backend: Backend::Sqlite(lease.clone()) };
+        let mut db = Database::handle(guard.clone(), Backend::Sqlite(lease.clone()), read_only);
         let response = run(&mut db);
         let failed = guard.get() || db.blocked.get();
         guard.set(true);

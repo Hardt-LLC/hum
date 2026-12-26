@@ -161,6 +161,44 @@ test('an unconfigured inbox reveals no workspace and writes nothing for an anony
   assert.equal((await app.form(thread.replace('/api', ''), {body:'Anonymous'})).status, 401);
 });
 
+test('one owner can work in two inboxes with identical local IDs without mixing rows', async t => {
+  const {alice, bob, keys} = fixture(t);
+  const app = await testClient(t, {pkg, keys});
+  async function create(name) {
+    const {id} = await json(await app.json('POST', spaces, {name}, alice), 201);
+    const base = `${spaces}/${id}`;
+    await json(await app.json('POST', base + '/invites', {account:'bob'}, alice), 201);
+    assert.equal((await app.json('POST', base + '/accept', {}, bob)).status, 204);
+    const issue = await json(await app.json('POST', base + '/issues', {title:name, details:'Private'}, alice), 201);
+    assert.equal(issue.id, 1);
+    const note = await json(await app.json('POST', base + '/issues/1/comments', {body:name}, bob), 201);
+    assert.equal(note.id, 1);
+    return base;
+  }
+  const first = await create('North'), second = await create('South');
+  const edit = {title:'Updated', details:'One inbox only', revision:1, status:'active', assignee:''};
+  assert.equal((await app.json('PATCH', first + '/issues/1', edit, alice)).status, 200);
+  const unchanged = await json(await app.request(second + '/issues/1', alice));
+  assert.deepEqual([unchanged.issue.title, unchanged.issue.revision], ['South', 1]);
+  // An assignment in South must not block the NOT EXISTS check in North.
+  assert.equal((await app.json('PATCH', second + '/issues/1', {...edit,title:'South',assignee:'bob'}, alice)).status, 200);
+  assert.equal((await app.json('POST', first + '/remove', {account:'bob'}, alice)).status, 204);
+  assert.equal((await app.request(first + '/issues', bob)).status, 404);
+  for (const [base, actor, title, note, assignee, seats] of [
+    [second, bob, 'South', 'South', 'bob', 2], [first, alice, 'Updated', 'North', null, 1],
+  ]) {
+    const queue = await json(await app.request(base + '/issues', actor));
+    assert.deepEqual(queue.issues.map(i => [i.title,i.assignee]), [[title,assignee]]);
+    assert.equal(queue.usage.issues_used, 1);
+    const detail = await json(await app.request(base + '/issues/1', actor));
+    assert.equal(detail.issue.title, title);
+    assert.deepEqual(detail.activity.map(e => e.revision), [2,1]);
+    const thread = await json(await app.request(base + '/issues/1/comments', actor));
+    assert.deepEqual(thread.comments.map(c => c.body), [note]);
+    assert.equal((await json(await app.request(base + '/admin', alice))).seats_used, seats);
+  }
+});
+
 test('invitations, issue revisions and audit history survive restart without crossing workspace boundaries', async t => {
   const {alice, bob, kim, keys, database} = fixture(t);
   let team, other, path, issue;

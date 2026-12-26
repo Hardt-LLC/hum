@@ -28,17 +28,18 @@ Create a throwaway account and workspace in your browser. The checks use their o
 
 This default applies to **new routes in the current Triage starter**, on both hosted and native servers. Adding a field to an existing shared response does not make the field private. Other starters and older projects do not automatically gain these rules.
 
-**For coding agents.** Register a route with `:team` in `app/src/main.rt`. For example, this issue count is owner-only without a permission check in the handler:
+**What if I own two workspaces?** A report for one counts only its requests. Even if both have a request numbered 1, editing that request in one inbox won’t change the other. To check, ask your agent: “Create two sample inboxes under my account. Change request 1 in the first, then show me request 1 and the report in each.”
+
+**For coding agents.** Register a route with `:team` in `app/src/main.rt`. This owner-only report uses the workspace selected by the route:
 
 ```rt Count issues in the authorized workspace
-app.try_read("/api/workspaces/:team/report", |db, req| {
-    let team = team_id(req)?;
-    let mut rows = db.query("SELECT COUNT(*) AS total FROM triage_issues WHERE team_id = ?", vec![Json::u32(team)])?;
+app.try_read("/api/workspaces/:team/report", |db, _| {
+    let mut rows = db.query("SELECT COUNT(*) AS total FROM triage_issues", vec![])?;
     Ok(Response::json(200, rows.pop().unwrap()))
 });
 ```
 
-- The root [route provider](http.html#context) checks the verified account and current membership before the handler. `team_id(req)?` and `workspace(req)?` reuse that result. Always bind the team in SQL; the router cannot filter your rows.
+- The root [route provider](http.html#context) checks the current account and membership, then [limits SQL to that workspace](sql.html#row-scope) before the handler. `team_id(req)?` and `workspace(req)?` reuse that result. Keep record IDs and revision checks in `WHERE`. Leave `team_id` out of inserts.
 - For approved sharing only, add the exact method and registered pattern to `workspace_access`. Use `Access::Member` for accepted members or `Access::Manager` for the owner and delegated admins. HEAD follows GET. A read grant does not open writes, downloads or the corresponding HTML or API route.
 - New routes without `:team` are denied. The built-in welcome page, account directory, workspace creation and invitation acceptance have separate rules. Only the named invitee can accept a pending invitation.
 - Test the owner, member and delegated admin separately. The preview checks workspace isolation; it cannot infer who inside a workspace should have access.

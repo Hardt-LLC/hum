@@ -6,6 +6,7 @@ lib/hum/src/native auth.rt command.rt control.rt live.rt login.css objects.rt pe
 lib/hum/src/native/auth account.rt digest.rt durable.rt
 lib/hum/src/native/postgres wire.rt
 lib/hum/src/query model.rt
+lib/hum/src/sql scope.rt scope_tests.rt
 lib/hum/proofs Lib.antt
 lib/hum/specs Lib.antt
 host format.sh build.sh bazel.sh accounts.sh owners.sh

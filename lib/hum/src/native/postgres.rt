@@ -458,7 +458,7 @@ impl Supply {
         // do not depend on recovery and an ambiguous write is never replayed.
         let lease = Rc::new(Lease { session: Cell::new(Some(self.session(read))), timed, timing: Cell::new(None) });
         let guard = Rc::new(Cell::new(false));
-        let mut db = Database { blocked: guard.clone(), read_only: read, calls: Cell::new(0), backend: crate::sql::Backend::Postgres(lease.clone()) };
+        let mut db = Database::handle(guard.clone(), crate::sql::Backend::Postgres(lease.clone()), read);
         let started = if timed { Some(Instant::now()) } else { None };
         let response = run(&mut db);
         *timing = lease.timing.get();
