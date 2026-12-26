@@ -14,12 +14,13 @@ For a disposable inbox, use the [hosted starter](../hum-triage.tar.gz) from this
 The preview builds the app and runs real requests before printing a local sign-up link. It uses temporary password accounts and an in-memory inbox, not your configured database, keys or identity provider. Anyone on the same computer can create their own test account. Creating an account does not grant access to an existing workspace.
 
 - Two owners create separate workspaces with the same issue number. Hum opens each registered workspace page and API as both owners in their own teams and checks for the other team’s sample data.
-- Signed-out visitors, another team’s owner, pending invitees and removed members cannot read the first team’s pages or API. A signed-out visitor or nonmember cannot edit the sample issue through a form or the API. Hum checks that the issue and history stayed unchanged.
-- An accepted member can edit the sample issue but cannot open the administration API.
+- Signed-out visitors, another team’s owner and removed members cannot read or change the first team’s records. Pending invitees can accept their own invitation, but cannot use the workspace yet.
+- An accepted member can edit an issue but cannot open the administration API or perform the built-in administrator actions. Sample billing entries are local records, not payments.
+- Hum tries forms and API writes against disposable data. It checks for changes outside the selected workspace, even to records that don’t appear on any page.
 
 Create a throwaway account and workspace in your browser. The checks use their own separate workspaces. Stop with Ctrl+C and restart after edits. Each run starts fresh. Use [persistent local storage](#start) only as a separate, deliberate choice.
 
-**For coding agents.** Run `./hum preview --check` to rebuild, run the same checks and exit. Require a successful exit and a JSON result with `ok: true`. Review `workspaceReads` for the exact registered patterns. On failure, inspect `failed` and, when present, `route` and `reason`. A build failure can stop before JSON is available. Do not use a previous binary or start an anonymous server instead.
+**For coding agents.** Run `./hum preview --check` to rebuild, run the same checks and exit. Require a successful exit and a JSON result with `ok: true`. Review `workspaceReads` for GET patterns and `workspaceWrites` for method and pattern pairs. On failure, inspect `failed` and, when present, `method`, `route` and `reason`. A build failure can stop before JSON is available. Do not use a previous binary or start an anonymous server instead.
 
 ## Check a new workspace page or API {#preview-reads}
 
@@ -35,7 +36,29 @@ If a new route needs more path parameters, create `app/preview.json` in the gene
 
 Use the exact pattern and only the extra parameter names. Each value is one sample string of up to 128 ASCII letters, digits, underscores, hyphens or periods, without a leading period. Use a regular JSON file of at most 64 KiB. Don’t put secrets or real identifiers in it. Missing or unused parameters, samples for removed routes, and attempts to replace the workspace or issue number stop the preview.
 
-The check covers one example per GET. It cannot prove the contents of a report are correct or cover every filter, role or record. Hum does not guess how to run new writes. Add focused tests in `tests/triage.test.mjs` for those cases. A passing preview is not a security audit or permission to deploy.
+## Check a new edit or deletion {#preview-writes}
+
+A missing team filter can change two customers’ records even when the server correctly denies a direct request to the other workspace. Hum tries a valid example as each owner and checks which rows would change. Both workspaces start with issue 1 at revision 1 and comment 1. Each trial rolls back before the next request.
+
+Hum discovers POST, PUT, PATCH and DELETE on the same running router. It knows the starter actions, including workspace creation. For **each new write**, add an entry in the same `app/preview.json` file. For example, if you add these two actions:
+
+```json
+{
+  "PATCH /api/workspaces/:team/issues/:issue/resolve": {
+    "json": {"revision": 1}
+  },
+  "DELETE /api/workspaces/:team/issues/:issue/comments/:comment": {
+    "params": {"comment": "1"}
+  }
+}
+```
+
+- Use the exact method, one space and the registered pattern. Supply `{}` for an empty request. Use `params` only for extra path values. Hum supplies `:team` and `:issue`.
+- For a body, use either `json` with flat string, safe integer, boolean or null values, or `form` with string fields. Do not set a URL, headers, credentials, team or issue IDs, or expected statuses. Missing samples, unknown keys and attempts to replace built-in actions stop the preview.
+- A new action must let each owner change data in their own workspace. Return 200, 201 or 204, or redirect with 303 for a page outside `/api/`. A signed-out request must get 401. A nonmember, pending invitee or removed member must get 404 before writing. The built-in invitation acceptance is checked separately.
+- Hum compares the in-memory SQLite rows before and after rollback. It treats `triage_workspaces.id` and integer `team_id` on other tables as ownership. Changing unscoped rows, another team’s rows, or no rows on a successful action fails the check. Keep sample tables small (at most 256 rows each). Scheduled job routers are not supported.
+
+**Only run trusted code with local sample data.** Rollback cannot undo external effects such as sending email or charging a card. Do not connect live integrations. One sample per route cannot prove the correct record changed within a workspace, test every role or filter, or guarantee a real commit. Add focused tests in `tests/triage.test.mjs`. A passing preview is not a security audit or permission to deploy.
 
 ## Deploy the private native API {#native}
 
