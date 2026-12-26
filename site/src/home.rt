@@ -19,8 +19,7 @@ pub fn view(ui: &mut Ui, site: &Site<'_>) {
                     ui.text(" in your coding agent and ask:");
                 });
                 ui.el(Div).class("actions").with(|ui| {
-                    ui.el(Span).class("prompt").text("Read AGENTS.md. Make a private support inbox for my team. Show me a local preview with sample data. Check that other teams can’t read or edit our requests.");
-                    ui.el(Button).class("primary copy").attr(Attr::Type, "button").text("Copy prompt");
+                    listing::prompt(ui, "Read AGENTS.md. Make a private support inbox for my team. Show me a local preview with sample data. Check that other teams can’t read or edit our requests.");
                     ui.el(A).class("start").href("./docs/index.html#private").text("Setup guide");
                 });
             });

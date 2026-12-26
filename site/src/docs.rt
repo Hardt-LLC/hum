@@ -12,15 +12,19 @@ pub fn view(ui: &mut Ui, site: &Site<'_>, index: usize) {
             ui.el(Details).attr(Attr::Open, "").with(|ui| {
                 ui.el(Summary).text("Browse docs");
                 ui.el(Nav).label("Chapters").with(|ui| {
-                    let mut group = "";
-                    for (i, chapter) in site.book.iter().enumerate() {
-                        if chapter.group != group {
-                            group = chapter.group;
-                            ui.el(H2).text(group);
+                    for group in site.book.chunk_by(|a, b| a.group == b.group) {
+                        let name = group[0].group;
+                        if name == site.book[0].group {
+                            ui.el(H2).text(name);
+                            chapter_links(ui, group, page.slug);
+                        } else {
+                            let details = ui.el(Details);
+                            let details = if name == page.group { details.attr(Attr::Open, "") } else { details };
+                            details.with(|ui| {
+                                ui.el(Summary).text(name);
+                                chapter_links(ui, group, page.slug);
+                            });
                         }
-                        let link = ui.el(A).href(&format!("./{}.html", chapter.slug));
-                        if i == index { link.attr(Attr::AriaCurrent, "page").text(chapter.title); }
-                        else { link.text(chapter.title); }
                     }
                 });
             });
@@ -50,6 +54,14 @@ pub fn view(ui: &mut Ui, site: &Site<'_>, index: usize) {
         });
         search(ui, site);
     });
+}
+
+fn chapter_links(ui: &mut Ui, chapters: &[book::Chapter], current: &str) {
+    for chapter in chapters {
+        let link = ui.el(A).href(&format!("./{}.html", chapter.slug));
+        if chapter.slug == current { link.attr(Attr::AriaCurrent, "page").text(chapter.title); }
+        else { link.text(chapter.title); }
+    }
 }
 
 fn neighbor(ui: &mut Ui, chapter: &book::Chapter, class: &str) {

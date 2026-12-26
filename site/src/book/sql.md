@@ -554,7 +554,7 @@ let changed = db.execute_typed("UPDATE oncall_incidents SET status = ?, revision
 
 `execute_typed` keeps the same row count, validation, transaction and error handling as `execute`. It allows [per-session plan reuse](native.html#postgres) when the bind types are known. A null still requires inference. Use ordinary `execute` if you need the server to infer a different type from a string, for example a date. Hosted drivers and SQLite use their ordinary execution path. No request is retried, and a result of zero still requires an application decision.
 
-In the [alpha.31 TCP comparison](benchmark.html#service-results), changing only insert and update from `execute` to `execute_typed` lowered CRUD p95 in all three pairs. The median paired drop was 10.42%. The unchanged delete also got faster at p95. All three operations compete for the same writer, so measure the whole workload before attributing a change to one call.
+When operations share a writer, speeding up one can change wait times for the others. [Measure the whole workload](benchmark.html#service-results) before attributing a change to one call.
 
 ## Send several writes together {#pipeline}
 
@@ -571,7 +571,7 @@ Ok(Response::empty(204))
 
 PostgreSQL receives one group of bound statements, not a concatenated SQL script. SQLite executes the same group in one worker exchange. A statement error invalidates the entire request, including any earlier writes. A zero count does **not** stop later statements: use `expect_one` to veto the transaction, or ordinary `execute` calls if the next operation depends on the count. Success is not a commit receipt.
 
-Batching reduces exchanges, not the number of commits. Four `execute` calls in the same handler already share a transaction. Native batches [share prepared statements](native.html#postgres) with single writes. In the [alpha.31 mixed workload](benchmark.html#native-batch) with two shared sessions, the median paired changes were 16.22% lower write p95 and 4.12% lower read p95. With three dedicated writers, write p95 fell 3.01% but read p95 rose 2.45%. Measure both latencies on the pool you plan to use.
+Batching reduces exchanges, not commits. Four `execute` calls in the same handler already share a transaction. Native batches [reuse prepared statements](native.html#postgres) with single writes. Faster writes can slow down competing reads, so [measure both](benchmark.html#native-batch) on the pool you plan to use.
 
 A group holds 1–16 static `INSERT`, `UPDATE` or `DELETE` statements. Each consumes one of the 128 statements per request and has its own 8,192-byte SQL and 64-binding limits. The entire encoded group must fit in 65,536 bytes. Reads, `RETURNING`, transaction commands and nested batches are not allowed.
 

@@ -49,24 +49,16 @@ Look at `hum.queue_ms` and `hum.worker_ms` on the server span, then `hum.sql_ms`
 
 Export is best-effort: one POST at a time, at most 32 spans per batch and 128 queued or in flight. A full queue drops new spans. The receiver must return `200`, `Content-Type: application/json` and a JSON acknowledgement (`{}` for full success). An empty body is not an acknowledgement. Failed, timed-out or partially rejected batches are not replayed. A collector outage does not fail requests or withdraw readiness. Drain gives the remaining spans at most one second (less with a shorter shutdown timeout), then discards the remainder. Do not use spans as an audit ledger.
 
-To check private CA trust and hostname rejection from a framework checkout, run `HUM_TEST_OTLP_TLS=1 node --test --test-name-pattern='OTLP HTTPS' tests/operations.test.mjs` with OpenSSL available. It uses temporary certificates and a loopback receiver, not a production collector.
-
 ## Read the timing {#timing}
 
 `HUM_LOG=1` emits one JSON object per line on host stdout. Release mode already does this. Reserve worker stdout for the Hum protocol. Find the `request` event whose `requestId` matches the header.
 
-`route`
-: A matched pattern such as `/trace/:value`, never the value of a capture. A request without a matched pattern uses a short label such as `http`. Keep secrets out of registered literals.
-`status`, `outcome` and `ms`
-: HTTP status, result category (`success`, `redirect`, `client_error`, `server_error`, or `disconnected`), and elapsed milliseconds through response close. A disconnect before completion is recorded as `499`, including a forced shutdown of an event stream. An accepted WebSocket handshake is a `101` success; it is not timed for the lifetime of the socket. An SSE request remains open while subscribed.
-`queueMs` and `workerMs`
-: Time waiting for a worker, then time inside the exchange, including any snapshot refresh or database work. The session recheck between those stages is part of `ms`, not either stage. A session rejected at that point can have `queueMs` but no `workerMs`. Completed exchanges also report `queue` and `worker` in `Server-Timing`.
-`queueAbandonedMs`
-: Time from entering the worker queue until the connection closed without a dispatch timing. It does not count as a completed queue wait or show that the request executed. A caller that disconnects before entering the queue has no queue timing.
-`statements` and `sessions`
-: SQL calls made in the exchange and live document sessions at close. Sessions are not a count of signed-in accounts.
-`sqlMs`, `finishMs` and `finishOperation`
-: Total time waiting for SQL calls, including transaction start on the first call, then time waiting for the attempted `commit` or `rollback`. Both include communication with SQLite or PostgreSQL and are **inside** `workerMs`. The operation describes the attempt, not proof of a commit. A logged failed exchange includes timings available at response close; work that continues after a disconnect is not retroactively recorded. The host does not send these breakdowns as HTTP headers. A worker request that never calls the database has `statements: 0` and no SQL timings.
+- **Which request?** `route` is the matched pattern, such as `/trace/:value`, not the captured value. Unmatched requests use a short label such as `http`. Keep secrets out of registered route literals.
+- **What did the client see?** `status`, `outcome` and `ms` describe the result and elapsed milliseconds through response close. An early disconnect is logged as `499`. A WebSocket handshake completes at `101`; an SSE request stays open while subscribed.
+- **Was a worker available?** `queueMs` measures waiting for a worker; `workerMs` measures the exchange, including snapshot or database work. A session recheck between the two counts only toward `ms`; if it fails, there may be no `workerMs`. Completed exchanges also return `queue` and `worker` in `Server-Timing`.
+- **Did the caller give up?** `queueAbandonedMs` means the connection closed before a dispatch timing. It is not a completed queue wait or evidence that the handler ran. A caller that disconnects before entering the queue has no queue timing.
+- **Did storage take the time?** `sqlMs` includes transaction start and statement waits; `finishMs` covers the attempted `commit` or `rollback` named in `finishOperation`. Both are inside `workerMs`, not additional time. An attempt is not proof of a commit. These log fields are not HTTP headers and reflect only what was known at response close.
+- **What was counted?** `statements` counts SQL calls; a worker that made none has no SQL timing. `sessions` counts live document sessions at close, not signed-in accounts.
 
 To see the difference, start `HUM_LOG=1 HUM_DATABASE=:memory: ./hum dev examples/ledger`. Submit a valid entry and then one that would overspend. Both perform SQL; only the first commits. An invalid type is rejected before the first call.
 
@@ -136,7 +128,7 @@ Restore the failing dependency first. Watch the two probes, the dependency gauge
 
 ## Rehearse load and recovery {#drill}
 
-To check a native listener without a database, run the [socket churn drill](benchmark.html#native-pairs). Every five minutes the clients disconnect and the process stays up. Each checkpoint reconciles acknowledged writes and rejected requests, checks for open connections and compares descriptor and thread counts with the warm process. Inspect RSS separately in [native-soak.jsonl](https://github.com/Hardt-LLC/hum/releases/download/v0.1.0-alpha.32/native-soak.jsonl). The last check requires `stopped` after `SIGTERM`.
+Choose the drill that matches your deployment. For a native HTTP listener without a database, use the [socket cleanup drill](benchmark.html#native-pairs). For PostgreSQL, choose a [hosted database restart](#postgres-drill) or a [native standby promotion](#native-failover). For a hosted SQLite app, use the commands below. None of these drills should target live data.
 
 Run the hosted SQLite drill below from a framework checkout on an x86-64-v3 Linux Docker runner. It starts its own release host, compiled Rattle worker and file-backed SQLite database. No port is published, there is no external network, and the anonymous data volume is removed with the container. It does not take a deployment URL or use an existing database.
 
@@ -147,7 +139,7 @@ bash bench/reliability/run.sh smoke         # two seconds of traffic, then both 
 bash bench/reliability/run.sh 900 8         # fifteen minutes, eight clients
 ```
 
-The benchmark workflow runs the 900-second, eight-client drill independently of the PostgreSQL comparison and archives `recovery.jsonl`. The duration is 1–86400 seconds; the client count is 1–32 (default 4). Set `HUM_SERVER_IMAGE` to use a different local Hum release runtime. Each client repeatedly increments its own SQL counter over HTTP and reads the exact expected value. Each request has a 10-second timeout. The driver retains counters and latency buckets, not a list of responses. JSON lines report throughput, a p95 latency bucket upper bound, maximum latency, sampled process count, combined server/worker RSS and open descriptor counts. The container has a two-CPU quota and a 512 MiB memory limit including the driver. The drill app reserves 32 MiB for Rattle’s generic type tables; application builds keep the compiler default. A load sample above 384 MiB combined server RSS or 256 combined descriptors fails the run. RSS can count shared pages more than once; these budgets are for this fixture, not production sizing recommendations.
+Use 1–86400 seconds and 1–32 clients (default 4). Set `HUM_SERVER_IMAGE` to use a different local release runtime. Each client increments its own counter over HTTP and reads it back. In the [SQLite drill output](https://github.com/Hardt-LLC/hum/releases/download/v0.1.0-alpha.31/recovery.jsonl), p95 is a latency bucket upper bound. Memory and descriptor samples are for this fixture, not production sizing recommendations.
 
 After the load, the drill waits for a real increment to execute **inside an uncommitted transaction** before killing the Rattle worker. It repeats the interruption with the SQLite subprocess, temporarily taking the database directory and its journal offline. While storage is missing, the host must stay live, refuse writes, remain unready through a recovery attempt and not create replacement data. The drill restores the original directory, checks the recovery counters, and issues a fresh write. A zero exit and final `type: pass` require SQLite's integrity check, exactly two fault-handler dispatches and an exact match between acknowledged counts and the database after host shutdown. This tests process loss and missing storage, not power loss, backup restoration or PostgreSQL failover.
 
@@ -171,7 +163,7 @@ For changeover, the driver suspends another insert before commit and sends `SIGT
 
 Look for JSON `audit` records after the database restart and after both hosts exit. An independent SQL connection checks the unique receipt IDs and writer login against each client's acknowledged sequence, detecting gaps, extras or an unexpected client or host. A zero exit and a final `type: pass` require both audits, not just matching row totals or a green readiness probe. This is a single-node PostgreSQL crash/restart with ordinary durable settings and a driver-directed handoff between two processes. It does not test a proxy rollout, replicated failover, power loss, recovery from backup or the fate of arbitrary writes whose replies are lost.
 
-The benchmark workflow runs both drills independently. Download `postgres-recovery-drill` for `postgres-recovery.jsonl` and `recovery-drill` for the SQLite results. The [published results](benchmark.html#service-results) distinguish load requests from the extra writes used to test recovery and drain. For PostgreSQL, compare `verifiedReceipts` in the final `pass` with `acknowledgedWrites` in that same record, not the smaller count in `load`.
+In the [published PostgreSQL restart drill](https://github.com/Hardt-LLC/hum/releases/download/v0.1.0-alpha.31/postgres-recovery.jsonl), compare `verifiedReceipts` with `acknowledgedWrites` in the final `pass` record. The smaller count in `load` excludes writes used to test recovery and drain.
 
 ## Rehearse a native PostgreSQL failover {#native-failover}
 
@@ -196,7 +188,7 @@ The numeric argument is **seconds per stage**, from 1 to 3600. Two clients issue
 
 **Pass condition:** require a zero exit status, two positive replica counts in each `load` record, and `audit` records for `fenced-standby` and `promoted-primary` with `invalidSlots: 0`. The last line must be `type: pass`, with equal `acknowledgedWrites` and `verifiedReceipts` covering both windows. If piping to `tee`, keep `pipefail` on so an aborted drill cannot appear successful.
 
-In the [alpha.32 results](benchmark.html#alpha-32), the standby held all 224,208 receipts before promotion. The promoted server held all 461,279 at the final audit. Download [native-failover.jsonl](https://github.com/Hardt-LLC/hum/releases/download/v0.1.0-alpha.32/native-failover.jsonl) to compare each listener's count with both audits.
+In the [published promotion drill](https://github.com/Hardt-LLC/hum/releases/download/v0.1.0-alpha.32/native-failover.jsonl), the standby held all 224,208 acknowledged receipts before promotion; the promoted server held all 461,279 at the final audit.
 
 This is a **controlled cutover**, not automatic HA. It pauses the load between windows, kills a known primary without restarting it, and changes the apps' socket mounts explicitly. The promoted database has no remaining synchronous standby. The drill does not test automatic election, network partitions, fencing a live machine, uninterrupted service, or arbitrary writes whose replies were lost. In production, establish that the old primary cannot accept writes before promotion, restore redundancy, and reconcile uncertain operations rather than retrying blindly.
 

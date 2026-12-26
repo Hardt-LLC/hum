@@ -517,7 +517,7 @@ This passes `--postgres 4 --readers 3 --burst 2`. One session stays available ex
 
 The burst count must be positive and smaller than the reader count. Omit it for a strict split. Multiple writers can now overlap; serializable transactions can conflict. Handle `409` by reloading current state. After a lost commit response, check durable state before deciding whether to retry. Never enable this to parallelize work that relies on a single writer's ordering. Compare checkout time with [request timing](#timing), and test both read and write latency on your workload.
 
-If checkout dominates write latency, compare the same four-session pool with `HUM_NATIVE_PG_READERS=1` and `HUM_NATIVE_PG_BURST` unset. That gives you three dedicated writers, which cannot take reads even when idle. In the [alpha.31 mixed workload](benchmark.html#native-batch) with batched writes, three dedicated writers served 4,478 requests per second at 6.39 ms write p95 and 6.22 ms read p95. Two shared sessions served 4,652 at 6.53 ms write p95 and 6.19 ms read p95. The fixed pool had a slightly lower write p95, but the shared pool handled more requests. These are six-round medians. Measure both on your workload.
+If checkout dominates write latency, [compare the same four-session pool](benchmark.html#native-batch) with `HUM_NATIVE_PG_READERS=1` and `HUM_NATIVE_PG_BURST` unset. That gives you three dedicated writers, which cannot take reads even when idle.
 
 ## Time a PostgreSQL request {#timing}
 

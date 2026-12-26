@@ -1,0 +1,45 @@
+# Working on Hum
+
+Run these commands in the **framework checkout**, not in a generated app. Use the [build prerequisites](https://hardt-llc.github.io/hum/docs/index.html#prerequisites), Python 3.8+ for installer tests and Go 1.20+ for the site publisher. The benchmark client and Linux tools need Go 1.25+. Only build trusted code; keep secrets outside the workspace.
+
+```sh
+npm ci --ignore-scripts
+./hum doctor
+```
+
+The browser checks below use Chrome. Alternatively, run `npx playwright install chromium` and omit `HUM_BROWSER=chrome`.
+
+## Work on the guide
+
+Edit [the chapters](site/src/book/) and their [navigation](site/src/book.rt). Keep section IDs stable. The [renderer](site/src/prose.rt) supports a subset of Markdown. The compiler embeds the chapters and the actual counter and server listings.
+
+- Run `./hum watch site` and open `http://127.0.0.1:4321/` for live editing.
+- Run `HUM_BROWSER=chrome ./hum test site` to build the site and demos and check the publisher, downloads, search and browser examples.
+- Run `./hum export site` for static hosting. Publish only `.hum/site/` with directory indexes enabled. The first export downloads and verifies the pinned browser SQLite files.
+
+## Choose a focused check
+
+- `node --test tests/new.test.mjs` exercises the packaged CLI installer and starters.
+- `./hum test bench` checks the load generator and evidence readers without building apps.
+- `./hum test http` builds the native counter and exercises real sockets, descriptor limits and shutdown. Use `--no-build` only for harness edits; it reuses the previous executable.
+- `./hum watch examples/desk` checks edits to the checklist. A failed build leaves the last working version in place. Stop with Ctrl+C.
+
+For a full checkout run, build once before testing the browser exports:
+
+```sh
+HUM_BROWSER=chrome ./hum test
+bash site/build.sh
+HUM_BROWSER=chrome npm run test:browser
+HUM_BROWSER=chrome npm run test:site
+HUM_BROWSER=chrome npm run test:export
+```
+
+Optional integration tests create and drop tables. Use **eight separate empty disposable PostgreSQL databases** for `HUM_TEST_POSTGRES`, `HUM_TEST_RECOVERY_POSTGRES`, `HUM_TEST_DISPATCH`, `HUM_TEST_CATALOG`, `HUM_TEST_FIELDNOTES`, `HUM_TEST_TRIAGE`, `HUM_TEST_ONCALL` and `HUM_TEST_JOBS`. Use a disposable Redis URL for `HUM_TEST_REDIS`. Never use an application database.
+
+Set `HUM_TEST_NATIVE_PG=1` and `HUM_TEST_NATIVE_TLS=1` for isolated Docker clusters, `HUM_TEST_OTLP_TLS=1` for collector certificate checks or `HUM_TEST_S3_GATEWAY` to the [VersityGW v1.12.0](https://github.com/versity/versitygw/releases/tag/v1.12.0) executable. `HUM_TEST_PACKAGE_GITHUB=1` checks a pinned public dependency.
+
+## Builds and releases
+
+The launcher pins an [unofficial compiler image](https://github.com/martinshane/rattle-toolchain). The default `checked=take` trusts prechecked upstream results and checks Hum’s own contracts. To recheck upstream, use a [local Linux toolchain](https://hardt-llc.github.io/hum/docs/native.html#local-rattle) and `bazel build --override_module=rattle="$HUM_LOCAL_RATTLE" --config=recheck //examples/desk`. Use only trusted action caches from the same toolchain. Tests still run on a cache hit.
+
+[Pages CI](https://github.com/Hardt-LLC/hum/actions/workflows/pages.yml) selects focused checks only on a successfully published base. The HTTP tutorial runs in a fresh server; audit edits also exercise a packaged private preview. Full checks run Linux packaging, model upgrades and starters in parallel. For an exact match to a fully checked PR, `main` rebuilds the site and downloads rather than publishing PR artifacts. Select **Run workflow** on `main` for full checks and Linux release archives.

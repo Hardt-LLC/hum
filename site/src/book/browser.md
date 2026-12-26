@@ -44,4 +44,4 @@ Use browser export for small, self-contained examples and local tools. It packag
 
 The worker has two minutes to load the executable and emulator. It reserves 320 MiB of guest memory, including Rattle’s heap. Each frame must finish within 100 million emulated instructions and 30 seconds, emit at most 2 MiB and return to blocking input. Some devices have insufficient memory. Unsupported system calls or instructions stop the worker. Reload to start a fresh session.
 
-For server rendering, run [the development server](index.html#run) instead. Keep it on loopback.
+For server rendering, [run the counter locally](first-app.html#package) instead. Keep it on loopback.
