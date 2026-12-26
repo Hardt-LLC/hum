@@ -2,6 +2,11 @@
 set -euo pipefail
 # Resolve output paths relative to the caller, not the template.
 root=$(dirname "$0")
+# Source-only checks do not depend on any build or runtime configuration.
+if [[ ${1:-} = audit ]]; then
+    cd -- "$root"
+    exec bash host/audit.sh "${@:2}"
+fi
 native_project=false
 if [[ -f $root/host/native.sh && ! -f $root/host/new.mjs ]]; then
     native_project=true
@@ -9,7 +14,7 @@ if [[ -f $root/host/native.sh && ! -f $root/host/new.mjs ]]; then
         dev|watch|serve|native|build|check|test|doctor|fmt|pack|release|routes|openapi|worker|account) ;;
         migrate) [[ -f $root/deploy/sqlite/Dockerfile ]] || { echo 'Use a native SQL starter or the hosted migration command.' >&2; exit 2; } ;;
         pg-tunnel) [[ -f $root/host/pg-tunnel.sh ]] || { echo 'The PostgreSQL tunnel is included in native SQL starters.' >&2; exit 2; } ;;
-        *) echo 'Native project: use dev, watch, build, check, test, fmt, doctor, serve, native, routes, openapi, pack or release. Hosted commands are not available.' >&2; exit 2 ;;
+        *) echo 'Native project: use dev, watch, build, audit, check, test, fmt, doctor, serve, native, routes, openapi, pack or release. Hosted commands are not available.' >&2; exit 2 ;;
     esac
     if [[ -e $root/hum-packages.lock || -L $root/hum-packages.lock || -e $root/hum_packages || -L $root/hum_packages ]]; then
         echo 'Locked package verification requires the hosted package manager. Native projects use local libraries under lib/.' >&2
@@ -54,6 +59,7 @@ default=app
 if [[ -f host/new.mjs ]]; then default=examples/desk; fi
 usage() {
     echo 'Usage: ./hum {dev|watch|serve|native} [package] [port] | ./hum {build|check|pack|routes|openapi} [package] | ./hum worker [package] [args...] | ./hum test | ./hum release [--native] [package] [image:tag]' >&2
+    echo 'Review source without building: ./hum audit [package] [--json]' >&2
     echo 'Manage native accounts: ./hum account {add|rotate|roles|remove} USER FILE [--roles LIST] | ./hum account id USER FILE | ./hum account list FILE' >&2
     if [[ $native_project = true ]]; then exit 2; fi
     if [[ -f host/triage-preview.mjs ]]; then echo 'Private team inbox with sample data: ./hum preview [--check]' >&2; fi
@@ -268,6 +274,8 @@ case "$command" in
         [[ $# = 1 || ( $# = 2 && $2 = --check ) ]] || usage
         package=app
         if [[ -f host/new.mjs ]]; then package=examples/triage; fi
+        # Stop before a build on source findings. Keep stdout for the live check.
+        bash host/audit.sh "$package" >&2
         # A watcher stages its build elsewhere. Never check an old executable.
         unset HUM_WATCH_DIR HUM_CANDIDATE
         build build "$package" >&2
@@ -380,7 +388,7 @@ case "$command" in
             exit 0
         fi
         build test examples/desk examples/counter examples/server examples/api examples/ledger examples/gateway examples/native examples/dispatch examples/jobs examples/catalog examples/fieldnotes examples/relay examples/triage examples/oncall examples/roster site bench/routes bench/service/app bench/service/codec bench/batch/app bench/reliability/app
-        exec node --test bench/batch/driver.test.mjs bench/service/{client,diagnose,regression}.test.mjs tests/{auth,board,catalog,dispatch,fieldnotes,files,gateway,generate,generate-native,http,identity,jobs,ledger,live,native,native-live,native-login,native-sqlite,native-objects,new,oncall,operations,package,pg-tunnel,policy,postgres,records,redis,relay,s3,security,service,sql,state,store,streams,tools,triage,watch}.test.mjs ;;
+        exec node --test bench/batch/driver.test.mjs bench/service/{client,diagnose,regression}.test.mjs tests/{audit,auth,board,catalog,dispatch,fieldnotes,files,gateway,generate,generate-native,http,identity,jobs,ledger,live,native,native-live,native-login,native-sqlite,native-objects,new,oncall,operations,package,pg-tunnel,policy,postgres,records,redis,relay,s3,security,service,sql,state,store,streams,tools,triage,watch}.test.mjs ;;
     watch)
         [[ $# -le 3 ]] || usage
         exec node host/watch.mjs "$package" "${@:3}" ;;

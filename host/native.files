@@ -9,4 +9,4 @@ lib/hum/src/query model.rt
 lib/hum/src/sql scope.rt scope_tests.rt
 lib/hum/proofs Lib.antt
 lib/hum/specs Lib.antt
-host format.sh build.sh bazel.sh accounts.sh owners.sh
+host format.sh build.sh bazel.sh accounts.sh owners.sh audit.sh audit.awk

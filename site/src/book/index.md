@@ -10,7 +10,7 @@ Tell the agent **what people need to do** and **who should have access**. You ca
 
 > Read AGENTS.md and make a private inbox for our repair team. We need to assign requests and mark them done. Show me a local preview with made-up requests. Check that another team can’t see or change them.
 
-The agent should check [what your computer needs](#prerequisites) and run the [private preview](triage.html#preview). If a check fails, ask what blocked it. Don’t switch to a server without sign-in. Never paste credentials or customer records into the conversation.
+The agent should check [what your computer needs](#prerequisites) and run the [private preview](triage.html#preview). If a check fails, ask: “What’s wrong? Fix the cause and repeat the check. Don’t show me passwords or real records.” Don’t switch to a server without sign-in. Never paste credentials or customer records into the conversation.
 
 **Try it yourself.** Open the local link your agent gives you on the same computer. Create a throwaway account and a workspace. Add a sample request, assign it to yourself and close it. Ask the agent which checks passed and what it didn’t test. Stopping the preview discards the accounts and requests.
 
@@ -65,6 +65,20 @@ With the reports server running, open `http://127.0.0.1:4317/reports`. It starts
 Run `hum new --list` to see the choices. For the same [queue without Node](jobs.html#native), use `hum new --native --jobs my-reports` and choose SQLite or PostgreSQL. To generate a [relational API and dashboard](native.html#models), use `hum generate models tracker models.json --native --admin`. For a minimal listener, use `hum new --native listener` or the [native starter](../hum-native.tar.gz), then [build and launch the listener](native.html#start).
 
 A generated project has its own `./hum` and does not depend on the installed CLI. In a framework checkout, use `./hum new` instead. Or unpack the [jobs starter](../hum-jobs.tar.gz) in an empty directory and start at `./hum doctor`.
+
+## Check source before a build {#audit}
+
+Ask your agent: “Check the code for private data we might send or log by mistake. Fix what you find without showing me the data. Then test who can use the page.”
+
+From a generated hosted or native project, run `./hum audit` for a readable report, or `./hum audit --json` for an agent. This reads local Rattle source with Bash and `awk`. It doesn’t build, run the app, open a database, contact a service or change files. You can repeat it while editing. New projects created with `--ci` also run it before compiling.
+
+- **Exit 0**: no matching patterns. Check `ok: true`, the `package` and number of `files` scanned. Continue with your app tests.
+- **Exit 1**: review `findings`. Each has a stable `code`, relative `file`, `line`, a `message` and a suggested `fix`, without the matching line or value. For example, `wildcard-select` means a query could start reading a new private column later. Select just the columns the caller needs. If a real key was exposed, have its owner rotate it outside the chat.
+- **Exit 2**: the check couldn’t finish. Read `error` and fix the input. Never treat a missing report as a pass.
+
+The audit checks common literal credentials, printing credentials or request data, direct request echoes, calls to `encode()` inside JSON, text or error replies, and literal queries starting with `SELECT *` or `SELECT table.*`. It also checks [Triage’s default safeguards](triage.html#preview). These are source patterns, not a proof. Indirect uses through variables or helpers can be missed. The audit doesn’t inspect other languages, dependencies, configuration or live access.
+
+The default package is `app` in a generated project and `examples/triage` in the Hum checkout. Select another with `./hum audit examples/server --json`. Hum reads `.rt` files under the package’s `src`, stopping at nested Bazel packages. Use regular files and directories, not linked source. As with any local command, use only a trusted project.
 
 ## Build prerequisites {#prerequisites}
 

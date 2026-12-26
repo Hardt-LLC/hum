@@ -116,4 +116,4 @@ case $example in
     roster) echo 'Set HUM_NATIVE_KEYS and choose native SQLite or PostgreSQL. See https://hardt-llc.github.io/hum/docs/roster.html#start' ;;
     api|dispatch|jobs|oncall) echo 'Set HUM_NATIVE_SQLITE to a private directory or configure native PostgreSQL. See https://hardt-llc.github.io/hum/docs/native.html#sqlite' ;;
 esac
-echo 'Inside that directory, run ./hum doctor, then ./hum dev. Edit app/src/main.rt and run ./hum watch to rebuild on save.'
+echo 'Inside that directory, run ./hum doctor, then ./hum dev. Run ./hum audit to review source without a build. Edit app/src/main.rt and run ./hum watch to rebuild on save.'

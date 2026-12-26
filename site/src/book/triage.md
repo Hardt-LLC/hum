@@ -11,7 +11,9 @@ For a disposable inbox, use the [hosted starter](../hum-triage.tar.gz) from this
 ./hum preview
 ```
 
-The preview builds the app and runs real requests before printing a local sign-up link. It uses temporary password accounts and an in-memory inbox, not your configured database, keys or identity provider. Anyone on the same computer can create their own test account. Creating an account does not grant access to an existing workspace.
+Before building, both preview commands run the [source audit](index.html#audit). In `src/main.rt` it looks for the root workspace guard, the owner-only fallback for new routes and the row scope inside the membership check. If it stops, use `./hum audit --json` to locate the issue without another build. Restore missing checks rather than opening up access.
+
+The preview then builds the app and runs real requests before printing a local sign-up link. It uses temporary password accounts and an in-memory inbox, not your configured database, keys or identity provider. Anyone on the same computer can create their own test account. Creating an account does not grant access to an existing workspace.
 
 - Two owners create separate workspaces with the same issue number. Hum opens each registered workspace page and API as both owners in their own teams and checks for the other team’s sample data.
 - Signed-out visitors, another team’s owner and removed members cannot read or change the first team’s records. Pending invitees can accept their own invitation, but cannot use the workspace yet.
@@ -20,7 +22,7 @@ The preview builds the app and runs real requests before printing a local sign-u
 
 Create a throwaway account and workspace in your browser. The checks use their own separate workspaces. Stop with Ctrl+C and restart after edits. Each run starts fresh. Use [persistent local storage](#start) only as a separate, deliberate choice.
 
-**For coding agents.** Run `./hum preview --check` to rebuild, run the same checks and exit. Require a successful exit and a JSON result with `ok: true`. Review `workspaceReads` for GET patterns and `workspaceWrites` for method and pattern pairs. On failure, inspect `failed` and, when present, `method`, `route` and `reason`. A build failure can stop before JSON is available. Do not use a previous binary or start an anonymous server instead.
+**For coding agents.** Run `./hum preview --check` to rebuild, run the same checks and exit. Require a successful exit and a JSON result with `ok: true`. Review `workspaceReads` for GET patterns and `workspaceWrites` for method and pattern pairs. On failure, inspect `failed` and, when present, `method`, `route` and `reason`. A source audit or build failure can stop before preview JSON is available. Do not use a previous binary or start an anonymous server instead.
 
 ## Who can use a new feature? {#access}
 

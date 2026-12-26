@@ -96,12 +96,12 @@ if (process.argv[1] && import.meta.url === import.meta.resolve(pathToFileURL(pro
       } else console.log(`Created Hum project at ${createProject(destination, example, ci, undefined, postgres)}`);
       if (example === 'triage') {
         console.log('Open that directory in your coding agent and read AGENTS.md. Run ./hum doctor, then ./hum preview for a disposable local inbox.');
-        console.log('Use sample data only. Run ./hum preview --check to check access without leaving a server running.');
+        console.log('Use sample data only. Run ./hum audit --json for fast source checks, then ./hum preview --check to test access without leaving a server running.');
       } else {
         const start = example === 'fieldnotes' ? 'HUM_ACCOUNTS=.hum/data/accounts.sqlite ./hum watch' :
           example === 'relay' ? './hum add websocket && HUM_PAGE_SCRIPT="$PWD/app/app.js" ./hum watch' :
           example === 'oncall' ? 'HUM_VISITS=1 ./hum watch' : './hum watch';
-        console.log(`Inside that directory, run ./hum doctor, then ${start}. Edit app/src/main.rt to rebuild.`);
+        console.log(`Inside that directory, run ./hum doctor, then ${start}. Edit app/src/main.rt to rebuild. Run ./hum audit to review source without a build.`);
       }
       if (postgres) console.log('Pinned PostgreSQL adapter: run npm ci --prefix host --ignore-scripts and set HUM_DATABASE to a PostgreSQL URL before starting.' +
         (example === 'triage' ? ' This is for persistent servers only. Private preview always uses temporary SQLite.' : ''));
