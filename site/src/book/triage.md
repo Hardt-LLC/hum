@@ -13,13 +13,29 @@ For a disposable inbox, use the [hosted starter](../hum-triage.tar.gz) from this
 
 The preview builds the app and runs real requests before printing a local sign-up link. It uses temporary password accounts and an in-memory inbox, not your configured database, keys or identity provider. Anyone on the same computer can create their own test account. Creating an account does not grant access to an existing workspace.
 
-- A workspace owner can create and read a sample issue.
-- Signed-out visitors and another workspace’s owner cannot read the inbox or issue, or edit it through a form or the API. The original issue and its history must be unchanged.
-- An invitation alone is insufficient. An accepted member can edit the issue but cannot open workspace administration. Removal withdraws access.
+- Two owners create separate workspaces with the same issue number. Hum opens each registered workspace page and API as both owners in their own teams and checks for the other team’s sample data.
+- Signed-out visitors, another team’s owner, pending invitees and removed members cannot read the first team’s pages or API. A signed-out visitor or nonmember cannot edit the sample issue through a form or the API. Hum checks that the issue and history stayed unchanged.
+- An accepted member can edit the sample issue but cannot open the administration API.
 
 Create a throwaway account and workspace in your browser. The checks use their own separate workspaces. Stop with Ctrl+C and restart after edits. Each run starts fresh. Use [persistent local storage](#start) only as a separate, deliberate choice.
 
-**For coding agents.** Run `./hum preview --check` to rebuild, run the same checks and exit. Require a successful exit and a JSON result with `ok: true`. A failed access check names the step in `failed`; a build failure can stop before JSON is available. Do not use a previous binary or start an anonymous server instead. Add tests for new routes in `tests/triage.test.mjs`. These checks are not a security audit or permission to deploy.
+**For coding agents.** Run `./hum preview --check` to rebuild, run the same checks and exit. Require a successful exit and a JSON result with `ok: true`. Review `workspaceReads` for the exact registered patterns. On failure, inspect `failed` and, when present, `route` and `reason`. A build failure can stop before JSON is available. Do not use a previous binary or start an anonymous server instead.
+
+## Check a new workspace page or API {#preview-reads}
+
+Hum asks the running SQL worker for its registered GET routes, including groups and routes without OpenAPI. The home page and workspace directory have separate checks. All other app GETs in this private starter must include `:team`. The preview supplies the test workspace and `:issue` numbers. Both owners must get 200 on their own sample and the request must reach the intended pattern. Return 404 to a nonmember. Keep the membership lookup and team filter in your handler.
+
+If a new route needs more path parameters, create `app/preview.json` in the generated project (`examples/triage/preview.json` in a Hum checkout). For example, after registering a monthly report:
+
+```json
+{
+  "/api/workspaces/:team/reports/:month": {"month": "2026-01"}
+}
+```
+
+Use the exact pattern and only the extra parameter names. Each value is one sample string of up to 128 ASCII letters, digits, underscores, hyphens or periods, without a leading period. Use a regular JSON file of at most 64 KiB. Don’t put secrets or real identifiers in it. Missing or unused parameters, samples for removed routes, and attempts to replace the workspace or issue number stop the preview.
+
+The check covers one example per GET. It cannot prove the contents of a report are correct or cover every filter, role or record. Hum does not guess how to run new writes. Add focused tests in `tests/triage.test.mjs` for those cases. A passing preview is not a security audit or permission to deploy.
 
 ## Deploy the private native API {#native}
 

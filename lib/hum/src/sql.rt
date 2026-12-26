@@ -315,7 +315,20 @@ impl Router<Database> {
             line.clear();
             if io::stdin().read_line(&mut line)? == 0 { return Ok(()); }
             let request = line.strip_suffix('\n').ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Incomplete HTTP frame"))?;
-            self.sql_request(request, jobs.as_mut()).frame(&mut frame);
+            // A host-only request has no tabs. HTTP dispatch always sends at
+            // least five fields and cannot ask for the private route table.
+            if request == "GET_ROUTES" {
+                frame.clear();
+                frame.push('[');
+                for (method, path) in self.catalog() {
+                    if method != "GET" { continue; }
+                    if frame.len() > 1 { frame.push(','); }
+                    crate::json::write_string(&mut frame, path);
+                }
+                frame.push_str("]\n");
+            } else {
+                self.sql_request(request, jobs.as_mut()).frame(&mut frame);
+            }
             let mut out = io::stdout().lock();
             out.write_all(frame.as_bytes())?;
             out.flush()?;

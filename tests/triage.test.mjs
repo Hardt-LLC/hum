@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
-import { existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -10,6 +10,7 @@ import { test } from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
 import { testClient } from '../host/testing.mjs';
 import { openSql } from '../host/sql.mjs';
+import { workspaceReadPath } from '../host/triage-reads.mjs';
 
 const pkg = existsSync(new URL('../host/new.mjs', import.meta.url)) ? 'examples/triage' : 'app';
 const spaces = '/api/workspaces';
@@ -24,6 +25,32 @@ function fixture(t) {
   const auth = user => ({headers: {Authorization: 'Bearer ' + execFileSync('./hum', ['key', user, keys], {encoding:'utf8'}).trim()}});
   return {alice: auth('alice'), bob: auth('bob'), kim: auth('kim'), keys, database};
 }
+
+test('a report sample must fill exactly the extra captures and cannot choose the team or issue', () => {
+  const report = '/api/workspaces/:team/issues/:issue/reports/:month';
+  assert.equal(workspaceReadPath(report, 2, 7, {month:'2026-01'}), '/api/workspaces/2/issues/7/reports/2026-01');
+  assert.equal(workspaceReadPath('/workspaces/:team/visits by day', 2, 7), '/workspaces/2/visits%20by%20day');
+  for (const fields of [undefined, null, {}, {month:'2026-01',team:'1'}, {month:'2026-01',issue:'3'},
+    {month:'..'}, {month:'../admin'}, {month:'1?team=1'}, {month:'%2F'}, {month:['1']}, {month:''}]) {
+    assert.equal(workspaceReadPath(report, 2, 7, fields), null);
+  }
+  assert.equal(workspaceReadPath('/workspaces/3/report', 2, 7), null);
+  assert.equal(workspaceReadPath('/workspaces/:team/reports/:constructor', 2, 7), null);
+});
+
+test('the private check reports workspace pages and APIs without treating writes as reads', {timeout:30000}, () => {
+  const result = spawnSync(process.execPath, ['host/triage-preview.mjs', pkg, '--check'], {encoding:'utf8', timeout:25000});
+  assert.equal(result.status, 0, result.stderr);
+  const report = JSON.parse(result.stdout);
+  assert.equal(report.ok, true);
+  for (const root of ['/workspaces/:team', '/api/workspaces/:team']) {
+    for (const path of ['/members', '/admin', '/billing', '/issues/:issue/comments']) {
+      assert.ok(report.workspaceReads.includes(root + path), `missing GET ${root + path}`);
+    }
+    assert.ok(!report.workspaceReads.includes(root + '/remove'));
+  }
+  assert.doesNotMatch(result.stdout, /http:|password=|hum=|local\.|test-[0-9a-f]{16}/);
+});
 
 test('a private preview requires sign-in, ignores configured stores and discards its accounts on stop', {timeout:30000}, async t => {
   const dir = mkdtempSync(join(tmpdir(), 'hum-preview-test-'));
@@ -48,6 +75,23 @@ test('a private preview requires sign-in, ignores configured stores and discards
   child.kill('SIGTERM');
   assert.deepEqual(await exit, [0, null]);
   assert.deepEqual(readdirSync(dir), []);
+});
+
+if (pkg !== 'app') test('a generated project stops rather than using a sample that changes the team', async t => {
+  const {createProject} = await import('../host/new.mjs');
+  const dir = mkdtempSync(join(tmpdir(), 'hum-reads-'));
+  t.after(() => rmSync(dir, {recursive:true, force:true}));
+  const cwd = createProject(join(dir, 'inbox'), 'triage');
+  mkdirSync(join(cwd, '.hum/bin/app'), {recursive:true});
+  copyFileSync('.hum/bin/examples/triage/triage', join(cwd, '.hum/bin/app/app'));
+  const route = '/api/workspaces/:team/issues/:issue/comments';
+  writeFileSync(join(cwd, 'app/preview.json'), JSON.stringify({[route]:{team:'private-sample'}}));
+  const result = spawnSync(process.execPath, ['host/triage-preview.mjs', 'app', '--check'], {cwd, encoding:'utf8', timeout:15000});
+  assert.equal(result.status, 1, result.stderr);
+  const report = JSON.parse(result.stdout);
+  assert.equal(report.ok, false);
+  assert.equal(report.route, route);
+  assert.doesNotMatch(result.stdout + result.stderr, /private-sample|http:|password=|hum=/);
 });
 
 if (pkg !== 'app') test('an app with login but no workspace contract cannot open a private preview', () => {
