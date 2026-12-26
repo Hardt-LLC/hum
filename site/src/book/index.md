@@ -20,6 +20,8 @@ The agent should check [what your computer needs](#prerequisites) and run the [p
 
 ## Try it now {#try}
 
+[Try Dispatch](https://hardt-llc.github.io/hum/try/dispatch/) without installing anything. Expand **Try the JSON API** to resolve two notes in one request. One ID is missing. [Follow the rollback step by step](dispatch-app.html#demo) to see what happens to the other note.
+
 On x86-64-v3 Linux, [run the prebuilt task board](native.html#prebuilt) without Docker. To edit the code, [download the native server source](../hum-native-server.tar.gz) or create it with the [installed CLI](deployment.html#install). The site, form, CSS and JSON API run in one Rattle executable. No Node.js or npm required.
 
 ```sh
@@ -33,7 +35,7 @@ Open `http://127.0.0.1:4317/`, submit a task, then fetch `http://127.0.0.1:4317/
 
 Run the [prebuilt incident desk with SQLite](platform.html#run) or [create it from source](gin.html#native). Open a report in the browser, change it over HTTP and check what happens when a second operator submits an older revision. Coming from another framework? Port a [Gin handler](gin.html#binding) or an [Axum route](gin.html#axum).
 
-[Try Dispatch](https://hardt-llc.github.io/hum/try/dispatch/) in this tab or [run it as a service](dispatch-app.html#start) on SQLite or PostgreSQL. The [catalog](sql.html#relations) joins tables and pages through tied results, the [SQL ledger](sql.html#ledger) demonstrates rollback, and the [reports example](jobs.html) runs background jobs. The [gateway](files.html#send) shows how to upload files, [send live updates](streams.html) and [trace a request](operations.html).
+[Run Dispatch as a service](dispatch-app.html#start) on SQLite or PostgreSQL. The [catalog](sql.html#relations) joins tables and pages through tied results, the [SQL ledger](sql.html#ledger) demonstrates rollback, and the [reports example](jobs.html) runs background jobs. The [gateway](files.html#send) shows how to upload files, [send live updates](streams.html) and [trace a request](operations.html).
 
 [Generate a projects and tasks API](first-app.html#generate-models), then [add fields and related tables](first-app.html#update-models) without rewriting earlier migrations. Inspect the contract with `./hum routes` or browse `/docs`. Use SQLite or [connect directly to local PostgreSQL](native.html#postgres) without the Node host. Add [access rules, rate limits and audit events](http.html#service-layers) to a group of routes.
 
