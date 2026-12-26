@@ -99,15 +99,21 @@ a:hover, button:hover, summary:hover { color: var(--copper); }
 .hero h1 { font-size: min(6.45vw, 5.25rem); line-height: 1.01; margin-left: -.045em; }
 .hero em { color: var(--copper); }
 .hero p, .lead { color: var(--muted); font-size: clamp(1.125rem, 1.58vw, 1.3125rem); line-height: 1.52; text-wrap: pretty; }
-.hero p { margin: 1.5rem 0 2rem; max-width: 24em; }
+.hero p { margin: 1.5rem 0 1.25rem; max-width: 24em; }
+.hero p a { color: var(--copper); text-decoration: underline; text-underline-offset: .16em; }
+.hero p a:hover { color: var(--ink); }
+.prompt { flex-basis: 100%; max-width: 28em; margin-bottom: .65rem; padding-left: 1rem; border-left: 2px solid var(--copper); font-size: 1.08rem; text-wrap: pretty; }
+@media (scripting: none) {
+  .copy { display: none; }
+}
 .bird { width: 100%; height: auto; mix-blend-mode: darken; }
 .actions { gap: .875rem; flex-wrap: wrap; }
-.actions > * { border-radius: 7px; min-height: 3.25rem; padding: 0 1.25rem; gap: 1rem; white-space: nowrap; }
+.actions > :is(a, button) { border-radius: 7px; min-height: 3.25rem; padding: 0 1.25rem; gap: 1rem; white-space: nowrap; }
 .primary { color: var(--paper); background: var(--ink); font-size: 1.0625rem; }
 .primary:hover { color: var(--paper); background: #3b3c35; }
 .start { display: inline-flex; align-items: center; font-weight: 520; border: 1px solid #cfcec4; }
 .start:hover, .open-search:hover { background: var(--panel); border-color: #aaa99d; }
-.actions > :active, .copy:active { transform: translateY(1px); }
+.actions a:active, .copy:active { transform: translateY(1px); }
 
 .example, .proof { padding-block: clamp(4rem, 6.25vw, 5.25rem); }
 .example { grid-template-columns: 34% minmax(0, 1fr); gap: 7.5%; }
@@ -247,7 +253,7 @@ dialog nav:has(a:focus-visible) a:first-child:not(:focus) { background: none; co
   .hero p { margin: 1.25rem 0 1.65rem; font-size: 1.105rem; }
   .bird { width: 100%; max-width: 26rem; justify-self: center; }
   .actions { gap: .67rem; }
-  .actions > * { min-height: 3rem; padding: 0 .98rem; gap: .7rem; }
+  .actions > :is(a, button) { min-height: 3rem; padding: 0 .98rem; gap: .7rem; }
   .primary { font-size: 1rem; }
   .start { font-size: .975rem; }
   .example, .proof { padding-block: 3.4rem; }
@@ -285,7 +291,7 @@ dialog nav:has(a:focus-visible) a:first-child:not(:focus) { background: none; co
 }
 @media (max-width: 23rem) {
   .mast nav .external { display: none; }
-  .actions > * { padding-inline: .7rem; gap: .42rem; }
+  .actions > :is(a, button) { padding-inline: .7rem; gap: .42rem; }
   .line { padding-left: 0; }
   .line::before { display: none; }
   .sidebar summary { margin-left: .75rem; }

@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
+import { existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { createInterface } from 'node:readline';
 import { test } from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
 import { testClient } from '../host/testing.mjs';
@@ -22,6 +24,38 @@ function fixture(t) {
   const auth = user => ({headers: {Authorization: 'Bearer ' + execFileSync('./hum', ['key', user, keys], {encoding:'utf8'}).trim()}});
   return {alice: auth('alice'), bob: auth('bob'), kim: auth('kim'), keys, database};
 }
+
+test('a private preview requires sign-in, ignores configured stores and discards its accounts on stop', {timeout:30000}, async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'hum-preview-test-'));
+  t.after(() => rmSync(dir, {recursive:true, force:true}));
+  const env = {...process.env, TMPDIR:dir, HUM_DATABASE:join(dir, 'real.sqlite'),
+    HUM_ACCOUNTS:join(dir, 'real-accounts.sqlite'), HUM_KEYS:join(dir, 'missing'), HUM_CANDIDATE:'not-a-worker'};
+  const child = spawn(process.execPath, ['host/triage-preview.mjs', pkg], {env, stdio:['ignore','pipe','inherit']});
+  const exit = once(child, 'exit');
+  t.after(async () => { child.kill(); await exit; });
+  const output = createInterface({input:child.stdout});
+  let url;
+  for await (const line of output) {
+    if (line.startsWith('http://')) { url = new URL(line); break; }
+  }
+  assert.ok(url, 'expected a checked local preview');
+  assert.equal(url.host, `hum-${url.port}.localhost:${url.port}`);
+  const local = `http://127.0.0.1:${url.port}`;
+  assert.equal((await fetch(local + spaces)).status, 401);
+  const page = await fetch(local, {headers:{Accept:'text/html'}, redirect:'manual'});
+  assert.equal(page.status, 303);
+  assert.equal(page.headers.get('location'), url.origin + '/_hum/session');
+  child.kill('SIGTERM');
+  assert.deepEqual(await exit, [0, null]);
+  assert.deepEqual(readdirSync(dir), []);
+});
+
+if (pkg !== 'app') test('an app with login but no workspace contract cannot open a private preview', () => {
+  const result = spawnSync(process.execPath, ['host/triage-preview.mjs', 'examples/server'], {encoding:'utf8', timeout:15000});
+  assert.equal(result.status, 1);
+  assert.doesNotMatch(result.stdout + result.stderr, /http:|password=|hum=/);
+  assert.match(result.stderr, /Preview stopped/);
+});
 
 test('an unconfigured inbox reveals no workspace and writes nothing for an anonymous visitor', async t => {
   const app = await testClient(t, {pkg});

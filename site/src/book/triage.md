@@ -2,6 +2,25 @@
 
 Triage gives each workspace an owner, shared issue inbox, subscription, monthly issue allowance, payment ledger and access log. Use native SQLite or PostgreSQL with provisioned keys for a private API or [local browser login](#native-login). Choose the [hosted server](#start) for self-service signup. Both run the same workspace permissions, transactions and migrations. The account and issue forms work without JavaScript.
 
+## Check a private preview {#preview}
+
+For a disposable inbox, use the [hosted starter](../hum-triage.tar.gz) from this guide. Unpack it in a new directory. Alternatively, run `./hum new --triage ../inbox` in a matching Hum source checkout. Open the new project, not the generator. If the local `AGENTS.md` or preview command is missing, use the current starter in a fresh folder rather than disabling sign-in.
+
+```sh
+./hum doctor
+./hum preview
+```
+
+The preview builds the app and runs real requests before printing a local sign-up link. It uses temporary password accounts and an in-memory inbox, not your configured database, keys or identity provider. Anyone on the same computer can create their own test account. Creating an account does not grant access to an existing workspace.
+
+- A workspace owner can create and read a sample issue.
+- Signed-out visitors and another workspace’s owner cannot read the inbox or issue, or edit it through a form or the API. The original issue and its history must be unchanged.
+- An invitation alone is insufficient. An accepted member can edit the issue but cannot open workspace administration. Removal withdraws access.
+
+Create a throwaway account and workspace in your browser. The checks use their own separate workspaces. Stop with Ctrl+C and restart after edits. Each run starts fresh. Use [persistent local storage](#start) only as a separate, deliberate choice.
+
+**For coding agents.** Run `./hum preview --check` to rebuild, run the same checks and exit. Require a successful exit and a JSON result with `ok: true`. A failed access check names the step in `failed`; a build failure can stop before JSON is available. Do not use a previous binary or start an anonymous server instead. Add tests for new routes in `tests/triage.test.mjs`. These checks are not a security audit or permission to deploy.
+
 ## Deploy the private native API {#native}
 
 This walkthrough runs the Rattle executable and PostgreSQL on one trusted Docker host. In the bearer-only configuration below, every request requires a key, including the directory and `/app.css`. Triage refuses unkeyed native HTTP startup before opening the database. It has no anonymous mode or incoming TLS. Do not publish the port beyond loopback, paste keys into URLs, or put them in browser storage.

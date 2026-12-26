@@ -1,6 +1,22 @@
 # Quickstart
 
-Start a website and JSON API, or try an interactive app in a browser tab.
+Ask your coding agent for a private team inbox, build a server yourself, or try an app in a browser tab.
+
+## Start with a coding agent {#private}
+
+[Download the team inbox starter](../hum-triage.tar.gz), unpack it in a new folder and open that folder in a coding agent you trust. It should contain `AGENTS.md` and `hum`. The starter includes instructions for the agent, not an AI service. No AI key goes in the app.
+
+Tell the agent **what people need to do** and **who should have access**. You can use your own language. Try this:
+
+> Read AGENTS.md and make a private inbox for our repair team. We need to assign requests and mark them done. Show me a local preview with made-up requests. Check that another team can’t see or change them.
+
+The agent should check [what your computer needs](#prerequisites) and run the [private preview](triage.html#preview). If a check fails, ask what blocked it. Don’t switch to a server without sign-in. Never paste credentials or customer records into the conversation.
+
+**Try it yourself.** Open the local link your agent gives you on the same computer. Create a throwaway account and a workspace. Add a sample request, assign it to yourself and close it. Ask the agent which checks passed and what it didn’t test. Stopping the preview discards the accounts and requests.
+
+**Ask for a change.** For example: “Let me filter by overdue requests. Keep the same team permissions and test that the filter never returns another team’s requests.” Ask for a fresh preview after each change. The built-in checks cover the starter, not every feature an agent might add.
+
+> Experimental. Use only trusted machines, code and build caches. Keep the preview local with sample data. Do not expose it to the internet or use it for real customers.
 
 ## Try it now {#try}
 
