@@ -92,7 +92,7 @@ install_hum() {
     if [ -n "$offline" ]; then
         cat < "$file" > "$tmp/hum"
     else
-        curl -qfsSL --proto '=https' --proto-redir '=https' --max-filesize 33554432 \
+        curl -qfsSL --proto '=https' --proto-redir '=https' --max-filesize "$size" \
             --connect-timeout 15 --max-time 180 -o "$tmp/hum" "$base$asset"
     fi
     actual=$(hash "$tmp/hum")

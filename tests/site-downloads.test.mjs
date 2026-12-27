@@ -46,6 +46,10 @@ test('the site ships real, pinned executables for both architectures on macOS an
   const installer = readFileSync(join(site, 'install.sh'), 'utf8');
   assert.match(revision, /^(local|[0-9a-f]{40})$/);
   assert.ok(installer.includes(`https://hardt-llc.github.io/hum/builds/${revision}/`));
+  // The offline installer tests bypass curl. Check its actual download budget
+  // against each shipped asset, including platforms larger than the build host.
+  const max = installer.match(/--max-filesize\s+"?\$(\w+)"?/);
+  assert.ok(max, 'expected a bounded installer download');
   for (const [os, arch, cpu] of [
     ['darwin','arm64',0x100000c], ['darwin','amd64',0x1000007],
     ['linux','arm64',183], ['linux','amd64',62],
@@ -61,7 +65,7 @@ test('the site ships real, pinned executables for both architectures on macOS an
     }
     const sum = createHash('sha256').update(bytes).digest('hex');
     assert.ok(sums.includes(`${sum}  ${name}\n`));
-    assert.ok(installer.includes(`${os}-${arch}) expected=${sum} ;;`));
+    assert.ok(installer.includes(`${os}-${arch}) expected=${sum} ${max[1]}=${bytes.length} ;;`), name);
   }
   assert.ok(execFileSync(cli, ['--version'], {encoding:'utf8'}).trimEnd().endsWith(`+${revision}`));
 });
