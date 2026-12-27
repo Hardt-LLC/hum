@@ -14,13 +14,12 @@ pub fn view(ui: &mut Ui, site: &Site<'_>) {
                     ui.el(Em).text("Check who gets in.");
                 });
                 ui.el(P).with(|ui| {
-                    ui.text("Open the ");
-                    ui.el(A).href("./hum-triage.tar.gz").attr(Attr::Download, "").text("team inbox starter");
-                    ui.text(" in your coding agent. Before the local preview opens, Hum tests whether another team can read or edit your requests.");
+                    ui.el(A).href("./docs/index.html#private").text("Create a team inbox");
+                    ui.text(" and open it in your coding agent. Before the preview opens, Hum checks what teammates can do and whether another team can get in.");
                 });
                 ui.el(Div).class("actions").with(|ui| {
                     listing::prompt(ui, "Read AGENTS.md. Set up a private inbox for our repair team. Use sample data. Show me a local preview and check whether another team can read or edit our requests.");
-                    ui.el(A).class("forward").href("./docs/index.html#private").text("Setup guide");
+                    ui.el(A).class("forward").href("./docs/deployment.html#install").text("Install Hum");
                 });
                 ui.el(Small).with(|ui| {
                     ui.text("Local experiments only. Use sample data. ");
@@ -68,7 +67,7 @@ pub fn view(ui: &mut Ui, site: &Site<'_>) {
                 ui.el(A).class("forward").href("./docs/native.html#project").text("Run without Node.js");
                 ui.el(A).class("forward").href("./docs/openapi.html").text("Publish the API reference");
                 ui.el(A).class("forward").href("./docs/first-app.html#admin").text("Generate an API and admin screens");
-                ui.el(A).class("forward").href("./hum-native-server.tar.gz").attr(Attr::Download, "").text("Download the native server starter");
+                ui.el(A).class("forward").href("./docs/deployment.html#verify").text("Verify a starter download");
             });
             let source = include_str!("server.txt");
             let start = source.find("fn main()").unwrap();
@@ -170,9 +169,11 @@ fn gallery(ui: &mut Ui, site: &Site<'_>) {
                 ui.el(H2).attr(Attr::Id, "gallery-title").text("Example gallery");
             });
             ui.el(P).with(|ui| {
-                ui.text("Try a demo in this tab or run an example locally. For a standalone project, download a starter or use the ");
-                ui.el(A).href("./docs/deployment.html#install").text("project generator");
-                ui.text(". Checkout commands run from the Hum repository.");
+                ui.text("Try a demo or use the ");
+                ui.el(A).href("./docs/deployment.html#install").text("installed CLI");
+                ui.text(" to create a project. ");
+                ui.el(A).href("./docs/deployment.html#verify").text("Verify any separate download");
+                ui.text(" before unpacking it. Checkout commands run from the Hum repository.");
             });
         });
         ui.el(Div).class("gallery-tools").attr(Attr::Hidden, "").with(|ui| {

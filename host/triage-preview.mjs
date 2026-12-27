@@ -16,6 +16,7 @@ const [pkg, mode] = process.argv.slice(2);
 const checkOnly = mode === '--check';
 const loopback = '127.0.0.1';
 const checks = [], reads = [], writes = [];
+const customRouteAccess = Object.create(null);
 const inspection = {routes:inspectRoutes};
 let stage = 'starting the inbox with temporary accounts', active;
 
@@ -59,30 +60,30 @@ function inspectRoutes(routes) {
 }
 
 // Recipes belong to exact method/pattern pairs. Only the built-in invitation
-// acceptance can succeed for a pending invitee. Projects cannot set a policy.
-function inboxWrites(account, pending, payment, edit) {
+// acceptance can succeed for a pending invitee. Expectations do not grant access.
+function inboxWrites(account, removable, edit) {
   const rules = new Map();
   for (const root of ['/workspaces/:team', '/api/workspaces/:team']) {
     const form = !root.startsWith('/api/');
-    function add(path, body, phase = 'owner', admin = false, method = 'POST') {
-      rules.set(`${method} ${root}${path}`, {phase, admin, input(user) {
-        const fields = typeof body === 'function' ? body(user) : body;
+    function add(path, body, access = 'member', phase = 'owner', method = 'POST') {
+      rules.set(`${method} ${root}${path}`, {phase, access, input(user, space) {
+        const fields = typeof body === 'function' ? body(user, space) : body;
         return form ? new URLSearchParams(fields) : fields;
       }});
     }
     add('/issues', {title:'Another request', details:'Test only'});
     add('/issues/:issue/comments', user => form ? {body:'Sample comment', form_account:user} : {body:'Sample comment'});
-    add('/issues/:issue' + (form ? '/edit' : ''), edit, 'owner', false, form ? 'POST' : 'PATCH');
-    add('/invites', {account:'new-' + pending}, 'owner', true);
-    add('/cancel', {account:pending}, 'owner', true);
-    add('/accept', {}, 'invited');
-    add('/remove', {account}, 'member', true);
-    add('/grant', {account}, 'member', true);
-    add('/revoke', {account}, 'delegated', true);
-    add('/billing/authorize', {revision:2, reference:'another', cents:100}, 'owner', true);
-    add('/billing/settle', {revision:2, payment, reference:'capture', kind:'capture', cents:100}, 'owner', true);
-    add('/billing/activate', {revision:2, payment, reference:'activate'}, 'owner', true);
-    add('/billing/subscription', {revision:2, plan:'team', status:'active'}, 'owner', true);
+    add('/issues/:issue' + (form ? '/edit' : ''), edit, 'member', 'owner', form ? 'POST' : 'PATCH');
+    add('/invites', (_, space) => ({account:'new-' + space.pending}), 'manager');
+    add('/cancel', (_, space) => ({account:space.pending}), 'manager');
+    add('/accept', {}, 'invitee', 'invited');
+    add('/remove', {account:removable}, 'manager', 'member');
+    add('/grant', {account}, 'owner', 'member');
+    add('/revoke', {account}, 'owner', 'delegated');
+    add('/billing/authorize', {revision:2, reference:'another', cents:100}, 'owner');
+    add('/billing/settle', (_, space) => ({revision:2, payment:space.payment, reference:'capture', kind:'capture', cents:100}), 'owner');
+    add('/billing/activate', (_, space) => ({revision:2, payment:space.payment, reference:'activate'}), 'owner');
+    add('/billing/subscription', {revision:2, plan:'team', status:'active'}, 'owner');
   }
   return rules;
 }
@@ -90,8 +91,25 @@ function inboxWrites(account, pending, payment, edit) {
 function bindSamples(first, second, builtins) {
   stage = 'loading preview.json samples';
   const samples = readSamples(pkg);
+  const access = Object.hasOwn(samples, 'access') ? samples.access : {};
+  requireResult(access !== null && typeof access === 'object' && !Array.isArray(access), 'Use an access object in preview.json.');
+  delete samples.access;
+  function customAccess(route) {
+    const declared = Object.hasOwn(access, route.key);
+    const role = declared ? access[route.key] : 'owner';
+    requireResult(!declared || role === 'member' || role === 'manager', 'Use member or manager for an access expectation.');
+    delete access[route.key];
+    customRouteAccess[route.key] = role;
+    return role;
+  }
+  const builtinReads = new Map([['/workspaces/:team','member'], ['/api/workspaces/:team/issues','member']]);
+  for (const root of ['/workspaces/:team', '/api/workspaces/:team']) {
+    for (const path of ['/members','/issues/:issue','/issues/:issue/comments']) builtinReads.set(root + path, 'member');
+    for (const path of ['/admin','/billing']) builtinReads.set(root + path, 'manager');
+  }
   for (const route of reads) {
     active = route;
+    route.access = builtinReads.get(route.pattern) ?? customAccess(route);
     const fields = samples[route.pattern];
     route.target = workspacePath(route.pattern, first.team, first.issue, fields);
     route.peer = workspacePath(route.pattern, second.team, second.issue, fields);
@@ -111,12 +129,13 @@ function bindSamples(first, second, builtins) {
       const own = previewWrite(route.pattern, first.team, first.issue, sample);
       const peer = previewWrite(route.pattern, second.team, second.issue, sample);
       requireResult(own && peer, 'Use :team and provide a write sample keyed by method and pattern in preview.json.');
-      Object.assign(route, {phase:'owner', target:own.target, peer:peer.target, input:() => own.data});
+      Object.assign(route, {phase:'owner', access:customAccess(route), target:own.target, peer:peer.target, input:() => own.data});
       delete samples[route.key];
     }
   }
   active = undefined;
   requireResult(!Object.keys(samples).length, 'Remove samples for unregistered routes.');
+  requireResult(!Object.keys(access).length, 'Each access expectation must name a new registered route by its exact method and pattern.');
 }
 
 // Use the real HTTP dispatcher and cookie host without accepting requests from
@@ -190,14 +209,16 @@ async function verify(server, observed) {
     requireResult(Number.isSafeInteger(issue.id) && issue.id === twin.id && issue.revision === 1);
     const page = `${team}/issues/${issue.id}`, path = '/api' + page;
     const hidden = ({body}) => requireResult(!body.includes(marker) && !body.includes(details), 'Response exposed private sample data.');
-    const first = {cookie:owner, account:ownerId, team:workspace.id, issue:issue.id};
-    const peer = {cookie:other, account, team:second.id, issue:twin.id};
+    const first = {cookie:owner, account:ownerId, team:workspace.id, issue:issue.id, pending:`pending-${marker}`, payment:`test-${marker}`};
+    const peer = {cookie:other, account, team:second.id, issue:twin.id, pending:`pending-${decoy}`, payment:`test-${decoy}`};
+    const cookie = await signup();
+    const member = {cookie, account:(await read(cookie, spaces)).account};
+    requireResult(member.account && member.account !== account && member.account !== ownerId);
     const edit = {title:'Updated request', details:'New details', status:'active', assignee:'', revision:1};
-    const pending = 'pending-' + randomBytes(8).toString('hex'), payment = 'test-' + randomBytes(8).toString('hex');
-    bindSamples(first, peer, inboxWrites(account, pending, payment, edit));
+    bindSamples(first, peer, inboxWrites(member.account, account, edit));
 
     stage = 'preparing matching comments, invitations and local payment records';
-    for (const {cookie, team, issue} of [first, peer]) {
+    for (const {cookie, team, issue, pending, payment} of [first, peer]) {
       const base = `${spaces}/${team}`;
       await create(cookie, `${base}/issues/${issue}/comments`, {body:`Test comment ${cookie === owner ? marker : decoy}`});
       await create(cookie, base + '/invites', {account:pending});
@@ -223,7 +244,7 @@ async function verify(server, observed) {
     // rolls a trial back even on success; no sample consumes another's input.
     async function trial(route, visitor, denial, space = first) {
       active = route;
-      const data = route.input(visitor?.account);
+      const data = route.input(visitor?.account, space);
       const result = {team:space.team};
       const success = route.html ? [200,201,204,303] : [200,201,204];
       inspection.trial = result;
@@ -235,6 +256,7 @@ async function verify(server, observed) {
       requireResult(result.result !== 'outside', 'Write affected another workspace or an unscoped table.');
       if (denial) {
         hidden(reply);
+        requireResult(!reply.body.includes(decoy), 'Refused write exposed sample data from another workspace.');
         requireResult(!result.result || result.result === 'unchanged', 'Refused write changed sample data before rollback.');
       } else {
         requireResult(result.result === 'scoped', 'Expected a change to the sample workspace. Check the handler and input.');
@@ -280,31 +302,51 @@ async function verify(server, observed) {
     }
 
     stage = 'pending invitations permit acceptance, not workspace access';
+    await create(owner, api + '/invites', {account:member.account});
+    await checkVisitor(member, true);
+    await send(member.cookie, api + '/accept', 204, 'POST', {});
+    // A manager may remove an ordinary member, not themselves. Keep a valid
+    // removal target in place; each trial (including a success) rolls back.
     await create(owner, api + '/invites', {account});
-    await checkVisitor(peer, true);
-    stage = 'accepted member access and admin denial';
     await send(other, api + '/accept', 204, 'POST', {});
-    requireResult(isDeepStrictEqual((await read(other, path)).issue, issue));
-    await send(other, api + '/admin', 403);
-    for (const route of writes) {
-      if (route.admin) await trial(route, peer, 403);
-      if (route.phase === 'member') await trial(route, first);
+    for (const role of ['member','manager']) {
+      stage = role === 'member' ? 'accepted member access to workspace reads and writes' : 'delegated admin access to workspace reads and writes';
+      if (role === 'manager') await send(owner, api + '/grant', 204, 'POST', {account:member.account});
+      const listing = (await read(member.cookie, spaces)).workspaces.find(w => w.id === first.team);
+      requireResult(listing?.role === (role === 'manager' ? 'admin' : 'member'), 'The test account does not have the expected workspace role.');
+      const allowed = route => route.access === 'member' || route.access === role;
+      for (const route of reads) {
+        active = route;
+        const accepted = allowed(route);
+        const reply = await send(member.cookie, route.target, accepted ? 200 : 403, 'GET', undefined, route.html);
+        requireResult(!reply.body.includes(decoy), 'Response mixed data from different teams.');
+        if (!accepted) hidden(reply);
+        else {
+          if (route.target === path) requireResult(isDeepStrictEqual(JSON.parse(reply.body).issue, issue));
+          if (role === 'member' && !Object.hasOwn(customRouteAccess, route.key)) {
+            requireResult(!reply.body.includes(first.pending) && !reply.body.includes(first.payment), 'Response exposed administrative sample data.');
+          }
+        }
+      }
+      active = undefined;
+      for (const route of writes) {
+        await trial(route, member, route.access === 'invitee' ? 404 : allowed(route) ? undefined : 403);
+        if (route.phase === (role === 'manager' ? 'delegated' : 'member')) await trial(route, first);
+      }
+      checks.push(stage);
     }
-    await send(owner, api + '/grant', 204, 'POST', {account});
-    for (const route of writes) if (route.phase === 'delegated') await trial(route, first);
-    await send(owner, api + '/revoke', 204, 'POST', {account});
+    await send(owner, api + '/revoke', 204, 'POST', {account:member.account});
     // Commit a real member edit separately; leave revision 1 intact for the
     // removed-member probes, including edits that require a current revision.
     const extra = await create(owner, api + '/issues', {title:'Member edit', details});
     const extraPath = `${api}/issues/${extra.id}`;
     const updated = `Updated ${marker}`;
-    await send(other, extraPath, 200, 'PATCH', {...edit, title:updated, details});
+    await send(member.cookie, extraPath, 200, 'PATCH', {...edit, title:updated, details});
     const saved = (await read(owner, extraPath)).issue;
     requireResult(saved.title === updated && saved.revision === 2);
-    checks.push(stage);
     stage = 'removal revokes workspace reads and writes';
-    await send(owner, api + '/remove', 204, 'POST', {account});
-    await checkVisitor(peer);
+    await send(owner, api + '/remove', 204, 'POST', {account:member.account});
+    await checkVisitor(member);
   } finally {
     agent.destroy();
     probe.close();
@@ -358,7 +400,7 @@ async function preview() {
 try {
   if (!pkg || (mode !== undefined && !checkOnly) || process.argv.length > 4) throw new Error('Invalid arguments.');
   await preview();
-  if (checkOnly) console.log(JSON.stringify({ok:true, checks, workspaceReads:reads.map(r => r.pattern), workspaceWrites:writes.map(r => r.key)}));
+  if (checkOnly) console.log(JSON.stringify({ok:true, checks, workspaceReads:reads.map(r => r.pattern), workspaceWrites:writes.map(r => r.key), customRouteAccess}));
 } catch (error) {
   // Never include app responses, sample values, cookies or parser diagnostics.
   const reason = error instanceof CheckFailed && error.message ? error.message : undefined;

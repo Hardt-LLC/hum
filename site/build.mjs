@@ -47,7 +47,6 @@ function archive(chapters, output) {
     files.push('/' + file);
   };
   pack('', root, source);
-  pack('cli', root, cliFiles);
   const temp = mkdtempSync(join(tmpdir(), 'hum-download-'));
   try {
     for (const [example, app] of starters) {

@@ -57,10 +57,34 @@ function scan(s,    p, prefix) {
     }
 }
 
-function credential(name) {
-    name = tolower(name)
-    gsub(/_/, "", name)
-    return name ~ /(password|passwd|passphrase|passcode|token|secret|apikey|privatekey|signingkey|accesskey|sessionid|credential|authorization|cookie)$/ || name ~ /^(pwd|jwt|bearer|otp|totp)$/
+# Match the same ASCII words and camel/acronym boundaries as the response
+# encoder and preview samples. Do not mistake an ordinary substring for a key.
+function credentialWord(w, prev, before) {
+    return w ~ /^(password|passwd|pwd|passphrase|passcode|passwordhash|passworddigest|hashedpassword|passwordsalt|tokens?|accesstoken|refreshtoken|authtoken|idtoken|resettoken|sessiontoken|tokenhash|jwt|bearer|csrf|xsrf|otp|totp|onetimecode|onetimepassword|secrets?|secretkey|clientsecret|credentials?|apikey|accesskey|authkey|privatekey|signingkey|sessionkey|sessionid|authorization|cookies?|setcookie)$/ ||
+        (w == "key" && prev ~ /^(api|access|auth|private|signing|session)$/) || (w == "id" && prev == "session") ||
+        (w == "code" && (prev == "onetime" || (before == "one" && prev == "time")))
+}
+function credential(name,    component,i,start,w,prev,before) {
+    while (match(name, /[a-zA-Z]+/)) {
+        component = substr(name, RSTART, RLENGTH)
+        name = substr(name, RSTART + RLENGTH)
+        if (credentialWord(tolower(component), prev, before)) return 1
+        start = 1
+        for (i = 2; i <= length(component) + 1; i++) {
+            if (i <= length(component) && !(substr(component,i,1) ~ /[A-Z]/ && (substr(component,i-1,1) ~ /[a-z]/ || substr(component,i+1,1) ~ /[a-z]/))) continue
+            w = tolower(substr(component, start, i-start))
+            if (credentialWord(w, prev, before)) return 1
+            before = prev; prev = w; start = i
+        }
+    }
+    return 0
+}
+function credentialValue(value,    lower) {
+    lower = tolower(value)
+    return lower ~ /(^|[^a-z0-9_])bearer[ \t]+[a-z0-9._~+\/-]+=*[ \t]*(\r|\n|$)/ ||
+        lower ~ /-----begin ([a-z0-9]+ )*private key( block)?-----/ ||
+        value ~ /:\/\/[^[:space:]:\/?#@]*:[^[:space:]\/?#@]+@[^[:space:]\/?#@]/ ||
+        value ~ /(^|[^a-zA-Z0-9_])eyJ[a-zA-Z0-9_-]+\.eyJ[a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]+/
 }
 function literalAssignment(i,    j) {
     j = i + 1
@@ -123,7 +147,7 @@ function inspect(    i,t,fn,depth,main,access,auth,guard,owner,scope) {
     for (i = 1; i <= n; i++) {
         t = word[i]
         if ((t ~ /^(let|const|static)$/ && literalAssignment(i)) ||
-            t ~ /^"(-----BEGIN ([A-Z]+ )?PRIVATE KEY-----|[Bb]earer [[:alnum:]_.-]+$|postgres(ql)?:\/\/[^ \/:]+:[^ \/]+@)/)
+            (t ~ /^"/ && credentialValue(substr(t,2))))
             finding("hardcoded-credential", at[i], "A credential appears to be embedded in the source.", "Remove it, rotate any real value, and use a private runtime credential outside the project.")
         if (t ~ /^(e?print(ln)?|dbg)$/ && word[i+1] == "!" && word[i+2] == "(") checkLog(i)
         if (t == "Response" && word[i+1] == "::" && word[i+2] ~ /^(json|json_for_form|text|error)$/ && word[i+3] == "(") checkReply(i)

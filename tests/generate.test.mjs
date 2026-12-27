@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { cliFiles } from '../host/new.mjs';
+import { install } from './installed-cli.mjs';
 import { openSql } from '../host/sql.mjs';
 import { renderModelHistory } from '../host/generate.mjs';
 
@@ -564,13 +564,8 @@ test('deleting a current manifest cannot downgrade a generated service to legacy
 
 test('the installed CLI creates an independent service with HTTP tests and a constrained schema', t => {
   const cwd = workspace(t);
-  const root = fileURLToPath(new URL('../', import.meta.url));
-  const archive = join(cwd, 'cli.tar.gz');
-  execFileSync('tar', ['-czf', archive, '--', ...cliFiles], {cwd:root, env:{...process.env, COPYFILE_DISABLE:'1'}});
-  const digest = createHash('sha256').update(readFileSync(archive)).digest('hex');
   const prefix = join(cwd, 'local tools');
-  execFileSync('python3', [join(root, 'install-hum.py'), '--prefix', prefix, '--archive', archive, '--sha256', digest],
-    {cwd, env:{...process.env, HOME:cwd}});
+  install(cwd, '--prefix', prefix);
   execFileSync(join(prefix, 'bin/hum'), ['generate', ...tickets, '--ci'], {cwd});
   writeFileSync(join(cwd, 'schema.json'), JSON.stringify(models));
   execFileSync(join(prefix, 'bin/hum'), ['generate', 'models', 'tracker', 'schema.json'], {cwd});

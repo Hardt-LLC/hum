@@ -77,6 +77,10 @@ func destinationPath(dest string) (string, error) {
 }
 
 func createProject(dest string, dry bool, source io.Reader, out io.Writer) error {
+	return createConfigured(dest, dry, source, out, nil)
+}
+
+func createConfigured(dest string, dry bool, source io.Reader, out io.Writer, finish func(*os.Root) error) error {
 	dest, err := destinationPath(dest)
 	if err != nil {
 		return err
@@ -104,7 +108,11 @@ func createProject(dest string, dry bool, source io.Reader, out io.Writer) error
 		return err
 	}
 	defer r.Close()
-	if err := unpack(r, source, nil); err != nil {
+	err = unpack(r, source, nil)
+	if err == nil && finish != nil {
+		err = finish(r)
+	}
+	if err != nil {
 		// Never recursively remove a replacement at the original pathname.
 		entries, readErr := fs.ReadDir(r.FS(), ".")
 		if readErr == nil {

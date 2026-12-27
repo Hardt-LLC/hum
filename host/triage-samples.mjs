@@ -11,12 +11,44 @@ export function readSamples(pkg) {
   if (!stat) return {};
   if (!stat.isFile() || stat.size > 65536) throw new Error('Expected a small regular preview.json file.');
   const text = new TextDecoder('utf-8', {fatal:true}).decode(readFileSync(file));
-  const samples = JSON.parse(text);
+  let samples;
+  // SyntaxError messages from JSON.parse may quote the offending input.
+  try { samples = JSON.parse(text); } catch { throw new Error('Expected valid JSON in preview.json.'); }
   // JSON.parse silently discards duplicate members. Never let a later sample
   // replace the body a reviewer saw, including an escaped spelling of a key.
   const members = json => json.match(/"(?:[^"\\]|\\.)*"\s*:/g)?.length ?? 0;
   if (!object(samples) || members(text) !== members(JSON.stringify(samples))) throw new Error('Expected a preview sample map.');
   return samples;
+}
+
+// Match the credential vocabulary in audit.awk and json.rt. Match complete
+// words and known compounds, not substrings such as "secret" in "secretary".
+const credentialWord = /^(?:password|passwd|pwd|passphrase|passcode|passwordhash|passworddigest|hashedpassword|passwordsalt|tokens?|accesstoken|refreshtoken|authtoken|idtoken|resettoken|sessiontoken|tokenhash|jwt|bearer|csrf|xsrf|otp|totp|onetimecode|onetimepassword|secrets?|secretkey|clientsecret|credentials?|apikey|accesskey|authkey|privatekey|signingkey|sessionkey|sessionid|authorization|cookies?|setcookie)$/i;
+function credentialPart(word, previous, before) {
+  return credentialWord.test(word) || (word === 'key' && /^(?:api|access|auth|private|signing|session)$/.test(previous)) ||
+    (word === 'id' && previous === 'session') ||
+    (word === 'code' && (previous === 'onetime' || (before === 'one' && previous === 'time')));
+}
+function reserved(name) {
+  if (/^(?:(?:team|workspace|issue)(?:_?id)?|session)$/i.test(name)) return true;
+  let before = '', previous = '';
+  for (const [component] of name.matchAll(/[A-Za-z]+/g)) {
+    if (credentialPart(component.toLowerCase(), previous, before)) return true;
+    for (const [part] of component.matchAll(/[A-Z]+(?=[A-Z][a-z])|[A-Z]?[a-z]+|[A-Z]+/g)) {
+      const word = part.toLowerCase();
+      if (part !== component && credentialPart(word, previous, before)) return true;
+      before = previous;
+      previous = word;
+    }
+  }
+  return false;
+}
+
+function credentialValue(value) {
+  return /(?:^|[^a-z0-9_])bearer[ \t]+[a-z0-9._~+/\-]+=*[ \t]*$/im.test(value) ||
+    /-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----/i.test(value) ||
+    /:\/\/[^\s:/?#@]*:[^\s/?#@]+@[^\s/?#@]/.test(value) ||
+    /\beyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/.test(value);
 }
 
 export function workspacePath(pattern, team, issue, fields = {}) {
@@ -30,17 +62,15 @@ export function workspacePath(pattern, team, issue, fields = {}) {
     else if (part === ':issue') parts[i] = String(issue);
     else if (part.startsWith(':')) {
       const key = part.slice(1);
-      if (!Object.hasOwn(fields, key)) return null;
+      if (reserved(key) || !Object.hasOwn(fields, key)) return null;
       const value = fields[key];
-      if (typeof value !== 'string' || !/^[a-zA-Z0-9_-][a-zA-Z0-9._-]{0,127}$/.test(value)) return null;
+      if (typeof value !== 'string' || !/^[a-zA-Z0-9_-][a-zA-Z0-9._-]{0,127}$/.test(value) || credentialValue(value)) return null;
       parts[i] = value;
       used++;
     } else parts[i] = encodeURIComponent(part);
   }
   return used === Object.keys(fields).length ? parts.join('/') : null;
 }
-
-const reserved = /^(?:(?:team|workspace|issue)(?:_?id)?|credentials?|password|authorization|cookie|token|session)$/i;
 
 export function previewWrite(pattern, team, issue, sample) {
   if (!object(sample) || Object.keys(sample).some(key => !['params','json','form'].includes(key)) ||
@@ -52,9 +82,9 @@ export function previewWrite(pattern, team, issue, sample) {
   if (fields === undefined) return {target};
   if (!object(fields)) return null;
   for (const [key, value] of Object.entries(fields)) {
-    if (!/^[A-Za-z_][A-Za-z0-9_]{0,63}$/.test(key) || reserved.test(key)) return null;
+    if (!/^[A-Za-z_][A-Za-z0-9_]{0,63}$/.test(key) || reserved(key)) return null;
     if (typeof value === 'string') {
-      if (!value.isWellFormed() || value.includes('\0')) return null;
+      if (!value.isWellFormed() || value.includes('\0') || credentialValue(value)) return null;
     } else if (form || !(value === null || typeof value === 'boolean' || Number.isSafeInteger(value))) return null;
   }
   return {target, data:form ? new URLSearchParams(fields) : fields};

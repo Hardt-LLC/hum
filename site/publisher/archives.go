@@ -27,8 +27,7 @@ const (
 )
 
 func pack(output, root string, kind archiveKind, members archiveFiles) {
-	// The installer accepts only root-relative regular paths. Keep historical
-	// './app/...' paths in starter downloads, including for tar -xOf users.
+	// Keep historical './app/...' paths in starter downloads for tar -xOf.
 	prefix := ""
 	if kind != repositoryArchive {
 		prefix = "./"
@@ -118,7 +117,7 @@ func jsonObject(v any) object {
 func jsonContent(v any) member {
 	return member{content: append(must(json.MarshalIndent(v, "", "  ")), '\n')}
 }
-func runtimePins() (runtime, websocket, lock member) {
+func runtimePins() object {
 	var data map[string]any
 	check(json.Unmarshal(read("package-lock.json"), &data))
 	pkgs := jsonObject(data["packages"])
@@ -129,13 +128,15 @@ func runtimePins() (runtime, websocket, lock member) {
 			delete(pkgs, name)
 		}
 	}
-	// Relay is the only hosted starter shipping an enabled adapter. Like
-	// writeAdapterPins, include runtime dependencies, never optional peers.
-	wsVersion, ok := jsonObject(project["dependencies"])["ws"].(string)
-	if !ok || wsVersion == "" {
-		fail("missing websocket version")
-	}
-	base := object{"name": "hum-adapters", "dependencies": object{"ws": wsVersion}}
+	return data
+}
+
+// Like writeAdapterPins, include runtime dependencies, never optional peers.
+func adapterPins(data object, names ...string) (member, member) {
+	pkgs := jsonObject(data["packages"])
+	versions := jsonObject(jsonObject(pkgs[""])["dependencies"])
+	deps := object{}
+	base := object{"name": "hum-adapters", "dependencies": deps}
 	pins := object{"": base}
 	var include func(string)
 	include = func(name string) {
@@ -156,10 +157,18 @@ func runtimePins() (runtime, websocket, lock member) {
 			}
 		}
 	}
-	include("ws")
-	lock = jsonContent(object{"name": "hum-adapters", "lockfileVersion": 3, "requires": true, "packages": pins})
-	return jsonContent(data), jsonContent(object{"name": "hum-adapters", "dependencies": base["dependencies"], "private": true}), lock
+	for _, name := range names {
+		v, ok := versions[name].(string)
+		if !ok || v == "" {
+			fail("missing adapter version: %s", name)
+		}
+		deps[name] = v
+		include(name)
+	}
+	lock := jsonContent(object{"name": "hum-adapters", "lockfileVersion": 3, "requires": true, "packages": pins})
+	return jsonContent(object{"name": "hum-adapters", "dependencies": deps, "private": true}), lock
 }
+
 func archives(output, stage string, assets, chapters []string) {
 	var catalog starterCatalog
 	check(json.Unmarshal(read("host/starters.json"), &catalog))
@@ -178,7 +187,9 @@ func archives(output, stage string, assets, chapters []string) {
 			cli[file] = member{source: file}
 		}
 	}
-	pack(filepath.Join(output, "hum-cli.tar.gz"), ".", repositoryArchive, cli)
+	bundle := filepath.Join(stage, "command", "bundle")
+	mustMkdir(bundle)
+	pack(filepath.Join(bundle, "tools.tar.gz"), ".", repositoryArchive, cli)
 	source := inputSet(append(fileList("site/source.files"), assets...))
 	for k, v := range cli {
 		source[k] = v
@@ -197,8 +208,15 @@ func archives(output, stage string, assets, chapters []string) {
 			source[file] = member{source: file, link: "../" + embed}
 		}
 	}
-	pack(filepath.Join(output, "hum.tar.gz"), ".", repositoryArchive, source)
-	runtime, ws, wsLock := runtimePins()
+	if chapters != nil {
+		pack(filepath.Join(output, "hum.tar.gz"), ".", repositoryArchive, source)
+	}
+	pins := runtimePins()
+	runtime := jsonContent(pins)
+	ws, wsLock := adapterPins(pins, "ws")
+	pg, pgLock := adapterPins(pins, "pg", "pg-protocol")
+	save(bundle, "package.json", pg.content)
+	save(bundle, "package-lock.json", pgLock.content)
 	for name, app := range catalog.Apps {
 		if app.Archive != "" {
 			files := inputSet(template)

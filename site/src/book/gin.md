@@ -4,7 +4,7 @@ Port one route at a time. On-call is a small incident desk where a browser and a
 
 ## Run On-call without Node {#native}
 
-On x86-64-v3 Linux, [start the prebuilt application with SQLite](platform.html#run). For the editable project on a [supported build machine](native.html#project), use the installed generator or unpack the [native incident desk](../hum-native-oncall.tar.gz) and skip the first two commands:
+On x86-64-v3 Linux, [start the prebuilt application with SQLite](platform.html#run). For the editable project on a [supported build machine](native.html#project), use the [installed CLI](deployment.html#install):
 
 ```sh
 hum new --native --oncall incidents
@@ -30,7 +30,7 @@ cd incidents
 HUM_VISITS=1 ./hum dev
 ```
 
-Or unpack the [On-call starter](../hum-oncall.tar.gz) in an empty directory and start at `./hum test`. In the Hum repository run `HUM_VISITS=1 ./hum dev examples/oncall`. The [application source](https://github.com/Hardt-LLC/hum/blob/main/examples/oncall/src/main.rt) is `app/src/main.rt` in a generated project.
+In the Hum repository run `HUM_VISITS=1 ./hum dev examples/oncall`. The [application source](https://github.com/Hardt-LLC/hum/blob/main/examples/oncall/src/main.rt) is `app/src/main.rt` in a generated project.
 
 Open `http://127.0.0.1:4317/` and report **Checkout delayed** for **Payments**. Open the detail page in two tabs. Acknowledge in one, then acknowledge in the other. The second tab shows a conflict, not a second event. Choose **Review latest incident**, then **Resolve incident**. The timeline shows three revisions, newest first. Return to the queue and filter by **Resolved**.
 

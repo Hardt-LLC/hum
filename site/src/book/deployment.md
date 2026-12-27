@@ -1,23 +1,36 @@
 # CLI and deployment
 
-Create a project, check your changes and run a hosted app on a private network. If you downloaded a starter, skip installation and use the launcher in its folder.
+Create a project with `hum`. Run the app and check your changes with `./hum` inside its folder.
 
-## Install the optional CLI {#install}
+## Install Hum {#install}
 
-Use the installed `hum` command to create projects. Use `./hum` inside a project to work on it. Each project has its own copy of the framework. Installing a new CLI won’t upgrade it.
-
-On macOS or Linux with Python 3.8+, save `install-hum.py` and `hum-cli.tar.gz.sha256` from the [same trusted release](https://github.com/Hardt-LLC/hum/releases/tag/v0.1.0-alpha.32) in a new directory. Inspect the installer before running it. A checksum you calculate from an untrusted archive cannot verify its origin.
+On macOS or Linux (x86-64 or ARM64, including Apple Silicon and WSL2), use a regular user account. This runs the [official installer](https://hardt-llc.github.io/hum/install.sh). Only run scripts from a source you trust.
 
 ```sh
-python3 install-hum.py --sha256-file hum-cli.tar.gz.sha256
+curl -qfsS https://hardt-llc.github.io/hum/install.sh | sh
 export PATH="$HOME/.local/bin:$PATH"
 hum --version
 hum new --list
 ```
 
-The installer downloads and verifies the release, then installs under `~/.local` without sudo or shell profile changes. To install offline, save `hum-cli.tar.gz` from that release too and add `--archive hum-cli.tar.gz`. Add `--verify-only` to check without installing.
+The installer checks the binary against its built-in SHA-256 before installing `~/.local/bin/hum`. It doesn't use sudo, change shell profiles or install source files. Add the PATH line to your shell profile to keep using `hum` in new terminals. You don't need Python, a compiler or Node.js to create a project. Check the [app requirements](index.html#prerequisites) before running it.
 
-Use `--prefix "$HOME/tools"` for a different prefix. Add its `bin` directory to your PATH. Install directories must belong to you, not be symlinks and not allow group or other users to write. The installer won’t overwrite an existing command or version. To uninstall, inspect `readlink "$HOME/.local/bin/hum"` and remove only the matching link and version directory under `~/.local/share/hum/`.
+For an offline install, save `install.sh` and your binary from the [same release](https://github.com/Hardt-LLC/hum/releases). Choose `darwin` for macOS or `linux` for Linux, then `arm64` or `amd64` (Intel/AMD). Run `sh install.sh --offline .` in that folder. Add `--verify-only` to check without installing, or `--prefix "$HOME/tools"` to install in `~/tools/bin`.
+
+To update, run `curl -qfsS https://hardt-llc.github.io/hum/install.sh | sh -s -- --upgrade`. This replaces only a matching previous binary, never your projects. If you used the old Python installer, inspect the `hum` symlink and remove only that link before installing. To uninstall the new CLI, remove `hum` and its `.hum.sha256` receipt from the install directory.
+
+## Verify a starter download {#verify}
+
+Prefer `hum new --triage inbox`. It uses the complete starter inside the verified binary, including the instructions your coding agent will read. No second download is needed.
+
+If you have a separate archive, check it with the CLI from the same build **before** unpacking, opening it with an agent or running any script:
+
+```sh
+hum --version
+hum verify hum-triage.tar.gz
+```
+
+Keep the original filename. The command compares the entire archive with the copy inside the CLI and prints the matching version and digest. A mismatch may mean the download changed or came from another build. Stop and create a fresh project with `hum new` instead. Do not trust a checksum supplied by an unknown sender.
 
 ## Create a project {#create}
 
@@ -41,7 +54,7 @@ Open `http://127.0.0.1:4317/` and [add a task](http.html#start). Stop with Ctrl+
 Run these commands in the project folder. Most default to `app` in a starter and `examples/desk` in the framework checkout. Check the [prerequisites](index.html#prerequisites) before the first build.
 
 `./hum doctor`
-: Check the build tools and optional packages without pulling an image or connecting to your app database. Use `hum doctor --native` to check a native build environment.
+: Check the tools and actual build mode without pulling an image or connecting to your database. Docker builds have network access, read the whole workspace and write to the build cache. Only the preview app worker runs without networking. With `HUM_LOCAL_RATTLE` set, both run as your user instead. Use `hum doctor --native` to check a native build environment.
 `./hum preview`
 : Start the [private inbox preview](triage.html#preview) with temporary accounts and data. Only available for hosted Triage and the Hum checkout.
 `./hum dev [package] [port]`

@@ -83,9 +83,26 @@ usage() {
     exit 2
 }
 
+# Describe the actual launcher choice, not just the recommended default. Keep
+# this on stderr for build callers whose stdout is a document or a protocol.
+build_boundary() {
+    local preview=false
+    if [[ $native_project = false && ${1:-} != --native && -f host/triage-preview.mjs ]]; then preview=true; fi
+    if [[ -n ${HUM_LOCAL_RATTLE+x} ]]; then
+        echo 'Build mode: local Linux (HUM_LOCAL_RATTLE is set). Build code runs as your account, with access to your files and network.'
+        if [[ $preview = true ]]; then echo 'The preview app worker also runs as your account; it is not network-isolated.'; fi
+        echo 'Unset HUM_LOCAL_RATTLE to use the default Docker builder.'
+    else
+        echo 'Build mode: Docker (default). The builder can read the entire project, mounted read-only. Dependency downloads and build code can use the network.'
+        if [[ $preview = true ]]; then echo 'The preview app worker runs separately with no network access. This does not apply to the build.'; fi
+    fi
+    echo 'Use a fresh project folder without secrets. Use only trusted code and trusted writable build caches.'
+}
+
 build() (
     local stage package=$2 name
     local -a builder=()
+    build_boundary >&2
     if [[ -e hum-packages.lock || -L hum-packages.lock || -e hum_packages || -L hum_packages ]]; then
         node host/package.mjs verify >&2
     fi
@@ -212,6 +229,7 @@ release() (
 )
 
 command=${1:-dev}
+if [[ $command = doctor ]]; then build_boundary "${2:-}"; fi
 # The local compiler runs with the caller's privileges. Opt in only for a
 # trusted Linux checkout, including its Bazel rules, compiler and proof cache.
 if [[ -n ${HUM_LOCAL_RATTLE+x} ]]; then
@@ -219,7 +237,7 @@ if [[ -n ${HUM_LOCAL_RATTLE+x} ]]; then
           ! -s $HUM_LOCAL_RATTLE/MODULE.bazel || ! -s $HUM_LOCAL_RATTLE/build/notices/README.md ||
           ! -d $HUM_LOCAL_RATTLE/build/checked || ! -s $HUM_LOCAL_RATTLE/../LICENSE || ! -s $HUM_LOCAL_RATTLE/../NOTICE ]] ||
           ! command -v bazel >/dev/null || ! command -v timeout >/dev/null; then
-        echo 'HUM_LOCAL_RATTLE requires a trusted absolute Rattle checkout on x86-64 Linux with build/rattle, build/checked, build/notices, Bazel and timeout.' >&2
+        echo 'HUM_LOCAL_RATTLE selects local builds. It requires a trusted absolute Rattle checkout on x86-64 Linux with build/rattle, build/checked, build/notices, Bazel and timeout. Unset HUM_LOCAL_RATTLE to use Docker.' >&2
         exit 2
     fi
 fi
@@ -283,10 +301,6 @@ case "$command" in
     doctor)
         if [[ $native_project = true || ${2:-} = --native ]]; then
             [[ $# = 1 || ( $# = 2 && $2 = --native ) ]] && [[ -f host/native.sh ]] || usage
-            if [[ -n ${HUM_LOCAL_RATTLE+x} ]]; then
-                echo "Local Linux Rattle at $HUM_LOCAL_RATTLE (no Docker or Node for builds)."
-                exec bazel --version
-            fi
             exec bash host/native.sh doctor "$image"
         fi
         [[ $# = 1 ]] || usage; exec node host/doctor.mjs "$image" ;;

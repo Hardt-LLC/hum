@@ -202,8 +202,12 @@ func renderSite(output string, frames []byte) []string {
 	return chapters
 }
 func publish() {
+	if len(os.Args) == 3 && (os.Args[1] == "--cli" || os.Args[1] == "--release") {
+		standalone(os.Args[2], os.Args[1] == "--release")
+		return
+	}
 	if len(os.Args) != 1 {
-		fail("usage: bash site/build.sh")
+		fail("usage: bash site/build.sh [--cli DIR | --release DIR]")
 	}
 	assets := fileList("site/assets.files")
 	stage := must(os.MkdirTemp(".hum", ".publish-"))
@@ -214,7 +218,20 @@ func publish() {
 		copyFile(".", asset, filepath.Join(output, "assets", filepath.Base(asset)))
 	}
 	chapters := renderSite(output, worker("site", "", "", 8<<20, "--export"))
-	archives(output, stage, assets, chapters)
+	build := "builds/" + revision() + "/"
+	dist := filepath.Join(output, build)
+	mustMkdir(dist)
+	archives(dist, stage, assets, chapters)
+	check(os.Rename(filepath.Join(dist, "hum.tar.gz"), filepath.Join(output, "hum.tar.gz")))
+	binaries(dist, stage, origin+build, false)
+	// The short installer URL and the original download links always describe
+	// the same snapshot. Pages dereferences hard links during artifact upload.
+	for _, archive := range must(filepath.Glob(filepath.Join(dist, "hum-*.tar.gz"))) {
+		check(os.Link(archive, filepath.Join(output, filepath.Base(archive))))
+	}
+	for _, file := range []string{"install.sh", "REVISION"} {
+		check(os.Link(filepath.Join(dist, file), filepath.Join(output, file)))
+	}
 	demos(output)
 	// Keep the previous publication intact on download, worker or archive errors.
 	old := filepath.Join(stage, "previous")

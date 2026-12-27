@@ -29,7 +29,7 @@ cd ../board
 ./hum dev
 ```
 
-With the [installed generator](deployment.html#install), use `hum new` instead of `./hum new`. Or unpack the [native board](../hum-native-server.tar.gz) and start at `./hum doctor`. No package installation, JavaScript runtime or database is needed. Open `http://127.0.0.1:4317/`, add a task and read it at `/api/tasks/3`. Follow **API reference** for the interactive contract. The default board resets on restart. Enable a [snapshot](#store) before starting to keep your edits.
+With the [installed generator](deployment.html#install), use `hum new` instead of `./hum new`. No package installation, JavaScript runtime or database is needed. Open `http://127.0.0.1:4317/`, add a task and read it at `/api/tasks/3`. Follow **API reference** for the interactive contract. The default board resets on restart. Enable a [snapshot](#store) before starting to keep your edits.
 
 Stop with Ctrl-C. Run `./hum watch` to check changes under `app` and `lib`, then restart on a successful build. A compile error leaves the previous executable serving. `./hum build` compiles without starting HTTP; `./hum serve` runs the last build. Both `dev` and `serve` accept a package and port, for example `./hum serve app 4319`. Keep this experimental service private. Anonymous access is the default unless the app requires [machine keys](#keys).
 
@@ -45,7 +45,7 @@ Stop with Ctrl-C. Run `./hum watch` to check changes under `app` and `lib`, then
 
 `routes` lists actual registrations, including `/app.css` and routes without API annotations. JSON rows have `method` and `path`, with captures such as `:id`. `openapi` exports the compiled contract with paths such as `/api/tasks/{id}`. It requires `app.openapi(...)`. Neither command opens a listener, loads keys, invokes request handlers or migrates the database. Put side effects after `Native::from_args()` and keep route registration free of I/O.
 
-**Choose a starter.** Start with `hum new --native NAME` for the [counter](../hum-native.tar.gz) or add one option before `NAME`:
+**Choose a starter.** Start with `hum new --native NAME` for the [counter](../hum-native.tar.gz) or add one option before `NAME`. If you download a separate archive, [verify it before unpacking](deployment.html#verify).
 
 - `--server` — [task board](../hum-native-server.tar.gz), HTML, forms and OpenAPI.
 - `--api` — [versioned records](../hum-native-api.tar.gz), a SQL JSON API.
@@ -151,7 +151,7 @@ Append models, scalar fields with typed defaults, and indexes only. References b
 
 ## Start the counter {#start}
 
-With the installed generator, run `hum new --native listener`, then `cd listener && ./hum dev`. Or unpack the [native starter](../hum-native.tar.gz) into an empty directory and run `./hum dev` there. In a starter, use `app` in place of `examples/native` in the commands below.
+With the [installed generator](deployment.html#install), run `hum new --native listener`, then `cd listener && ./hum dev`. In a starter, use `app` in place of `examples/native` in the commands below.
 
 Use a full Hum checkout, Bash, tar, and Docker Engine 28 or newer with a working `linux/amd64` environment, AVX2 support and at least 8 GiB of memory available for the build. Older engines can expose a [loopback-published port](https://docs.docker.com/engine/network/port-publishing/) to other machines on the local network. The first build needs network access to the pinned toolchain image and Bazel dependencies. The container must be allowed to create TCP sockets. The native listener does not run in the browser emulator or inside the usual network-disabled worker container.
 

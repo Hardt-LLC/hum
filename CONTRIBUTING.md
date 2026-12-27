@@ -1,6 +1,6 @@
 # Working on Hum
 
-Run these commands in the **framework checkout**, not in a generated app. Use the [build prerequisites](https://hardt-llc.github.io/hum/docs/index.html#prerequisites), Python 3.8+ for installer tests and Go 1.20+ for the site publisher. The benchmark client and Linux tools need Go 1.25+. Only build trusted code; keep secrets outside the workspace.
+Run these commands in the **framework checkout**, not in a generated app. Use the [build prerequisites](https://hardt-llc.github.io/hum/docs/index.html#prerequisites) and Go 1.25+ for the publisher, CLI and installer tests. Only build trusted code; keep secrets outside the workspace.
 
 ```sh
 npm ci --ignore-scripts
@@ -19,7 +19,8 @@ Edit [the chapters](site/src/book/) and their [navigation](site/src/book.rt). Ke
 
 ## Choose a focused check
 
-- `node --test tests/new.test.mjs` exercises the packaged CLI installer and starters.
+- `node --test tests/new.test.mjs` builds just the host CLI and checks offline installation, verification and startup. `bash site/build.sh --cli DIR` creates the same distribution in a new directory.
+- `HUM_TEST_TRIAGE_PREVIEW_BUILD=1 node --test --test-name-pattern='preview checks custom routes' tests/triage.test.mjs` builds one modified project and checks actual role grants.
 - `./hum test bench` checks the load generator and evidence readers without building apps.
 - `./hum test http` builds the native counter and exercises real sockets, descriptor limits and shutdown. Use `--no-build` only for harness edits; it reuses the previous executable.
 - `./hum watch examples/desk` checks edits to the checklist. A failed build leaves the last working version in place. Stop with Ctrl+C.
@@ -43,3 +44,5 @@ Set `HUM_TEST_NATIVE_PG=1` and `HUM_TEST_NATIVE_TLS=1` for isolated Docker clust
 The launcher pins an [unofficial compiler image](https://github.com/martinshane/rattle-toolchain). The default `checked=take` trusts prechecked upstream results and checks Hum’s own contracts. To recheck upstream, use a [local Linux toolchain](https://hardt-llc.github.io/hum/docs/native.html#local-rattle) and `bazel build --override_module=rattle="$HUM_LOCAL_RATTLE" --config=recheck //examples/desk`. Use only trusted action caches from the same toolchain. Tests still run on a cache hit.
 
 [Pages CI](https://github.com/Hardt-LLC/hum/actions/workflows/pages.yml) selects focused checks only on a successfully published base. The HTTP tutorial runs in a fresh server; audit edits also exercise a packaged private preview. Full checks run Linux packaging, model upgrades and starters in parallel. For an exact match to a fully checked PR, `main` rebuilds the site and downloads rather than publishing PR artifacts. Select **Run workflow** on `main` for full checks and Linux release archives.
+
+Pages publishes the installer and four CLI binaries under `builds/COMMIT/`. For a tagged release, use a clean checkout of the checked commit, set `cliVersion` in `site/publisher/cli.go` before tagging and run `GITHUB_SHA=$(git rev-parse HEAD) bash site/build.sh --release DIR`. Publish the contents together on the matching GitHub release. The installer in that directory pins the release assets, not the rolling Pages build.

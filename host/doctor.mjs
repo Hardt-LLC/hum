@@ -1,6 +1,6 @@
 import { spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { packageStatus, statusLine } from './package.mjs';
+import { packageStatus } from './package.mjs';
 
 function report(state, detail) {
   console.log(`${state.padEnd(5)} ${detail}`);
@@ -20,11 +20,12 @@ if (DatabaseSync) {
   report(sql ? 'OK' : 'WARN', sql ? 'SQLite snapshots and SQL routers' : 'Snapshots only. For SQL use Node 24.16+ LTS or 26.1+.');
 } else report('FAIL', 'Missing node:sqlite. Install a supported Node build.');
 report(run('tar', '--version') === undefined ? 'FAIL' : 'OK', 'tar');
-const engine = run('docker', 'info', '--format', '{{.ServerVersion}} {{.MemTotal}} {{.Architecture}}');
-if (!engine) report('FAIL', 'Docker Engine unavailable. Start Docker and check the selected context.');
-else {
-  const [version, bytes, arch] = engine.split(' ');
-  report('OK', `Docker ${version} (${arch})`);
+function checkDocker() {
+  const engine = run('docker', 'info', '--format', '{{.ServerVersion}} {{.MemTotal}}');
+  const fields = engine?.match(/^(\d+(?:\.\d+)+)\S* (\d+)$/);
+  if (!fields) return report('FAIL', 'Docker Engine unavailable. Start Docker and check the selected context.');
+  const [, version, bytes] = fields;
+  report('OK', `Docker ${version}`);
   report(bytes >= 8 * 1024 ** 3 ? 'OK' : 'WARN', `${(bytes / 1024 ** 3).toFixed(1)} GiB visible to Docker; allocate at least 8 GiB for builds.`);
   if (parseInt(version) < 28) report('WARN', 'Use Docker Engine 28+ before publishing native loopback ports.');
   const image = process.argv[2];
@@ -36,10 +37,19 @@ else {
     report(machine === 'x86_64' ? 'OK' : 'FAIL', 'Pinned linux/amd64 toolchain launch (build still requires AVX2)');
   }
 }
+if (Object.hasOwn(process.env, 'HUM_LOCAL_RATTLE')) {
+  const ok = run('bazel', '--version') !== undefined;
+  report(ok ? 'OK' : 'FAIL', ok ? 'Local Bazel available.' : 'Local Bazel unavailable. Check the selected toolchain.');
+} else checkDocker();
 const packages = packageStatus();
 if (packages.ok) report(packages.entries.length ? 'OK' : 'INFO', packages.entries.length
   ? `Verified ${packages.entries.length} locked Rattle package(s) offline.` : 'No locked Rattle packages.');
-else for (const entry of packages.entries) if (entry.state !== 'verified') report('FAIL', statusLine(entry));
+else for (const entry of packages.entries) {
+  // Detailed package errors may quote private paths from a malformed lock or
+  // an untracked filename. Only missing/altered entries have validated names.
+  if (entry.state === 'missing' || entry.state === 'altered') report('FAIL', `${entry.state} package: ${entry.name}. ${entry.advice}`);
+  else if (entry.state !== 'verified') report('FAIL', 'Check hum-packages.lock and hum_packages/. Run ./hum package status privately for details.');
+}
 const generator = existsSync('host/new.mjs');
 const modules = generator ? 'node_modules' : 'host/node_modules';
 for (const [feature, names] of [['postgres', ['pg', 'pg-protocol']], ['identity', ['jose', 'oauth4webapi']], ['websocket', ['ws']], ['redis', ['ioredis']], ['s3', ['aws4']]]) {

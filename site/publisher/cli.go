@@ -1,0 +1,101 @@
+package main
+
+import (
+	"crypto/sha256"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"strings"
+)
+
+const cliVersion = "v0.1.0-alpha.33"
+
+func revision() string {
+	rev := os.Getenv("GITHUB_SHA")
+	if rev == "" {
+		return "local"
+	}
+	if !regexp.MustCompile(`^[0-9a-f]{40}$`).MatchString(rev) {
+		fail("expected a full GitHub commit ID")
+	}
+	return rev
+}
+
+func digest(path string) string {
+	f := must(os.Open(path))
+	defer f.Close()
+	h := sha256.New()
+	_, err := io.Copy(h, f)
+	check(err)
+	return fmt.Sprintf("%x", h.Sum(nil))
+}
+
+// Build in an empty directory, outside the SQLite-linked Linux runtime module.
+// Only the verified starter trees and the private generator inputs are embedded.
+func binaries(output, stage, base string, hostOnly bool) {
+	command := filepath.Join(stage, "command")
+	bundle := filepath.Join(command, "bundle")
+	for _, src := range []string{"native/portable/main.go", "native/cli/new.go", "native/cli/files.go"} {
+		copyFile(".", src, filepath.Join(command, filepath.Base(src)))
+	}
+	for _, file := range []string{"ci.yml", "native-ci.yml"} {
+		copyFile(".", "host/"+file, filepath.Join(bundle, file))
+	}
+	var manifest strings.Builder
+	for _, starter := range must(filepath.Glob(filepath.Join(output, "hum-*.tar.gz"))) {
+		name := filepath.Base(starter)
+		check(os.Link(starter, filepath.Join(bundle, name)))
+		fmt.Fprintf(&manifest, "%s  %s\n", digest(starter), name)
+	}
+	rev := revision()
+	version := cliVersion + "+" + rev
+	save(output, "REVISION", []byte(rev+"\n"))
+	targets := []string{"darwin-arm64", "darwin-amd64", "linux-arm64", "linux-amd64"}
+	if hostOnly {
+		targets = []string{runtime.GOOS + "-" + runtime.GOARCH}
+	}
+	var pins strings.Builder
+	for _, target := range targets {
+		platform, arch, _ := strings.Cut(target, "-")
+		binary := "hum-" + target
+		path := must(filepath.Abs(filepath.Join(output, binary)))
+		cmd := exec.Command("go", "build", "-trimpath", "-buildvcs=false", "-ldflags", "-s -w -X main.version="+version, "-o", path, ".")
+		cmd.Dir, cmd.Stderr = command, os.Stderr
+		cmd.Env = []string{"GOOS=" + platform, "GOARCH=" + arch, "CGO_ENABLED=0", "GO111MODULE=off", "GOWORK=off", "GOENV=off", "GOTOOLCHAIN=local", "GOPROXY=off"}
+		for _, key := range []string{"HOME", "PATH", "TMPDIR", "GOCACHE", "XDG_CACHE_HOME"} {
+			if value, ok := os.LookupEnv(key); ok {
+				cmd.Env = append(cmd.Env, key+"="+value)
+			}
+		}
+		check(cmd.Run())
+		hash := digest(path)
+		fmt.Fprintf(&pins, "        %s) expected=%s ;;\n", target, hash)
+		fmt.Fprintf(&manifest, "%s  %s\n", hash, binary)
+	}
+	installer := strings.NewReplacer("@VERSION@", version, "@BASE@", base, "        # @PINS@\n", pins.String()).Replace(string(read("native/portable/install.sh")))
+	save(output, "install.sh", []byte(installer))
+	fmt.Fprintf(&manifest, "%x  install.sh\n%x  REVISION\n", sha256.Sum256([]byte(installer)), sha256.Sum256([]byte(rev+"\n")))
+	save(output, "SHA256SUMS", []byte(manifest.String()))
+}
+
+// Local installer tests need only the host binary. Release builds use a
+// versioned URL, never a moving latest tag or a draft artifact from a PR.
+func standalone(dest string, release bool) {
+	if release && revision() == "local" {
+		fail("set GITHUB_SHA to the release commit")
+	}
+	stage := must(os.MkdirTemp(filepath.Dir(dest), ".hum-cli-"))
+	defer os.RemoveAll(stage)
+	output := filepath.Join(stage, "dist")
+	mustMkdir(output)
+	archives(output, stage, nil, nil)
+	binaries(output, stage, "https://github.com/Hardt-LLC/hum/releases/download/"+cliVersion+"/", !release)
+	if _, err := os.Lstat(dest); !os.IsNotExist(err) {
+		fail("expected an unused destination: %s", dest)
+	}
+	check(os.Rename(output, dest))
+}

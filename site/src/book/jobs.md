@@ -25,7 +25,7 @@ Try `"source":"missing"` with a new ID: the service enqueues, cannot find the so
 
 ## Run reports without Node {#native}
 
-Create a native project with `hum new --native --jobs reports` or unpack the [reports starter](../hum-native-jobs.tar.gz). From its directory:
+Create a native project with the [installed CLI](deployment.html#install): `hum new --native --jobs reports`. From its directory:
 
 ```sh
 export HUM_NATIVE_SQLITE="$(mktemp -d)"

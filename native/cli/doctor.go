@@ -9,11 +9,15 @@ import (
 	"path/filepath"
 )
 
+const nativeBuildBoundary = "Build mode: local Linux only. Build code runs as your account, with access to your files and network.\n" +
+	"Use a fresh project folder without secrets. Trust the code and anyone who can write to your build caches.\n" +
+	"For the default Docker builder, unset HUM_LOCAL_RATTLE and use the generated project launcher (./hum)."
+
 // Do not run project code, open credentials or print arbitrary environment
 // values, filenames or subprocess diagnostics in a shareable preflight.
 func doctor(out io.Writer) error {
 	failed := false
-	var writeErr error
+	_, writeErr := fmt.Fprintln(out, nativeBuildBoundary)
 	check := func(ok bool, label, remedy string) {
 		if !ok {
 			failed = true

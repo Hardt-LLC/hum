@@ -2,14 +2,24 @@
 set -euo pipefail
 if [[ $1 = doctor ]]; then
     command -v tar >/dev/null || { echo 'Missing tar.' >&2; exit 1; }
-    engine=$(docker info --format '{{.ServerVersion}} {{.MemTotal}} {{.Architecture}}')
-    read -r version memory arch <<< "$engine"
-    echo "Docker $version ($arch), Bash $BASH_VERSION, tar. No Node required."
-    if (( ${version%%.*} < 28 )); then echo 'Use Docker Engine 28+ for loopback port isolation.' >&2; exit 1; fi
-    if (( memory < 8589934592 )); then echo 'Allow at least 8 GiB for builds.' >&2; fi
+    if [[ -n ${HUM_LOCAL_RATTLE+x} ]]; then
+        bazel --version >/dev/null 2>&1 || { echo 'Local Bazel unavailable. Check the selected toolchain.' >&2; exit 1; }
+        echo 'Local Bazel, Bash and tar available. No Node required.'
+        exit
+    fi
+    if ! engine=$(docker info --format '{{.ServerVersion}} {{.MemTotal}}' 2>/dev/null) ||
+            [[ ! $engine =~ ^([0-9]{1,4})\.[^[:space:]]+\ ([0-9]{1,18})$ ]]; then
+        echo 'Docker Engine unavailable. Start Docker and check the selected context.' >&2
+        exit 1
+    fi
+    major=${BASH_REMATCH[1]} memory=${BASH_REMATCH[2]}
+    echo "Docker Engine $major, Bash and tar available. No Node required."
+    if (( 10#$major < 28 )); then echo 'Use Docker Engine 28+ for loopback port isolation.' >&2; exit 1; fi
+    if (( 10#$memory < 8589934592 )); then echo 'Allow at least 8 GiB for builds.' >&2; fi
     if docker image inspect "$2" >/dev/null 2>&1; then
         docker run --rm --pull=never --network none --platform linux/amd64 --cap-drop ALL --security-opt no-new-privileges "$2" \
-            bash -ec '[[ $(uname -m) = x86_64 ]] && echo "Pinned linux/amd64 toolchain launched (build requires AVX2)."'
+            bash -ec '[[ $(uname -m) = x86_64 ]]' >/dev/null 2>&1 || { echo 'Pinned linux/amd64 toolchain failed to launch.' >&2; exit 1; }
+        echo 'Pinned linux/amd64 toolchain launched (build requires AVX2).'
     else
         echo 'The first build downloads the pinned linux/amd64 toolchain. AVX2 required.'
     fi

@@ -34,10 +34,10 @@ Open `http://127.0.0.1:4317/` and add a handoff. Restart with the same directory
 
 ## Run a hosted shared database {#start}
 
-Use Node 24.16+ LTS or 26.1+ and the [build prerequisites](index.html#prerequisites). [Download the SQL starter](../hum-sql.tar.gz) and extract it into an empty directory:
+Use Node 24.16+ LTS or 26.1+ and the [build prerequisites](index.html#prerequisites). With the [installed CLI](deployment.html#install), run:
 
 ```
-mkdir shift && tar -xzf hum-sql.tar.gz -C shift && cd shift
+hum new --sql shift && cd shift
 ./hum doctor
 ./hum build
 ./hum migrate
