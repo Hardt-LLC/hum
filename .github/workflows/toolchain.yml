@@ -33,21 +33,28 @@ jobs:
           persist-credentials: false
       - name: Prepare an unprivileged compiler host
         run: |
-          if [[ ! -x /usr/bin/bwrap ]]; then
-            sudo apt-get update -qq
-            sudo apt-get install -y --no-install-recommends bubblewrap
-          fi
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends bubblewrap apparmor
+          # Noble restricts user namespace creation. Permit that prerequisite
+          # only for the named CI processes, never by changing a system sysctl
+          # or attaching a profile to an executable on the runner.
+          sudo apparmor_parser -a <<'PROFILE'
+          abi <abi/4.0>,
+          profile hum-ci-userns flags=(unconfined) {
+            userns,
+          }
+          PROFILE
           bash site/build.sh --cli "$RUNNER_TEMP/dist"
           mkdir -m 700 "$RUNNER_TEMP/home"
           HOME="$RUNNER_TEMP/home" sh "$RUNNER_TEMP/dist/install.sh" --offline "$RUNNER_TEMP/dist"
           echo "$RUNNER_TEMP/home/.local/bin" >> "$GITHUB_PATH"
       - name: Check namespace, socket and build-input isolation
-        run: HUM_SANDBOX_RELAY="$(command -v hum)" bash tests/native-sandbox.sh
+        run: HUM_SANDBOX_RELAY="$(command -v hum)" aa-exec -p hum-ci-userns -- bash tests/native-sandbox.sh
       - name: Resolve the pinned toolchain outside the project
         run: |
           export HOME="$RUNNER_TEMP/home"
           cd "$RUNNER_TEMP"
-          hum toolchain install
+          aa-exec -p hum-ci-userns -- hum toolchain install
           hum toolchain status
       - name: Prove and exercise a fresh inbox without Docker
         env:
@@ -56,6 +63,6 @@ jobs:
           export HOME="$RUNNER_TEMP/home"
           hum new --triage "$RUNNER_TEMP/inbox"
           cd "$RUNNER_TEMP/inbox"
-          hum doctor
-          hum preview --check > "$RUNNER_TEMP/roles.json"
+          aa-exec -p hum-ci-userns -- hum doctor
+          aa-exec -p hum-ci-userns -- hum preview --check > "$RUNNER_TEMP/roles.json"
           jq -e '.ok and (.checks | length == 9)' "$RUNNER_TEMP/roles.json"

@@ -312,14 +312,6 @@ jobs:
         run: tar -xf "$RUNNER_TEMP/checked.tar"
       - *restore-actions
       - *mount-actions
-      - name: Verify unprivileged build and worker isolation without Docker
-        run: |
-          if [[ ! -x /usr/bin/bwrap ]]; then
-            sudo apt-get update -qq
-            sudo apt-get install -y --no-install-recommends bubblewrap
-          fi
-          export HUM_SANDBOX_RELAY="$PWD/.hum/site/builds/$GITHUB_SHA/hum-linux-amd64"
-          bash tests/native-sandbox.sh
       - name: Package the Linux CLI and exercise On-call with an empty PATH
         run: |
           bash native/package.sh "$RUNNER_TEMP/platform"

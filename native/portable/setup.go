@@ -33,8 +33,10 @@ func setup(args []string) error {
 		if b, err := os.Stat("/usr/bin/bwrap"); err != nil || !b.Mode().IsRegular() || b.Mode()&os.ModeSetuid != 0 || b.Mode().Perm()&0111 == 0 {
 			return errors.New("install non-setuid bubblewrap with unprivileged user namespaces before downloading Rattle")
 		}
-		if err := exec.Command("/usr/bin/bwrap", "--unshare-user", "--disable-userns", "--unshare-net", "--ro-bind", "/", "/", "--", "/usr/bin/true").Run(); err != nil {
-			return errors.New("cannot start an unprivileged bubblewrap namespace; use Docker instead")
+		// The launcher's outer user namespace scopes the worker process limit.
+		// Test both mappings before downloading anything or changing build mode.
+		if err := exec.Command("/usr/bin/unshare", "--map-current-user", "/usr/bin/bwrap", "--unshare-user", "--disable-userns", "--unshare-net", "--ro-bind", "/", "/", "--", "/usr/bin/true").Run(); err != nil {
+			return errors.New("cannot start nested unprivileged namespaces with unshare and bubblewrap; use Docker instead")
 		}
 	}
 	if err := toolchain.Run(args); err != nil {
