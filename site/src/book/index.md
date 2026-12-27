@@ -48,7 +48,9 @@ Keep sign-in on. Ask: “Explain what failed without showing private data. Fix t
 
 The verified CLI includes checked copies of the counter and private inbox. In a fresh, unconfigured project, `hum dev` uses the matching copy. `hum dev --offline` refuses to build if the project doesn’t match. `hum preview --offline --check` checks the inbox without leaving a server running.
 
-After you edit the source, install a package, select a compiler or configure a service, expect a real build. Ask your agent to run `./hum doctor` before installing anything. The default build needs:
+**Editing the inbox or counter without Docker?** [Prepare a local VM](native.html#vm) once with `hum toolchain install --vm`. After a change, run `hum dev --vm`. The app is compiled on your machine, with no network access during the build. Ask your agent to check `hum doctor --vm` before installing anything.
+
+Other starters, packages, framework changes and configured services need a regular build. Ask your agent to run `./hum doctor` first. The default build needs:
 
 - Bash, `tar` and standard Unix tools.
 - Docker Engine 28+ with `linux/amd64`, AVX2 support and at least 8 GiB of memory.

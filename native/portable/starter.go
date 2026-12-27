@@ -19,6 +19,7 @@ import (
 
 	"hum/preview"
 	"hum/sqlite"
+	"hum/toolchain"
 )
 
 func init() { starterCommand = runStarter }
@@ -59,7 +60,7 @@ func sameFile(dir *os.Root, name string, source io.Reader, size int64, buf []byt
 // Compare to the exact archive from which the publisher built the worker,
 // never a project-supplied fingerprint or cached executable. Check membership
 // too: an added library, lock file or build rule must force a real build.
-func matchesStarter(name string) bool {
+func matchesStarter(name string, editable bool) bool {
 	dir, err := os.OpenRoot(".")
 	if err != nil {
 		return false
@@ -77,6 +78,7 @@ func matchesStarter(name string) bool {
 	defer z.Close()
 	r := tar.NewReader(z)
 	members := map[string]bool{".": true}
+	library := sha256.New()
 	buf := make([]byte, 32<<10)
 	for {
 		h, err := r.Next()
@@ -89,8 +91,21 @@ func matchesStarter(name string) bool {
 		path := strings.TrimPrefix(h.Name, "./")
 		switch h.Typeflag {
 		case tar.TypeReg:
-			if !sameFile(dir, path, r, h.Size, buf) {
-				return false
+			// The VM never runs project scripts or ships a checkout. Only
+			// libraries, build rules and the app target constrain its recipe.
+			if !editable || strings.HasPrefix(path, "lib/") || path == "app/BUILD.bazel" ||
+				path == ".bazelrc" || path == ".bazelversion" || path == "MODULE.bazel" {
+				var src io.Reader = r
+				if editable && strings.HasPrefix(path, "lib/hum/") {
+					sum := sha256.New()
+					src = io.TeeReader(r, sum)
+					if !sameFile(dir, path, src, h.Size, buf) {
+						return false
+					}
+					fmt.Fprintf(library, "%x  %s\n", sum.Sum(nil), path)
+				} else if !sameFile(dir, path, src, h.Size, buf) {
+					return false
+				}
 			}
 		case tar.TypeSymlink:
 			target, err := dir.Readlink(path)
@@ -104,6 +119,9 @@ func matchesStarter(name string) bool {
 			members[p] = true
 		}
 	}
+	if editable && fmt.Sprintf("%x", library.Sum(nil)) != toolchain.LibraryDigest {
+		return false
+	}
 	return fs.WalkDir(dir.FS(), ".", func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -115,6 +133,9 @@ func matchesStarter(name string) bool {
 		if d.Type().IsRegular() && (path == "app/preview.json" && name == "native-triage" || filepath.Dir(path) == "." && (strings.HasSuffix(path, ".json") || strings.HasSuffix(path, ".md"))) {
 			return nil
 		}
+		if editable && strings.HasPrefix(path, "app/src/") && (d.IsDir() || d.Type().IsRegular()) {
+			return nil
+		}
 		if !members[path] || d.Type()&fs.ModeSymlink != 0 && path != "app/src/app.css" {
 			return fs.ErrInvalid
 		}
@@ -123,7 +144,17 @@ func matchesStarter(name string) bool {
 }
 
 func runStarter(args []string) (bool, error) {
+	vm := slices.Contains(args[1:], "--vm")
 	switch args[0] {
+	case "doctor", "toolchain":
+		if vm {
+			return true, vmSetup(args)
+		}
+		return false, nil
+	case "build":
+		if !vm {
+			return false, nil
+		}
 	case "licenses":
 		if len(args) != 2 {
 			return true, errors.New("usage: hum licenses DIRECTORY")
@@ -140,17 +171,42 @@ func runStarter(args []string) (bool, error) {
 			case "sqlite":
 				return true, sqlite.Preview(os.Stdin, os.Stdout)
 			case "native", "native-triage":
-				return true, emulate(args[1])
+				elf, err := bundle.ReadFile("bundle/" + args[1] + ".elf")
+				if err != nil {
+					return true, err
+				}
+				return true, emulate(elf)
+			case "verdict":
+				f := os.NewFile(3, "checked app")
+				if f == nil {
+					return true, errGuest
+				}
+				defer f.Close()
+				info, err := f.Stat()
+				if err != nil || !info.Mode().IsRegular() || info.Size() <= 48 || info.Size() > 32<<20 {
+					return true, errGuest
+				}
+				elf := make([]byte, info.Size()-48)
+				if _, err := io.ReadFull(f, elf); err != nil {
+					return true, errGuest
+				}
+				return true, emulate(elf)
 			}
 		}
 		return true, errors.New("invalid starter worker")
 	case "dev", "preview":
 	default:
+		if vm {
+			return true, errors.New("unsupported VM command; no other builder was started")
+		}
 		return false, nil
 	}
 
 	offline := slices.Contains(args[1:], "--offline")
 	miss := func() (bool, error) {
+		if vm {
+			return true, errors.New("use hum build --vm, hum dev --vm or hum preview --vm [--check] inside an unconfigured counter or Triage project, without other build or service settings")
+		}
 		if offline {
 			return true, errors.New("offline preview requires the unchanged, unconfigured counter or Triage starter from this Hum version; no build was attempted")
 		}
@@ -165,15 +221,19 @@ func runStarter(args []string) (bool, error) {
 	}
 	port, checkOnly := 4317, false
 	options := args[1:]
-	if offline {
-		options = slices.DeleteFunc(slices.Clone(options), func(s string) bool { return s == "--offline" })
+	if vm || offline {
+		options = slices.DeleteFunc(slices.Clone(options), func(s string) bool { return s == "--offline" || s == "--vm" })
 		if len(options) != len(args)-2 {
-			return true, errors.New("supply --offline only once")
+			return true, errors.New("choose --offline or --vm exactly once")
 		}
 	}
 	if args[0] == "preview" {
 		checkOnly = slices.Equal(options, []string{"--check"})
 		if name != "native-triage" || len(options) != 0 && !checkOnly {
+			return miss()
+		}
+	} else if args[0] == "build" {
+		if len(options) != 0 && !slices.Equal(options, []string{"app"}) {
 			return miss()
 		}
 	} else if len(options) > 0 {
@@ -188,19 +248,27 @@ func runStarter(args []string) (bool, error) {
 			port = int(p)
 		}
 	}
-	if !matchesStarter(name) {
+	if !vm && !matchesStarter(name, false) {
 		return miss()
 	}
 	// Once selected, errors are terminal. Never retry with another runtime.
-	executable, err := os.Executable()
-	if err != nil {
-		return true, err
-	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGHUP, syscall.SIGTERM)
 	defer stop()
-	fmt.Fprintln(os.Stderr, "Offline preview: verified starter, isolated Rattle worker, disposable data. No compiler or Docker.")
-	if name == "native-triage" {
-		return true, preview.Bundled(ctx, checkOnly, executable)
+	if vm {
+		return true, runVM(ctx, name, args[0], checkOnly, port)
 	}
-	return true, preview.Counter(ctx, port, executable)
+	fmt.Fprintln(os.Stderr, "Offline preview: verified starter, isolated Rattle worker, disposable data. No compiler or Docker.")
+	return true, startPreview(ctx, name, "app", nil, checkOnly, port)
+}
+
+func startPreview(ctx context.Context, name, pkg string, program *os.File, checkOnly bool, port int) error {
+	executable, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	app := preview.Starter{Executable: executable, Program: program}
+	if name == "native-triage" {
+		return app.Inbox(ctx, pkg, checkOnly)
+	}
+	return app.Counter(ctx, port)
 }

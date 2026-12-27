@@ -12,7 +12,7 @@ import (
 	"strings"
 )
 
-const cliVersion = "v0.1.0-alpha.35"
+const cliVersion = "v0.1.0-alpha.36"
 
 func revision() string {
 	rev := os.Getenv("GITHUB_SHA")
@@ -85,8 +85,23 @@ func binaries(output, stage, base string, hostOnly bool) {
 		targets = []string{runtime.GOOS + "-" + runtime.GOARCH}
 	}
 	var pins strings.Builder
+	guests := make(map[string]string)
 	for _, target := range targets {
 		platform, arch, _ := strings.Cut(target, "-")
+		if !hostOnly {
+			guest := "amd64"
+			if target == "darwin-arm64" {
+				guest = "arm64"
+			}
+			if guests[guest] == "" {
+				guests[guest] = guestInitrd(stage, guest)
+			}
+			path := filepath.Join(bundle, "initrd.gz")
+			if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+				check(err)
+			}
+			check(os.Link(guests[guest], path))
+		}
 		binary := "hum-" + target
 		path := must(filepath.Abs(filepath.Join(output, binary)))
 		cmd := exec.Command("go", "build", "-mod=readonly", "-trimpath", "-buildvcs=false", "-ldflags", "-s -w -X main.version="+version, "-o", path, ".")

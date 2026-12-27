@@ -3,6 +3,7 @@ module hum
 go 1.25.0
 
 require (
+	github.com/klauspost/compress v1.21.0
 	github.com/ncruces/go-sqlite3 v0.35.0
 	github.com/tetratelabs/wazero v1.12.0
 )

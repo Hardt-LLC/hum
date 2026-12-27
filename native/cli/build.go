@@ -1,11 +1,8 @@
 package main
 
 import (
-	"crypto/rand"
 	"errors"
 	"fmt"
-	"io"
-	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -125,56 +122,5 @@ func publishCurrentApp(source, pin string, beforePublish func() error) (err erro
 		return err
 	}
 	defer f.Close()
-	r, err := os.OpenRoot(".")
-	if err != nil {
-		return err
-	}
-	for _, dir := range []string{".hum", "bin", "app"} {
-		next, err := childDir(r, dir, true)
-		r.Close()
-		if err != nil {
-			return err
-		}
-		r = next
-	}
-	defer r.Close()
-	if old, err := r.Lstat("app"); err == nil && !old.Mode().IsRegular() {
-		return errors.New("refusing to replace a non-regular executable")
-	} else if err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return err
-	}
-	name := ".app-" + rand.Text()
-	out, err := r.OpenFile(name, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0600)
-	if err != nil {
-		return err
-	}
-	defer r.Remove(name)
-	n, err := io.Copy(out, f)
-	if err == nil && n != size {
-		err = errors.New("build output changed while copying")
-	}
-	if err == nil {
-		err = out.Chmod(0755)
-	}
-	if err = errors.Join(err, out.Close()); err != nil {
-		return err
-	}
-	// Link the candidate, never the shared published name. A simultaneous
-	// hum build may replace app immediately after our rename.
-	if pin != "" {
-		if err := r.Link(name, pin); err != nil {
-			return err
-		}
-		defer func() {
-			if err != nil {
-				err = errors.Join(err, r.Remove(pin))
-			}
-		}()
-	}
-	if beforePublish != nil {
-		if err := beforePublish(); err != nil {
-			return err
-		}
-	}
-	return r.Rename(name, "app")
+	return publishOutput(f, size, "app/app", 0755, pin, beforePublish)
 }

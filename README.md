@@ -22,7 +22,7 @@ Open the new `inbox` folder in your coding agent. The starter and `AGENTS.md` co
 
 Open the local link, create a throwaway account and try assigning a request. Stopping the preview discards the test accounts and requests, not your changes to the app.
 
-The installed CLI includes checked builds of the inbox and counter. Use `hum dev --offline` to refuse a build. After a source change, `hum dev` needs a [Rattle build environment](https://hardt-llc.github.io/hum/docs/index.html#prerequisites), normally Docker. Hum never substitutes the original app for your edits.
+The installed CLI includes checked builds of the inbox and counter. `hum dev --offline` stops if the project changed. To **edit without Docker**, [prepare the local compiler](https://hardt-llc.github.io/hum/docs/native.html#vm) once with `hum toolchain install --vm`, then run `hum dev --vm`. The build stays on your computer. Other starters and custom dependencies need the [regular build environment](https://hardt-llc.github.io/hum/docs/index.html#prerequisites).
 
 New workspace pages and actions in this starter default to the owner. Existing issues and comments stay shared with members. [Try a change and check permissions](https://hardt-llc.github.io/hum/docs/triage.html#access).
 

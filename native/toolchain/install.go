@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 )
 
 const (
@@ -69,6 +70,11 @@ func OpenInstall() (*os.Root, error) {
 	}
 	defer p.Close()
 	return installed(p)
+}
+
+func owned(s os.FileInfo) bool {
+	st, ok := s.Sys().(*syscall.Stat_t)
+	return ok && st.Uid == uint32(os.Geteuid())
 }
 
 func parent(create bool) (*os.Root, error) {
