@@ -1,30 +1,62 @@
 use crate::{Msg, Site, Ui, listing};
 use hum::{Attr, Tag::*};
 
-pub const INTRO: &str = "Hum is an experimental Rattle web framework for coding agents. Start with a private team inbox and check who can read and edit requests.";
+pub const INTRO: &str = "Hum is a Rattle web framework for coding agents. Try a private team inbox that checks cross-team access before opening a local preview. Public alpha.";
 
 pub fn view(ui: &mut Ui, site: &Site<'_>) {
     ui.el(Main).attr(Attr::Id, "main").with(|ui| {
         ui.el(Section).class("hero").attr(Attr::AriaLabelledBy, "headline").with(|ui| {
             ui.el(Div).with(|ui| {
+                ui.el(Span).class("group").text("Public alpha   /   Rattle web framework");
                 ui.el(H1).attr(Attr::Id, "headline").with(|ui| {
-                    ui.text("Build a web app");
+                    ui.text("Build with your agent.");
                     ui.el(Br).empty();
-                    ui.text("with ");
-                    ui.el(Em).text("your agent.");
+                    ui.el(Em).text("Check who gets in.");
                 });
                 ui.el(P).with(|ui| {
-                    ui.text("Hum is a web framework for Rattle. Open the ");
+                    ui.text("Open the ");
                     ui.el(A).href("./hum-triage.tar.gz").attr(Attr::Download, "").text("team inbox starter");
-                    ui.text(" in your coding agent and ask:");
+                    ui.text(" in your coding agent. Before the local preview opens, Hum tests whether another team can read or edit your requests.");
                 });
                 ui.el(Div).class("actions").with(|ui| {
-                    listing::prompt(ui, "Read AGENTS.md. Make a private support inbox for my team. Show me a local preview with sample data. Check that other teams can’t read or edit our requests.");
-                    ui.el(A).class("start").href("./docs/index.html#private").text("Setup guide");
+                    listing::prompt(ui, "Read AGENTS.md. Set up a private inbox for our repair team. Use sample data. Show me a local preview and check whether another team can read or edit our requests.");
+                    ui.el(A).class("forward").href("./docs/index.html#private").text("Setup guide");
+                });
+                ui.el(Small).with(|ui| {
+                    ui.text("Local experiments only. Use sample data. ");
+                    ui.el(A).href("./docs/index.html#prerequisites").text("Check requirements");
                 });
             });
-            ui.image("./assets/hummingbird.webp", "An engraved hummingbird with a copper throat in front of a sound wave.")
-                .class("bird").attr(Attr::Width, "1357").attr(Attr::Height, "920").empty();
+            let film = ui.el(A).class("film").attr(Attr::Id, "demo").href("./assets/inbox.mp4");
+            let film = if site.offline { film } else { film.attr(Attr::Download, "") };
+            film.with(|ui| {
+                ui.image("./assets/hummingbird.webp", "").class("bird").attr(Attr::Width, "1357").attr(Attr::Height, "920").empty();
+                ui.el(Span).text(if site.offline { "Watch the demo · 1:00" } else { "Download the demo · 1:00" });
+            });
+        });
+        ui.el(Section).class("comparison").attr(Attr::Id, "inbox").attr(Attr::AriaLabelledBy, "inbox-title").with(|ui| {
+            ui.el(Header).with(|ui| {
+                ui.el(H2).attr(Attr::Id, "inbox-title").text("One link, two teams.");
+                ui.el(P).text("Avery resolved a repair request. Riley signed in to a different workspace and opened the same link. Here’s what each account saw.");
+            });
+            ui.el(Div).with(|ui| {
+                ui.el(H3).with(|ui| {
+                    ui.text("Avery · Repairs");
+                    ui.el(Small).text("Owner");
+                });
+                ui.image("./assets/repairs.webp", "Avery sees issue 1, Leaky tap, marked Resolved.")
+                    .attr(Attr::Width, "1110").attr(Attr::Height, "672").empty();
+                ui.el(A).class("forward").href("./docs/triage.html#compare").text("Try the same check");
+            });
+            ui.el(Div).with(|ui| {
+                ui.el(H3).with(|ui| {
+                    ui.text("Riley · Print shop");
+                    ui.el(Small).text("Other team");
+                });
+                ui.image("./assets/print-shop.webp", "Riley gets 404, Workspace not found, with no issue details.")
+                    .attr(Attr::Width, "1110").attr(Attr::Height, "672").empty();
+                ui.el(A).class("forward").href("https://github.com/Hardt-LLC/hum/issues/74").text("Tell us where you got stuck");
+            });
         });
         ui.el(Section).class("example").attr(Attr::AriaLabelledBy, "server-title").with(|ui| {
             ui.el(Div).class("step").with(|ui| {

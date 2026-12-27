@@ -1,6 +1,8 @@
 # Hum
 
-Hum is an experimental [Rattle](https://github.com/anthropics/rattle) web framework for building apps with a coding agent. Start with a private team inbox, or [try a checklist in your browser](https://hardt-llc.github.io/hum/try/desk/) without installing anything.
+Hum is an experimental [Rattle](https://github.com/anthropics/rattle) web framework for coding agents. Its private inbox starter tests whether another team can read or edit your requests before opening a local preview.
+
+**Public alpha** · [Watch the one-minute demo](https://hardt-llc.github.io/hum/assets/inbox.mp4) · [Try a checklist without installing](https://hardt-llc.github.io/hum/try/desk/) · [Share first-run feedback](https://github.com/Hardt-LLC/hum/issues/74)
 
 ## Make a private inbox
 

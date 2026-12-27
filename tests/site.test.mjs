@@ -53,6 +53,12 @@ test('the overview and guide are independent Hum sessions, including a delayed s
   const root = page.locator('#hum-root');
   const home = await root.getAttribute('data-hum-session');
   assert.ok(home);
+  // The live guide retains its restrictive media policy and offers the file directly.
+  const download = page.waitForEvent('download');
+  await page.getByRole('link', {name: /Download the demo/}).click();
+  const movie = await download;
+  assert.equal(await movie.failure(), null);
+  assert.equal(movie.suggestedFilename(), 'inbox.mp4');
   const gallery = page.getByRole('region', {name: 'Example gallery'});
   const article = name => gallery.getByRole('article', {name, exact: true});
   const searchExamples = gallery.getByRole('searchbox', {name: 'Search examples'});

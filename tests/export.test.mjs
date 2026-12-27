@@ -12,6 +12,7 @@ const mime = {
   '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8',
   '.js': 'text/javascript', '.mjs': 'text/javascript',
   '.svg': 'image/svg+xml', '.woff2': 'font/woff2',
+  '.webp': 'image/webp', '.mp4': 'video/mp4',
   '.wasm': 'application/wasm', '.elf': 'application/octet-stream',
 };
 
@@ -26,7 +27,7 @@ async function serve(t) {
       return res.writeHead(403).end();
     }
     const path = req.url.split('?')[0];
-    const match = path.startsWith(prefix) &&
+    const match = path === prefix ? [path, '.', 'index.html'] : path.startsWith(prefix) &&
       /^(try\/(?:counter|desk|dispatch)|docs|assets)\/([\w.-]+)?$/.exec(path.slice(prefix.length));
     if (!match) return res.writeHead(404).end();
     const [, demo, file = 'index.html'] = match;
@@ -84,9 +85,35 @@ test('real Hum exports under a deployment prefix', async t => {
     const page = await context.newPage();
     page.setDefaultTimeout(8000);
     if (clock) await page.clock.install();
-    await page.goto(`${site.origin}${prefix}${demo}/${hash}`);
+    await page.goto(`${site.origin}${prefix}${demo ? demo + '/' : ''}${hash}`);
     return page;
   }
+
+  await t.test('the inbox film is opt-in and closing it returns to the same page', async t => {
+    const page = await open(t, '');
+    const watch = page.getByRole('link', {name: /Watch the demo/});
+    const film = `${site.origin}${prefix}assets/inbox.mp4`;
+    assert.equal(await watch.evaluate(link => link.href), film);
+    assert.equal(await page.evaluate(url => performance.getEntriesByName(url).length, film), 0);
+    await watch.press('Enter');
+    const dialog = page.getByRole('dialog', {name: 'Team inbox demo'});
+    const video = dialog.locator('video');
+    assert.equal(await video.evaluate(el => el.src), film);
+    if (await video.evaluate(el => el.canPlayType('video/mp4; codecs="avc1.640020"'))) {
+      await page.waitForFunction(() => document.querySelector('video')?.currentTime > 0);
+      assert.equal(await video.evaluate(el => el.duration), 60);
+    }
+    const download = page.waitForEvent('download');
+    await dialog.getByRole('link', {name: 'Download MP4'}).click();
+    const movie = await download;
+    assert.equal(await movie.failure(), null);
+    assert.equal(movie.suggestedFilename(), 'inbox.mp4');
+    await page.keyboard.press('Escape');
+    await dialog.waitFor({state: 'hidden'});
+    assert.ok(await watch.evaluate(el => el === document.activeElement));
+    await page.getByRole('link', {name: 'Try the same check'}).click();
+    await page.waitForURL(`${site.origin}${prefix}docs/triage.html#compare`);
+  });
 
   await t.test('a loaded guide can search other chapters offline and navigate under the deployment prefix', async t => {
     const page = await open(t, 'docs');

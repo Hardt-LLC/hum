@@ -92,30 +92,47 @@ a:hover, button:hover, summary:hover { color: var(--copper); }
 .footer nav { color: var(--ink); }
 .footer p a { text-decoration: underline; text-underline-offset: .18em; }
 
-/* The bird and the two lines of type share a baseline at the wave. */
+/* One request and the two accounts that opened it. */
 .hero, .example, .claims { display: grid; align-items: start; }
-.hero, .example { border-bottom: 1px solid var(--line); }
-.hero { grid-template-columns: 51% 49%; align-items: center; padding: clamp(3.5rem, 5.7vw, 4.75rem) 0; }
-.hero h1 { font-size: min(6.45vw, 5.25rem); line-height: 1.01; margin-left: -.045em; }
+.hero, .comparison, .example { border-bottom: 1px solid var(--line); }
+.hero { grid-template-columns: 52% 48%; align-items: center; padding-block: clamp(2.5rem, 4.5vw, 4rem); }
+.hero h1 { font-size: min(5.05vw, 4.125rem); line-height: 1.04; margin: 1.45rem 0 0 -.04em; }
 .hero em { color: var(--copper); }
 .hero p, .lead { color: var(--muted); font-size: clamp(1.125rem, 1.58vw, 1.3125rem); line-height: 1.52; text-wrap: pretty; }
 .hero p { margin: 1.5rem 0 1.25rem; max-width: 24em; }
-.hero p a { color: var(--copper); text-decoration: underline; text-underline-offset: .16em; }
-.hero p a:hover { color: var(--ink); }
+.hero small { display: block; margin-top: 1.35rem; font-size: .92rem; color: var(--muted); }
+.hero small a { white-space: nowrap; }
+.hero :is(p, small) a { color: var(--copper); text-decoration: underline; text-underline-offset: .16em; }
+.hero :is(p, small) a:hover { color: var(--ink); }
 .prompt { flex-basis: 100%; max-width: 28em; margin-bottom: .65rem; padding-left: 1rem; border-left: 2px solid var(--copper); font-size: 1.08rem; text-wrap: pretty; }
 @media (scripting: none) {
   .copy { display: none; }
 }
-.bird { width: 100%; height: auto; mix-blend-mode: darken; }
+.film { display: grid; justify-items: center; gap: .6rem; font-weight: 540; }
+.bird { width: 100%; min-width: 0; height: auto; mix-blend-mode: darken; }
+.film span { display: flex; align-items: center; gap: .8rem; min-height: 2.875rem; }
+.film span::before { content: ''; border: .5rem solid transparent; border-right: 0; border-left: .8rem solid var(--copper); }
+.film[download] span::before { transform: rotate(90deg); }
+.player { width: min(70rem, 95vw); margin: auto; max-height: 95dvh; border: 0; }
+.player::backdrop { background: #20211cbf; }
+.player video { display: block; background: var(--ink); width: 100%; aspect-ratio: 16 / 9; max-height: calc(95dvh - 4rem); }
+.player footer { display: flex; align-items: center; justify-content: space-between; padding: .4rem 1rem; }
+.player a { text-decoration: underline; text-underline-offset: .18em; }
+.player button { min-height: 2.75rem; padding-inline: .4rem; font-weight: 550; }
 .actions { gap: .875rem; flex-wrap: wrap; }
 .actions > :is(a, button) { border-radius: 7px; min-height: 3.25rem; padding: 0 1.25rem; gap: 1rem; white-space: nowrap; }
 .primary { color: var(--paper); background: var(--ink); font-size: 1.0625rem; }
 .primary:hover { color: var(--paper); background: #3b3c35; }
-.start { display: inline-flex; align-items: center; font-weight: 520; border: 1px solid #cfcec4; }
-.start:hover, .open-search:hover { background: var(--panel); border-color: #aaa99d; }
+.open-search:hover { background: var(--panel); border-color: #aaa99d; }
 .actions a:active, .copy:active { transform: translateY(1px); }
 
-.example, .proof { padding-block: clamp(4rem, 6.25vw, 5.25rem); }
+.comparison, .example, .proof { padding-block: clamp(4rem, 6.25vw, 5.25rem); }
+.comparison { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 2rem; }
+.comparison header { grid-column: 1 / -1; display: grid; grid-template-columns: inherit; align-items: center; gap: inherit; }
+.comparison p { color: var(--muted); font-size: 1.1rem; text-wrap: pretty; }
+.comparison h3 { display: flex; align-items: baseline; justify-content: space-between; gap: .5rem; border-top: 1px solid var(--line); padding-block: 1.2rem; font-weight: 540; }
+.comparison small { font-size: .94rem; font-weight: 420; color: var(--muted); }
+.comparison img { display: block; width: 100%; min-width: 0; height: auto; margin-bottom: 1rem; }
 .example { grid-template-columns: 34% minmax(0, 1fr); gap: 7.5%; }
 .step { padding-top: .6rem; }
 [role=tablist] { display: flex; gap: clamp(1.5rem, 3.8vw, 3.25rem); margin-top: 1.9rem; border-bottom: 1px solid var(--line); }
@@ -259,16 +276,22 @@ dialog nav:has(a:focus-visible) a:first-child:not(:focus) { background: none; co
   .brand img { width: 20px; height: 25px; }
   .mast nav, .footer nav { font-size: .91rem; gap: clamp(.85rem, 4.5vw, 1.7rem); }
   .mast nav .overview, .mast .external::before { display: none; }
-  .hero, .example, .claims, .guide { grid-template-columns: minmax(0, 1fr); }
-  .hero { padding: clamp(3.3rem, 10vw, 4.5rem) 0 2rem; gap: 2.45rem; }
-  .hero h1 { font-size: min(13.15vw, 5.15rem); line-height: 1.06; }
-  .hero p { margin: 1.25rem 0 1.65rem; font-size: 1.105rem; }
-  .bird { width: 100%; max-width: 26rem; justify-self: center; }
+  .hero, .comparison, .example, .claims, .guide { grid-template-columns: minmax(0, 1fr); }
+  .hero { padding: 2.15rem 0 1.75rem; gap: 1.4rem; }
+  .hero h1 { font-size: min(10.25vw, 4.1rem); margin-top: 1rem; line-height: 1.06; }
+  .hero p { margin: 1.15rem 0; font-size: 1.105rem; }
+  .hero small { margin-top: .9rem; }
+  .hero .forward { padding-inline: .25rem; }
+  .hero .prompt { font-size: 1rem; }
+  .film { gap: .65rem; }
+  .film span { grid-row: 1; }
+  .bird { max-width: 19rem; }
+  .comparison header { gap: 1rem; }
+  .comparison img { margin-bottom: .5rem; }
   .actions { gap: .67rem; }
   .actions > :is(a, button) { min-height: 3rem; padding: 0 .98rem; gap: .7rem; }
   .primary { font-size: 1rem; }
-  .start { font-size: .975rem; }
-  .example, .proof { padding-block: 3.4rem; }
+  .comparison, .example, .proof { padding-block: 3.4rem; }
   .example, .claims { gap: 1.8rem; }
   .step { padding: 0; }
   .step h2, .proof h2 { font-size: clamp(2.15rem, 8.9vw, 2.6rem); }
