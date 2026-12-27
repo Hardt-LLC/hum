@@ -20,7 +20,11 @@ function appFiles(example) {
   const {files = [], tests = [], project = []} = catalog.apps[example];
   return [[`examples/${example}`, ['BUILD.bazel', 'src/main.rt', ...files], 'app'], ['tests', tests], ['.', project]];
 }
-export const cliFiles = [...new Set([...template, ...starters.flatMap(([name]) => appFiles(name))]
+const preview = readFileSync(join(root, 'host/preview.files'), 'utf8').trim().split('\n').map(row => {
+  const [dir, ...files] = row.split(/\s+/);
+  return [dir, files];
+});
+export const cliFiles = [...new Set([...template, ...preview, ...starters.flatMap(([name]) => appFiles(name))]
   .flatMap(([dir, files]) => files.map(file => join(dir, file))).concat(catalog.cli))];
 
 export function createProject(destination, example = 'counter', ci = false, customize, postgres = false) {

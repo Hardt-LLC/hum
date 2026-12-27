@@ -2,12 +2,29 @@
 
 Build a community journal with private illustrated drafts, published posts, reader comments and a moderation desk. Rattle serves the HTML and JSON workflows from the same database. The browser uses links and native forms; no JavaScript is required.
 
-## Start a journal {#start}
+## Create a native journal {#native}
+
+Create a native journal with a private SQLite database, a writer account and a separate directory for illustrations. In a private terminal:
+
+```sh
+hum new --fieldnotes journal
+cd journal
+private=$(mktemp -d "$HOME/hum-journal.XXXXXXXX")
+mkdir -m 700 "$private/db" "$private/uploads"
+export HUM_NATIVE_SQLITE="$private/db" HUM_NATIVE_UPLOAD_DIR="$private/uploads"
+export HUM_NATIVE_KEYS="$private/keys" HUM_NATIVE_LOGIN=1 HUM_NATIVE_SESSION_TTL=300
+./hum account add writer "$HUM_NATIVE_KEYS"
+./hum dev
+```
+
+Keep the printed key private. Open `http://127.0.0.1:4317/_hum/native/login`, sign in and save a draft. Attach a small PNG, then publish it to the reading room. With keys configured, readers must sign in too. Use the same directories and key file on restart. Without keys, the reading room is public and read-only. The native listener accepts at most 65,536 bytes per request body, including the whole multipart form. Use the hosted walkthrough below for larger illustrations or persistent local password accounts.
+
+## Start a hosted journal {#start}
 
 Use [Node 24.16+ or 26.1+ and Docker](index.html#prerequisites). From the full checkout, create a separate project. With the [installed CLI](deployment.html#install), use `hum` instead of `./hum` on the first line.
 
 ```
-./hum new --fieldnotes ../journal
+./hum new --hosted --fieldnotes ../journal
 cd ../journal
 mkdir -p -m 700 .hum/uploads
 HUM_UPLOAD_DIR="$PWD/.hum/uploads" HUM_ACCOUNTS=.hum/data/accounts.sqlite ./hum dev

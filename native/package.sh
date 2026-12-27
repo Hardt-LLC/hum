@@ -10,7 +10,7 @@ stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 dist=$stage/hum-linux-amd64
 mkdir -p "$stage/deploy/sqlite/cmd" "$stage/native" "$dist/starters" "$dist/licenses"
-cp .hum/site/hum-native{,-server,-api,-sql,-jobs,-triage,-relay,-oncall,-roster}.tar.gz "$dist/starters/"
+cp .hum/site/hum-native{,-server,-api,-sql,-jobs,-triage,-fieldnotes,-relay,-oncall,-roster}.tar.gz "$dist/starters/"
 cp LICENSE "$dist/"
 cp "$(go env GOROOT)/LICENSE" "$dist/licenses/go-LICENSE"
 # Build against the same pinned amalgamation and options as the container.
@@ -20,7 +20,7 @@ echo "${checksum#--checksum=sha256:}  $stage/sqlite.tar.gz" | sha256sum -c -
 cp deploy/sqlite/{go.mod,*.go,driver.c,driver.h} "$stage/deploy/sqlite/"
 cp deploy/sqlite/cmd/main.go "$stage/deploy/sqlite/cmd/"
 tar -xzf "$stage/sqlite.tar.gz" -C "$stage/deploy/sqlite" --strip-components=1 --wildcards '*/sqlite3.c' '*/sqlite3.h'
-cp -R native/cli "$stage/native/"
+cp -R native/{cli,packages,preview} "$stage/native/"
 (
     cd "$stage/native/cli"
     export CGO_ENABLED=1

@@ -23,7 +23,7 @@ To keep the tasks or sign in across restarts, [give the executable private direc
 The default build uses Bash, `tar`, standard Unix utilities and [Docker Engine 28+](index.html#prerequisites) on the build machine. The first build fetches the pinned `linux/amd64` Rattle toolchain and Bazel dependencies. Start from a Hum checkout:
 
 ```sh
-./hum new --native --server ../board
+./hum new --server ../board
 cd ../board
 ./hum doctor
 ./hum dev
@@ -45,7 +45,7 @@ Stop with Ctrl-C. Run `./hum watch` to check changes under `app` and `lib`, then
 
 `routes` lists actual registrations, including `/app.css` and routes without API annotations. JSON rows have `method` and `path`, with captures such as `:id`. `openapi` exports the compiled contract with paths such as `/api/tasks/{id}`. It requires `app.openapi(...)`. Neither command opens a listener, loads keys, invokes request handlers or migrates the database. Put side effects after `Native::from_args()` and keep route registration free of I/O.
 
-**Choose a starter.** Start with `hum new --native NAME` for the [counter](../hum-native.tar.gz) or add one option before `NAME`. If you download a separate archive, [verify it before unpacking](deployment.html#verify).
+**Choose a starter.** Start with `hum new NAME` for the [counter](../hum-native.tar.gz) or add one option before `NAME`. If you download a separate archive, [verify it before unpacking](deployment.html#verify).
 
 - `--server` — [task board](../hum-native-server.tar.gz), HTML, forms and OpenAPI.
 - `--api` — [versioned records](../hum-native-api.tar.gz), a SQL JSON API.
@@ -53,16 +53,17 @@ Stop with Ctrl-C. Run `./hum watch` to check changes under `app` and `lib`, then
 - `--jobs` — [reports](../hum-native-jobs.tar.gz), a [SQL queue and scheduler](jobs.html#native).
 - `--oncall` — [incident desk](../hum-native-oncall.tar.gz), a shared [queue, timeline and API](gin.html#native).
 - `--roster` — [organization directory](../hum-native-roster.tar.gz) with [membership reviews and an audit log](roster.html#start).
-- `--triage` — [private inbox](../hum-native-triage.tar.gz) with [required keys and workspace isolation](triage.html#native).
+- `--fieldnotes` — [journal starter](../hum-native-fieldnotes.tar.gz) for [private drafts and published posts](fieldnotes.html#native).
+- `--triage` — [private inbox](../hum-native-triage.tar.gz) with a disposable sign-up preview or [persistent keys and workspace isolation](triage.html#native).
 - `--relay` — [Relay starter](../hum-native-relay.tar.gz), a [live room with WebSocket and SSE subscriptions](streams.html#native-relay).
 
-For SQL, choose [SQLite](#sqlite) or [PostgreSQL](#postgres) before `dev` or `serve`. Do not add `--postgres`: that installs a hosted adapter. Native projects use the libraries under `lib`, not the hosted package manager. For invitation signup, OpenID Connect and private files, see the [native browser gateway](platform.html#invite). Live visits and browser export use the hosted toolchain.
+For persistent SQL projects, choose [SQLite](#sqlite) or [PostgreSQL](#postgres) before `dev` or `serve`. `--postgres` is only for the `--hosted` adapter. Use `./hum package` to manage native Rattle libraries without npm. For invitation signup, OpenID Connect and private files, see the [native browser gateway](platform.html#invite). Live visits and browser export use the hosted toolchain.
 
 ## Build with a local Linux compiler {#local-rattle}
 
 **Apple Silicon and ARM64.** The [upstream toolchain](https://github.com/anthropics/rattle/tree/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle) targets x86-64 Linux. On a Mac use a Linux/amd64 Docker environment with AVX2 support or a separate Linux build host. This produces a Linux ELF, not a native macOS program. The [Darwin Stage 0 work](https://github.com/anthropics/rattle/pull/3) and [scalar AArch64 experiment](https://github.com/anthropics/rattle/pull/228) do not establish support for Hum’s Linux sockets, threads, filesystem calls or checked backend. See the [upstream platform discussion](https://github.com/anthropics/rattle/issues/48).
 
-The native starter CLI runs in Bash without Node. Docker is the default compiler environment. On **x86-64 Linux** you can instead set `HUM_LOCAL_RATTLE` to an absolute path to a trusted, built Rattle checkout. It needs `build/rattle`, `build/checked`, the build notices and upstream license files, plus `bazel` and `timeout` on `PATH`. The compiler and build rules run with your user privileges; do not use an untrusted checkout or build cache.
+Use the installed `hum` inside a project, or its `./hum` launcher. No Node.js or npm is needed. Docker is the default compiler environment. For isolated offline builds on Linux/amd64, see the [managed toolchain prerequisites](index.html#prerequisites) and run `hum toolchain install`. Set `HUM_BUILD_MODE=docker` to use Docker explicitly. On **x86-64 Linux** you can instead set `HUM_LOCAL_RATTLE` to an absolute path to a trusted, built Rattle checkout. It needs `build/rattle`, `build/checked`, the build notices and upstream license files, plus `bazel` and `timeout` on `PATH`. The compiler and build rules run with your user privileges; do not use an untrusted checkout or build cache.
 
 Use the [pinned upstream revision](https://github.com/anthropics/rattle/tree/3237c1496bb7566637d2bacf51c67d8c984d4e56). After bootstrapping, run `bootstrap/pack-checked.sh` from the upstream `rattle/` directory and extract `build/checked.tar.gz` into `build/`. For redistribution, run `bootstrap/notices.sh` as well. If Cargo rejects the yanked `serde_core` version, apply [Hum’s notice collector patch](https://github.com/Hardt-LLC/hum/blob/main/deploy/rattle/notices.patch) from the upstream repository root with `patch -p1 < /path/to/hum/deploy/rattle/notices.patch`, then rerun the collector. It restores the original AnTT lock file for each scratch manifest, without changing the dependencies used by the compiler. The [default image](https://github.com/martinshane/rattle-toolchain) already includes notices.
 
@@ -94,8 +95,8 @@ The local port cannot be combined with a socket volume, container endpoint or di
 From a checkout (or use an installed `hum`), generate a project with one collection and a revision-checked JSON API. `--dry-run` previews the files and routes without creating them:
 
 ```sh
-./hum generate resource tickets title:text priority:integer active:bool --native --dry-run
-./hum generate resource tickets title:text priority:integer active:bool --native
+./hum generate resource tickets title:text priority:integer active:bool --dry-run
+./hum generate resource tickets title:text priority:integer active:bool
 cd tickets
 mkdir -m 700 "$HOME/hum-tickets-db"
 HUM_NATIVE_SQLITE="$HOME/hum-tickets-db" ./hum dev
@@ -114,7 +115,7 @@ cat > models.json <<'JSON'
   {"name":"tasks","fields":["project:ref:projects","title:text","done:bool"]}
 ]}
 JSON
-hum generate models tracker models.json --native --admin --ci
+hum generate models tracker models.json --admin --ci
 cd tracker
 private=$(mktemp -d)
 export HUM_NATIVE_KEYS="$private/keys" HUM_NATIVE_SESSION_TTL=300 HUM_NATIVE_LOGIN=1
@@ -136,8 +137,8 @@ From the project’s parent directory, create `next.json` with both models in th
 ```
 
 ```sh
-hum generate models tracker next.json --native --update --plan-json
-hum generate models tracker next.json --native --update --apply
+hum generate models tracker next.json --update --plan-json
+hum generate models tracker next.json --update --apply
 cd tracker
 ./hum build
 ./hum migrate --status
@@ -151,7 +152,7 @@ Append models, scalar fields with typed defaults, and indexes only. References b
 
 ## Start the counter {#start}
 
-With the [installed generator](deployment.html#install), run `hum new --native listener`, then `cd listener && ./hum dev`. In a starter, use `app` in place of `examples/native` in the commands below.
+With the [installed generator](deployment.html#install), run `hum new listener`, then `cd listener && ./hum dev`. In a starter, use `app` in place of `examples/native` in the commands below.
 
 Use a full Hum checkout, Bash, tar, and Docker Engine 28 or newer with a working `linux/amd64` environment, AVX2 support and at least 8 GiB of memory available for the build. Older engines can expose a [loopback-published port](https://docs.docker.com/engine/network/port-publishing/) to other machines on the local network. The first build needs network access to the pinned toolchain image and Bazel dependencies. The container must be allowed to create TCP sockets. The native listener does not run in the browser emulator or inside the usual network-disabled worker container.
 
@@ -373,14 +374,14 @@ auth | curl -fsS -H @- http://127.0.0.1:4317/api/files/OBJECT_ID -o restored.bin
 
 `POST /api/files` accepts 0–65,536 bytes and returns `201` with the random ID and size. `GET /api/files/:id` returns an attachment; `HEAD` returns the length without a body. No client path or filename selects a file. The volume holds at most 1,024 objects, including empty uploads (`507` when full). Use a private filesystem that supports exclusive locks, hard links and file and directory sync. The listener rejects foreign files and incomplete staging files on startup.
 
-A saved file is durable before a SQL or snapshot commit. A confirmed rejection removes the object. A crash or missing commit reply can leave an orphan: stop the listener and reconcile file IDs with application records before removing anything. A cleanup failure disables the volume until restart. For shared S3 storage, large uploads or multipart forms use the [hosted file service](files.html).
+A saved file is durable before a SQL or snapshot commit. A confirmed rejection removes the object. A crash or missing commit reply can leave an orphan: stop the listener and reconcile file IDs with application records before removing anything. A cleanup failure disables the volume until restart. Native multipart uploads must fit within 65,536 bytes including form overhead. For shared S3 storage or larger uploads use the [hosted file service](files.html).
 
 ## Store SQL data in SQLite {#sqlite}
 
-Use a native SQL starter (`--sql`, `--api`, `--jobs`, `--triage`, `--oncall`, `--roster` or a [generated resource](#resource)). For a container-free alternative, use the [compiled Linux CLI](platform.html#run). The Docker launcher runs the Rattle app with a separate compiled SQLite companion. They communicate over a private Unix socket; neither process uses Node. This is **not** SQLite embedded in the application executable. The standalone `pack` archive and scratch application image do not include the companion.
+Use a native SQL starter (`--sql`, `--api`, `--jobs`, `--fieldnotes`, `--triage`, `--oncall`, `--roster` or a [generated resource](#resource)). For a container-free alternative, use the [compiled Linux CLI](platform.html#run). The Docker launcher runs the Rattle app with a separate compiled SQLite companion. They communicate over a private Unix socket; neither process uses Node. This is **not** SQLite embedded in the application executable. The standalone `pack` archive and scratch application image do not include the companion.
 
 ```sh
-./hum new --native --sql ../shift
+./hum new --sql ../shift
 cd ../shift
 mkdir -m 700 "$HOME/hum-shift-db"
 export HUM_NATIVE_SQLITE="$HOME/hum-shift-db"
@@ -408,7 +409,7 @@ From a framework checkout, include `--native` and the package, for example `./hu
 
 ## Connect to local PostgreSQL {#postgres}
 
-Run the [records API](sql.html#records) or [Dispatch](dispatch-app.html) against a local database without a Node server, SQL helper process or npm driver. The Rattle binary speaks PostgreSQL’s extended query protocol over a Unix socket or [explicit loopback TCP](#postgres-tcp). For a remote database with password authentication and certificate verification, use the [native TLS connector](postgres.html#native-tls). Jobs, user accounts and uploads still require the [hosted server](http.html).
+Run the [records API](sql.html#records) or [Dispatch](dispatch-app.html) against a local database without a Node server, SQL helper process or npm driver. The Rattle binary speaks PostgreSQL’s extended query protocol over a Unix socket or [explicit loopback TCP](#postgres-tcp). For a remote database with password authentication and certificate verification, use the [native TLS connector](postgres.html#native-tls). For native jobs, see [the report queue](jobs.html#native); for native sign-in and private files, see [the gateway](platform.html#invite).
 
 This example creates a disposable PostgreSQL 17 cluster with **no network**. Only the server and Hum should mount its private socket volume. The image permits trusted local connections, so access to that volume can grant database administrator access, even from a read-only mount. Never use it for a shared or production cluster.
 
@@ -584,9 +585,9 @@ If Linux temporarily runs out of file descriptors, socket buffers or memory whil
 
 ## Request and response limits {#limits}
 
-Set `HUM_NATIVE_MAX_BODY` to 1–65,536 bytes or `HUM_NATIVE_MAX_REQUESTS` to 1–128 requests per connection to lower either limit. Use decimal digits without padding or a sign. The defaults are the upper bounds. For a valid request head declaring a body above the configured limit, the listener sends `413` and closes without waiting for the body. This applies to binary uploads too, not to WebSocket messages. These are not per-user quotas. See [process-local counters and graceful shutdown](platform.html#control).
+Set `HUM_NATIVE_MAX_BODY` to 1–65,536 bytes or `HUM_NATIVE_MAX_REQUESTS` to 1–128 requests per connection to lower either limit. Use decimal digits without padding or a sign. The defaults are the upper bounds. For a valid request head declaring a body above the configured limit, the listener sends `413` and closes without waiting for the body. This applies to binary uploads and the entire multipart form, not to WebSocket messages. These are not per-user quotas. See [process-local counters and graceful shutdown](platform.html#control).
 
-The request head is limited to 8,192 bytes including its terminator, 32 headers, and a 4,096-byte target. Requests use CRLF and ASCII headers with alphanumeric or hyphenated names. An absent `Content-Length` means zero bytes. A nonempty body needs exactly one decimal `Content-Length`, at most 65,536 bytes, and a supported media type: UTF-8 JSON, plain text, or URL-encoded form data. GET, HEAD and OPTIONS do not accept nonempty bodies. Chunked framing, compression, upgrades other than [WebSocket](streams.html#native-relay), trailers and `Expect: 100-continue` are unsupported. Invalid framing is rejected rather than reinterpreted as another request.
+The request head is limited to 8,192 bytes including its terminator, 32 headers, and a 4,096-byte target. Requests use CRLF and ASCII headers with alphanumeric or hyphenated names. An absent `Content-Length` means zero bytes. A nonempty body needs exactly one decimal `Content-Length`, at most 65,536 bytes, and a supported media type: UTF-8 JSON, plain text, URL-encoded form data, or supported binary and multipart uploads. GET, HEAD and OPTIONS do not accept nonempty bodies. Chunked framing, compression, upgrades other than [WebSocket](streams.html#native-relay), trailers and `Expect: 100-continue` are unsupported. Invalid framing is rejected rather than reinterpreted as another request.
 
 An idle socket closes silently after five seconds. Once reading a request starts, the whole head and body share a five-second budget; sending another byte does not renew it. A partial request that expires receives `408` and closes. Each response gets a separate two-second write budget. A disconnect or missed write deadline discards that client’s pending output, not the router’s state.
 

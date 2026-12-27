@@ -29,7 +29,7 @@ test('a verified offline CLI creates a jobs app outside the install prefix', t =
   assert.match(execFileSync(cli, ['--version'], {encoding: 'utf8'}), /^v[0-9].+/);
   const caller = join(home, 'workspace');
   mkdirSync(caller);
-  execFileSync(cli, ['new', '--jobs', 'report queue'], {cwd: caller});
+  execFileSync(cli, ['new', '--hosted', '--jobs', 'report queue'], {cwd: caller});
   const project = join(caller, 'report queue');
   accessSync(join(project, 'hum'), constants.X_OK);
   assert.equal(readFileSync(join(project, 'app/src/main.rt'), 'utf8'), readFileSync(join(root, 'examples/jobs/src/main.rt'), 'utf8'));
@@ -46,11 +46,11 @@ test('installed starter previews refuse occupied paths and pin only requested da
   assert.equal(existsSync(join(home, 'listener')), false);
   run('--native', 'listener');
   assert.throws(() => run('--native', '--dry-run', 'listener'), /already exists/i);
-  for (const args of [['--native','--postgres'], ['--api','--postgres','--postgres'], ['--list','--ci']]) {
-    assert.throws(() => run(...args, 'bad'), /usage/i);
+  for (const args of [['--native','--postgres'], ['--api','--postgres'], ['--hosted','--api','--postgres','--postgres'], ['--api','--hosted'], ['--list','--ci']]) {
+    assert.throws(() => run(...args, 'bad'), /usage|invalid|requires --hosted/i);
     assert.equal(existsSync(join(home, 'bad')), false);
   }
-  run('--postgres', '--ci', '--api', 'records');
+  run('--hosted', '--postgres', '--ci', '--api', 'records');
   const host = join(home, 'records/host');
   assert.equal(existsSync(join(host, 'node_modules')), false);
   const lock = JSON.parse(readFileSync(join(host, 'package-lock.json')));
@@ -71,26 +71,29 @@ test('native projects work outside the installation without a JavaScript runtime
   const env = {PATH:bin, HOME:home};
   const run = (...args) => execFileSync(join(home, '.local/bin/hum'), ['new', ...args], {cwd:home, env, encoding:'utf8', stdio:'pipe'});
   assert.match(run('--list'), /--native/);
-  for (const [flag, example] of [['', 'native'], ['--api','api'], ['--sql','dispatch'], ['--jobs','jobs'], ['--triage','triage'], ['--relay','relay'], ['--server','server'], ['--oncall','oncall'], ['--roster','roster']]) {
+  for (const [flag, example] of [['', 'native'], ['--api','api'], ['--sql','dispatch'], ['--fieldnotes','fieldnotes'], ['--jobs','jobs'], ['--triage','triage'], ['--relay','relay'], ['--server','server'], ['--oncall','oncall'], ['--roster','roster']]) {
     const dir = join(home, `my ${example}`);
-    run(...(flag ? [flag] : []), '--native', '--ci', dir);
+    run(...(flag ? [flag] : []), '--ci', dir);
     accessSync(join(dir, 'hum'), constants.X_OK);
     accessSync(join(dir, '.github/workflows/hum.yml'));
     assert.equal(readFileSync(join(dir,'app/src/main.rt'),'utf8'), readFileSync(join(root, 'examples',example,'src/main.rt'),'utf8'));
     if (example === 'api') accessSync(join(dir,'lib/hum_records/src/lib.rt'));
-    if (['server','dispatch','triage','relay','oncall','roster'].includes(example)) assert.equal(readlinkSync(join(dir,'app/src/app.css')), '../app.css');
+    if (['server','dispatch','triage','fieldnotes','relay','oncall','roster'].includes(example)) assert.equal(readlinkSync(join(dir,'app/src/app.css')), '../app.css');
     if (example === 'roster') accessSync(join(dir,'app/src/pages.rt'));
     if (example === 'relay') {
       assert.equal(readlinkSync(join(dir, 'app/src/app.js')), '../app.js');
       assert.deepEqual(readFileSync(join(dir, 'app/src/app.js')), readFileSync(join(root, 'examples/relay/app.js')));
     }
-    if (example === 'triage') accessSync(join(dir,'app/src/billing.rt'));
+    if (example === 'triage') {
+      accessSync(join(dir,'app/src/billing.rt'));
+      accessSync(join(dir,'AGENTS.md'));
+    }
     const scripts = readdirSync(dir,{recursive:true}).filter(path => /\.[cm]?js$|package(-lock)?\.json$/.test(path)).sort();
     assert.deepEqual(scripts, example === 'relay' ? ['app/app.js','app/src/app.js'] : []);
   }
   const dir = join(home, 'my server');
   symlinkSync('not-created', join(home, 'dangling'));
-  for (const args of [['--fieldnotes','bad'],['--server','--sql','bad'],['--native','bad'], ['--dry-run','dangling'], [dir]]) {
+  for (const args of [['--server','--sql','bad'],['--native','bad'], ['--dry-run','dangling'], [dir]]) {
     assert.throws(() => run('--native', ...args), /usage|already exists/i);
   }
   assert.equal(existsSync(join(home,'bad')), false);
@@ -130,7 +133,10 @@ test('installed resource generation keeps the caller directory and never runs it
   mkdirSync(cwd);
   writeFileSync(join(cwd, 'hum'), '#!/bin/sh\nexit 42\n', {mode: 0o755});
   const cli = join(home, '.local/bin/hum');
-  const args = ['generate', 'resource', 'tickets', 'title:text', 'active:bool', '--ci'];
+  execFileSync(cli, ['generate', 'resource', 'alerts', 'active:bool'], {cwd});
+  accessSync(join(cwd, 'alerts/app/src/schema.sql'));
+  assert.equal(existsSync(join(cwd, 'alerts/host/sql.mjs')), false);
+  const args = ['generate', '--hosted', 'resource', 'tickets', 'title:text', 'active:bool', '--ci'];
   execFileSync(cli, [...args, '--dry-run'], {cwd});
   assert.equal(existsSync(join(cwd, 'tickets')), false);
   execFileSync(cli, args, {cwd});
@@ -146,7 +152,7 @@ test('installed On-call starter rejects ambiguous or unsupported script configur
   const home = workspace(t);
   install(home);
   const cwd = join(home, 'oncall');
-  execFileSync(join(home, '.local/bin/hum'), ['new', '--oncall', '--postgres', cwd]);
+  execFileSync(join(home, '.local/bin/hum'), ['new', '--hosted', '--oncall', '--postgres', cwd]);
   rmSync(join(home, '.local'), {recursive:true});
   const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('HUM_')));
   for (const settings of [{HUM_VISITS:'yes'}, {HUM_VISITS:'1', HUM_PAGE_SCRIPT:join(cwd,'app/app.js')}]) {
@@ -159,7 +165,7 @@ test('a Triage starter restores pinned libraries after the installed generator i
   const home = workspace(t);
   install(home);
   const cwd = join(home, 'inbox');
-  execFileSync(join(home, '.local/bin/hum'), ['new', '--triage', cwd]);
+  execFileSync(join(home, '.local/bin/hum'), ['new', '--hosted', '--triage', cwd]);
   rmSync(join(home, '.local'), {recursive:true});
   const packages = (...args) => execFileSync('./hum', ['package', ...args], {cwd, encoding:'utf8'});
   packages('install', 'hum_records', '0.1.0-alpha.10');
@@ -182,7 +188,7 @@ test('private CLI files do not hide the build inputs from Docker or override a p
   const cli = join(home, '.local/bin/hum');
   for (const mask of ['022', '077']) {
     const dir = join(home, `project-${mask}`);
-    execFileSync('/bin/sh', ['-c', 'umask "$1"; exec "$2" new --jobs "$3"', 'sh', mask, cli, dir]);
+    execFileSync('/bin/sh', ['-c', 'umask "$1"; exec "$2" new --hosted --jobs "$3"', 'sh', mask, cli, dir]);
     const mode = path => lstatSync(join(dir, path)).mode;
     for (const path of ['.', 'app', 'app/src', 'lib/hum/src']) {
       assert.equal(mode(path) & 0o055, mask === '022' ? 0o055 : 0, path);
@@ -218,7 +224,7 @@ test('the installed CLI verifies the whole starter including agent instructions 
   const verify = () => execFileSync(cli, ['verify', name], {cwd:home, encoding:'utf8', env:{PATH:''}, stdio:'pipe'});
   copyFileSync(join(distribution(), name), join(home, name));
   assert.match(verify(), /Verified hum-triage/);
-  execFileSync(cli, ['new', '--triage', 'team'], {cwd:home, env:{PATH:''}});
+  execFileSync(cli, ['new', '--hosted', '--triage', 'team'], {cwd:home, env:{PATH:''}});
   const dir = join(home, 'team');
   assert.deepEqual(readFileSync(join(dir, 'AGENTS.md')), readFileSync(join(root, 'AGENTS.md')));
   writeFileSync(join(dir, 'AGENTS.md'), 'untrusted instructions');
@@ -277,7 +283,7 @@ test('explicit upgrade replaces only a matching previous installation and preser
 
 test('the CLI creates an independent starter relative to the caller', async t => {
   const cwd = workspace(t);
-  execFileSync(fileURLToPath(new URL('../hum', import.meta.url)), ['new', 'first project'], { cwd });
+  execFileSync(fileURLToPath(new URL('../hum', import.meta.url)), ['new', '--hosted', 'first project'], { cwd });
   const project = join(cwd, 'first project');
   accessSync(join(project, 'hum'), constants.X_OK);
   for (const file of ['hum', 'host/export.mjs', 'host/watch.mjs', 'lib/hum/src/tests.rt', 'lib/hum/src/route.rt', 'web/machine.js', 'app/BUILD.bazel', 'app/app.css', 'app/src/main.rt']) {
@@ -302,7 +308,7 @@ test('the installed server starter embeds edits to the hosted stylesheet', t => 
   const home = workspace(t);
   install(home);
   const project = join(home, 'board');
-  execFileSync(join(home, '.local/bin/hum'), ['new', '--server', project]);
+  execFileSync(join(home, '.local/bin/hum'), ['new', '--hosted', '--server', project]);
   const css = join(project, 'app/app.css');
   writeFileSync(css, 'body { color: navy; }');
   assert.equal(readFileSync(join(project, 'app/src/app.css'), 'utf8'), 'body { color: navy; }');
@@ -313,12 +319,12 @@ test('the installed API starter includes its library and only opts into CI on re
   install(home);
   const cli = join(home, '.local/bin/hum');
   const project = join(home, 'api');
-  execFileSync(cli, ['new', '--api', '--ci', project]);
+  execFileSync(cli, ['new', '--hosted', '--api', '--ci', project]);
   for (const file of ['lib/hum_records/BUILD.bazel', 'lib/hum_records/src/lib.rt', 'tests/records.test.mjs', '.github/workflows/hum.yml']) {
     assert.ok(lstatSync(join(project, file)).isFile());
   }
   const occupied = join(home, 'bad-options');
-  assert.throws(() => execFileSync(cli, ['new', '--api', '--sql', occupied], {stdio: 'pipe'}), {status: 1});
+  assert.throws(() => execFileSync(cli, ['new', '--hosted', '--api', '--sql', occupied], {stdio: 'pipe'}), {status: 1});
   assert.equal(existsSync(occupied), false);
 });
 test('a freshly generated Relay project can restore its required adapter in CI without a prior local install', t => {
@@ -335,11 +341,11 @@ test('a freshly generated Relay project can restore its required adapter in CI w
 test('a SQL starter rejects unknown adapters without sending them to npm', t => {
   const cwd = workspace(t);
   const hum = fileURLToPath(new URL('../hum', import.meta.url));
-  execFileSync(hum, ['new', '--sql', 'shift'], {cwd});
+  execFileSync(hum, ['new', '--hosted', '--sql', 'shift'], {cwd});
   const project = join(cwd, 'shift');
   assert.throws(() => execFileSync('./hum', ['add', 'pg@latest'], {cwd: project, stdio: 'pipe'}), {status: 2});
   assert.throws(() => lstatSync(join(project, 'host/package.json')), {code: 'ENOENT'});
-  assert.throws(() => execFileSync(hum, ['new', '--sql', '--server', 'another'], {cwd, stdio: 'pipe'}), {status: 1});
+  assert.throws(() => execFileSync(hum, ['new', '--hosted', '--sql', '--server', 'another'], {cwd, stdio: 'pipe'}), {status: 1});
   assert.throws(() => lstatSync(join(cwd, 'another')), {code: 'ENOENT'});
 });
 
@@ -347,7 +353,7 @@ test('a symlinked checkout runs the generator instead of silently exiting', t =>
   const cwd = workspace(t);
   const checkout = join(cwd, 'Hum checkout');
   symlinkSync(fileURLToPath(new URL('../', import.meta.url)), checkout, 'dir');
-  execFileSync(join(checkout, 'hum'), ['new', 'score'], { cwd });
+  execFileSync(join(checkout, 'hum'), ['new', '--hosted', 'score'], { cwd });
   accessSync(join(cwd, 'score/hum'), constants.X_OK);
   assert.equal(readFileSync(join(cwd, 'score/app/src/main.rt'), 'utf8'),
     readFileSync(join(checkout, 'examples/counter/src/main.rt'), 'utf8'));
@@ -379,7 +385,7 @@ test('an incomplete template leaves no partial project', async t => {
   const script = join(host, 'new.mjs');
   copyFileSync(generator, script);
   copyFileSync(join(root, 'host/adapters.mjs'), join(host, 'adapters.mjs'));
-  for (const file of ['native.files','hosted.files','starters.json']) copyFileSync(join(root, 'host', file), join(host, file));
+  for (const file of ['native.files','hosted.files','preview.files','starters.json']) copyFileSync(join(root, 'host', file), join(host, file));
   writeFileSync(join(cwd, '.bazelrc'), '');
   const template = await import(pathToFileURL(script).href);
   const destination = join(cwd, 'project');

@@ -4,17 +4,17 @@ Serve a web page and a JSON API from one Rattle program. Add a task in a browser
 
 ## Start a server {#start}
 
-**Without Node.js:** [create a native board](native.html#project) with `hum new --native --server board`. Run `./hum dev` there and try the same form and JSON calls below. The native board is in memory unless you configure [a snapshot](native.html#store). The rest of this walkthrough uses the hosted SQLite starter.
+**Without Node.js:** [create a native board](native.html#project) with `hum new --server board`. Run `./hum dev` there and try the same form and JSON calls below. The native board is in memory unless you configure [a snapshot](native.html#store). The rest of this walkthrough uses the hosted SQLite starter.
 
 [Install Hum](deployment.html#install) and check the [build prerequisites](index.html#prerequisites). Create the server:
 
 ```
-hum new --server board
+hum new --hosted --server board
 cd board
 ./hum dev
 ```
 
-From a full Hum checkout, use `./hum new --server ../board` instead. Or run the same example in place with `./hum dev examples/server`.
+From a full Hum checkout, use `./hum new --hosted --server ../board` instead. Or run the same example in place with `./hum dev examples/server`.
 
 Open `http://127.0.0.1:4317/` and add **Check the links**. Select **View JSON**. On a fresh server, the new task has ID 3. In a second terminal, read it and mark it complete:
 
@@ -229,7 +229,7 @@ An `ApiInput` rejects unknown fields. All fields are required except `Option<T>`
 
 Use `api_routes!` to declare a collection and its member key once. Each operation registers a handler and contributes to the OpenAPI document: the input type controls binding and the request schema; the output type controls JSON encoding and the response schema.
 
-Run `hum new --server labels` and `cd labels`, then replace `app/src/main.rt` with the following program. All current starters enable `const_eval = True` in the `rattle_binary` rule in `app/BUILD.bazel`. If your own rule omits it, add it before calling `ApiFault::new` in a constant.
+Run `hum new --hosted --server labels` and `cd labels`, then replace `app/src/main.rt` with the following program. All current starters enable `const_eval = True` in the `rattle_binary` rule in `app/BUILD.bazel`. If your own rule omits it, add it before calling `ApiFault::new` in a constant.
 
 ```rt app/src/main.rt
 #![dialect(Rust)]

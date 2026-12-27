@@ -11,7 +11,7 @@ import { install } from './installed-cli.mjs';
 import { openSql } from '../host/sql.mjs';
 import { renderModelHistory } from '../host/generate.mjs';
 
-const generator = fileURLToPath(new URL('../host/generate.mjs', import.meta.url));
+const generator = fileURLToPath(new URL('../hum', import.meta.url));
 const tickets = ['resource', 'tickets', 'title:text', 'priority:integer', 'active:bool'];
 const models = {models:[
   {name:'projects', fields:['title:text']},
@@ -23,7 +23,7 @@ function workspace(t) {
   return cwd;
 }
 function cli(cwd, ...args) {
-  return spawnSync(process.execPath, [generator, ...args], {cwd, encoding:'utf8', env:{...process.env, HUM_DATABASE:join(cwd,'data.sqlite')}});
+  return spawnSync(generator, ['generate', '--hosted', ...args], {cwd, encoding:'utf8', env:{...process.env, HUM_DATABASE:join(cwd,'data.sqlite')}});
 }
 
 test('preview describes the API and optional workflow without claiming a destination', t => {
@@ -566,11 +566,11 @@ test('the installed CLI creates an independent service with HTTP tests and a con
   const cwd = workspace(t);
   const prefix = join(cwd, 'local tools');
   install(cwd, '--prefix', prefix);
-  execFileSync(join(prefix, 'bin/hum'), ['generate', ...tickets, '--ci'], {cwd});
+  execFileSync(join(prefix, 'bin/hum'), ['generate', '--hosted', ...tickets, '--ci'], {cwd});
   writeFileSync(join(cwd, 'schema.json'), JSON.stringify(models));
-  execFileSync(join(prefix, 'bin/hum'), ['generate', 'models', 'tracker', 'schema.json'], {cwd});
+  execFileSync(join(prefix, 'bin/hum'), ['generate', '--hosted', 'models', 'tracker', 'schema.json'], {cwd});
   writeFileSync(join(cwd, 'schema.json'), JSON.stringify({models:[...models.models,{name:'notes', fields:['task_id:ref:tasks']}]}));
-  execFileSync(join(prefix, 'bin/hum'), ['generate', 'models', 'tracker', 'schema.json', '--update', '--apply'], {cwd});
+  execFileSync(join(prefix, 'bin/hum'), ['generate', '--hosted', 'models', 'tracker', 'schema.json', '--update', '--apply'], {cwd});
   rmSync(prefix, {recursive:true});
   const dir = join(cwd, 'tickets');
   accessSync(join(dir, 'hum'), constants.X_OK);

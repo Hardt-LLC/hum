@@ -1,0 +1,170 @@
+//! RFC 1950/1951 validation for PNG IDAT. No dictionary, concatenation or trailing
+//! data. Keep only the advertised history window, never the expanded image.
+struct Bits<'a> { data: &'a [u8], at: usize }
+impl Bits<'_> {
+    fn take(&mut self, n: usize) -> Option<usize> {
+        if self.at + n > self.data.len() * 8 { return None; }
+        let mut value = 0;
+        for i in 0..n {
+            value |= (((self.data[self.at / 8] >> (self.at % 8)) & 1) as usize) << i;
+            self.at += 1;
+        }
+        Some(value)
+    }
+}
+
+// Canonical codes in symbol order within each length. No exponential lookup table.
+struct Tree { counts: [usize; 16], symbols: Vec<usize> }
+impl Tree {
+    fn new(lengths: &[usize], complete: bool) -> Option<Self> {
+        let mut counts = [0; 16];
+        for &n in lengths { if n != 0 { *counts.get_mut(n)? += 1; } }
+        let mut room = 1usize;
+        let mut total = 0;
+        let mut offsets = [0; 16];
+        for n in 1..16 {
+            room = (room * 2).checked_sub(counts[n])?;
+            offsets[n] = total;
+            total += counts[n];
+        }
+        // Empty distance alphabet is legal for an all-literal block. Otherwise
+        // only the special one-bit, one-symbol tree can be incomplete.
+        if room != 0 && (complete || (total != 0 && !(total == 1 && counts[1] == 1))) { return None; }
+        let mut symbols = vec![0; total];
+        for (symbol, &n) in lengths.iter().enumerate() {
+            if n != 0 { symbols[offsets[n]] = symbol; offsets[n] += 1; }
+        }
+        Some(Self { counts, symbols })
+    }
+    fn read(&self, bits: &mut Bits<'_>) -> Option<usize> {
+        let (mut code, mut first, mut start) = (0, 0, 0);
+        for &count in &self.counts[1..] {
+            code = code * 2 + bits.take(1)?;
+            if code < first + count { return self.symbols.get(start + code - first).copied(); }
+            first = (first + count) * 2;
+            start += count;
+        }
+        None
+    }
+}
+
+fn tables(bits: &mut Bits<'_>, fixed: bool) -> Option<(Tree, Tree)> {
+    if fixed {
+        let mut lens = [8; 288];
+        for n in &mut lens[144..256] { *n = 9; }
+        for n in &mut lens[256..280] { *n = 7; }
+        return Some((Tree::new(&lens, true)?, Tree::new(&[5; 32], true)?));
+    }
+    let nl = bits.take(5)? + 257;
+    let nd = bits.take(5)? + 1;
+    if nl > 286 || nd > 30 { return None; }
+    let mut alphabet = [0; 19];
+    for &index in &[16,17,18,0,8,7,9,6,10,5,11,4,12,3,13,2,14,1,15][..bits.take(4)? + 4] {
+        alphabet[index] = bits.take(3)?;
+    }
+    let tree = Tree::new(&alphabet, true)?;
+    let mut lengths = Vec::with_capacity(nl + nd);
+    while lengths.len() < nl + nd {
+        let sym = tree.read(bits)?;
+        let (n, size) = match sym {
+            0..=15 => (sym, 1), 16 => (*lengths.last()?, 3 + bits.take(2)?),
+            17 => (0, 3 + bits.take(3)?), 18 => (0, 11 + bits.take(7)?), _ => return None,
+        };
+        let end = lengths.len() + size;
+        if end > nl + nd { return None; }
+        lengths.resize(end, n);
+    }
+    if lengths[256] == 0 { return None; }
+    Some((Tree::new(&lengths[..nl], false)?, Tree::new(&lengths[nl..], false)?))
+}
+
+struct Raster { window: Vec<u8>, mask: usize, limit: usize, written: usize, row: usize, until_filter: usize, a: u32, b: u32 }
+impl Raster {
+    fn byte(&mut self, value: u8) -> Option<()> {
+        if self.written == self.limit { return None; }
+        if self.until_filter == 0 {
+            if value > 4 { return None; }
+            self.until_filter = self.row;
+        }
+        self.until_filter -= 1;
+        self.window[self.written & self.mask] = value;
+        self.written += 1;
+        self.a += value as u32;
+        if self.a >= 65521 { self.a -= 65521; }
+        self.b += self.a;
+        if self.b >= 65521 { self.b -= 65521; }
+        Some(())
+    }
+    fn block(&mut self, bits: &mut Bits<'_>, lit: &Tree, dist: &Tree) -> Option<()> {
+        loop {
+            let code = lit.read(bits)?;
+            if code < 256 { self.byte(code as u8)?; continue; }
+            if code == 256 { return Some(()); }
+            let length = match code {
+                257..=264 => code - 254,
+                265..=284 => {
+                    let extra = (code - 261) / 4;
+                    3 + ((4 + (code - 265) % 4) << extra) + bits.take(extra)?
+                },
+                285 => 258, _ => return None,
+            };
+            let d = dist.read(bits)?;
+            let distance = match d {
+                0..=3 => d + 1,
+                4..=29 => { let extra = d / 2 - 1; 1 + ((2 + d % 2) << extra) + bits.take(extra)? },
+                _ => return None,
+            };
+            if distance > self.window.len() || distance > self.written || length > self.limit - self.written { return None; }
+            for _ in 0..length { self.byte(self.window[(self.written - distance) & self.mask])?; }
+        }
+    }
+}
+
+pub(super) fn rows(z: &[u8], row: usize, height: usize) -> Option<()> {
+    if z.len() < 6 || z[0] & 15 != 8 || z[0] >> 4 > 7 || z[1] & 32 != 0 ||
+       u16::from_be_bytes([z[0], z[1]]) % 31 != 0 { return None; }
+    let limit = row * height; // Dimensions already bounded by the IHDR validator.
+    let mut size = 1usize;
+    let window = 1usize << ((z[0] >> 4) + 8);
+    while size < limit && size < window { size *= 2; }
+    let mut out = Raster { window: vec![0; size], mask: size - 1, limit, written: 0, row, until_filter: 0, a: 1, b: 0 };
+    let end = z.len() - 4;
+    let mut bits = Bits { data: &z[2..end], at: 0 };
+    let mut fixed = None;
+    loop {
+        let last = bits.take(1)?;
+        match bits.take(2)? {
+            0 => {
+                bits.at = (bits.at + 7) & !7;
+                let len = bits.take(16)?;
+                if bits.take(16)? != (len ^ 65535) { return None; }
+                let at = bits.at / 8;
+                for &b in bits.data.get(at..at + len)? { out.byte(b)?; }
+                bits.at += 8 * len;
+            },
+            1 => {
+                if fixed.is_none() { fixed = Some(tables(&mut bits, true)?); }
+                let (lit, dist) = fixed.as_ref()?;
+                out.block(&mut bits, lit, dist)?;
+            },
+            2 => { let (lit, dist) = tables(&mut bits, false)?; out.block(&mut bits, &lit, &dist)?; },
+            _ => return None,
+        }
+        if last == 1 { break; }
+    }
+    if (bits.at + 7) / 8 != bits.data.len() || out.written != limit ||
+       ((out.b << 16) | out.a).to_be_bytes() != z[end..] { return None; }
+    Some(())
+}
+
+#[test]
+fn bounds_expansion_and_checks_filters_in_stored_and_dynamic_blocks() {
+    let stored = [120,1,1,4,0,251,255,4,7,9,2,0,61,0,23];
+    assert_eq!(rows(&stored, 4, 1), Some(()));
+    // Same size and a correct Adler checksum, but filter 5 is not defined.
+    assert_eq!(rows(&[120,1,1,4,0,251,255,5,7,9,2,0,65,0,24], 4, 1), None);
+    let dynamic = [0x78,0xda,0xed,0xc1,1,0x0d,0,0,0,0xc2,0xa0,0xf7,0x4f,0x6d,0x0f,7,0x14,0,0,0,0xf0,0x6e,0x10,0,0,1];
+    assert_eq!(rows(&dynamic, 64, 64), Some(()));
+    assert_eq!(rows(&dynamic, 4, 1), None);
+    assert_eq!(rows(&dynamic, 65, 64), None);
+}

@@ -94,11 +94,14 @@ test('the overview and guide are independent Hum sessions, including a delayed s
     const starter = entry.getByRole('link', {name: 'Download starter'});
     if (!await starter.count()) continue;
     const [cli, verb, ...args] = (await entry.locator('code').innerText()).split(' ');
+    const href = await starter.getAttribute('href');
+    if (args[0] !== '--hosted') assert.match(href, /hum-native(?:-[a-z]+)?\.tar\.gz$/);
+    else assert.doesNotMatch(href, /hum-native/);
     assert.equal(cli, 'hum');
     assert.equal(verb, 'new');
     assert.match(args.at(-1), /^[a-z][a-z-]*$/);
     execFileSync(fileURLToPath(new URL('../hum', import.meta.url)), [verb, ...args], {cwd: projects});
-    const archive = await plain.request.get(new URL(await starter.getAttribute('href'), base).href);
+    const archive = await plain.request.get(new URL(href, base).href);
     assert.equal(archive.status(), 200);
     const packed = execFileSync('tar', ['-xzOf', '-', './app/src/main.rt'], {input: await archive.body()});
     assert.deepEqual(packed, await readFile(join(projects, args.at(-1), 'app/src/main.rt')));
@@ -126,7 +129,7 @@ test('the overview and guide are independent Hum sessions, including a delayed s
   assert.notEqual(await root.getAttribute('data-hum-session'), home);
   const setup = await page.locator('main pre code').first().innerText();
   assert.ok(setup.includes('https://hardt-llc.github.io/hum/install.sh | sh'));
-  assert.ok(setup.includes('hum new --triage inbox'));
+  assert.ok(setup.includes('hum new --triage inbox\ncd inbox\nhum dev'));
   await page.keyboard.press('/');
   const search = page.getByRole('textbox', {name: 'Search docs'});
   await search.fill('not-an-existing-topic');

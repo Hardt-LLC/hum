@@ -1,7 +1,7 @@
 //! A small editorial journal. HTML and JSON share one transactional draft-to-print workflow.
 #![dialect(Rust)]
 
-use hum::{Attr, Bind, Database, Fields, Invalid, Json, Layout, Page, Request, Response, Router, Tag::*};
+use hum::{Attr, Bind, ContextValue, Database, Fields, Invalid, Json, Layout, Native, Page, Request, Response, Router, Tag::*};
 use hum::verified::Revision;
 
 const MAX_REV: u32 = 2147483647;
@@ -21,7 +21,18 @@ const MIGRATIONS: &[(&str, &str)] = &[
 ];
 
 fn main() -> std::io::Result<()> {
+    let transport = Native::from_args()?;
     let mut app = Router::new(Database::new());
+    if transport.is_some() {
+        app.provide("native_author", |_, req| {
+            let author = match (req.subject(), req.user()) {
+                (Some(subject), Some(label)) => format!("native:{}:{}", subject, label),
+                (None, None) => String::new(), // Anonymous reading room; never an owner.
+                _ => return Err(Response::error(401, "A stable native account is required.")),
+            };
+            Ok(ContextValue::Text(author))
+        });
+    }
     app.read("/", browse);
     app.read("/desk", browse);
     app.read("/write", new_page);
@@ -47,7 +58,10 @@ fn main() -> std::io::Result<()> {
     app.read("/api/admin", admin);
     app.post("/admin/comments/:id/remove", remove_comment);
     app.delete("/api/admin/comments/:id", remove_comment);
-    app.run_sql(MIGRATIONS)
+    match transport {
+        Some(native) => native.illustrations().stylesheet(include_str!("app.css")).serve_sql(app, "hum", "hum", MIGRATIONS),
+        None => app.run_sql(MIGRATIONS),
+    }
 }
 
 struct Draft<'a> { title: &'a str, body: &'a str }
@@ -83,6 +97,7 @@ fn is_published(row: &Json) -> bool { text(row, "status") == "published" }
 // Only bylines abbreviate the local account principal. Permissions and
 // database predicates always use the full immutable value.
 fn byline(author: &str) -> &str {
+    if let Some((_, name)) = author.strip_prefix("native:").and_then(|s| s.split_once(':')) { return name; }
     if let Some((id, name)) = author.strip_prefix("local.").and_then(|s| s.split_once('.')) {
         if id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()) { return name; }
     }
@@ -98,14 +113,29 @@ fn problem(req: &Request, status: u16, message: &str) -> Response {
         ui.el(Section).class("intro compact").with(|ui| {
             ui.el(P).class("kicker").text(&format!("Fieldnotes / {}", status));
             ui.el(H1).text(message);
-            if status == 401 { access_note(ui); }
+            if status == 401 { access_note(ui, req); }
             ui.el(A).class("back").href("/").text("Back to the reading room");
         });
     })
 }
+fn native_account(req: &Request) -> Option<&str> { req.context().text("native_author") }
+fn principal(req: &Request) -> Option<&str> {
+    native_account(req).or_else(|| req.user()).filter(|s| !s.is_empty())
+}
+// The verified request predicates compare against req.user(). Translate the owner
+// only after matching the trusted native principal; a reused label grants nothing.
+fn permission_owner<'a>(req: &'a Request, author: &'a str) -> &'a str {
+    match native_account(req) {
+        Some(account) if !account.is_empty() && account == author => req.user().unwrap_or(""),
+        Some(_) => "",
+        None if author.starts_with("native:") => "",
+        None => author,
+    }
+}
 fn account<'a>(req: &'a Request) -> Result<&'a str, Response> {
-    req.user().ok_or_else(|| {
-        if api(req) { Response::error(401, "Sign in to participate. If accounts are not configured, start Hum with HUM_ACCOUNTS pointing to an accounts database.") }
+    principal(req).ok_or_else(|| {
+        if api(req) && native_account(req).is_some() { Response::error(401, "Sign in to participate. Configure HUM_NATIVE_KEYS for native accounts.") }
+        else if api(req) { Response::error(401, "Sign in to participate. If accounts are not configured, start Hum with HUM_ACCOUNTS pointing to an accounts database.") }
         else { problem(req, 401, "Sign in to participate in the journal.") }
     })
 }
@@ -117,7 +147,7 @@ fn visible(db: &Database, req: &Request, manage: bool) -> Result<Json, Response>
     let id = req.params().u32("id").filter(|id| *id > 0 && *id < MAX_REV)
         .ok_or_else(|| problem(req, 400, "Invalid post number."))?;
     let Some(row) = find(db, id)? else { return Err(problem(req, 404, "Post not found.")); };
-    if !req.can_manage(text(&row, "author"), "moderator") {
+    if !req.can_manage(permission_owner(req, text(&row, "author")), "moderator") {
         // A draft must be indistinguishable from a nonexistent post, even on write routes.
         if !is_published(&row) { return Err(problem(req, 404, "Post not found.")); }
         if manage { return Err(problem(req, 403, "Only the author or a moderator may manage this post.")); }
@@ -201,7 +231,7 @@ fn transition(db: &mut Database, req: &Request, print: bool) -> Result<Response,
     };
     let step = Revision::advance(revision, expected).map_err(|_| conflict(req))?;
     if print {
-        if !req.can_publish(author, "moderator", is_published(&row), revision, expected) { return Err(conflict(req)); }
+        if !req.can_publish(permission_owner(req, author), "moderator", is_published(&row), revision, expected) { return Err(conflict(req)); }
     } else if is_published(&row) || step.next() == MAX_REV {
         // Leave one revision available for publication; a final edit must not strand a draft.
         return Err(conflict(req));
@@ -242,7 +272,7 @@ fn attach(db: &mut Database, req: &Request) -> Response {
         let step = Revision::advance(number(&row, "revision"), expected).map_err(|_| stale())?;
         if is_published(&row) || image_id(&row).is_some() || step.next() == MAX_REV { return Err(stale()); }
         let Some(file) = req.upload() else { return Err(problem(req, 415, "Send one PNG in a multipart file field named file.")); };
-        if file.name().is_empty() || file.content_type() != "image/png" || file.size() == 0 {
+        if file.name().is_empty() || !file.content_type().eq_ignore_ascii_case("image/png") || file.size() == 0 {
             return Err(problem(req, 422, "Choose a nonempty PNG and send it as image/png."));
         }
         let changed = db.execute("UPDATE fieldnotes_posts SET image_id = ?, revision = ? WHERE id = ? AND author = ? AND status = 'draft' AND image_id IS NULL AND revision = ?",
@@ -375,7 +405,7 @@ fn browse(db: &Database, req: &Request) -> Response {
     let needle = Json::string(&pattern(query.term));
     // Summaries, not complete manuscripts, keep each page within the SQL frame budget.
     let mut rows = match db.query("SELECT id,author,title,substring(body,1,180) AS excerpt,status,revision FROM fieldnotes_posts WHERE status = ? AND (? = 1 OR author = ?) AND id < ? AND (? = 1 OR lower(title) LIKE lower(?) ESCAPE '!' OR lower(body) LIKE lower(?) ESCAPE '!') ORDER BY id DESC LIMIT 13",
-        vec![Json::string(if desk { "draft" } else { "published" }), Json::u32(if all { 1 } else { 0 }), Json::string(req.user().unwrap_or("")), Json::u32(query.before), Json::u32(if query.term.is_empty() { 1 } else { 0 }), needle.clone(), needle]) {
+        vec![Json::string(if desk { "draft" } else { "published" }), Json::u32(if all { 1 } else { 0 }), Json::string(principal(req).unwrap_or("")), Json::u32(query.before), Json::u32(if query.term.is_empty() { 1 } else { 0 }), needle.clone(), needle]) {
         Ok(rows) => rows, Err(error) => return error,
     };
     let next = if rows.len() > PAGE_SIZE {
@@ -400,6 +430,8 @@ impl Layout for Shell<'_> {
                     ui.post("/_hum/session").with(|ui| {
                         ui.el(Button).class("quiet").attr(Attr::Name, "logout").attr(Attr::Value, "1").text("Sign out");
                     });
+                } else if self.req.has_native_browser_session() {
+                    ui.post("/_hum/native/logout").with(|ui| { ui.el(Button).class("quiet").text("Sign out"); });
                 }
             });
         });
@@ -407,15 +439,19 @@ impl Layout for Shell<'_> {
         ui.el(Footer).class("colophon").with(|ui| {
             ui.el(Strong).text("Fieldnotes");
             ui.el(Span).text("An independent journal of everyday observations.");
-            if let Some(user) = self.req.user() { ui.el(Small).text(&format!("Signed in as {}", byline(user))); }
+            if let Some(user) = principal(self.req) { ui.el(Small).text(&format!("Signed in as {}", byline(user))); }
         });
     }
 }
-fn access_note(ui: &mut Page) {
+fn access_note(ui: &mut Page, req: &Request) {
     ui.el(P).text("The reading room is open. To comment, keep a private draft or publish a post, you need an account on this journal.");
     ui.el(Details).class("setup").with(|ui| {
         ui.el(Summary).text("Running this journal yourself?");
         ui.el(P).with(|ui| {
+            if native_account(req).is_some() {
+                ui.text("Set HUM_NATIVE_KEYS to a private native account file. For browser sign-in, enable HUM_NATIVE_LOGIN=1 and HUM_NATIVE_SESSION_TTL (1–3600 seconds), restart and open /_hum/native/login. Without accounts this journal is read-only.");
+                return;
+            }
             ui.text("Enable accounts by setting "); ui.el(Code).text("HUM_ACCOUNTS=/path/to/accounts.sqlite");
             ui.text(" before starting the server. Open the dedicated hum-PORT.localhost:PORT address to sign in. Without authentication, the journal is read-only.");
         });
@@ -510,17 +546,21 @@ fn detail(db: &Database, req: &Request) -> Response {
                 ui.el(H2).text("Comments");
                 comment_list(ui, rows, false);
                 older_comments(ui, &path, *next);
-                if req.user().is_some() { comment_form(ui, id, ""); }
+                if principal(req).is_some() { comment_form(ui, id, ""); }
                 else { ui.el(P).class("notice").text("Sign in to leave a comment. Without an authentication source this journal is read-only."); }
             });
         }
-        if !published && req.can_manage(author, "moderator") {
+        let owner = permission_owner(req, author);
+        if !published && req.can_manage(owner, "moderator") {
             ui.el(Section).class("proof").with(|ui| {
                 ui.el(P).class("kicker").text("Before publication");
                 if image_id(&row).is_none() && rev < MAX_REV - 1 {
                     ui.multipart(&format!("{}/image?revision={}", path, rev)).class("illustrate").with(|ui| {
                         ui.el(Label).attr(Attr::For, "file").text("Illustrate this draft");
-                        ui.el(Small).attr(Attr::Id, "image-help").text("Optional: one non-interlaced 8-bit grayscale or RGB PNG, up to 1 MiB, 2,048 pixels per side, 1,048,576 pixels and 1,024 chunks. Describe it in your passage. Once attached, it stays with this revision and cannot be replaced. The host needs HUM_UPLOAD_DIR enabled.");
+                        ui.el(Small).attr(Attr::Id, "image-help").with(|ui| {
+                            ui.text("Optional: one non-interlaced 8-bit grayscale or RGB PNG, up to 2,048 pixels per side, 1,048,576 pixels and 1,024 chunks. Describe it in your passage. An attached image cannot be replaced. ");
+                            ui.text(if native_account(req).is_some() { "Enable HUM_NATIVE_UPLOAD_DIR. The entire upload including form headers must fit within the server’s request limit (at most 64 KiB)." } else { "Enable HUM_UPLOAD_DIR. File limit: 1 MiB." });
+                        });
                         ui.el(Input).attr(Attr::Type, "file").attr(Attr::Name, "file").attr(Attr::Id, "file").attr(Attr::Required, "")
                             .attr(Attr::Accept, "image/png").attr(Attr::AriaDescribedBy, "image-help").empty();
                         ui.el(Button).class("secondary").text("Attach image");
@@ -530,7 +570,7 @@ fn detail(db: &Database, req: &Request) -> Response {
                 ui.el(P).text("Only the author and the journal’s moderators can see this draft. Publishing makes this revision visible to readers and closes it to further edits.");
                 ui.el(Div).class("actions").with(|ui| {
                     if rev < MAX_REV - 1 { ui.el(A).class("button secondary").href(&format!("{}/edit", path)).text("Edit draft"); }
-                    if req.can_publish(author, "moderator", published, rev, rev) {
+                    if req.can_publish(owner, "moderator", published, rev, rev) {
                         ui.post(&format!("{}/publish", path)).with(|ui| {
                             hidden(ui, "revision", &rev.to_string()); ui.el(Button).text("Publish post");
                         });
@@ -611,7 +651,7 @@ fn admin(db: &Database, req: &Request) -> Response {
                             ui.el(Li).with(|ui| {
                                 ui.el(H3).with(|ui| { ui.el(A).href(&path).text(text(draft, "title")); });
                                 ui.el(Small).class("byline").text(&format!("By {} · Revision {}", byline(text(draft, "author")), rev));
-                                if req.can_publish(text(draft, "author"), "moderator", false, rev, rev) {
+                                if req.can_publish(permission_owner(req, text(draft, "author")), "moderator", false, rev, rev) {
                                     ui.post(&format!("{}/publish", path)).with(|ui| {
                                         hidden(ui, "revision", &rev.to_string()); ui.el(Button).class("secondary").text("Publish post");
                                     });

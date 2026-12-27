@@ -50,7 +50,7 @@ collect() {
 collect "$src"
 (( ${#files[@]} )) || fail 'No Rattle source files found in this package.'
 triage=0
-if [[ $pkg = examples/triage || ( $pkg = app && -f host/triage-preview.mjs ) ]]; then
+if [[ $pkg = examples/triage || ( $pkg = app && ( -f host/preview.sh || -f host/triage-preview.mjs ) ) ]]; then
     [[ -f $src/main.rt ]] || fail 'Restore the Triage entry point in src/main.rt.'
     triage=1
 fi

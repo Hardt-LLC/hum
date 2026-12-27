@@ -11,25 +11,26 @@ native_project=false
 if [[ -f $root/host/native.sh && ! -f $root/host/new.mjs ]]; then
     native_project=true
     case ${1:-dev} in
-        dev|watch|serve|native|build|check|test|doctor|fmt|pack|release|routes|openapi|worker|account) ;;
+        dev|watch|serve|native|build|check|test|doctor|fmt|pack|release|routes|openapi|worker|account|package) ;;
+        preview|preview-db) [[ -f host/preview.sh ]] || { echo 'Private preview requires Triage. Use hum new --triage inbox.' >&2; exit 2; } ;;
         migrate) [[ -f $root/deploy/sqlite/Dockerfile ]] || { echo 'Use a native SQL starter or the hosted migration command.' >&2; exit 2; } ;;
         pg-tunnel) [[ -f $root/host/pg-tunnel.sh ]] || { echo 'The PostgreSQL tunnel is included in native SQL starters.' >&2; exit 2; } ;;
         *) echo 'Native project: use dev, watch, build, audit, check, test, fmt, doctor, serve, native, routes, openapi, pack or release. Hosted commands are not available.' >&2; exit 2 ;;
     esac
-    if [[ -e $root/hum-packages.lock || -L $root/hum-packages.lock || -e $root/hum_packages || -L $root/hum_packages ]]; then
-        echo 'Locked package verification requires the hosted package manager. Native projects use local libraries under lib/.' >&2
-        exit 2
+fi
+if [[ ( ${1:-} = new || ${1:-} = generate ) && -f $root/host/new-native.sh ]]; then
+    verb=$1; shift
+    if [[ ${1:-} = --hosted ]]; then
+        shift
+        exec node "$root/host/$verb.mjs" "$@"
     fi
-fi
-if [[ ${1:-} = new && -f $root/host/new-native.sh ]]; then
-    for option in "${@:2}"; do
-        if [[ $option = --native || $option = --list ]]; then exec bash "$root/host/new-native.sh" "${@:2}"; fi
+    # Never infer the Node host from a missing compiler or a failed build.
+    if [[ $verb = new && $# = 1 && $1 = --list ]]; then exec bash "$root/host/new-native.sh" --list; fi
+    for option in "$@"; do
+        if [[ $option = --native ]]; then exec bash "$root/host/$verb-native.sh" "$@"; fi
     done
-fi
-if [[ ${1:-} = generate && -f $root/host/generate-native.sh ]]; then
-    for option in "${@:2}"; do
-        if [[ $option = --native ]]; then exec bash "$root/host/generate-native.sh" "${@:2}"; fi
-    done
+    if [[ $verb = new ]]; then exec bash "$root/host/new-native.sh" --native "$@"; fi
+    exec bash "$root/host/generate-native.sh" "$@" --native
 fi
 if [[ ${1:-} = account ]]; then
     shift
@@ -43,10 +44,30 @@ if [[ ${1:-} = identity ]]; then
     shift
     exec node "$(dirname "$0")/host/identity.mjs" "$@"
 fi
-if [[ ( ${1:-} = new || ${1:-} = generate ) && -f $(dirname "$0")/host/new.mjs ]]; then
-    exec node "$(dirname "$0")/host/$1.mjs" "${@:2}"
+cd -- "$root"
+if [[ ${1:-} = package ]]; then exec bash host/tools.sh "$@"; fi
+if [[ -n ${HUM_SANDBOX_RATTLE+x} && -n ${HUM_LOCAL_RATTLE+x} ]]; then
+    echo 'Select either the isolated or the local Linux toolchain, not both.' >&2
+    exit 2
 fi
-cd "$(dirname "$0")"
+case ${HUM_BUILD_MODE-auto} in
+    auto) ;;
+    docker) if [[ -n ${HUM_SANDBOX_RATTLE+x}${HUM_LOCAL_RATTLE+x} ]]; then echo 'Conflicting build modes.' >&2; exit 2; fi ;;
+    *) echo 'HUM_BUILD_MODE must be auto or docker.' >&2; exit 2 ;;
+esac
+if [[ ${HUM_BUILD_MODE-auto} != docker && -z ${HUM_LOCAL_RATTLE+x}${HUM_SANDBOX_RATTLE+x} && -n ${HOME:-} &&
+      -e $HOME/.local/share/hum/rattle-3237c1496 ]]; then
+    if [[ ! -s $HOME/.local/share/hum/rattle-3237c1496/.hum-ready ]]; then
+        echo 'Isolated toolchain setup is incomplete. Run hum toolchain install, or explicitly select HUM_BUILD_MODE=docker.' >&2
+        exit 2
+    fi
+    export HUM_SANDBOX_RATTLE="$HOME/.local/share/hum/rattle-3237c1496/rattle/rattle"
+    export HUM_SANDBOX_BAZEL="$HOME/.local/share/hum/rattle-3237c1496/bin/bazel"
+    export HUM_SANDBOX_VENDOR="$HOME/.local/share/hum/rattle-3237c1496/vendor"
+fi
+if [[ -n ${HUM_SANDBOX_RATTLE+x} && -z ${HUM_SANDBOX_RELAY+x} ]]; then
+    export HUM_SANDBOX_RELAY=${HUM_CLI:-$(type -P hum || :)}
+fi
 
 # Unofficial distribution of upstream 3237c1496: compiler, standard library
 # proof pack, Bazel. Only trusted source and build caches are supported.
@@ -61,17 +82,17 @@ usage() {
     echo 'Usage: ./hum {dev|watch|serve|native} [package] [port] | ./hum {build|check|pack|routes|openapi} [package] | ./hum worker [package] [args...] | ./hum test | ./hum release [--native] [package] [image:tag]' >&2
     echo 'Review source without building: ./hum audit [package] [--json]' >&2
     echo 'Manage native accounts: ./hum account {add|rotate|roles|remove} USER FILE [--roles LIST] | ./hum account id USER FILE | ./hum account list FILE' >&2
+    if [[ -f host/preview.sh || -f host/triage-preview.mjs ]]; then echo 'Private team inbox with sample data: ./hum preview [--check]' >&2; fi
     if [[ $native_project = true ]]; then exit 2; fi
-    if [[ -f host/triage-preview.mjs ]]; then echo 'Private team inbox with sample data: ./hum preview [--check]' >&2; fi
     echo 'Hosted export: ./hum export [package]' >&2
     if [[ -f host/new.mjs ]]; then
-        echo 'Choose a starter: ./hum new --list | ./hum new [--server|--api|--sql|--jobs|--fieldnotes|--relay|--triage|--oncall] [--postgres] [--ci] [--dry-run] <destination>' >&2
-        echo 'Without Node: ./hum new --native [--server|--api|--sql|--jobs|--triage|--relay|--oncall|--roster] [--ci] [--dry-run] <destination>' >&2
+        echo 'Choose a starter: ./hum new --list | ./hum new [--server|--api|--sql|--jobs|--fieldnotes|--relay|--triage|--oncall|--roster] [--ci] [--dry-run] <destination>' >&2
+        echo 'Legacy Node.js projects: ./hum new --hosted [--postgres] ... | ./hum generate --hosted ...' >&2
         echo 'Generate a resource API: ./hum generate resource <name> <field>:<text|integer|bool>... [--native] [--ci] [--dry-run]' >&2
         echo 'Generate related APIs: ./hum generate models <name> <schema.json> [--native] [--admin] [--ci] [--dry-run]' >&2
         echo 'Plan model changes: ./hum generate models <name> <schema.json> --update [--native | --previous old.json] [--check] [--plan-json]' >&2
         echo 'Apply model changes: ./hum generate models <name> <schema.json> --update [--native | --previous old.json] --apply' >&2
-        if [[ -f site/build.sh ]]; then echo 'Focused repository checks: ./hum test {bench|http [--no-build]|site}' >&2; fi
+        if [[ -f site/build.sh ]]; then echo 'Focused repository checks: ./hum test {native|hosted|bench|http [--no-build]|site}' >&2; fi
     fi
     echo 'Check an app: ./hum fmt [package] [--check] | ./hum check [package] | ./hum openapi [package] | ./hum routes [package] [--json]' >&2
     echo 'Manage an app: ./hum doctor | ./hum add {postgres|identity|websocket|redis|s3} ... | ./hum migrate [package] [--status|--check|--plan|--manifest]' >&2
@@ -87,8 +108,11 @@ usage() {
 # this on stderr for build callers whose stdout is a document or a protocol.
 build_boundary() {
     local preview=false
-    if [[ $native_project = false && ${1:-} != --native && -f host/triage-preview.mjs ]]; then preview=true; fi
-    if [[ -n ${HUM_LOCAL_RATTLE+x} ]]; then
+    if [[ -f host/preview.sh || -f host/triage-preview.mjs ]]; then preview=true; fi
+    if [[ -n ${HUM_SANDBOX_RATTLE+x} ]]; then
+        echo 'Build mode: isolated Linux. Read-only project, offline dependencies, no host network or home directory.'
+        echo 'Use a fresh project folder without secrets and trusted toolchain inputs.'
+    elif [[ -n ${HUM_LOCAL_RATTLE+x} ]]; then
         echo 'Build mode: local Linux (HUM_LOCAL_RATTLE is set). Build code runs as your account, with access to your files and network.'
         if [[ $preview = true ]]; then echo 'The preview app worker also runs as your account; it is not network-isolated.'; fi
         echo 'Unset HUM_LOCAL_RATTLE to use the default Docker builder.'
@@ -104,9 +128,9 @@ build() (
     local -a builder=()
     build_boundary >&2
     if [[ -e hum-packages.lock || -L hum-packages.lock || -e hum_packages || -L hum_packages ]]; then
-        node host/package.mjs verify >&2
+        bash host/tools.sh package verify >&2
     fi
-    if [[ -z ${HUM_LOCAL_RATTLE+x} ]]; then
+    if [[ -z ${HUM_LOCAL_RATTLE+x}${HUM_SANDBOX_RATTLE+x} ]]; then
         builder=("${container[@]}")
         if [[ -n ${HUM_WATCH_DIR:-} ]]; then builder+=(--init --cidfile "$HUM_WATCH_DIR/build.cid"); fi
         if [[ -n ${HUM_BAZEL_ACTION_CACHE:-} ]]; then
@@ -119,7 +143,11 @@ build() (
     trap 'rm -rf -- "$stage"' EXIT
     # Keep the workspace read-only. On Linux, a container with no capabilities
     # cannot write into a runner-owned directory. Extract as the invoking user.
-    "${builder[@]}" bash host/build.sh "$@" | tar -xf - -C "$stage"
+    if [[ -n ${HUM_SANDBOX_RATTLE+x} ]]; then
+        bash host/sandbox.sh build "$@" | "${HUM_CLI:-$HUM_SANDBOX_RELAY}" unpack-build "$stage" "${@:2}"
+    else
+        "${builder[@]}" bash host/build.sh "$@" | tar -xf - -C "$stage"
+    fi
     # The guide needs a matching route manifest. Render it with the candidate
     # executable before publishing either half of a watched build.
     if [[ -n ${HUM_WATCH_DIR:-} ]]; then
@@ -150,6 +178,7 @@ build() (
 
 # Bound offline commands even when a custom entry point ignores the flag.
 inspect_native() {
+    if [[ -n ${HUM_SANDBOX_RATTLE+x} ]]; then timeout -k 1 3 bash host/sandbox.sh worker "$1" "$2"; return; fi
     if [[ -n ${HUM_LOCAL_RATTLE+x} ]]; then timeout -k 1 3 "$1" "$2"; return; fi
     "${container[@]}" --init --network none --read-only --pids-limit 32 --user 65534:65534 \
         -v "$1:/app:ro" "$image" timeout -k 1 3 /app "$2"
@@ -252,6 +281,12 @@ fi
 native_image=false
 native_start=''
 if [[ $native_project = true ]]; then
+    # An unconfigured inbox starts only after checking the real routes. Explicit
+    # persistent service settings select the native keyed listener instead.
+    if [[ $command = dev && $# -le 1 && -f host/preview.sh &&
+          -z ${!HUM_NATIVE_@} && -z ${HUM_DATABASE+x}${HUM_ACCOUNTS+x}${HUM_KEYS+x}${HUM_IDENTITY+x}${HUM_AUTH_MODE+x}${HUM_ORIGIN+x}${HUM_VISITS+x} ]]; then
+        exec bash host/tools.sh preview
+    fi
     case $command in
         dev|watch|serve) native_start=$command; command=native ;;
         release) native_image=true ;;
@@ -284,7 +319,11 @@ if [[ -n ${HUM_NATIVE_KEYS+x}${HUM_NATIVE_SESSION_TTL+x}${HUM_NATIVE_RATE_LIMIT+
     exit 1
 fi
 case "$command" in
+    preview-db)
+        [[ $# = 2 && -f host/preview.sh ]] || usage
+        exec bash host/preview.sh "$2" ;;
     preview)
+        if [[ -f host/preview.sh ]]; then exec bash host/tools.sh "$@"; fi
         if [[ ! -f host/triage-preview.mjs ]]; then
             echo 'Private preview requires the hosted Triage starter. Use hum new --triage in a new directory.' >&2
             exit 2
@@ -299,13 +338,16 @@ case "$command" in
         build build "$package" >&2
         exec node host/triage-preview.mjs "$package" "${@:2}" ;;
     doctor)
-        if [[ $native_project = true || ${2:-} = --native ]]; then
+        if [[ -e hum-packages.lock || -L hum-packages.lock || -e hum_packages || -L hum_packages ]]; then
+            bash host/tools.sh package status
+        fi
+        if [[ -n ${HUM_SANDBOX_RATTLE+x} ]]; then exec bash host/sandbox.sh doctor; fi
+        if [[ $native_project = true || ${2:-} = --native || ( -f host/new-native.sh && $# = 1 ) ]]; then
             [[ $# = 1 || ( $# = 2 && $2 = --native ) ]] && [[ -f host/native.sh ]] || usage
             exec bash host/native.sh doctor "$image"
         fi
         [[ $# = 1 ]] || usage; exec node host/doctor.mjs "$image" ;;
     add) exec node host/adapters.mjs "$@" ;;
-    package) shift; exec node host/package.mjs "$@" ;;
     pg-tunnel) shift; exec bash host/pg-tunnel.sh "$@" ;;
     deploy) shift; exec bash host/deploy.sh "$@" ;;
 esac
@@ -340,18 +382,19 @@ binary="$out/$package/${package##*/}"
 if [[ $command = worker && -n ${HUM_CANDIDATE:-} ]]; then binary=$HUM_CANDIDATE; fi
 case "$command" in
     fmt)
+        if [[ -n ${HUM_SANDBOX_RATTLE+x} ]]; then echo 'The isolated compiler does not run formatter actions. Select HUM_BUILD_MODE=docker explicitly to format.' >&2; exit 2; fi
         if [[ -n ${HUM_LOCAL_RATTLE+x} ]]; then exec bash host/format.sh "$package" "$mode"; fi
         exec bash host/format.sh "$package" "$mode" "${container[@]}" -i -v "$PWD:/workspace:ro" \
             -v "$cache:/root/.cache/bazel" -w /workspace "$image" ;;
     check)
         [[ $# -le 2 ]] || usage
-        if [[ $native_project = true || -n ${HUM_LOCAL_RATTLE+x} ]]; then build test "$package"; exit; fi
+        if [[ $native_project = true || -n ${HUM_LOCAL_RATTLE+x}${HUM_SANDBOX_RATTLE+x} ]]; then build test "$package"; exit; fi
         build test "$package" 2>&1 | node host/diagnostics.mjs "$package" >&2
         exit ;;
     openapi|routes)
         [[ $# -le 2 || ( $command = routes && $# = 3 && $3 = --json ) ]] || usage
         build build "$package" >&2
-        if [[ $native_project = true || -n ${HUM_LOCAL_RATTLE+x} ]]; then
+        if [[ $native_project = true || -n ${HUM_LOCAL_RATTLE+x}${HUM_SANDBOX_RATTLE+x} ]]; then
             flag=--hum-$command
             if [[ ${3:-} = --json ]]; then flag=--hum-routes-json; fi
             inspect_native "$binary" "$flag"
@@ -360,9 +403,18 @@ case "$command" in
         if [[ $command = routes ]]; then exec node host/openapi.mjs "$package" --routes "${@:3}"; fi
         exec node host/openapi.mjs "$package" ;;
     test)
+        if [[ $# = 1 && $default != app && -f tests/native-tools.sh ]]; then
+            bash tests/native-tools.sh
+            build test examples/native examples/triage examples/fieldnotes
+            exit
+        fi
         if [[ $# -ge 2 && $default != app && -f site/build.sh ]]; then
             [[ $# = 2 || ( $# = 3 && $2 = http && $3 = --no-build ) ]] || usage
             case $2 in
+                native)
+                    exec bash tests/native-tools.sh ;;
+                hosted)
+                    set -- test ;;
                 bench)
                     GO111MODULE=off go test ./bench/http/client
                     exec node --test bench/batch/driver.test.mjs bench/service/{client,diagnose,regression}.test.mjs ;;
@@ -445,6 +497,15 @@ case "$command" in
     *) usage ;;
 esac
 if [[ ! -x $binary ]]; then echo "Build the app first: ./hum build $package" >&2; exit 1; fi
+if [[ -n ${HUM_SANDBOX_RATTLE+x} ]]; then
+    if [[ $command = worker ]]; then exec bash host/sandbox.sh worker "$binary" "${@:3}"; fi
+    if [[ $command = native && -z ${!HUM_NATIVE_@} ]]; then
+        probe_native "$binary" router
+        exec bash host/sandbox.sh serve "$binary" "$port"
+    fi
+    echo 'The offline sandbox supports the local counter and disposable preview, not persistent services or hosted settings.' >&2
+    exit 2
+fi
 if [[ $command = migrate ]]; then
     if [[ $native_migration != true ]]; then exec node host/migrate.mjs "$package" "${@:3}"; fi
     if [[ $action = manifest ]]; then

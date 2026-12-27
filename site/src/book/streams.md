@@ -7,7 +7,7 @@ Subscribe once to receive the next message without polling. A Rattle route choos
 Create a native room from a Hum checkout. The CLI does not need Node, npm, `ws` or `HUM_PAGE_SCRIPT`. It compiles the reviewed `app.js` and stylesheet into the application. Use the [native build prerequisites](native.html#project).
 
 ```sh
-./hum new --native --relay ../team-wire
+./hum new --relay ../team-wire
 cd ../team-wire
 ./hum dev
 ```
@@ -37,7 +37,7 @@ curl "$base/history"
 Relay is a shared team wire for notes, decisions and questions. To create a standalone room, run:
 
 ```
-./hum new --relay team-wire
+./hum new --hosted --relay team-wire
 cd team-wire
 ./hum add websocket
 HUM_PAGE_SCRIPT="$PWD/app/app.js" ./hum dev

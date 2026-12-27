@@ -23,7 +23,7 @@ HUM_NATIVE_LOGIN=1 HUM_NATIVE_SESSION_TTL=900 ../hum serve 4317
 
 Open `http://127.0.0.1:4317/_hum/native/login`. In a regular browser window, use the director’s key. In a separate private browser session, use the analyst’s key. Do not share keys, use two tabs in the same cookie jar or enter a key on another host. Login is for trusted local testing. For passwords or OpenID Connect, use the [browser gateway](platform.html#invite) instead.
 
-For editable source, run `hum new --native --roster directory` with the [installed CLI](deployment.html#install). Use [the project build instructions](native.html#project) before serving. The [Rattle source](https://github.com/Hardt-LLC/hum/tree/main/examples/roster) separates route registration and database operations from the page layouts. No JavaScript is required.
+For editable source, run `hum new --roster directory` with the [installed CLI](deployment.html#install). Use [the project build instructions](native.html#project) before serving. The [Rattle source](https://github.com/Hardt-LLC/hum/tree/main/examples/roster) separates route registration and database operations from the page layouts. No JavaScript is required.
 
 ## Upgrade an existing directory from alpha.27 {#upgrade}
 

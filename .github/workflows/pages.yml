@@ -121,7 +121,7 @@ jobs:
         if: contains(needs.scope.outputs.checks, '+http')
         run: &http-guide |
           app="$RUNNER_TEMP/labels"
-          "$RUNNER_TEMP/installer/.local/bin/hum" new --server "$app"
+          "$RUNNER_TEMP/installer/.local/bin/hum" new --hosted --server "$app"
           awk '/^## .*\{#api-route\}$/{section=1} section && /^```rt app\/src\/main.rt$/{code=1;next} code && /^```$/{exit} code' site/src/book/http.md > "$app/app/src/main.rt"
           cd "$app"
           ./hum build
@@ -225,7 +225,8 @@ jobs:
             +ping +info '+client|setinfo' +eval +time +get +getdel +set +del +exists +expire \
             +zadd +zcard +zrem +zremrangebyscore +llen +lpop +rpush
           ./hum doctor
-          ./hum test
+          ./hum test native
+          ./hum test hosted
       - name: Check worker loss, unavailable storage and guarded app rollback
         env:
           HUM_BROWSER: chrome
@@ -311,6 +312,14 @@ jobs:
         run: tar -xf "$RUNNER_TEMP/checked.tar"
       - *restore-actions
       - *mount-actions
+      - name: Verify unprivileged build and worker isolation without Docker
+        run: |
+          if [[ ! -x /usr/bin/bwrap ]]; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends bubblewrap
+          fi
+          export HUM_SANDBOX_RELAY="$PWD/.hum/site/builds/$GITHUB_SHA/hum-linux-amd64"
+          bash tests/native-sandbox.sh
       - name: Package the Linux CLI and exercise On-call with an empty PATH
         run: |
           bash native/package.sh "$RUNNER_TEMP/platform"
@@ -413,9 +422,9 @@ jobs:
         run: |
           cd "$RUNNER_TEMP"
           cli="$RUNNER_TEMP/installer/.local/bin/hum"
-          "$cli" generate resource tickets title:text priority:integer active:bool --dry-run --ci
+          "$cli" generate --hosted resource tickets title:text priority:integer active:bool --dry-run --ci
           test ! -e tickets
-          "$cli" generate resource tickets title:text priority:integer active:bool --ci
+          "$cli" generate --hosted resource tickets title:text priority:integer active:bool --ci
           cd tickets
           ./hum test
           ./hum openapi > schema.json
@@ -429,9 +438,9 @@ jobs:
                      {"name":"tasks","fields":["title:text","done:bool","project_id:ref:projects"]},
                      {"name":"links","fields":["origin:ref:tasks","destination:ref:tasks"]}]}
           JSON
-          "$cli" generate models tracker models.json --dry-run --ci
+          "$cli" generate --hosted models tracker models.json --dry-run --ci
           test ! -e tracker
-          "$cli" generate models tracker models.json --ci
+          "$cli" generate --hosted models tracker models.json --ci
           cd tracker
           docker exec ${{ job.services.postgres.id }} createdb -U postgres hum_models
           ./hum add postgres
@@ -441,7 +450,7 @@ jobs:
         run: |
           cd "$RUNNER_TEMP"
           jq '.models[0].admin = {role:"planning"} | .models[1] += {indexes:[["project_id","done"]],admin:{role:"stock-team",title:"Work queue",labels:{done:"Completed"},columns:["done","title"]}}' models.json > admin.json
-          "$RUNNER_TEMP/installer/.local/bin/hum" generate models office admin.json --admin --ci
+          "$RUNNER_TEMP/installer/.local/bin/hum" generate --hosted models office admin.json --admin --ci
           cd office
           ./hum add postgres
           docker exec ${{ job.services.postgres.id }} createdb -U postgres hum_office
@@ -487,11 +496,11 @@ jobs:
           cd ..
           cli="$RUNNER_TEMP/installer/.local/bin/hum"
           jq '.models[0] += {fields:["title:text","priority:integer","caption:text"],defaults:{priority:0,caption:"Untitled"},backfill:{caption:"title"}} | .models += [{name:"notes",fields:["task_id:ref:tasks","body:text"]}]' models.json > next.json
-          code=0; "$cli" generate models tracker next.json --update --check --plan-json > plan.json || code=$?
+          code=0; "$cli" generate --hosted models tracker next.json --update --check --plan-json > plan.json || code=$?
           test "$code" = 2
           jq -e '.pending and (.migrations | length > 0) and any(.files[]; .action == "create")' plan.json
-          "$cli" generate models tracker next.json --update --apply
-          "$cli" generate models tracker next.json --update --check --plan-json | jq -e '.pending == false and .files == []'
+          "$cli" generate --hosted models tracker next.json --update --apply
+          "$cli" generate --hosted models tracker next.json --update --check --plan-json | jq -e '.pending == false and .files == []'
           cd tracker
           ./hum test
           ./hum routes --json | jq -e 'any(.[]; .method=="POST" and .path=="/notes")'
@@ -529,7 +538,7 @@ jobs:
           "$GITHUB_WORKSPACE/prior/hum" generate models legacy models.json
           (cd legacy && sha256sum app/src/migrations/*.sql > ../original.sha256)
           jq '.models[0] += {fields:["title:text","urgent:bool"],defaults:{urgent:false}}' models.json > legacy-next.json
-          "$RUNNER_TEMP/installer/.local/bin/hum" generate models legacy legacy-next.json --update --previous models.json --apply
+          "$RUNNER_TEMP/installer/.local/bin/hum" generate --hosted models legacy legacy-next.json --update --previous models.json --apply
           cd legacy
           sha256sum --check ../original.sha256
           ./hum test
@@ -560,13 +569,13 @@ jobs:
           export HOME="$RUNNER_TEMP/installer"
           "$HOME/.local/bin/hum" new --native "$RUNNER_TEMP/listener"
           (cd "$RUNNER_TEMP/listener" && ./hum build)
-          "$HOME/.local/bin/hum" new --jobs "$RUNNER_TEMP/reports"
+          "$HOME/.local/bin/hum" new --hosted --jobs "$RUNNER_TEMP/reports"
           cd "$RUNNER_TEMP/reports"
           ./hum build
           ./hum migrate
       - name: Build and test the installed records API with its local library
         run: |
-          "$RUNNER_TEMP/installer/.local/bin/hum" new --api --ci "$RUNNER_TEMP/records"
+          "$RUNNER_TEMP/installer/.local/bin/hum" new --hosted --api --ci "$RUNNER_TEMP/records"
           cd "$RUNNER_TEMP/records"
           test -s .github/workflows/hum.yml
           ./hum test
@@ -583,6 +592,9 @@ jobs:
         run: |
           "$RUNNER_TEMP/installer/.local/bin/hum" new --triage --ci "$RUNNER_TEMP/inbox"
           cd "$RUNNER_TEMP/inbox"
+          export PATH="$RUNNER_TEMP/installer/.local/bin:$PATH"
+          hum preview --check > "$RUNNER_TEMP/check-inbox.json"
+          jq -e '.ok and (.checks | length == 9)' "$RUNNER_TEMP/check-inbox.json"
           ./hum package install hum_records 0.1.0-alpha.10
           ./hum package update hum_records 0.1.0-alpha.11
           ./hum package install hum_csv 0.1.0
@@ -598,7 +610,7 @@ jobs:
           ./hum test
       - name: Run the installed incident desk and its progressive HTML client
         run: |
-          "$RUNNER_TEMP/installer/.local/bin/hum" new --oncall --ci "$RUNNER_TEMP/incidents"
+          "$RUNNER_TEMP/installer/.local/bin/hum" new --hosted --oncall --ci "$RUNNER_TEMP/incidents"
           cd "$RUNNER_TEMP/incidents"
           ./hum test
           ./hum openapi | jq -e '.paths["/api/incidents"].post.responses["201"].content["application/json"].schema'
@@ -611,10 +623,17 @@ jobs:
           curl -fsS "$base/app.js" | cmp - web/visit.js
       - name: Exercise the installed WebSocket room with its optional adapter
         run: |
-          "$RUNNER_TEMP/installer/.local/bin/hum" new --relay --ci "$RUNNER_TEMP/relay"
+          "$RUNNER_TEMP/installer/.local/bin/hum" new --hosted --relay --ci "$RUNNER_TEMP/relay"
           cd "$RUNNER_TEMP/relay"
           npm ci --prefix host --ignore-scripts
           ./hum test
+      - name: Check native journal ownership and validated private images
+        run: |
+          export HUM_TEST_CLI="$RUNNER_TEMP/installer/.local/bin/hum"
+          "$HUM_TEST_CLI" new --fieldnotes "$RUNNER_TEMP/native-journal"
+          cd "$RUNNER_TEMP/native-journal"
+          "$HUM_TEST_CLI" build
+          bash "$GITHUB_WORKSPACE/tests/native-fieldnotes.sh"
       - name: Check the standalone journal and export the board contract
         run: |
           mkdir "$RUNNER_TEMP/journal"

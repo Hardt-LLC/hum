@@ -12,6 +12,8 @@ import (
 	"runtime"
 	"sync"
 	"syscall"
+
+	"hum/packages"
 )
 
 func runBazel(cmd *exec.Cmd) error {
@@ -41,18 +43,6 @@ func nonemptyInputs(names ...string) error {
 	return nil
 }
 
-func unmanagedProject() error {
-	for _, f := range []string{"hum-packages.lock", "hum_packages"} {
-		if _, err := os.Lstat(f); !errors.Is(err, fs.ErrNotExist) {
-			if err != nil {
-				return err
-			}
-			return errors.New("managed dependencies require verification with the existing project launcher")
-		}
-	}
-	return nil
-}
-
 var buildNotice sync.Once // dev rebuilds after edits in the same process.
 
 // Dev owns the command lifecycle and checks its source revision just before
@@ -65,7 +55,7 @@ func checkedBuild(check bool, run func(*exec.Cmd) error, publish func(string) er
 	if err := nonemptyInputs("MODULE.bazel", "app/BUILD.bazel"); err != nil {
 		return err
 	}
-	if err := unmanagedProject(); err != nil {
+	if err := packages.Verify(); err != nil {
 		return err
 	}
 	stage, err := os.MkdirTemp("", "hum-bazel-*")

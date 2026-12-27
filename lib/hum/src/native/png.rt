@@ -1,0 +1,107 @@
+//! Only a validated static raster can cross the native inline-image boundary.
+//! Strip all optional metadata except checked simple transparency.
+const SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
+fn word(bytes: &[u8]) -> u32 { u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) }
+fn crc(bytes: &[u8]) -> u32 {
+    let mut c = u32::MAX;
+    for &byte in bytes {
+        c ^= byte as u32;
+        for _ in 0..8 { c = (c >> 1) ^ (0xedb88320 & 0u32.wrapping_sub(c & 1)); }
+    }
+    !c
+}
+
+// Ok(None) means every original byte is safe to send, without copying it.
+pub(super) fn raster(data: &[u8]) -> Result<Option<Vec<u8>>, ()> {
+    if !data.starts_with(SIGNATURE) { return Err(()); }
+    let (mut pos, mut segment, mut count) = (8, 0, 0);
+    let (mut color, mut height, mut row) = (0, 0, 0);
+    let (mut palette, mut transparency, mut closed) = (false, false, false);
+    let mut pixels: Option<&[u8]> = None;
+    let mut joined: Option<Vec<u8>> = None;
+    let mut kept: Option<Vec<u8>> = None;
+    loop {
+        count += 1;
+        if count > 1024 || data.len() - pos < 12 { return Err(()); }
+        let size = word(&data[pos..]) as usize;
+        if size > data.len() - pos - 12 { return Err(()); }
+        let end = pos + 8 + size;
+        let kind = &data[pos + 4..pos + 8];
+        let body = &data[pos + 8..end];
+        if crc(&data[pos + 4..end]) != word(&data[end..]) || !kind.iter().all(|c| c.is_ascii_alphabetic()) ||
+            !kind[2].is_ascii_uppercase() || (count == 1 && kind != b"IHDR") { return Err(()); }
+        if pixels.is_some() && kind != b"IDAT" { closed = true; }
+        let keep = match kind {
+            b"IHDR" => {
+                if count != 1 || size != 13 { return Err(()); }
+                let width = word(body) as usize;
+                height = word(&body[4..]) as usize;
+                color = body[9];
+                if width == 0 || height == 0 || width > 2048 || height > 2048 || width * height > 1048576 ||
+                    body[8] != 8 || body[10..] != [0,0,0] { return Err(()); }
+                row = 1 + width * match color { 0 => 1, 2 => 3, 4 => 2, 6 => 4, _ => return Err(()) };
+                true
+            },
+            b"PLTE" => {
+                if palette || transparency || pixels.is_some() || !matches!(color, 2 | 6) || size == 0 || size > 768 || size % 3 != 0 { return Err(()); }
+                palette = true; false
+            },
+            b"tRNS" => {
+                if transparency || pixels.is_some() || !matches!((color, size), (0, 2) | (2, 6)) ||
+                    body.chunks_exact(2).any(|s| s[0] != 0) { return Err(()); }
+                transparency = true; true
+            },
+            b"IDAT" => {
+                if closed { return Err(()); }
+                if let Some(first) = pixels {
+                    if joined.is_none() { joined = Some(first.to_vec()); }
+                    joined.as_mut().unwrap().extend_from_slice(body);
+                } else { pixels = Some(body); }
+                true
+            },
+            b"IEND" => {
+                if size != 0 || end + 4 != data.len() { return Err(()); }
+                let z = joined.as_ref().map(Vec::as_slice).or_else(|| pixels).ok_or(())?;
+                super::inflate::rows(z, row, height).ok_or(())?;
+                if let Some(out) = &mut kept { out.extend_from_slice(&data[segment..]); }
+                return Ok(kept);
+            },
+            b"acTL" | b"fcTL" | b"fdAT" => return Err(()),
+            _ if kind[0].is_ascii_lowercase() => false,
+            _ => return Err(()),
+        };
+        if !keep {
+            if kept.is_none() { kept = Some(Vec::with_capacity(data.len() - size - 12)); }
+            kept.as_mut().unwrap().extend_from_slice(&data[segment..pos]);
+            segment = end + 4;
+        }
+        pos = end + 4;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn chunk(kind: &[u8], value: &[u8], out: &mut Vec<u8>) {
+        out.extend_from_slice(&(value.len() as u32).to_be_bytes());
+        let start = out.len(); out.extend_from_slice(kind); out.extend_from_slice(value);
+        out.extend_from_slice(&crc(&out[start..]).to_be_bytes());
+    }
+    fn sample(z: &[u8], extra: Option<&[u8]>) -> Vec<u8> {
+        let mut data = SIGNATURE.to_vec();
+        chunk(b"IHDR", &[0,0,0,1,0,0,0,1,8,2,0,0,0], &mut data);
+        if let Some(kind) = extra { chunk(kind, b"private", &mut data); }
+        chunk(b"IDAT", z, &mut data); chunk(b"IEND", &[], &mut data); data
+    }
+    #[test]
+    fn strip_metadata_without_trusting_the_chunk_or_deflate_checksum() {
+        let z = [0x78,0x9c,0x63,0xf8,0xcf,0xc0,0,0,3,1,1,0];
+        let clean = sample(&z, None);
+        assert_eq!(raster(&clean), Ok(None));
+        assert_eq!(raster(&sample(&z, Some(b"tEXt"))), Ok(Some(clean.clone())));
+        for kind in [b"acTL", b"fcTL", b"fdAT", b"CRIT"] { assert!(raster(&sample(&z, Some(kind))).is_err()); }
+        let mut damaged = z; damaged[11] ^= 1; assert!(raster(&sample(&damaged, None)).is_err());
+        let mut trailing = z.to_vec(); trailing.push(0); assert!(raster(&sample(&trailing, None)).is_err());
+        let mut damaged = clean; damaged[29] ^= 1; assert!(raster(&damaged).is_err());
+    }
+}

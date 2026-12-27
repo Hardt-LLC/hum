@@ -7,8 +7,8 @@ import {DatabaseSync} from 'node:sqlite';
 import {test} from 'node:test';
 import {fileURLToPath} from 'node:url';
 
-const generator = fileURLToPath(new URL('../host/generate-native.sh', import.meta.url));
-const args = ['resource', 'tickets', 'title:text', 'priority:integer', 'active:bool', '--native'];
+const generator = fileURLToPath(new URL('../hum', import.meta.url));
+const args = ['resource', 'tickets', 'title:text', 'priority:integer', 'active:bool'];
 function workspace(t) {
   const root = mkdtempSync(join(tmpdir(), 'hum native generate '));
   t.after(() => rmSync(root, {recursive:true, force:true}));
@@ -18,7 +18,7 @@ function workspace(t) {
   for (const cmd of ['awk','bash','cat','chmod','dirname','ln','mkdir','mv','rm','rmdir','sed']) {
     symlinkSync(existsSync(`/bin/${cmd}`) ? `/bin/${cmd}` : `/usr/bin/${cmd}`, join(bin, cmd));
   }
-  return {cwd, run:(...a) => spawnSync('/bin/bash', [generator,...a], {cwd, env:{PATH:bin}, encoding:'utf8'})};
+  return {cwd, run:(...a) => spawnSync('/bin/bash', [generator,'generate',...a], {cwd, env:{PATH:bin}, encoding:'utf8'})};
 }
 
 test('preview works without Node or Docker and never reserves the name', t => {
@@ -55,6 +55,7 @@ test('invalid declarations and unsupported modes fail before creating any files'
     ['resource','docs','x:bool','--native'], ['resource','orders','x$(touch hacked):text','--native'],
     ['resource','orders','id:integer','--native'], ['resource','orders','x:text','x:bool','--native'],
     ['resource','orders','x:ref:projects','--native'], ['resource','orders','x:text','--native','--ci','--ci'],
+    ['resource','orders','x:text','--hosted'],
     ['resource','orders',...Array.from({length:13},(_,i)=>`f${i}:text`),'--native']]) {
     assert.notEqual(run(...a).status, 0, String(a));
   }

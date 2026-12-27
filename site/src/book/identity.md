@@ -1,6 +1,12 @@
 # Identity and roles
 
-A Hum HTTP app can use local password accounts, administrator-issued access keys, or OpenID Connect and signed JWTs. By default, configure **one** source: `HUM_ACCOUNTS`, `HUM_KEYS` or `HUM_IDENTITY`. To offer a password and an identity provider on the same sign-in page, explicitly enable [local and provider sign-in](#combined). Provider subjects receive only the roles you map. Local accounts can use mailbox verification and password recovery without giving the app SMTP credentials.
+Choose how people sign in and which roles they receive. These persistent account workflows use the hosted HTTP server.
+
+## Choose a sign-in method {#choose}
+
+Create a project with `hum new --hosted --fieldnotes journal` to follow this guide. For native sign-in, see [the gateway](platform.html#invite) or [private Triage previews](triage.html#preview).
+
+A hosted Hum HTTP app can use local password accounts, administrator-issued access keys, or OpenID Connect and signed JWTs. By default, configure **one** source: `HUM_ACCOUNTS`, `HUM_KEYS` or `HUM_IDENTITY`. To offer a password and an identity provider on the same sign-in page, explicitly enable [local and provider sign-in](#combined). Provider subjects receive only the roles you map. Local accounts can use mailbox verification and password recovery without giving the app SMTP credentials.
 
 ## Local accounts with mail {#local-mail}
 

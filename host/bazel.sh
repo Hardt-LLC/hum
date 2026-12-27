@@ -12,4 +12,6 @@ fi
 if [[ -n ${HUM_LOCAL_RATTLE+x} ]]; then
     set -- "--override_module=rattle=$HUM_LOCAL_RATTLE" "$@"
 fi
-exec bazel "${startup[@]}" "$operation" --lockfile_mode=off "$@"
+lock=off
+if [[ ${HUM_SANDBOX_OFFLINE:-} = 1 ]]; then lock=error; fi
+exec bazel "${startup[@]}" "$operation" --lockfile_mode="$lock" "$@"

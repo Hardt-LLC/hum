@@ -2,12 +2,9 @@
 
 Run these commands in the **framework checkout**, not in a generated app. Use the [build prerequisites](https://hardt-llc.github.io/hum/docs/index.html#prerequisites) and Go 1.25+ for the publisher, CLI and installer tests. Only build trusted code; keep secrets outside the workspace.
 
-```sh
-npm ci --ignore-scripts
-./hum doctor
-```
+Run `./hum test native` for the offline CLI, preview, package and sandbox checks. This requires Go 1.25+, a C compiler and SQLite development headers, not Node or Docker. `./hum doctor` checks your build environment. `./hum test` also compiles and tests the native counter, inbox and journal.
 
-The browser checks below use Chrome. Alternatively, run `npx playwright install chromium` and omit `HUM_BROWSER=chrome`.
+Only the hosted compatibility and browser checks below need Node. For those checks run `npm ci --ignore-scripts`. Use Chrome or run `npx playwright install chromium` and omit `HUM_BROWSER=chrome`.
 
 ## Work on the guide
 
@@ -28,7 +25,8 @@ Edit [the chapters](site/src/book/) and their [navigation](site/src/book.rt). Ke
 For a full checkout run, build once before testing the browser exports:
 
 ```sh
-HUM_BROWSER=chrome ./hum test
+./hum test native
+HUM_BROWSER=chrome ./hum test hosted
 bash site/build.sh
 HUM_BROWSER=chrome npm run test:browser
 HUM_BROWSER=chrome npm run test:site
