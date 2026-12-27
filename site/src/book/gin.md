@@ -7,7 +7,7 @@ Port one route at a time. On-call is a small incident desk where a browser and a
 On x86-64-v3 Linux, [start the prebuilt application with SQLite](platform.html#run). For the editable project on a [supported build machine](native.html#project), use the [installed CLI](deployment.html#install):
 
 ```sh
-hum new --native --oncall incidents
+hum new --oncall incidents
 cd incidents
 mkdir -m 700 ../incident-state
 export HUM_NATIVE_SQLITE="$(cd ../incident-state && pwd -P)"
@@ -24,7 +24,7 @@ Open `http://127.0.0.1:4317/` and try [the HTTP workflow](#api). Native HTML for
 Use the [installed CLI](deployment.html#install) and the [build prerequisites](index.html#prerequisites). Choose a new directory. The default SQLite adapter needs Node 24.16+ LTS or 26.1+; the starter needs no npm install.
 
 ```
-hum new --oncall --ci incidents
+hum new --hosted --oncall --ci incidents
 cd incidents
 ./hum test
 HUM_VISITS=1 ./hum dev
@@ -184,7 +184,7 @@ The last read matters more than the `409` alone: it rules out a second event and
 
 An event insert failure rolls back the update, including the number allocated for a new report. The event actor comes from `req.user()`, not an `actor` field in JSON. In the local anonymous demo it is null. [Require credentials](state.html#keys) before sharing the desk. Every admitted operator can update every incident; the example does not implement tenant isolation.
 
-For PostgreSQL, generate with `--oncall --postgres`, install the adapter with `npm ci --prefix host --ignore-scripts`, and configure [a dedicated database](postgres.html#configure). To exercise simultaneous writers in the tests, set `HUM_TEST_ONCALL` to a **different, empty disposable database**. Never run tests against application data. A transaction conflict can require a fresh read. A lost response is not proof of rollback: check the register before submitting again.
+For PostgreSQL, generate with `--hosted --oncall --postgres`, install the adapter with `npm ci --prefix host --ignore-scripts`, and configure [a dedicated database](postgres.html#configure). To exercise simultaneous writers in the tests, set `HUM_TEST_ONCALL` to a **different, empty disposable database**. Never run tests against application data. A transaction conflict can require a fresh read. A lost response is not proof of rollback: check the register before submitting again.
 
 ## Port an access review {#tenants}
 

@@ -15,6 +15,10 @@ import (
 	"slices"
 	"strings"
 	"syscall"
+
+	"hum/packages"
+	"hum/preview"
+	"hum/relay"
 )
 
 //go:embed bundle
@@ -23,20 +27,29 @@ var bundle embed.FS
 var version string
 
 const usage = `hum new --list
-hum new [--native] [--STARTER] [--ci] [--postgres] [--dry-run] DIRECTORY
+hum new [--native] [--STARTER] [--ci] [--dry-run] DIRECTORY
+hum new --hosted [--STARTER] [--postgres] [--ci] [--dry-run] DIRECTORY
 hum verify hum-STARTER.tar.gz
 hum doctor [--native]
+hum dev | watch | build | check | test | audit | routes | openapi | pack
+hum preview [--check]
+hum package {search|versions|install|update|list|status|verify|restore} ...
+hum toolchain install | status
 hum generate resource NAME FIELD:TYPE... [--native] [--ci] [--dry-run]
 hum generate models NAME SCHEMA.json [--native] [--admin] [--ci] [--dry-run]
-hum generate models NAME SCHEMA.json [--native] --update [--previous OLD.json] [--check|--plan-json|--apply]
+hum generate models NAME SCHEMA.json [--native] --update [--check|--plan-json|--apply]
+hum generate --hosted {resource|models} ...    (legacy Node.js host)
 hum account list FILE | id USER FILE | {add|rotate|roles|remove} USER FILE [--roles LIST]
 hum --version
 
 Start a private team inbox: hum new --triage inbox
-Inside a trusted project use ./hum doctor, then ./hum preview for the hosted inbox.`
+Inside a trusted native project run hum doctor, then hum dev.`
 
 func main() {
 	if err := run(os.Args[1:]); err != nil {
+		if errors.Is(err, packages.ErrStatus) {
+			os.Exit(1)
+		}
 		var exit *exec.ExitError
 		if errors.As(err, &exit) && exit.ExitCode() > 0 {
 			os.Exit(exit.ExitCode())
@@ -56,44 +69,87 @@ func run(args []string) error {
 		return start(args[1:])
 	case args[0] == "verify" && len(args) == 2:
 		return verify(args[1])
+	case args[0] == "package":
+		return packages.Run(args[1:])
+	case args[0] == "preview":
+		if err := project(); err != nil {
+			return err
+		}
+		return preview.Run(args[1:])
+	case args[0] == "toolchain":
+		return setup(args[1:])
+	case args[0] == "sandbox-relay":
+		return relay.Run(args[1:])
+	case args[0] == "unpack-build":
+		return unpackBuild(args[1:], os.Stdin)
 	case args[0] == "generate" || args[0] == "doctor" || args[0] == "account":
+		if err := setCLI(); err != nil {
+			return err
+		}
 		return tools(args)
+	case slices.Contains([]string{"dev", "watch", "build", "check", "test", "audit", "serve", "native", "routes", "openapi", "fmt", "pack", "release", "migrate", "pg-tunnel"}, args[0]):
+		if err := project(); err != nil {
+			return err
+		}
+		return syscall.Exec("./hum", append([]string{"./hum"}, args...), os.Environ())
 	default:
 		return errors.New("use hum --help for commands; run ./hum inside a trusted project")
 	}
 	return nil
 }
 
+func setCLI() error {
+	path, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	return os.Setenv("HUM_CLI", path)
+}
+
+// Only explicit project commands may invoke the trusted project's launcher.
+// In particular doctor, new and generate never search the working directory.
+func project() error {
+	for _, path := range []string{"hum", "host/native.sh", "app/src/main.rt"} {
+		if info, err := os.Lstat(path); err != nil || !info.Mode().IsRegular() {
+			return errors.New("run inside a trusted native project; start with hum new my-app")
+		}
+	}
+	return setCLI()
+}
+
 func start(args []string) error {
 	if slices.Equal(args, []string{"--list"}) {
-		fmt.Println("Default: counter. Hosted starters: --server --api --sql --jobs --fieldnotes --relay --triage --oncall")
-		fmt.Println("--native (no Node): counter, or --" + strings.Join(variants, " --"))
+		fmt.Println("--native (default, no Node): counter, or --" + strings.Join(variants, " --"))
+		fmt.Println("--hosted (legacy Node.js host): counter or the same starters except --roster")
 		return nil
 	}
-	invalid := errors.New("usage: hum new [--native] [--STARTER] [--ci] [--postgres] [--dry-run] DIRECTORY; see hum new --list")
+	invalid := errors.New("usage: hum new [--native|--hosted] [--STARTER] [--ci] [--dry-run] DIRECTORY; --postgres requires --hosted; see hum new --list")
 	if len(args) == 0 || args[len(args)-1] == "" || strings.HasPrefix(args[len(args)-1], "-") {
 		return invalid
 	}
 	dest := args[len(args)-1]
-	var native, ci, postgres, dry bool
+	native := true
+	var explicit, ci, postgres, dry bool
 	var starter string
-	for _, opt := range args[:len(args)-1] {
+	for i, opt := range args[:len(args)-1] {
 		switch {
-		case opt == "--native" && !native:
-			native = true
+		case opt == "--native" && !explicit:
+			explicit = true
+		case opt == "--hosted" && i == 0:
+			native, explicit = false, true
 		case opt == "--ci" && !ci:
 			ci = true
 		case opt == "--postgres" && !postgres:
 			postgres = true
 		case opt == "--dry-run" && !dry:
 			dry = true
-		case starter == "" && strings.HasPrefix(opt, "--") && (slices.Contains(variants, opt[2:]) || opt == "--fieldnotes"):
+		case starter == "" && strings.HasPrefix(opt, "--") && slices.Contains(variants, opt[2:]):
 			starter = opt[2:]
 		default:
 			return invalid
 		}
 	}
-	if native && starter == "fieldnotes" || !native && starter == "roster" || postgres && (native || !slices.Contains([]string{"api", "sql", "jobs", "fieldnotes", "oncall", "triage"}, starter)) {
+	if !native && starter == "roster" || postgres && (native || !slices.Contains([]string{"api", "sql", "jobs", "fieldnotes", "oncall", "triage"}, starter)) {
 		return invalid
 	}
 	name, workflow := starter, "ci.yml"
@@ -137,8 +193,10 @@ func start(args []string) error {
 		fmt.Printf("Created %s from %s (%s).\n", dest, name, version)
 	}
 	switch name {
-	case "triage":
+	case "triage", "native-triage":
 		fmt.Println("Open that folder in your coding agent. Use sample data. Run ./hum doctor, then ./hum preview for a disposable private inbox.")
+	case "native-fieldnotes":
+		fmt.Println("Configure native sign-in and storage. See https://hardt-llc.github.io/hum/docs/fieldnotes.html#native")
 	case "relay":
 		fmt.Println("Inside the project run ./hum doctor, then ./hum add websocket and HUM_PAGE_SCRIPT=\"$PWD/app/app.js\" ./hum watch.")
 	case "fieldnotes":
@@ -148,7 +206,7 @@ func start(args []string) error {
 	default:
 		fmt.Println("Inside the project run ./hum doctor, then ./hum dev. Use ./hum audit for an offline source check.")
 	}
-	if native && slices.Contains([]string{"api", "sql", "jobs", "triage", "oncall", "roster"}, starter) {
+	if native && slices.Contains([]string{"api", "sql", "jobs", "oncall", "roster"}, starter) {
 		fmt.Println("Before starting, configure native keys and storage. See https://hardt-llc.github.io/hum/docs/native.html#sqlite")
 	}
 	if postgres {

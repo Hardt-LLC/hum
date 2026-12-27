@@ -4,15 +4,19 @@ Build a private team inbox with your coding agent. You’ll try it on your own c
 
 ## Open the starter {#private}
 
-On macOS or Linux, open a terminal in a trusted folder without secrets. The [installer](deployment.html#install) checks the download and installs one binary for your computer. If you already have Hum, just run the last line.
+On macOS or Linux, start [Docker](#prerequisites) and open a terminal in a trusted folder without secrets. The [installer](deployment.html#install) checks the download and installs one binary for your computer. If you already have Hum, start at `hum new`.
 
 ```sh
 curl -qfsS https://hardt-llc.github.io/hum/install.sh | sh
 export PATH="$HOME/.local/bin:$PATH"
 hum new --triage inbox
+cd inbox
+hum dev
 ```
 
 Open the new `inbox` folder in a coding agent you trust. It includes the app and `AGENTS.md`. Already have a trusted Triage project? Open it instead. If you downloaded an archive, [verify it first](deployment.html#verify).
+
+In a new Triage project, `hum dev` runs the nine access and rollback checks, then opens sign-up on a private local server. No JavaScript is required.
 
 Tell the agent what you want to do and who should have access. You can ask in your own language.
 
@@ -24,11 +28,11 @@ Read AGENTS.md. Set up an inbox for our repair team. We need to assign requests 
 
 ## Try the preview {#try}
 
-1. Wait for the checks to finish. The first build can take a few minutes. Open the exact `.localhost` link the agent gives you. Create a throwaway account and a workspace called **Repairs**.
+1. Wait for the checks to finish. The first build can take a few minutes. Open the exact `.localhost` link printed by `hum dev`. Create a throwaway account and a workspace called **Repairs**.
 2. [Create an issue](triage.html#workflow) called **Leaky tap**. Assign it to yourself, set its status to **Resolved** and save. Reopen it to check the change.
 3. Ask the agent which access checks passed and what it didn’t test. [Try the issue link as another team](triage.html#compare) before [inviting a teammate](triage.html#team).
 
-Ask the agent to stop the preview when you’re done. The test accounts and issues disappear. Your project files stay.
+Press Ctrl+C or ask the agent to stop the preview when you’re done. The test accounts and issues disappear. Your project files stay.
 
 ## Ask for a change {#new}
 
@@ -46,7 +50,9 @@ Creating the folder works offline once Hum is installed. Running a preview needs
 
 - Bash, `tar` and standard Unix tools.
 - Docker Engine 28+ with `linux/amd64`, AVX2 support and at least 8 GiB of memory.
-- Node.js 24.16+ LTS or 26.1+ for the inbox and other hosted apps. [Native apps](native.html#project) don’t need Node.
+- With the verified CLI, no Go, Node.js or npm is needed for the native preview. If you use a standalone source project without the installed CLI, install Go 1.25+ for the native tools. Hosted recipes explicitly selected with `--hosted` need Node.js (24.16+ LTS or 26.1+ for SQLite).
+
+On Linux/amd64 with AVX2, `hum toolchain install` is an optional alternative for isolated offline builds, previews, introspection and anonymous development. Installation needs Go 1.25+, build-essential, bubblewrap 0.8+ at `/usr/bin/bwrap`, `unshare --map-current-user` and at least 5 GiB free. It downloads about 1 GB of pinned Rattle tools plus dependencies. If the system blocks nested unprivileged user namespaces, use Docker rather than weakening host security. To return to Docker, set `HUM_BUILD_MODE=docker` or move the installed toolchain out of `~/.local/share/hum/rattle-3237c1496`. Keep Docker for other deployment workflows and for default builds on macOS or ARM.
 
 The Docker builder can read the whole project and download dependencies. Use a fresh folder and trusted build caches. If `doctor` reports a local compiler you didn't choose, stop and unset `HUM_LOCAL_RATTLE`. That mode runs code as your user, outside Docker.
 

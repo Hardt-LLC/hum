@@ -165,7 +165,7 @@ type session struct {
 	db                       *database
 	timeout                  time.Duration
 	active, readOnly, failed bool
-	fatal                    bool
+	fatal, preview           bool
 	calls                    int
 }
 
@@ -218,12 +218,16 @@ func (s *session) request(line []byte) ([]byte, error) {
 	s.cancel.start(budget)
 	switch mode {
 	case "open", "status", "migrate":
-		if s.active || s.db != nil || len(a) != 2 {
+		if s.active || s.db != nil || len(a) != 2 || (s.preview && mode != "open") {
 			return nil, invalid
 		}
 		steps, err := manifest(a[1])
 		if err != nil {
 			return nil, err
+		}
+		if s.preview {
+			s.db, err = openPreview(steps, s.cancel)
+			return yes, err
 		}
 		db, count, err := storage(s.dir, mode, steps, s.cancel)
 		if err != nil {
@@ -258,6 +262,11 @@ func (s *session) request(line []byte) ([]byte, error) {
 		s.failed = false
 		s.calls = 0
 		return yes, nil
+	case "trial":
+		if !s.preview || !s.active {
+			return nil, invalid
+		}
+		return s.trial(a[1:])
 	case "commit", "rollback":
 		if !s.active || len(a) != 1 {
 			return nil, invalid
@@ -320,29 +329,38 @@ func (s *session) request(line []byte) ([]byte, error) {
 	}
 }
 
+const maxFrame = 2*maxBytes + 64
+
+// The returned frame borrows the reader buffer until the next read. A nil
+// frame with no error is an oversized request, fully drained to the next LF.
+func readFrame(r *bufio.Reader) ([]byte, error) {
+	line, err := r.ReadSlice('\n')
+	if err == bufio.ErrBufferFull {
+		for err == bufio.ErrBufferFull {
+			_, err = r.ReadSlice('\n')
+		}
+		return nil, err
+	}
+	if err != nil {
+		return nil, err
+	}
+	return line[:len(line)-1], nil
+}
+
 // Keep reading one request ahead so EOF can interrupt an expensive sqlite3_step
 // via its progress handler. A partial frame at EOF is never dispatched. Drain
 // an oversized frame without allocating it and return a single null for it.
 func frames(conn net.Conn, requests chan<- []byte, done <-chan struct{}, cancel cancelFlag) {
 	defer close(requests)
 	defer cancel.stop()
-	const maxFrame = 2*maxBytes + 64
 	r := bufio.NewReaderSize(conn, maxFrame+1)
 	for {
-		line, err := r.ReadSlice('\n')
-		oversized := err == bufio.ErrBufferFull
-		for err == bufio.ErrBufferFull {
-			_, err = r.ReadSlice('\n')
-		}
+		line, err := readFrame(r)
 		if err != nil {
 			return
 		}
-		var frame []byte
-		if !oversized {
-			frame = bytes.Clone(line[:len(line)-1])
-		}
 		select {
-		case requests <- frame:
+		case requests <- bytes.Clone(line):
 		case <-done:
 			return
 		}

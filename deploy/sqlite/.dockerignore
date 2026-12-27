@@ -6,6 +6,8 @@
 !process_linux.go
 !cmd/main.go
 !protocol.go
+!preview.go
+!preview_test.go
 !storage.go
 !driver.go
 !driver.h

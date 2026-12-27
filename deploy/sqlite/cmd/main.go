@@ -12,6 +12,15 @@ import (
 )
 
 func run(args []string) (int, error) {
+	if len(args) > 0 && args[0] == "preview" {
+		if len(args) != 1 {
+			return 2, errors.New("usage: hum-sqlite preview")
+		}
+		if err := sqlite.Preview(os.Stdin, os.Stdout); err != nil {
+			return 1, err
+		}
+		return 0, nil
+	}
 	if len(args) == 0 || args[0] != "listen" {
 		return sqlite.Container(args)
 	}

@@ -2,11 +2,18 @@
 lib/hum BUILD.bazel
 lib/hum/src lib.rt dispatch.rt route.rt wire.rt view.rt http.rt bind.rt json.rt store.rt sql.rt query.rt jobs.rt openapi.rt files.rt streams.rt native.rt middleware.rt verified.rt http_tests.rt tests.rt
 lib/hum/src/openapi typed.rt
-lib/hum/src/native auth.rt command.rt control.rt live.rt login.css objects.rt persistence.rt postgres.rt sqlite.rt
+lib/hum/src/native auth.rt command.rt control.rt live.rt login.css objects.rt persistence.rt postgres.rt sqlite.rt png.rt inflate.rt multipart.rt
 lib/hum/src/native/auth account.rt digest.rt durable.rt
 lib/hum/src/native/postgres wire.rt
 lib/hum/src/query model.rt
 lib/hum/src/sql scope.rt scope_tests.rt
 lib/hum/proofs Lib.antt
 lib/hum/specs Lib.antt
-host format.sh build.sh bazel.sh accounts.sh owners.sh audit.sh audit.awk
+host format.sh build.sh bazel.sh accounts.sh owners.sh audit.sh audit.awk sandbox.sh tools.sh
+native/packages go.mod install.go manifest.go run.go source.go status.go tree.go cmd/main.go
+lib/hum_csv BUILD.bazel src/lib.rt
+lib/hum_keyset BUILD.bazel src/lib.rt
+lib/hum_selection BUILD.bazel src/lib.rt
+lib/hum_pagination BUILD.bazel src/lib.rt
+lib/hum_records BUILD.bazel src/lib.rt
+lib/hum_records/releases/alpha_10 BUILD.bazel src/lib.rt

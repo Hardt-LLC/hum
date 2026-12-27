@@ -19,7 +19,7 @@ The public demo runs the actual [Dispatch executable](https://github.com/Hardt-L
 For a shared board without a Node host, use the [native SQL starter and SQLite companion](native.html#sqlite). From a Hum checkout:
 
 ```sh
-./hum new --native --sql ../shift
+./hum new --sql ../shift
 cd ../shift
 mkdir -m 700 "$HOME/hum-dispatch-db"
 export HUM_NATIVE_SQLITE="$HOME/hum-dispatch-db"
@@ -37,14 +37,14 @@ Open `http://127.0.0.1:4317/` and add a handoff. Restart with the same directory
 Use Node 24.16+ LTS or 26.1+ and the [build prerequisites](index.html#prerequisites). With the [installed CLI](deployment.html#install), run:
 
 ```
-hum new --sql shift && cd shift
+hum new --hosted --sql shift && cd shift
 ./hum doctor
 ./hum build
 ./hum migrate
 ./hum serve
 ```
 
-From a framework checkout, `./hum new --sql ../shift` creates the same project. To work in place, use `./hum dev examples/dispatch`. The host applies pending migrations before listening, even if you skipped the explicit migration command. The standalone starter saves its database in `.hum/data/app.sqlite`. To use a new [PostgreSQL database](postgres.html#configure) instead, run `./hum add postgres` in the starter and set `HUM_DATABASE` in the environment before migrating and serving. The two databases do not synchronize.
+From a framework checkout, `./hum new --hosted --sql ../shift` creates the same project. To work in place, use `./hum dev examples/dispatch`. The host applies pending migrations before listening, even if you skipped the explicit migration command. The standalone starter saves its database in `.hum/data/app.sqlite`. To use a new [PostgreSQL database](postgres.html#configure) instead, run `./hum add postgres` in the starter and set `HUM_DATABASE` in the environment before migrating and serving. The two databases do not synchronize.
 
 Open `http://127.0.0.1:4317/`. Unlike the static preview, this page works with JavaScript disabled. On a fresh database, the first three entries are examples. Create a fourth in another terminal:
 

@@ -212,7 +212,7 @@ function diagnosticProject(t, native) {
   symlinkSync(process.execPath, join(bin, 'node'));
   const tool = (name, body) => writeFileSync(join(bin, name), '#!/bin/sh\n' + body + '\n', {mode:0o755});
   const env = {PATH:`${bin}:/usr/bin:/bin`, HOME:tmp, HUM_BAZEL_CACHE:'private-cache-value'};
-  const create = spawnSync('/bin/bash', [join(host, '../hum'), 'new', ...(native ? ['--native'] : []), '--triage', cwd], {env, encoding:'utf8'});
+  const create = spawnSync('/bin/bash', [join(host, '../hum'), 'new', ...(native ? [] : ['--hosted']), '--triage', cwd], {env, encoding:'utf8'});
   assert.equal(create.status, 0, create.stderr);
   const run = (...args) => spawnSync('/bin/bash', ['./hum', ...args], {cwd, env, encoding:'utf8'});
   return {cwd, env, tool, run};

@@ -1,6 +1,6 @@
 # CLI and deployment
 
-Create a project with `hum`. Run the app and check your changes with `./hum` inside its folder.
+Create a project with `hum`. Inside the project folder, use the installed `hum` or the project’s `./hum` launcher.
 
 ## Install Hum {#install}
 
@@ -27,7 +27,7 @@ If you have a separate archive, check it with the CLI from the same build **befo
 
 ```sh
 hum --version
-hum verify hum-triage.tar.gz
+hum verify hum-native-triage.tar.gz
 ```
 
 Keep the original filename. The command compares the entire archive with the copy inside the CLI and prints the matching version and digest. A mismatch may mean the download changed or came from another build. Stop and create a fresh project with `hum new` instead. Do not trust a checksum supplied by an unknown sender.
@@ -43,22 +43,22 @@ cd board
 ./hum dev
 ```
 
-Open `http://127.0.0.1:4317/` and [add a task](http.html#start). Stop with Ctrl+C. On Linux, if restrictive permissions prevent the build container reading your files, generate inside a private parent directory with `(umask 022; hum new --server board)`. Keep credentials outside the project.
+Open `http://127.0.0.1:4317/` and [add a task](native.html#board). Stop with Ctrl+C. On Linux, if restrictive permissions prevent the build container reading your files, generate inside a private parent directory with `(umask 022; hum new --server board)`. Keep credentials outside the project.
 
-- [Browse starters](../index.html#examples) for the command and download that match your app. For a private inbox, use the [current starter and its checked preview](index.html#private) instead of `dev`.
-- For [native projects](native.html#project), use `--native`. A native listener can run without Node. Use `./hum pack` to export a [Linux executable](native.html#pack) or `./hum release --native` for a [minimal image](native.html#image).
-- For [PostgreSQL](postgres.html#configure), add `--postgres` to a hosted `--api`, `--sql`, `--jobs`, `--fieldnotes`, `--oncall` or `--triage` project. Restore the adapter and set `HUM_DATABASE` before starting. Creating the project doesn’t connect to the database.
+- [Browse starters](../index.html#examples) for the command and download that match your app. For a private inbox, use the [current starter and its checked preview](index.html#private); unconfigured native Triage selects this preview on `hum dev`.
+- Projects are [native by default](native.html#project); `--native` is still accepted. Use `hum new --hosted` or `hum generate --hosted` for legacy Node recipes. Put `--hosted` first, before starter options or `resource` / `models`. A native listener can run without Node. Use `./hum pack` to export a [Linux executable](native.html#pack) or `./hum release --native` for a [minimal image](native.html#image).
+- For [PostgreSQL](postgres.html#configure), put `--hosted` first and add `--postgres` to a `--api`, `--sql`, `--jobs`, `--fieldnotes`, `--oncall` or `--triage` project. Restore the adapter and set `HUM_DATABASE` before starting. Creating the project doesn’t connect to the database.
 
 ## Work on a local app {#cli}
 
 Run these commands in the project folder. Most default to `app` in a starter and `examples/desk` in the framework checkout. Check the [prerequisites](index.html#prerequisites) before the first build.
 
 `./hum doctor`
-: Check the tools and actual build mode without pulling an image or connecting to your database. Docker builds have network access, read the whole workspace and write to the build cache. Only the preview app worker runs without networking. With `HUM_LOCAL_RATTLE` set, both run as your user instead. Use `hum doctor --native` to check a native build environment.
+: Check the tools and actual build mode without pulling an image or connecting to your database. The default Docker build can access the network, read the whole workspace and write to the build cache. Keep secrets outside the project. A manually configured local compiler runs as your user. Use `hum doctor --native` to check a native build environment.
 `./hum preview`
-: Start the [private inbox preview](triage.html#preview) with temporary accounts and data. Only available for hosted Triage and the Hum checkout.
+: Start the [private inbox preview](triage.html#preview) with temporary accounts and data. Use `./hum preview --check` to run the nine access and rollback checks without leaving a server running.
 `./hum dev [package] [port]`
-: Build and serve locally. Sign-in is off by default. Never use this as a fallback for a failed private preview.
+: Build and serve locally. Unconfigured native Triage selects its disposable sign-up preview. Other apps may allow anonymous requests. Never use this as a fallback for a failed private preview.
 `./hum watch [package] [port]`
 : Rebuild on save. After a failed check the last working version can still be running. Fix the error in the terminal and wait for a successful check before refreshing.
 `./hum fmt [package] --check`
@@ -86,15 +86,15 @@ The audit looks for common literal credentials, sensitive logging, request echoe
 
 ## Test your changes {#tests}
 
-Run `./hum test` in the starter. It builds the app, checks the library and runs the project’s tests when present. For a server, adapt the [HTTP test](http.html#testing) alongside your routes. For the inbox, `./hum preview --check` tests sample accounts without keeping a server running. Require a successful exit and `ok: true`.
+Run `./hum test` in the starter. It builds the app, checks the library and runs the project’s tests when present. Native tests run without Node or npm; in the framework checkout use `./hum test native` for focused native checks. For a hosted server, adapt the [HTTP test](http.html#testing) alongside your routes. For the inbox, `./hum preview --check` tests sample accounts without keeping a server running. Require a successful exit and `ok: true`.
 
 Add `--ci` when creating a project, for example `hum new --api --ci records`, to include a GitHub Actions workflow. It checks pushes to `main` and manual runs, not unreviewed pull requests. It does not deploy your app.
 
 ## Generate a database app {#generate}
 
-- [One resource](first-app.html#generate-resource): `hum generate resource tickets title:text priority:integer active:bool --dry-run`. Remove `--dry-run` to create the project.
-- [Related models](first-app.html#generate-models): `hum generate models tracker models.json`. Add `--admin` for [role-protected screens](first-app.html#admin) or `--native` for a [native API](native.html#models). The native planner needs a build even for a preview.
-- [Add fields](first-app.html#update-models): from the project’s parent, run `hum generate models tracker next.json --update`. Review the plan before adding `--apply`. This edits files, not the database. Use `--previous` only to adopt an unmodified hosted project without a manifest.
+- [One resource](native.html#resource): `hum generate resource tickets title:text priority:integer active:bool --dry-run`. Remove `--dry-run` to create the project.
+- [Related models](native.html#models): `hum generate models tracker models.json`. Add `--admin` for [role-protected screens](native.html#models). The native planner needs a build even for a preview.
+- [Add fields](native.html#models): from the project’s parent, run `hum generate models tracker next.json --update`. Review the plan before adding `--apply`. This edits files, not the database. For a hosted project, use `hum generate --hosted models` instead; its `--previous` option adopts an unmodified hosted project without a manifest.
 
 ## Manage dependencies and data {#dependencies}
 
@@ -113,7 +113,7 @@ Add `--ci` when creating a project, for example `hum new --api --ci records`, to
 
 > Hum is experimental. Don’t expose it to the public internet or use it for production. [Rattle’s security limitations](https://github.com/anthropics/rattle#security-considerations) still apply. Use a trusted build machine and keep secrets outside the workspace.
 
-From a hosted task server starter, install the adapters you need and run `./hum release app hum-server:local`. From a checkout use `./hum release examples/server hum-server:local`. The image includes the app, host, assets and pinned runtime adapters. The app and host share a container and user ID.
+From a hosted task server starter (`hum new --hosted --server board`), install the adapters you need and run `./hum release app hum-server:local`. From a checkout use `./hum release examples/server hum-server:local`. The image includes the app, host, assets and pinned runtime adapters. The app and host share a container and user ID.
 
 Use x86-64-v3 Linux with Docker Engine 25+ and Compose v2 on the target. Transfer the reviewed image through a trusted registry if needed. Keep one instance per SQLite database. The default server stores its snapshot in `/var/lib/hum/app.sqlite` on `app_data`.
 

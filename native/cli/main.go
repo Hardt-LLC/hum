@@ -12,13 +12,18 @@ import (
 	"syscall"
 	"time"
 
+	"hum/packages"
+	"hum/preview"
 	"hum/sqlite"
 )
 
-const usage = "usage: hum new --native [--STARTER] [--dry-run] NAME | new --list | doctor | build | check | test | pack DEST | dev [PORT] | serve [PORT] | routes [--json] | openapi | migrate [--manifest|--plan|--status|--check] | backup FILE | restore FILE | account ... | --version"
+const usage = "usage: hum new [--native] [--STARTER] [--dry-run] NAME | new --list | doctor | build | check | test | pack DEST | dev [PORT] | serve [PORT] | preview [--check] | routes [--json] | openapi | migrate [--manifest|--plan|--status|--check] | backup FILE | restore FILE | account ... | package ... | --version"
 
 func main() {
 	if err := run(os.Args[1:]); err != nil {
+		if errors.Is(err, packages.ErrStatus) {
+			os.Exit(1)
+		}
 		fmt.Fprintln(os.Stderr, "hum:", err)
 		var child *exec.ExitError
 		if errors.As(err, &child) {
@@ -42,7 +47,7 @@ func run(args []string) error {
 		if len(args) != 0 {
 			return errors.New(usage)
 		}
-		fmt.Println("v0.1.0-alpha.32")
+		fmt.Println("v0.1.0-alpha.34")
 		return nil
 	case "--help", "help":
 		if len(args) != 0 {
@@ -52,6 +57,19 @@ func run(args []string) error {
 		return nil
 	case "account":
 		return account(args)
+	case "package":
+		return packages.Run(args)
+	case "preview":
+		dir, err := os.Executable()
+		if err != nil {
+			return err
+		}
+		if _, configured := os.LookupEnv("HUM_SANDBOX_SQLITE"); !configured {
+			if err := os.Setenv("HUM_SANDBOX_SQLITE", filepath.Join(filepath.Dir(dir), "hum-sqlite")); err != nil {
+				return err
+			}
+		}
+		return preview.Run(args)
 	case "doctor", "build", "check", "test":
 		if len(args) != 0 {
 			return errors.New(usage)

@@ -4,11 +4,11 @@ Use a sample workspace to report an issue, hand it to a teammate and check a cha
 
 ## Open a disposable preview {#preview}
 
-Triage is Hum’s team inbox starter. [Install Hum](deployment.html#install) and run `hum new --triage inbox`. Open the new `inbox` folder with your agent and ask: “Run `./hum doctor` and `./hum preview`. Give me the local sign-up link.” If a check fails, fix the cause; do not disable sign-in or use an old build.
+Triage is Hum’s team inbox starter. [Install Hum](deployment.html#install) and run `hum new --triage inbox`. Run `cd inbox` and `hum dev`, or ask your coding agent to run `./hum preview` in the new folder. The native preview checks access and rollback with a separate SQLite driver, then prints a random `http://hum-PORT.localhost:PORT` sign-up link. The forms work without JavaScript. If using the [native starter archive](../hum-native-triage.tar.gz), [verify it before unpacking](deployment.html#verify). If a check fails, fix the cause; do not disable sign-in or use an old build.
 
 Open the printed link and choose **Create an account**. Use a throwaway username and password. **Your workspaces** starts empty: the checks use their own workspaces, not yours. Anyone on this computer can create a test account, but that does not admit them to your team.
 
-The preview does not use your configured accounts or database. Stop it with `Ctrl+C`: the accounts, workspaces, invitations and issues from this run are discarded. Your project edits stay on disk. For a local inbox that survives a restart, use the [hosted setup](#start) instead.
+The preview does not use your configured accounts or database. Stop it with `Ctrl+C`: the accounts, workspaces, invitations and issues from this run are discarded. Your project edits stay on disk. For a local inbox that survives a restart, use [native keys and persistent storage](#native), or the [hosted setup](#start) for persistent local registration.
 
 ## Report and assign an issue {#workflow}
 
@@ -100,7 +100,7 @@ Use invented values. Hum rejects common credential names and formats but cannot 
 
 ## Keep an inbox with hosted accounts {#start}
 
-Choose the hosted starter if people should register their own accounts. From a Hum checkout, generate a project with `./hum new --triage ../team-inbox`. In that generated project, or in the unpacked hosted starter, run:
+Choose the hosted starter if people should register their own accounts. From a Hum checkout, generate a project with `./hum new --hosted --triage ../team-inbox`. In that generated project, or in the unpacked hosted starter, run:
 
 ```sh
 HUM_ACCOUNTS=.hum/data/accounts.sqlite ./hum dev
@@ -110,8 +110,7 @@ Open `http://hum-4317.localhost:4317/` and register. Use that dedicated hostname
 
 ## Use provisioned keys with the native API {#native}
 
-Choose native Triage if an operator will provision a key for each client instead of offering public signup. From a checkout, run `./hum new --native --triage ../team-inbox`, then enter the generated project. For a new persistent [SQLite inbox](native.html#sqlite), run these commands on the trusted host:
-
+For an inbox that survives restarts without Node, provision a native key for each client. Unlike the throwaway preview, this mode does not offer open registration. From a checkout, run `./hum new --triage ../team-inbox`, then enter the generated project. For a new persistent [SQLite inbox](native.html#sqlite), run these commands on the trusted host:
 ```sh
 private=$(mktemp -d "$HOME/triage-private.XXXXXXXX")
 keys="$private/native.keys"

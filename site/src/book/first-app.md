@@ -4,16 +4,16 @@ Run the starter counter, then change one click from one point to two.
 
 ## Start the counter {#package}
 
-[Install Hum](deployment.html#install) and check the [build prerequisites](index.html#prerequisites). Create your project in a new folder:
+[Install Hum](deployment.html#install) and check the [build prerequisites](index.html#prerequisites). This walkthrough uses the hosted live counter and watcher, which need Node.js. For a native HTTP counter, use `hum new score`, then `cd score` and `hum dev`. For the live counter, run:
 
 ```sh
-hum new score && cd score
+hum new --hosted score && cd score
 ```
 
 If you have the full Hum checkout, use this instead, from its root:
 
 ```sh
-./hum new ../score && cd ../score
+./hum new --hosted ../score && cd ../score
 ```
 
 From `score`, start the watcher and leave it running:
@@ -53,11 +53,11 @@ Save the file. When the terminal prints **Checked app**, refresh the page. Click
 
 ## Generate a tickets API {#generate-resource}
 
-Use an installed `hum` from the directory that should contain the new project, or use `./hum` from the full checkout. The hosted SQLite examples need Node 24.16+ LTS or 26.1+. For a project without Node, use the [native resource generator](native.html#resource).
+Use an installed `hum` from the directory that should contain the new project, or use `./hum` from the full checkout. The hosted SQLite examples need Node 24.16+ LTS or 26.1+. For projects without Node, use the [native resource](native.html#resource) or [native model generator](native.html#models).
 
 ```sh
-hum generate resource tickets title:text priority:integer active:bool --ci --dry-run
-hum generate resource tickets title:text priority:integer active:bool --ci
+hum generate --hosted resource tickets title:text priority:integer active:bool --ci --dry-run
+hum generate --hosted resource tickets title:text priority:integer active:bool --ci
 cd tickets
 ./hum test
 ./hum watch
@@ -112,7 +112,7 @@ Stop any server on port 4317. In the directory where you want a new project, sav
 ```
 
 ```sh
-hum generate models tracker schema.json --ci
+hum generate --hosted models tracker schema.json --ci
 cd tracker
 ./hum test
 ./hum watch
@@ -134,7 +134,7 @@ A missing parent returns `409`. Before deleting a project, delete or reassign it
 Stop the previous watcher. From the directory containing [schema.json](#generate-models), generate a separate project and issue a local operator key:
 
 ```sh
-hum generate models office schema.json --admin --ci
+hum generate --hosted models office schema.json --admin --ci
 cd office
 ./hum test
 keys=$(mktemp -d)/keys
@@ -167,7 +167,7 @@ To give existing tasks priority 0 and let each task have notes, save the complet
 Preview from that directory with the current generator:
 
 ```sh
-hum generate models tracker next.json --update
+hum generate --hosted models tracker next.json --update
 ```
 
 The preview neither writes files nor opens a database. Review the defaults and page limits: clients requesting more than the new maximum receive `400`. Updates can add models, indexes and scalar fields. New scalar fields on an existing model require literal defaults even on an empty database. Keep existing models, fields, types, indexes and configured roles; you cannot add a required reference to an existing table. An update does not upgrade the embedded framework.
@@ -177,7 +177,7 @@ For CI, add `--check`: exit `0` means up to date, `2` means changes are pending,
 Commit or back up the project, stop its watcher and pause other file writers. Then apply the file changes:
 
 ```sh
-hum generate models tracker next.json --update --apply
+hum generate --hosted models tracker next.json --update --apply
 cd tracker
 ```
 

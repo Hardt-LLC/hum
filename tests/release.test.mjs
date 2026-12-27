@@ -240,7 +240,7 @@ test('guarded rollback requires the predecessor’s exact approval after a real 
   const run = (cwd, command, ...args) => execFileSync(command, args, {cwd, encoding:'utf8', stdio:'pipe'}).trim();
   async function build(version, model, ...flags) {
     await writeFile(schema, JSON.stringify({models:[model]}));
-    run(work, cli, 'generate', 'models', 'tracker', schema, ...flags);
+    run(work, cli, 'generate', '--hosted', 'models', 'tracker', schema, ...flags);
     run(project, './hum', 'release', 'app', `${tag}:${version}`);
     return run(work, 'docker', 'image', 'inspect', '-f', '{{.Id}}', `${tag}:${version}`);
   }

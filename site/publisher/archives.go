@@ -173,7 +173,7 @@ func archives(output, stage string, assets, chapters []string) {
 	var catalog starterCatalog
 	check(json.Unmarshal(read("host/starters.json"), &catalog))
 	template := append(fileList("host/native.files"), fileList("host/hosted.files")...)
-	cli := inputSet(append(append([]string{}, template...), catalog.CLI...))
+	cli := inputSet(append(append(fileList("host/preview.files"), template...), catalog.CLI...))
 	for name, app := range catalog.Apps {
 		for _, file := range appFiles(app) {
 			path := filepath.Join("examples", name, file)

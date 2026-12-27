@@ -30,7 +30,7 @@ function audit(cwd, status, ...args) {
 }
 
 test('an inbox audits offline on both transports and reports the package actually checked', t => {
-  for (const args of [['--triage'], ['--native','--triage']]) {
+  for (const args of [['--hosted','--triage'], ['--triage']]) {
     const cwd = project(t, ...args);
     const report = audit(cwd, 0);
     assert.equal(report.package, 'app');
@@ -163,7 +163,7 @@ fn bad(req: &Request) -> Response {
 });
 
 test('Triage cannot lose its default guard, owner restriction or membership scope unnoticed', t => {
-  const cwd = project(t, '--triage');
+  const cwd = project(t, '--hosted', '--triage');
   const file = join(cwd, 'app/src/main.rt');
   const source = readFileSync(file, 'utf8');
   writeFileSync(file, source.replace('app.provide_route("workspace"', '// app.provide_route("workspace"')

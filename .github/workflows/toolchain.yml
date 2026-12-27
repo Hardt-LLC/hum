@@ -1,0 +1,68 @@
+name: Check the isolated Linux toolchain
+
+# Exercise the real multi-gigabyte installation once on a trusted topic branch,
+# not for application changes or again after the same tree lands on main.
+on:
+  push:
+    branches-ignore: [main]
+    paths:
+      - .github/workflows/toolchain.yml
+      - host/sandbox.sh
+      - host/bazel.sh
+      - host/build.sh
+      - native/relay/**
+      - native/portable/setup.go
+      - native/toolchain/**
+      - tests/native-sandbox.sh
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: toolchain-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  isolated:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Prepare an unprivileged compiler host
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends bubblewrap apparmor
+          # Noble restricts user namespace creation. Permit that prerequisite
+          # only for the named CI processes, never by changing a system sysctl
+          # or attaching a profile to an executable on the runner.
+          sudo apparmor_parser -a <<'PROFILE'
+          abi <abi/4.0>,
+          profile hum-ci-userns flags=(unconfined) {
+            userns,
+          }
+          PROFILE
+          bash site/build.sh --cli "$RUNNER_TEMP/dist"
+          mkdir -m 700 "$RUNNER_TEMP/home"
+          HOME="$RUNNER_TEMP/home" sh "$RUNNER_TEMP/dist/install.sh" --offline "$RUNNER_TEMP/dist"
+          echo "$RUNNER_TEMP/home/.local/bin" >> "$GITHUB_PATH"
+      - name: Check namespace, socket and build-input isolation
+        run: HUM_SANDBOX_RELAY="$(command -v hum)" aa-exec -p hum-ci-userns -- bash tests/native-sandbox.sh
+      - name: Resolve the pinned toolchain outside the project
+        run: |
+          export HOME="$RUNNER_TEMP/home"
+          cd "$RUNNER_TEMP"
+          aa-exec -p hum-ci-userns -- hum toolchain install
+          hum toolchain status
+      - name: Prove and exercise a fresh inbox without Docker
+        env:
+          DOCKER_HOST: unix:///nonexistent/hum-test
+        run: |
+          export HOME="$RUNNER_TEMP/home"
+          hum new --triage "$RUNNER_TEMP/inbox"
+          cd "$RUNNER_TEMP/inbox"
+          aa-exec -p hum-ci-userns -- hum doctor
+          aa-exec -p hum-ci-userns -- hum preview --check > "$RUNNER_TEMP/roles.json"
+          jq -e '.ok and (.checks | length == 9)' "$RUNNER_TEMP/roles.json"

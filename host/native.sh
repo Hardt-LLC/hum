@@ -65,7 +65,10 @@ else stamp=(-c '%d:%i:%s:%y:%z:%N'); fi
 inputs() {
     # Record the link itself and the target of a linked file. Do not walk
     # linked directories or read device and FIFO contents.
-    find "$package" lib hum MODULE.bazel .bazelrc .bazelversion \
+    local inputs=("$package" lib hum MODULE.bazel .bazelrc .bazelversion)
+    if [[ -e hum_packages || -L hum_packages ]]; then inputs+=(hum_packages); fi
+    if [[ -e hum-packages.lock || -L hum-packages.lock ]]; then inputs+=(hum-packages.lock); fi
+    find "${inputs[@]}" \
         -exec stat "${stamp[@]}" {} + -type l -exec stat -L "${stamp[@]}" {} \; | LC_ALL=C sort | cksum
 }
 last=''

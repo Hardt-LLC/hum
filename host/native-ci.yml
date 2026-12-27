@@ -19,5 +19,9 @@ jobs:
           persist-credentials: false
       - run: ./hum audit
       - run: ./hum doctor
+      - if: hashFiles('hum-packages.lock') != ''
+        run: ./hum package restore
       - run: ./hum test
       - run: ./hum routes
+      - if: hashFiles('host/preview.sh') != ''
+        run: ./hum preview --check

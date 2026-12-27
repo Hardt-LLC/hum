@@ -16,13 +16,13 @@ const DIRECTORY: i32 = 0o200000;
 // 1,024 objects of at most 64 KiB bound both inodes and bytes. None means a
 // removal failed and the volume must be reconciled before another request.
 const LIMIT: usize = 1024;
-pub(super) struct Store { directory: File, root: String, count: Mutex<Option<usize>> }
+pub(super) struct Store { directory: File, root: String, count: Mutex<Option<usize>>, pub(super) illustrations: bool }
 
 fn valid_id(id: &str) -> bool {
     id.len() == 32 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-fn filename(root: &str, id: &str) -> String { format!("{}/hum-{}.blob", root, id) }
+fn filename(root: &str, id: &str, png: bool) -> String { format!("{}/hum-{}.{}", root, id, if png { "png" } else { "blob" }) }
 
 fn readable(meta: &Metadata) -> bool {
     meta.is_file() && meta.nlink() == 1 && meta.uid() as isize == linux::geteuid() &&
@@ -43,11 +43,13 @@ impl Store {
         for entry in fs::read_dir(root)? {
             let name = entry?.file_name();
             let name = std::str::from_utf8(name.as_os_str().as_bytes()).map_err(|_| invalid())?;
-            let id = name.strip_prefix("hum-").and_then(|n| n.strip_suffix(".blob")).ok_or_else(invalid)?;
-            if count == LIMIT || !valid_id(id) || !readable(&fs::symlink_metadata(filename(root, id).as_str())?) { return Err(invalid()); }
+            let (id, ext) = name.strip_prefix("hum-").and_then(|n| n.split_once('.')).ok_or_else(invalid)?;
+            if count == LIMIT || !matches!(ext, "png" | "blob") || !valid_id(id) ||
+                !readable(&fs::symlink_metadata(filename(root, id, ext == "png").as_str())?) { return Err(invalid()); }
+            if ext == "png" && !matches!(fs::symlink_metadata(filename(root, id, false).as_str()), Err(e) if e.kind() == io::ErrorKind::NotFound) { return Err(invalid()); }
             count += 1;
         }
-        let store = Self { directory, root: root.to_string(), count: Mutex::new(Some(count)) };
+        let store = Self { directory, root: root.to_string(), count: Mutex::new(Some(count)), illustrations: false };
         store.private()?;
         store.directory.sync_all()?;
         Ok(store)
@@ -63,13 +65,13 @@ impl Store {
     }
 
     #[unconfined]
-    fn save(&self, upload: &Incoming<'_>) -> Result<(), u16> {
+    fn save(&self, id: &str, bytes: &[u8], png: bool) -> Result<(), u16> {
         self.private().map_err(|_| 503u16)?;
         let mut count = self.count.lock().unwrap();
         let current = (*count).ok_or(503u16)?;
         if current == LIMIT { return Err(507); }
         let mut clean = true;
-        if self.install(upload, &mut clean).is_err() {
+        if self.install(id, bytes, png, &mut clean).is_err() {
             if !clean { *count = None; }
             return Err(503);
         }
@@ -78,14 +80,17 @@ impl Store {
     }
 
     #[unconfined]
-    fn install(&self, upload: &Incoming<'_>, clean: &mut bool) -> io::Result<()> {
-        let target = filename(&self.root, &upload.id);
-        let stage = format!("{}/.hum-{}.part", self.root, upload.id);
+    fn install(&self, id: &str, bytes: &[u8], png: bool, clean: &mut bool) -> io::Result<()> {
+        let target = filename(&self.root, id, png);
+        if !matches!(fs::symlink_metadata(filename(&self.root, id, !png).as_str()), Err(e) if e.kind() == io::ErrorKind::NotFound) {
+            return Err(io::Error::new(io::ErrorKind::AlreadyExists, "Object identifier already in use"));
+        }
+        let stage = format!("{}/.hum-{}.part", self.root, id);
         let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(stage.as_str())?;
         let prepared = (|| {
             let meta = file.metadata()?;
             if !readable(&meta) || meta.len() != 0 { return Err(io::Error::new(io::ErrorKind::InvalidData, "Invalid object staging file")); }
-            file.write_all(upload.bytes)?;
+            file.write_all(bytes)?;
             file.sync_all()?;
             file.close()?;
             // The destination must not already exist. Never overwrite an older
@@ -98,32 +103,33 @@ impl Store {
         }
         if let Err(error) = fs::remove_file(stage.as_str()).and_then(|_| self.directory.sync_all()) {
             *clean = false;
-            let _ = self.unlink(&upload.id);
+            let _ = self.unlink(id, png);
             return Err(error);
         }
         Ok(())
     }
 
     #[unconfined]
-    fn unlink(&self, id: &str) -> io::Result<()> {
-        fs::remove_file(filename(&self.root, id).as_str())?;
+    fn unlink(&self, id: &str, png: bool) -> io::Result<()> {
+        fs::remove_file(filename(&self.root, id, png).as_str())?;
         self.directory.sync_all()
     }
 
     #[unconfined]
-    fn discard(&self, id: &str) -> bool {
+    fn discard(&self, id: &str, png: bool) -> bool {
         let mut count = self.count.lock().unwrap();
-        if self.unlink(id).is_err() { *count = None; return false; }
+        if self.unlink(id, png).is_err() { *count = None; return false; }
         if let Some(n) = *count { *count = Some(n - 1); }
         true
     }
 
     #[unconfined]
-    fn download(&self, id: &str, head_only: bool) -> Result<Download, u16> {
+    fn download(&self, id: &str, head_only: bool, inline: bool) -> Result<Download, u16> {
         if !valid_id(id) { return Err(404); }
         if self.count.lock().unwrap().is_none() { return Err(503); }
         self.private().map_err(|_| 503u16)?;
-        let path = filename(&self.root, id);
+        // Generic download routes cannot double as alternate paths to private illustrations.
+        let path = filename(&self.root, id, inline);
         let lookup = |e: io::Error| if e.kind() == io::ErrorKind::NotFound { 404u16 } else { 503u16 };
         let listed = fs::symlink_metadata(path.as_str()).map_err(lookup)?;
         if !readable(&listed) { return Err(404); }
@@ -131,11 +137,12 @@ impl Store {
         let meta = file.metadata().map_err(|_| 503u16)?;
         if !readable(&meta) || meta.dev() != listed.dev() || meta.ino() != listed.ino() || meta.len() != listed.len() { return Err(404); }
         let length = meta.len() as usize;
-        let bytes = if head_only { Vec::new() } else {
+        let bytes = if head_only && !inline { Vec::new() } else {
             let mut bytes = vec![0; length];
             file.read_exact(&mut bytes).map_err(|_| 503u16)?;
             if file.read(&mut [0; 1]).map_err(|_| 503u16)? != 0 { return Err(503); }
-            bytes
+            if inline && !matches!(super::png::raster(&bytes), Ok(None)) { return Err(404); }
+            if head_only { Vec::new() } else { bytes }
         };
         file.close().map_err(|_| 503u16)?;
         Ok(Download { length, bytes })
@@ -148,14 +155,20 @@ struct Incoming<'a> { id: String, metadata: String, bytes: &'a [u8] }
 
 impl<'a> Incoming<'a> {
     #[unconfined]
-    fn new(bytes: &'a [u8]) -> Result<Self, u16> {
+    fn new(part: super::multipart::Part<'a>) -> Result<Self, u16> {
         let mut random = [0u8; 16];
         if linux::getrandom(&mut random, 1) != 16 { return Err(503); }
         let hex = b"0123456789abcdef";
         let mut id = String::with_capacity(32);
         for b in random { id.push(hex[(b >> 4) as usize] as char); id.push(hex[(b & 15) as usize] as char); }
-        let metadata = format!("{{\"id\":\"{}\",\"name\":\"\",\"content_type\":\"{}\",\"size\":{}}}", id, BINARY, bytes.len());
-        Ok(Self { id, metadata, bytes })
+        let mut metadata = String::with_capacity(88 + part.name.len() + part.media.len());
+        metadata.push_str("{\"id\":\""); metadata.push_str(&id); metadata.push_str("\",\"name\":");
+        crate::json::write_string(&mut metadata, part.name);
+        metadata.push_str(",\"content_type\":\"");
+        for b in part.media.bytes() { metadata.push(b.to_ascii_lowercase() as char); } // Validated MIME tokens.
+        use std::fmt::Write as FmtWrite;
+        write!(&mut metadata, "\",\"size\":{}}}", part.bytes.len()).unwrap();
+        Ok(Self { id, metadata, bytes: part.bytes })
     }
 }
 
@@ -164,34 +177,46 @@ impl<'a> Incoming<'a> {
 pub(super) struct Transfer<'a> {
     store: &'a Store,
     upload: Option<Incoming<'a>>,
-    saved: Cell<bool>,
+    saved: Cell<Option<bool>>, // None, or the extension of the object prepared by this request.
     uncertain: Cell<bool>,
     download: Cell<Option<Download>>,
 }
 
 impl<'a> Transfer<'a> {
     #[unconfined]
-    pub(super) fn new(store: &'a Store, bytes: Option<&'a [u8]>) -> Result<Self, u16> {
-        let upload = match bytes { Some(bytes) => Some(Incoming::new(bytes)?), None => None };
-        Ok(Self { store, upload, saved: Cell::new(false), uncertain: Cell::new(false), download: Cell::new(None) })
+    pub(super) fn new(store: &'a Store, part: Option<super::multipart::Part<'a>>) -> Result<Self, u16> {
+        let upload = match part { Some(part) => Some(Incoming::new(part)?), None => None };
+        Ok(Self { store, upload, saved: Cell::new(None), uncertain: Cell::new(false), download: Cell::new(None) })
     }
 
     pub(super) fn metadata(&self) -> Option<&str> { self.upload.as_ref().map(|u| u.metadata.as_str()) }
 
     #[unconfined]
-    pub(super) fn prepare(&self, method: &str, response: Response) -> Response {
-        if response.kind() == "upload" {
+    pub(super) fn prepare(&self, method: &str, mut response: Response) -> Response {
+        let png = matches!(response.kind(), "png-upload" | "png-redirect" | "png");
+        if png && !self.store.illustrations { return Response::error(501, "Native illustrations are disabled"); }
+        if matches!(response.kind(), "upload" | "png-upload" | "png-redirect") {
             if !matches!(method, "POST" | "PUT" | "PATCH") { return Response::error(405, "Saving requires POST, PUT or PATCH"); }
             let Some(upload) = &self.upload else { return Response::error(400, "Expected a binary upload"); };
-            match self.store.save(upload) {
+            let clean = if png {
+                match super::png::raster(upload.bytes) { Ok(clean) => clean, Err(()) => return Response::error(422, "Invalid or unsupported PNG image") }
+            } else { None };
+            match self.store.save(&upload.id, clean.as_ref().map(Vec::as_slice).unwrap_or(upload.bytes), png) {
                 Ok(()) => {},
                 Err(507) => return Response::error(507, "Object store is full"),
                 Err(_) => return Response::error(503, "Cannot save object"),
             }
-            self.saved.set(true);
+            self.saved.set(Some(png));
+            if png {
+                // All prepared saves take the same lost-COMMIT path. Carry the local
+                // redirect and conflict page until SQL commits or rolls back.
+                let mut prepared = Response::new(response.status(), "upload", response.body().to_string());
+                prepared.conflict = response.conflict.take();
+                return prepared;
+            }
         } else {
             if !matches!(method, "GET" | "HEAD") { return Response::error(405, "Downloads require GET or HEAD"); }
-            match self.store.download(response.body(), method == "HEAD") {
+            match self.store.download(response.body(), method == "HEAD", png) {
                 Ok(download) => self.download.set(Some(download)),
                 Err(404) => return Response::error(404, "File not found"),
                 Err(_) => return Response::error(503, "Cannot read object"),
@@ -204,16 +229,19 @@ impl<'a> Transfer<'a> {
 
     #[unconfined]
     pub(super) fn finish(self, response: Response) -> (Response, Option<Download>) {
-        if self.saved.get() {
+        if let Some(png) = self.saved.get() {
             let upload = self.upload.unwrap();
-            if response.kind() == "upload" { return (Response::new(201, "json", upload.metadata), None); }
+            if response.kind() == "upload" {
+                if response.status() == 303 { return (Response::redirect(response.body()), None); }
+                return (Response::new(201, "json", upload.metadata), None);
+            }
             // A lost SQL session can mean COMMIT succeeded. Keep its immutable
             // object for reconciliation, just as on a crash after prepare.
-            if !self.uncertain.get() && !self.store.discard(&upload.id) {
+            if !self.uncertain.get() && !self.store.discard(&upload.id, png) {
                 return (Response::error(503, "Reconcile native object storage before restarting"), None);
             }
         }
-        if response.kind() == "download" { return (response, self.download.take()); }
+        if matches!(response.kind(), "download" | "png") { return (response, self.download.take()); }
         (response, None)
     }
 }

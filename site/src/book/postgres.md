@@ -6,7 +6,7 @@ A SQL router can use a dedicated PostgreSQL database instead of a SQLite file. I
 
 This section covers the Node host. Without Node, use [a private local socket](native.html#postgres), [loopback TCP for a disposable database](native.html#postgres-tcp), or [the native TLS connector](#native-tls) below.
 
-In a standalone project, run `./hum add postgres`. In a framework checkout, run `npm ci --ignore-scripts`. SQLite-only applications do not need the `pg` driver. Use a supported PostgreSQL server and a dedicated database owned by an application role, not a superuser or an account shared with other apps. For example, as an administrator in `psql`:
+In a standalone hosted project, run `./hum add postgres`, or generate it with `hum new --hosted --sql --postgres shift`. In a framework checkout, run `npm ci --ignore-scripts`. SQLite-only applications do not need the `pg` driver. Use a supported PostgreSQL server and a dedicated database owned by an application role, not a superuser or an account shared with other apps. For example, as an administrator in `psql`:
 
 ```sql
 CREATE ROLE hum_app LOGIN;

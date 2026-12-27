@@ -23,10 +23,10 @@ To reverse part of an expense, read `GET /entries/:id` and submit the quoted bal
 
 ## Build a versioned records API {#records}
 
-Start a standalone service with the [installed generator](deployment.html#install), or use `./hum new` from a checkout. Omit `--ci` to create the app, local package and tests without the optional CI workflow.
+For a native service, use `hum new --api records` and configure [SQLite](native.html#sqlite) or [PostgreSQL](native.html#postgres). The following walkthrough uses hosted HTTP tests and the hosted database adapter. Start a standalone service with the [installed generator](deployment.html#install), or use `./hum new` from a checkout. Omit `--ci` to create the app, local package and tests without the optional CI workflow.
 
 ```
-hum new --api --ci records
+hum new --hosted --api --ci records
 cd records
 ./hum test
 ./hum dev
@@ -256,7 +256,7 @@ The builder rejects foreign columns, duplicate projections or assignments, empty
 
 ## Query a generated collection {#generated-queries}
 
-A project created with `hum generate models` keeps its ordinary CRUD routes and adds read-only query routes. Open `/docs` for the fields, references and page limits of your own collections. For example, suppose `tasks` declares `title:text`, `done:bool`, `points:integer` and `project_id:ref:projects`:
+A project created with `hum generate --hosted models` keeps its ordinary CRUD routes and adds read-only query routes. Open `/docs` for the fields, references and page limits of your own collections. For example, suppose `tasks` declares `title:text`, `done:bool`, `points:integer` and `project_id:ref:projects`:
 
 ```sh
 base=http://127.0.0.1:4317

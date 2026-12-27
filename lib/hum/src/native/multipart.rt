@@ -1,0 +1,85 @@
+//! Exactly one form-data part named file. No preamble, epilogue, nested fields
+//! or transfer encodings. The filename is display metadata, never a path.
+use super::objects::BINARY;
+pub(super) const FORM: &str = "multipart/form-data";
+pub(super) fn boundary(params: &str) -> Option<&str> {
+    let (key, raw) = params.trim().split_once('=')?;
+    if !key.trim().eq_ignore_ascii_case("boundary") { return None; }
+    let raw = raw.trim();
+    let quoted = raw.starts_with('"');
+    let s = if quoted { raw.strip_prefix('"')?.strip_suffix('"')? } else { raw };
+    if s.is_empty() || s.len() > 70 || s.ends_with(' ') || !s.bytes().all(|b| b.is_ascii_alphanumeric() || b"'_+.-".contains(&b) ||
+        (quoted && b"(),/:=? ".contains(&b))) { return None; }
+    Some(s)
+}
+
+pub(super) struct Part<'a> { pub(super) name: &'a str, pub(super) media: &'a str, pub(super) bytes: &'a [u8] }
+impl<'a> Part<'a> {
+    pub(super) fn raw(bytes: &'a [u8]) -> Self { Self { name: "", media: BINARY, bytes } }
+}
+fn disposition(value: &str) -> Option<&str> {
+    let (kind, mut rest) = value.split_once(';')?;
+    if !kind.trim().eq_ignore_ascii_case("form-data") { return None; }
+    let (mut field, mut name) = (None, None);
+    loop {
+        let (key, start) = rest.split_once('=')?;
+        let (text, end) = start.trim_start().strip_prefix('"')?.split_once('"')?;
+        if text.contains('\\') { return None; }
+        if key.trim().eq_ignore_ascii_case("name") && field.is_none() { field = Some(text); }
+        else if key.trim().eq_ignore_ascii_case("filename") && name.is_none() { name = Some(text); }
+        else { return None; }
+        let next = end.trim_start();
+        if next.is_empty() { break; }
+        rest = next.strip_prefix(';')?;
+    }
+    let name = name?;
+    if field != Some("file") || name.is_empty() || name.len() > 255 || matches!(name, "." | "..") ||
+        name.chars().any(|c| c == '/' || c.is_control()) { return None; }
+    Some(name)
+}
+fn token(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+.^_`|~-".contains(&b))
+}
+pub(super) fn parse<'a>(body: &'a [u8], boundary: &str) -> Option<Part<'a>> {
+    let prefix = body.strip_prefix(b"--")?.strip_prefix(boundary.as_bytes())?.strip_prefix(b"\r\n")?;
+    let end = prefix[..prefix.len().min(4100)].windows(4).position(|s| s == b"\r\n\r\n")?;
+    let headers = std::str::from_utf8(&prefix[..end]).ok()?;
+    let (mut name, mut media) = (None, None);
+    for line in headers.split("\r\n") {
+        if line.chars().any(|c| c != '\t' && c.is_control()) { return None; }
+        let (key, value) = line.split_once(':')?;
+        if key.eq_ignore_ascii_case("Content-Disposition") && name.is_none() { name = Some(disposition(value.trim())?); }
+        else if key.eq_ignore_ascii_case("Content-Type") && media.is_none() {
+            let s = value.trim(); let (major, minor) = s.split_once('/')?;
+            if s.len() > 127 || !token(major) || !token(minor) || major.eq_ignore_ascii_case("multipart") { return None; }
+            media = Some(s);
+        } else { return None; }
+    }
+    let bytes = &prefix[end + 4..];
+    let marker = format!("\r\n--{}", boundary);
+    let mut offset = 0;
+    while let Some(i) = bytes[offset..].windows(marker.len()).position(|w| w == marker.as_bytes()) {
+        let at = offset + i;
+        offset = at + marker.len();
+        let tail = &bytes[offset..];
+        let close = tail.starts_with(b"--");
+        let mut rest = if close { &tail[2..] } else { tail };
+        while matches!(rest.first(), Some(b' ' | b'\t')) { rest = &rest[1..]; }
+        if rest.starts_with(b"\r\n") || (close && rest.is_empty()) {
+            if !close || !(rest.is_empty() || rest == b"\r\n") { return None; }
+            return Some(Part { name: name?, media: media.unwrap_or(BINARY), bytes: &bytes[..at] });
+        }
+    }
+    None
+}
+
+#[test]
+fn form_rejects_extra_fields_and_preserves_binary_boundary_lookalikes() {
+    let envelope = b"--abc\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a;b.png\"\r\nContent-Type: image/png\r\n\r\n\xff\r\n--abcXYZ\r\n--abc--\r\n";
+    let p = parse(envelope, "abc").unwrap();
+    assert_eq!((p.name, p.media), ("a;b.png", "image/png")); assert_eq!(p.bytes, b"\xff\r\n--abcXYZ");
+    assert!(parse(&envelope[..envelope.len()-4], "abc").is_none());
+    assert!(disposition("form-data; name=\"file\"; filename=\"../x\"").is_none());
+    assert!(disposition("form-data; name=\"file\"; filename=\"x\"; name=\"file\"").is_none());
+    assert!(parse(b"--abc\r\nContent-Disposition: form-data; name=\"file\"; filename=\"x\"\r\n\r\none\r\n--abc\r\ntwo\r\n--abc--", "abc").is_none());
+}

@@ -4,6 +4,8 @@ Send a file to a Rattle route without converting its bytes to text. The handler 
 
 ## Send a file {#send}
 
+This walkthrough uses the hosted gateway. On the [native listener](native.html#objects), the entire request body, including multipart boundaries and headers, must fit within 65,536 bytes.
+
 From a full checkout, create two separate directories and run the gateway. The host reads these directories; the worker does not need a filesystem mount. Do not point either directory at your project, home, keys or database.
 
 ```
@@ -12,7 +14,7 @@ printf 'Hello from Hum\n' > .hum/public/hello.txt
 HUM_STATIC_DIR="$PWD/.hum/public" HUM_UPLOAD_DIR="$PWD/.hum/uploads" ./hum dev examples/gateway
 ```
 
-Open `http://127.0.0.1:4317/` to send a file with the native multipart form. In Rattle, `ui.multipart("/files")` creates the form; use one required file input named `file`. Alternatively, in a second terminal, use a local file of your choice. Raw uploads have an empty display name. A browser form or `curl -F` supplies a display name and can supply a media type.
+Open `http://127.0.0.1:4317/` to send a file with the HTML multipart form. In Rattle, `ui.multipart("/files")` creates the form; use one required file input named `file`. Alternatively, in a second terminal, use a local file of your choice. Raw uploads have an empty display name. A browser form or `curl -F` supplies a display name and can supply a media type.
 
 ```
 base=http://127.0.0.1:4317

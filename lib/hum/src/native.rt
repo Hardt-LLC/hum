@@ -3,6 +3,9 @@ mod auth;
 mod command;
 mod control;
 mod live;
+mod inflate;
+mod multipart;
+mod png;
 mod objects;
 mod persistence;
 pub(crate) mod postgres;
@@ -279,6 +282,13 @@ impl Native {
         self
     }
 
+    /// Admit single-file multipart requests to the private object store and enable
+    /// validated PNG saves and inline reads. Generic binary downloads stay attachments.
+    pub fn illustrations(mut self) -> Self {
+        if let Some(store) = &mut self.objects { store.illustrations = true; }
+        self
+    }
+
     /// Link a compiled stylesheet from native HTML. Reserves the GET /app.css route.
     pub fn stylesheet(mut self, css: &'static str) -> Self {
         self.stylesheet = Some(css);
@@ -374,8 +384,14 @@ fn parse_head<'a>(input: &'a str, keys: Option<&Keys>) -> Result<Head<'a>, u16> 
         } else if name.eq_ignore_ascii_case("Content-Type") {
             if media.is_some() { return Err(400); }
             let (bare, params) = value.split_once(';').unwrap_or((value, ""));
-            if !params.is_empty() && !params.trim().eq_ignore_ascii_case("charset=utf-8") { return Err(415); }
             let bare = bare.trim();
+            if bare.eq_ignore_ascii_case(multipart::FORM) {
+                if !matches!(method, "POST" | "PUT" | "PATCH") || !value.contains(';') { return Err(415); }
+                // Keep the original parameter (a boundary is case-sensitive) until body admission.
+                media = Some(value);
+                continue;
+            }
+            if !params.is_empty() && !params.trim().eq_ignore_ascii_case("charset=utf-8") { return Err(415); }
             if bare.eq_ignore_ascii_case(objects::BINARY) {
                 if value.contains(';') || matches!(method, "GET" | "HEAD" | "OPTIONS") { return Err(415); }
                 media = Some(objects::BINARY);
@@ -423,7 +439,7 @@ struct Reply {
 // Check the final middleware response before any stored write can commit.
 fn checked(head: &Head<'_>, response: Response) -> Response {
     let response = live::checked(head, response);
-    if matches!(response.kind(), "upload" | "download") {
+    if matches!(response.kind(), "upload" | "download" | "png-upload" | "png-redirect" | "png") {
         return match &head.objects {
             Some(transfer) => transfer.prepare(head.method, response),
             None => Response::error(501, "Native object storage is disabled"),
@@ -452,7 +468,7 @@ fn checked_size(response: Response) -> Response {
 }
 
 impl Reply {
-    fn new(head: &mut String, head_only: bool, response: Response, attachment: Option<objects::Download>, close: bool, assets: Assets, keyed: bool, timing: Option<postgres::Timing>, cookie: Option<&str>) -> Self {
+    fn new(head: &mut String, head_only: bool, response: Response, attachment: Option<objects::Download>, close: bool, assets: Assets, images: bool, keyed: bool, timing: Option<postgres::Timing>, cookie: Option<&str>) -> Self {
         head.clear();
         let status = response.status();
         let login = response.kind() == "native-login";
@@ -460,9 +476,13 @@ impl Reply {
         head.push_str(reason(status));
         head.push_str(if close { "\r\nConnection: close" } else { "\r\nConnection: keep-alive" });
         head.push_str("\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: same-origin\r\nContent-Security-Policy: default-src 'none';");
-        if assets.styled || login { head.push_str(" style-src 'self';"); }
-        if assets.scripted { head.push_str(" script-src 'self'; connect-src 'self';"); }
-        head.push_str(" form-action 'self'; frame-ancestors 'none'; base-uri 'none'\r\n");
+        if response.kind() == "png" { head.push_str(" sandbox; frame-ancestors 'none'\r\n"); }
+        else {
+            if assets.styled || login { head.push_str(" style-src 'self';"); }
+            if images && response.kind() == "html" { head.push_str(" img-src 'self';"); }
+            if assets.scripted { head.push_str(" script-src 'self'; connect-src 'self';"); }
+            head.push_str(" form-action 'self'; frame-ancestors 'none'; base-uri 'none'\r\n");
+        }
         if status == 426 { head.push_str("Upgrade: websocket\r\n"); }
         if let Some(value) = cookie { head.push_str("Set-Cookie: "); head.push_str(value); head.push_str("\r\n"); }
         if let Some(timing) = timing { timing.write(head); }
@@ -481,11 +501,12 @@ impl Reply {
                 "native-js" => "text/javascript; charset=utf-8",
                 "native-events-head" => "text/event-stream; charset=utf-8",
                 "download" => objects::BINARY,
+                "png" => "image/png",
                 "json" => "application/json", _ => "text/plain; charset=utf-8",
             };
             let mut length = response.body().len();
             if let Some(file) = &attachment {
-                head.push_str("Content-Disposition: attachment\r\n");
+                head.push_str(if response.kind() == "png" { "Content-Disposition: inline\r\n" } else { "Content-Disposition: attachment\r\n" });
                 length = file.length;
             }
             let link = if login { "<link rel=\"stylesheet\" href=\"/_hum/native/login.css\">" }
@@ -679,7 +700,11 @@ impl Client {
         let mut head = parse_head(std::str::from_utf8(&bytes[..end]).map_err(|_| 400u16)?, site.keys)?;
         if head.length > run.limits.body { return Err(413); }
         if run.draining() { return Ok(Turn::Done); }
-        let upload = head.media == objects::BINARY;
+        let boundary = if let Some((_, params)) = head.media.split_once(';') {
+            if !site.objects.is_some_and(|s| s.illustrations) { return Err(415); }
+            Some(multipart::boundary(params).ok_or(400u16)?)
+        } else { None };
+        let upload = head.media == objects::BINARY || boundary.is_some();
         if upload && site.objects.is_none() { return Err(415); }
         let frame_len = end + head.length;
         let complete = bytes.len() >= frame_len;
@@ -714,7 +739,11 @@ impl Client {
             Some((response, cookie)) => (response, None, cookie, Assets { styled: false, scripted: false }),
             None => {
                 if let Some(store) = site.objects {
-                    head.objects = Some(objects::Transfer::new(store, upload.then_some(raw))?);
+                    let part = match boundary {
+                        Some(b) => Some(multipart::parse(raw, b).ok_or(400u16)?),
+                        None if upload => Some(multipart::Part::raw(raw)), None => None,
+                    };
+                    head.objects = Some(objects::Transfer::new(store, part)?);
                 }
                 let body = if upload {
                     // The socket rejects hum/upload; only this branch can select it.
@@ -745,7 +774,7 @@ impl Client {
         };
         self.phase = Phase::Writing(Reply::new(&mut self.output, head.method == "HEAD", response, attachment,
             head.close || head.ws_key.is_some() || self.requests == run.limits.requests || run.draining(),
-            assets, site.keys.is_some(), timing, cookie.as_deref()));
+            assets, site.objects.is_some_and(|s| s.illustrations), site.keys.is_some(), timing, cookie.as_deref()));
         drop(head);
         if *fresh != 0 {
             if frame_len < *fresh { self.input.extend_from_slice(&scratch[frame_len..*fresh]); }
@@ -776,7 +805,7 @@ impl Client {
                 Err(status) => {
                     let bytes = if fresh != 0 { &scratch[..fresh] } else { &self.input[self.start..] };
                     let head_only = bytes.starts_with(b"HEAD ");
-                    self.phase = Phase::Writing(Reply::new(&mut self.output, head_only, Response::error(status, reason(status)), None, true, site.assets, site.keys.is_some(), None, None));
+                    self.phase = Phase::Writing(Reply::new(&mut self.output, head_only, Response::error(status, reason(status)), None, true, site.assets, false, site.keys.is_some(), None, None));
                 },
             }
         }

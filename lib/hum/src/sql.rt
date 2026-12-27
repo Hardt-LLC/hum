@@ -18,6 +18,7 @@ fn sql_error() -> Response { Response::error(500, "Database operation failed") }
 
 pub(crate) enum Backend {
     Hosted,
+    Preview(String),
     Postgres(Rc<crate::native::postgres::Lease>),
     Sqlite(Rc<crate::native::sqlite::Lease>),
 }
@@ -80,6 +81,7 @@ impl Database {
         if let Backend::Sqlite(lease) = &self.backend { return lease.request(self.read_only, &payload[4..]); }
         {
             let mut out = io::stdout().lock();
+            if let Backend::Preview(tag) = &self.backend { out.write_all(tag.as_bytes()).ok()?; }
             out.write_all(payload.as_bytes()).ok()?;
             out.flush().ok()?;
         }
@@ -301,11 +303,15 @@ pub(crate) fn migration_steps(migrations: &[Migration<'_>], jobs: bool) -> io::R
 
 impl Router<Database> {
     fn sql_request(&mut self, request: &str, jobs: Option<&mut Dispatcher>) -> Response {
+        self.sql_dispatch(request, jobs, Backend::Hosted)
+    }
+
+    fn sql_dispatch(&mut self, request: &str, jobs: Option<&mut Dispatcher>, backend: Backend) -> Response {
         // The dispatch retains the revocation handle even if a handler moves
         // the Database out of &mut state. Never reactivate a previous handle.
         let guard = Rc::new(Cell::new(false));
         let read_only = matches!(request.split_once('\t'), Some(("GET" | "HEAD" | "OPTIONS", _)));
-        self.state = Database::handle(guard.clone(), Backend::Hosted, read_only);
+        self.state = Database::handle(guard.clone(), backend, read_only);
         let response = match request.split_once('\t') {
             Some((op @ ("TICK" | "RESERVE" | "PERFORM"), args)) =>
                 jobs.and_then(|dispatcher| dispatcher.command(&mut self.state, op, args)),
@@ -359,6 +365,7 @@ impl Router<Database> {
             let request = line.strip_suffix('\n').ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Incomplete HTTP frame"))?;
             // A host-only request has no tabs. HTTP dispatch always sends at
             // least five fields and cannot ask for the private route table.
+            let mut tag = "";
             if request == "PREVIEW_ROUTES" {
                 frame.clear();
                 frame.push('[');
@@ -371,10 +378,20 @@ impl Router<Database> {
                     frame.push(']');
                 }
                 frame.push_str("]\n");
+            } else if let Some(envelope) = request.strip_prefix("@preview\t") {
+                // Prefix every SQL operation and the final result. A late frame
+                // must never run in the next browser account's transaction.
+                let Some((id, input)) = envelope.split_once('\t') else { return Err(io::Error::new(io::ErrorKind::InvalidData, "Missing preview id")); };
+                if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "Invalid preview id"));
+                }
+                tag = &envelope[..33];
+                self.sql_dispatch(input, None, Backend::Preview(tag.to_string())).frame(&mut frame);
             } else {
                 self.sql_request(request, jobs.as_mut()).frame(&mut frame);
             }
             let mut out = io::stdout().lock();
+            if !tag.is_empty() { out.write_all(tag.as_bytes())?; }
             out.write_all(frame.as_bytes())?;
             out.flush()?;
         }

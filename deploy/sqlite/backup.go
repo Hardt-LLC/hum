@@ -179,6 +179,10 @@ func checkImage(ctx context.Context, path string, steps []migration) error {
 	if ok, err := db.scalar("PRAGMA integrity_check(1)"); err != nil || ok != "ok" {
 		return errors.New("SQLite integrity check failed")
 	}
+	return db.checkForeignKeys()
+}
+
+func (db *database) checkForeignKeys() error {
 	s, err := db.prepare("PRAGMA foreign_key_check", nil)
 	if err != nil {
 		return err

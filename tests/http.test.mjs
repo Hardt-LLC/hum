@@ -18,7 +18,7 @@ test('a clean server starter inspects the staged worker before any binary is pub
   const dir = mkdtempSync(join(tmpdir(), 'hum-candidate-'));
   t.after(() => rmSync(dir, {recursive: true, force: true}));
   const cwd = join(dir, 'new board');
-  execFileSync('./hum', ['new', '--server', cwd]);
+  execFileSync('./hum', ['new', '--hosted', '--server', cwd]);
   for (const [example, mode] of [['server', 'http'], ['counter', 'live']]) {
     const binary = resolve(`.hum/bin/examples/${example}/${example}`);
     assert.equal(execFileSync(process.execPath, ['host/inspect.mjs', 'app', binary], {cwd, encoding: 'utf8'}), mode);

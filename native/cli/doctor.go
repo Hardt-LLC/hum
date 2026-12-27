@@ -7,6 +7,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+
+	"hum/packages"
 )
 
 const nativeBuildBoundary = "Build mode: local Linux only. Build code runs as your account, with access to your files and network.\n" +
@@ -32,7 +34,7 @@ func doctor(out io.Writer) error {
 	}
 	check(nonemptyInputs("MODULE.bazel", "app/BUILD.bazel", "app/src/main.rt", "lib/hum/BUILD.bazel") == nil,
 		"native project inputs", "run inside the generated project root; restore missing project sources")
-	check(unmanagedProject() == nil, "local dependencies", "use the project launcher to verify managed packages")
+	check(packages.Verify() == nil, "local dependencies", "run hum package status and review changed inputs before restoring")
 	_, err := exec.LookPath("bazel")
 	check(err == nil, "Bazel", "install the project's pinned Bazel on PATH")
 	rattle := os.Getenv("HUM_LOCAL_RATTLE")

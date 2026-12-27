@@ -6,15 +6,17 @@ Hum is an experimental [Rattle](https://github.com/anthropics/rattle) web framew
 
 ## Make a private inbox
 
-On macOS or Linux (ARM64 or x86-64), run these commands in a trusted folder. The [installer](https://hardt-llc.github.io/hum/docs/deployment.html#install) checks the binary before installing it. No sudo, Python or compiler required.
+On macOS or Linux (ARM64 or x86-64), start Docker and run these commands in a trusted folder. The [installer](https://hardt-llc.github.io/hum/docs/deployment.html#install) checks the binary before installing it. No sudo, Python or compiler required.
 
 ```sh
 curl -qfsS https://hardt-llc.github.io/hum/install.sh | sh
 export PATH="$HOME/.local/bin:$PATH"
 hum new --triage inbox
+cd inbox
+hum dev
 ```
 
-Open the new `inbox` folder in your coding agent. The starter and `AGENTS.md` come from the verified binary. Running the app needs [Docker and Node.js](https://hardt-llc.github.io/hum/docs/index.html#prerequisites). Tell the agent who should have access. For example:
+Open the new `inbox` folder in your coding agent. The starter and `AGENTS.md` come from the verified binary. For the default native preview, you need [Docker, not Node.js](https://hardt-llc.github.io/hum/docs/index.html#prerequisites). Tell the agent who should have access. For example:
 
 > Read AGENTS.md. Set up a support inbox where our team can assign requests and mark them resolved. Show me a local preview with made-up requests. Check that another team can’t read or edit them. Tell me what you tested.
 
@@ -29,10 +31,10 @@ New workspace pages and actions in this starter default to the owner. Existing i
 With the [build prerequisites](https://hardt-llc.github.io/hum/docs/index.html#prerequisites) installed, choose an unused destination:
 
 ```sh
-./hum new --triage ../inbox && cd ../inbox && ./hum doctor && ./hum preview
+./hum new --triage ../inbox && cd ../inbox && ./hum dev
 ```
 
-Open the printed sign-up link. Press Ctrl+C to stop. If a check fails, [fix it before continuing](https://hardt-llc.github.io/hum/docs/index.html#audit). Ordinary development servers don’t run the private preview checks.
+Open the printed sign-up link. Press Ctrl+C to stop. If a check fails, [fix it before continuing](https://hardt-llc.github.io/hum/docs/index.html#audit). In an unconfigured native Triage project, `hum dev` selects the private preview. Run `hum preview --check` to run the checks and exit.
 
 ## Find a guide
 

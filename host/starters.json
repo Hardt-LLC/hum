@@ -10,7 +10,8 @@
     "deploy/sqlite/process_linux.go", "deploy/sqlite/process_darwin.go", "deploy/sqlite/backup.go", "deploy/sqlite/backup_test.go",
     "deploy/sqlite/protocol.go", "deploy/sqlite/storage.go", "deploy/sqlite/driver.go", "deploy/sqlite/driver.c",
     "deploy/sqlite/driver.h", "deploy/sqlite/driver_test.go",
-    "host/native.files", "host/hosted.files", "host/starters.json", "host/new-native.sh", "host/native.sh", "host/native-ci.yml"
+    "deploy/sqlite/preview.go", "deploy/sqlite/preview_test.go",
+    "host/native.files", "host/hosted.files", "host/preview.files", "host/preview.sh", "host/starters.json", "host/new-native.sh", "host/native.sh", "host/native-ci.yml"
   ],
   "apps": {
     "counter": {"archive":"starter", "files":["app.css"]},
@@ -18,7 +19,7 @@
     "api": {"archive":"api", "tests":["records.test.mjs"], "native":"native-api"},
     "dispatch": {"archive":"sql", "files":["app.css"], "embed":["app.css"], "native":"native-sql"},
     "jobs": {"archive":"jobs", "native":"native-jobs"},
-    "fieldnotes": {"archive":"fieldnotes", "files":["app.css"]},
+    "fieldnotes": {"archive":"fieldnotes", "files":["app.css"], "embed":["app.css"], "native":"native-fieldnotes"},
     "relay": {"archive":"relay", "files":["app.css","app.js"], "embed":["app.css","app.js"], "tests":["relay.test.mjs"], "native":"native-relay"},
     "triage": {"archive":"triage", "files":["app.css","src/pages.rt","src/billing.rt"], "embed":["app.css"], "tests":["triage.test.mjs"], "project":["AGENTS.md","host/triage-preview.mjs","host/triage-samples.mjs"], "native":"native-triage"},
     "oncall": {"archive":"oncall", "files":["app.css"], "embed":["app.css"], "tests":["oncall.test.mjs"], "native":"native-oncall"},

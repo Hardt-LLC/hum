@@ -15,15 +15,15 @@ import (
 	"unicode"
 )
 
-var variants = []string{"server", "sql", "api", "jobs", "triage", "relay", "oncall", "roster"}
+var variants = []string{"server", "sql", "api", "jobs", "triage", "relay", "oncall", "roster", "fieldnotes"}
 
 func newProject(tools string, args []string) error {
 	if slices.Equal(args, []string{"--list"}) || slices.Equal(args, []string{"--native", "--list"}) {
 		fmt.Println("--native (counter), optionally with --" + strings.Join(variants, ", --"))
 		return nil
 	}
-	if len(args) < 2 {
-		return errors.New("usage: hum new --native [--STARTER] [--dry-run] NAME, or hum new --list")
+	if len(args) < 1 {
+		return errors.New("usage: hum new [--native] [--STARTER] [--dry-run] NAME, or hum new --list")
 	}
 	name := args[len(args)-1]
 	var native, dry bool
@@ -40,8 +40,8 @@ func newProject(tools string, args []string) error {
 			return fmt.Errorf("invalid or repeated starter option: %s", arg)
 		}
 	}
-	if !native || strings.HasPrefix(name, "-") {
-		return errors.New("expected --native and a destination name")
+	if strings.HasPrefix(name, "-") {
+		return errors.New("expected a destination name")
 	}
 	dir, err := physicalDir(filepath.Join(tools, "starters"))
 	if err != nil {

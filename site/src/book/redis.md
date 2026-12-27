@@ -4,7 +4,7 @@ A browser can sign in on one Hum host and sign out on another. A job reserved on
 
 ## Configure one deployment {#configure}
 
-In a generated project run `./hum add redis`. Add `postgres` for distributed jobs and `identity` for OIDC. In the framework checkout run `npm ci --ignore-scripts`. Nothing connects to Redis unless you configure it. For a local Redis server on the same machine, an access-key app can use:
+In a project created with `hum new --hosted`, run `./hum add redis`. Add `postgres` for distributed jobs and `identity` for OIDC. In the framework checkout run `npm ci --ignore-scripts`. Nothing connects to Redis unless you configure it. For a local Redis server on the same machine, an access-key app can use:
 
 ```
 export HUM_REDIS=redis://127.0.0.1:6379/0
@@ -30,7 +30,7 @@ This does not share a live document's Rattle process, rate-limit counters, uploa
 
 When upgrading a local queue, stop every old scheduler and rebuild the job binary and host together before enabling Redis. An older binary can still run local ticks with the new host, but startup rejects it for distributed dispatch before touching the queue.
 
-Generate `hum new --jobs reports`, change into `reports`, run `./hum add postgres redis` and `./hum build`. Supply `HUM_DATABASE` for a dedicated [PostgreSQL database](postgres.html#configure) and the Redis settings above. Run these in separate terminals with the same environment:
+Generate `hum new --hosted --jobs reports`, change into `reports`, run `./hum add postgres redis` and `./hum build`. Supply `HUM_DATABASE` for a dedicated [PostgreSQL database](postgres.html#configure) and the Redis settings above. Run these in separate terminals with the same environment:
 
 ```
 HUM_JOB_ROLE=producer ./hum serve app 4317

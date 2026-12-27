@@ -15,10 +15,10 @@ pub fn view(ui: &mut Ui, site: &Site<'_>) {
                 });
                 ui.el(P).with(|ui| {
                     ui.el(A).href("./docs/index.html#private").text("Create a team inbox");
-                    ui.text(" and open it in your coding agent. Before the preview opens, Hum checks what teammates can do and whether another team can get in.");
+                    ui.text(" with the verified Hum binary. Open it in your coding agent. The native preview checks who can read or change each team’s requests before you sign up.");
                 });
                 ui.el(Div).class("actions").with(|ui| {
-                    listing::prompt(ui, "Read AGENTS.md. Set up a private inbox for our repair team. Use sample data. Show me a local preview and check whether another team can read or edit our requests.");
+                    listing::code(ui, "Terminal", "hum new --triage inbox\ncd inbox\nhum dev");
                     ui.el(A).class("forward").href("./docs/deployment.html#install").text("Install Hum");
                 });
                 ui.el(Small).with(|ui| {
@@ -116,34 +116,34 @@ struct Example {
 const EXAMPLES: &[Example] = &[
     Example { app: "dispatch", name: "Dispatch", topic: "SQL · Team board",
         task: "Try the JSON API in your browser. Add a handoff, trigger a rollback with a missing ID and check which changes stuck.",
-        guide: "dispatch-app.html", command: "hum new --sql shift", archive: Some("sql"), demo: true },
+        guide: "dispatch-app.html#native", command: "hum new --sql shift", archive: Some("native-sql"), demo: true },
     Example { app: "oncall", name: "On-call", topic: "SQL · Incident desk",
         task: "Report an incident in the browser, acknowledge it over JSON and follow its timeline. Try a stale edit to see the conflict.",
-        guide: "gin.html#native", command: "hum new --native --oncall incidents", archive: Some("native-oncall"), demo: false },
+        guide: "gin.html#native", command: "hum new --oncall incidents", archive: Some("native-oncall"), demo: false },
     Example { app: "roster", name: "Roster", topic: "SaaS · Access reviews",
         task: "Share a service directory inside an organization. Grant access, review a role and check the audit log after revoking it.",
-        guide: "roster.html#start", command: "hum new --native --roster directory", archive: Some("native-roster"), demo: false },
+        guide: "roster.html#start", command: "hum new --roster directory", archive: Some("native-roster"), demo: false },
     Example { app: "triage", name: "Triage", topic: "SaaS · Issue inbox",
-        task: "Invite a teammate, assign issues and discuss them in a private workspace. Track plan usage and record external payments.",
-        guide: "triage.html", command: "hum new --triage inbox", archive: Some("triage"), demo: false },
+        task: "Create a throwaway account, assign an issue and check that another team cannot read or change it.",
+        guide: "triage.html", command: "hum new --triage inbox", archive: Some("native-triage"), demo: false },
     Example { app: "relay", name: "Relay", topic: "WebSockets · Live updates",
         task: "Open two browser tabs on one local server. Send an update from one and watch it arrive in the other without refreshing.",
-        guide: "streams.html#native-relay", command: "hum new --native --relay relay", archive: Some("native-relay"), demo: false },
+        guide: "streams.html#native-relay", command: "hum new --relay relay", archive: Some("native-relay"), demo: false },
     Example { app: "api", name: "Records API", topic: "JSON · Versioned writes",
         task: "Edit a record with curl, then send a second edit against the old revision. Inspect the conflict without overwriting the first edit.",
-        guide: "sql.html#records", command: "hum new --api records", archive: Some("api"), demo: false },
+        guide: "native.html#sqlite", command: "hum new --api records", archive: Some("native-api"), demo: false },
     Example { app: "fieldnotes", name: "Fieldnotes", topic: "Accounts · Publishing",
-        task: "Save a private draft, attach a picture and publish it. Sign in as another reader to leave a comment.",
-        guide: "fieldnotes.html#start", command: "hum new --fieldnotes journal", archive: Some("fieldnotes"), demo: false },
+        task: "Write a draft and publish it to the reading room. Use small illustrations within the native request limit.",
+        guide: "fieldnotes.html#native", command: "hum new --fieldnotes journal", archive: Some("native-fieldnotes"), demo: false },
     Example { app: "server", name: "Task server", topic: "HTTP · Shared state",
-        task: "Complete a task in one signed-in tab and watch the list change in another. Keep your unfinished draft as the list updates.",
-        guide: "http.html#start", command: "hum new --server board", archive: Some("server"), demo: false },
+        task: "Add a task in the browser, update it with curl and reload the board. The form works without JavaScript.",
+        guide: "native.html#project", command: "hum new --server board", archive: Some("native-server"), demo: false },
     Example { app: "jobs", name: "Report queue", topic: "Jobs · Scheduling",
         task: "Submit a report, follow its job status and fetch the result. Schedule the next run instead of keeping a request open.",
-        guide: "jobs.html#native", command: "hum new --native --jobs reports", archive: Some("native-jobs"), demo: false },
+        guide: "jobs.html#native", command: "hum new --jobs reports", archive: Some("native-jobs"), demo: false },
     Example { app: "counter", name: "Counter", topic: "UI · First app",
         task: "Count clicks and reset to zero. Follow one button press from a message to a model change and back to HTML.",
-        guide: "first-app.html", command: "hum new score", archive: Some("starter"), demo: true },
+        guide: "first-app.html", command: "hum new --hosted score", archive: Some("starter"), demo: true },
     Example { app: "desk", name: "Release checklist", topic: "UI · Navigation",
         task: "Open a task by URL, rename it and filter the checklist. Use Back to return to the same task in your tab.",
         guide: "routing.html#demo", command: "./hum dev examples/desk", archive: None, demo: true },
@@ -158,7 +158,7 @@ const EXAMPLES: &[Example] = &[
         guide: "files.html#send", command: "mkdir -p .hum/uploads && HUM_UPLOAD_DIR=.hum/uploads ./hum dev examples/gateway", archive: None, demo: false },
     Example { app: "native", name: "Native counter", topic: "HTTP · Native listener",
         task: "Serve HTTP directly from Rattle. Try bearer keys, short-lived sessions and per-key limits across worker threads.",
-        guide: "native.html", command: "hum new --native listener", archive: Some("native"), demo: false },
+        guide: "native.html", command: "hum new listener", archive: Some("native"), demo: false },
 ];
 
 fn gallery(ui: &mut Ui, site: &Site<'_>) {

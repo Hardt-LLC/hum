@@ -28,12 +28,12 @@ Visit `http://127.0.0.1:4317/` and [open an incident](gin.html#api). This first 
 
 ## Create and build a project {#build}
 
-From the extracted `hum-linux-amd64` directory, keep `starters/` beside the CLI. Preview or create a project offline. To compile changes, install the [pinned Rattle compiler and Bazel](native.html#local-rattle) on Linux, including their build dependencies. Only run trusted projects.
+From the extracted `hum-linux-amd64` directory, keep `starters/` beside the CLI. Preview or create a project offline. For offline builds on supported Linux/amd64 systems, use `hum toolchain install` with the [listed prerequisites](index.html#prerequisites), or configure [a trusted local compiler](native.html#local-rattle). Only run trusted projects.
 
 ```sh
 ./hum new --list
-./hum new --native --oncall --dry-run desk
-./hum new --native --oncall desk
+./hum new --oncall --dry-run desk
+./hum new --oncall desk
 cd desk
 export HUM_LOCAL_RATTLE=/absolute/path/to/rattle
 ../hum doctor

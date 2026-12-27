@@ -122,7 +122,7 @@ func (files devSnapshot) scan(project string) error {
 			return err
 		}
 	}
-	for _, name := range []string{"app", "lib"} {
+	for _, name := range []string{"app", "lib", "hum_packages"} {
 		root := filepath.Join(project, name)
 		err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
 			if path == root && errors.Is(err, fs.ErrNotExist) {

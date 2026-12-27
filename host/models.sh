@@ -68,7 +68,9 @@ if [[ ! -x $compiler || $host/models/src/main.rt -nt $compiler || $host/models/s
         umask 022
         bash "$host/new-native.sh" --native "$work/tool" >/dev/null
         for file in main schema; do cat "$host/models/src/$file.rt" > "$work/tool/app/src/$file.rt"; done
-        "$work/tool/hum" build app >&2
+        # This generated planner has a fresh temporary path every time. Bound
+        # its isolated action cache to the lifetime of the trusted build.
+        HUM_SANDBOX_CACHE="$work/cache" "$work/tool/hum" build app >&2
         mkdir -p "${compiler%/*}"
         staged=$(mktemp "$compiler.XXXXXXXX")
         trap 'rm -f -- "$staged"' EXIT

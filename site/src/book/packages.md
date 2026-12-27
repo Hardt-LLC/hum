@@ -1,6 +1,6 @@
 # Pin a Rattle library
 
-A Hum package contains Rattle source, not an installer. Hum imports the modules under `src/`, writes its own Bazel rule and records a SHA-256 digest for each module in `hum-packages.lock`. Building uses the files under `hum_packages/`; it does not resolve a version or fetch a library.
+A Hum package contains Rattle source, not an installer. Hum imports the modules under `src/`, writes its own Bazel rule and records a SHA-256 digest for each module in `hum-packages.lock`. `./hum package` works in native projects without Node.js or npm. Building uses the files under `hum_packages/`; it does not resolve a version or fetch a library.
 
 ## Find and install a catalog release {#install}
 
@@ -24,7 +24,7 @@ cd records-client
 - `hum_selection` (`0.1.0`) validates a short list of IDs and returns an exact match in the caller's order.
 - `hum_pagination` (`0.1.0`) validates an offset cursor and page size, then borrows a window of an ordered slice.
 
-In `app/BUILD.bazel`, replace `//lib/hum_records` with `//hum_packages/hum_records`. The API starter already uses `hum_records::routes` and `hum_records::MIGRATIONS`; leave the imports alone. Run `./hum package verify`, `./hum build` and `./hum serve`. In another terminal, `curl -i --json '{"body":"First edition"}' http://127.0.0.1:4317/records/first` returns `201` on a fresh database. `GET /records/first` returns the stored body.
+In `app/BUILD.bazel`, replace `//lib/hum_records` with `//hum_packages/hum_records`. The API starter already uses `hum_records::routes` and `hum_records::MIGRATIONS`; leave the imports alone. For the native records API, create a private directory and set `HUM_NATIVE_SQLITE` to its absolute path as in the [SQLite guide](native.html#sqlite). Run `./hum package verify`, `./hum build` and `./hum serve`. In another terminal, `curl -i --json '{"body":"First edition"}' http://127.0.0.1:4317/records/first` returns `201` on a fresh database. `GET /records/first` returns the stored body.
 
 ## Change one pin deliberately {#update}
 

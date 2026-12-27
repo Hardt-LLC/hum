@@ -2,11 +2,11 @@
 set -euo pipefail
 unset CDPATH
 root=$(cd -P -- "$(dirname "$0")/.." && pwd)
-usage() { echo 'Usage: hum new --native [--server|--api|--sql|--jobs|--triage|--relay|--oncall|--roster] [--ci] [--dry-run] <destination>' >&2; exit 2; }
+usage() { echo 'Usage: hum new [--native] [--server|--api|--sql|--jobs|--triage|--fieldnotes|--relay|--oncall|--roster] [--ci] [--dry-run] <destination>' >&2; exit 2; }
 fail() { echo "$1" >&2; exit 1; }
 if [[ $# = 1 && $1 = --list ]]; then
     cat <<'LIST'
-default      Interactive counter
+default      Native counter (no Node.js)
 --server     HTML and task API
 --api        Versioned records
 --sql        Dispatch handoff log
@@ -15,8 +15,9 @@ default      Interactive counter
 --relay      WebSocket room
 --triage     Team inbox
 --oncall     Incident desk
---roster     Organization access register (requires --native)
---native     Rattle HTTP counter, or combine with --server, --api, --sql, --jobs, --triage, --relay, --oncall or --roster (no Node)
+--roster     Organization access register
+--native     Native (default)
+--hosted     Legacy Node.js host (not available for --roster)
 LIST
     exit
 fi
@@ -26,7 +27,7 @@ while (( $# > 1 )); do
         --native) [[ $native = false ]] || usage; native=true ;;
         --ci) [[ $ci = false ]] || usage; ci=true ;;
         --dry-run) [[ $preview = false ]] || usage; preview=true ;;
-        --server|--api|--sql|--jobs|--triage|--relay|--oncall|--roster)
+        --server|--api|--sql|--jobs|--triage|--fieldnotes|--relay|--oncall|--roster)
             [[ $example = native ]] || usage
             example=${1#--}; if [[ $example = sql ]]; then example=dispatch; fi ;;
         *) usage ;;
@@ -80,7 +81,7 @@ copy host/native.sh host/native.sh
 copy "examples/$example/BUILD.bazel" app/BUILD.bazel
 copy "examples/$example/src/main.rt" app/src/main.rt
 case $example in
-    server|dispatch|triage|relay|oncall|roster)
+    server|dispatch|triage|fieldnotes|relay|oncall|roster)
         copy "examples/$example/app.css" app/app.css
         if [[ $preview = false ]]; then ln -s ../app.css "$dest/app/src/app.css"; fi ;;
 esac
@@ -91,14 +92,18 @@ fi
 if [[ $example = triage || $example = roster ]]; then
     copy "examples/$example/src/pages.rt" app/src/pages.rt
 fi
-if [[ $example = triage ]]; then copy examples/triage/src/billing.rt app/src/billing.rt; fi
-if [[ $example = api ]]; then
-    for file in BUILD.bazel src/lib.rt; do copy "lib/hum_records/$file" "lib/hum_records/$file"; done
+if [[ $example = triage ]]; then
+    copy examples/triage/src/billing.rt app/src/billing.rt
+    copy AGENTS.md AGENTS.md
+    copy host/preview.sh host/preview.sh
+    while read -r -a row; do
+        for file in "${row[@]:1}"; do copy "${row[0]}/$file" "${row[0]}/$file"; done
+    done < "$root/host/preview.files"
 fi
-if [[ $example = api || $example = dispatch || $example = jobs || $example = triage || $example = oncall || $example = roster ]]; then
+if [[ $example = api || $example = dispatch || $example = jobs || $example = triage || $example = fieldnotes || $example = oncall || $example = roster ]]; then
     copy host/pg-tunnel.sh host/pg-tunnel.sh
     for file in Dockerfile main.go go.mod go.sum; do copy "deploy/pg-tunnel/$file" "deploy/pg-tunnel/$file"; done
-    for file in .dockerignore Dockerfile go.mod main.go cmd/main.go process_linux.go process_darwin.go protocol.go storage.go driver.go driver.c driver.h driver_test.go backup.go backup_test.go; do
+    for file in .dockerignore Dockerfile go.mod main.go cmd/main.go process_linux.go process_darwin.go protocol.go storage.go driver.go driver.c driver.h driver_test.go backup.go backup_test.go preview.go preview_test.go; do
         copy "deploy/sqlite/$file" "deploy/sqlite/$file"
     done
 fi
@@ -112,7 +117,8 @@ else
     echo "Created native Hum project at $1"
 fi
 case $example in
-    triage) echo 'Set HUM_NATIVE_KEYS and choose native SQLite or PostgreSQL. See https://hardt-llc.github.io/hum/docs/triage.html#native' ;;
+    triage) echo 'Read AGENTS.md and run ./hum preview for a private inbox with disposable accounts. Use sample data only.' ;;
+    fieldnotes) echo 'Configure native accounts and a private database. See https://hardt-llc.github.io/hum/docs/fieldnotes.html#native' ;;
     roster) echo 'Set HUM_NATIVE_KEYS and choose native SQLite or PostgreSQL. See https://hardt-llc.github.io/hum/docs/roster.html#start' ;;
     api|dispatch|jobs|oncall) echo 'Set HUM_NATIVE_SQLITE to a private directory or configure native PostgreSQL. See https://hardt-llc.github.io/hum/docs/native.html#sqlite' ;;
 esac
