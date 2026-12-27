@@ -7,6 +7,11 @@ pub fn counter() -> &'static str {
     include_str!("counter.txt").trim_end()
 }
 
+pub fn prompt(ui: &mut Ui, text: &str) {
+    ui.el(Span).class("prompt").text(text);
+    ui.el(Button).class("primary copy").attr(Attr::Type, "button").text("Copy prompt");
+}
+
 pub fn code(ui: &mut Ui, file: &str, source: &str) {
     let named = !file.is_empty();
     ui.el(Div).class(if named { "snippet source" } else { "snippet" }).with(|ui| {

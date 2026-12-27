@@ -1,4 +1,4 @@
-. README.md package.json install-hum.py
+. README.md CONTRIBUTING.md package.json install-hum.py
 examples/desk BUILD.bazel app.css src/main.rt src/screen.rt
 examples/gateway BUILD.bazel app.css src/main.rt
 examples/ledger BUILD.bazel src/main.rt

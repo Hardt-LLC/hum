@@ -12,7 +12,11 @@ pub fn render(ui: &mut Ui, mut rest: &str) {
                 rest = next.strip_prefix("```").unwrap().trim_start();
             } else {
                 let (source, after) = next.split_once("\n```").unwrap();
-                listing::code(ui, label.strip_prefix("rt ").unwrap_or(""), source);
+                if label == "prompt" {
+                    ui.el(Div).class("actions").with(|ui| listing::prompt(ui, source));
+                } else {
+                    listing::code(ui, label.strip_prefix("rt ").unwrap_or(""), source);
+                }
                 rest = after.trim_start();
             }
             continue;

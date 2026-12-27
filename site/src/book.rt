@@ -19,42 +19,51 @@ pub struct Section {
 
 pub fn chapters() -> Vec<Chapter> {
     let start = "Get started";
-    let server = "Build a service";
-    let build = "Build an interface";
+    let examples = "Example apps";
+    let service = "Web services";
+    let data = "Data and jobs";
+    let interface = "User interfaces";
+    let run = "Run and deploy";
     let reference = "Reference";
     vec![
         chapter("index", start, include_str!("book/index.md")),
-        chapter("http", start, include_str!("book/http.md")),
-        chapter("gin", start, include_str!("book/gin.md")),
-        chapter("roster", start, include_str!("book/roster.md")),
-        chapter("dispatch-app", start, include_str!("book/dispatch-app.md")),
         chapter("triage", start, include_str!("book/triage.md")),
-        chapter("fieldnotes", start, include_str!("book/fieldnotes.md")),
         chapter("first-app", start, include_str!("book/first-app.md")),
-        chapter("browser", start, include_str!("book/browser.md")),
-        chapter("state", server, include_str!("book/state.md")),
-        chapter("sql", server, include_str!("book/sql.md")),
-        chapter("postgres", server, include_str!("book/postgres.md")),
-        chapter("jobs", server, include_str!("book/jobs.md")),
-        chapter("redis", server, include_str!("book/redis.md")),
-        chapter("openapi", server, include_str!("book/openapi.md")),
-        chapter("files", server, include_str!("book/files.md")),
-        chapter("security", server, include_str!("book/security.md")),
-        chapter("identity", server, include_str!("book/identity.md")),
-        chapter("streams", server, include_str!("book/streams.md")),
-        chapter("operations", server, include_str!("book/operations.md")),
-        chapter("native", server, include_str!("book/native.md")),
-        chapter("platform", server, include_str!("book/platform.md")),
-        chapter("benchmark", server, include_str!("book/benchmark.md")),
-        chapter("model", build, include_str!("book/model.md")),
-        chapter("views", build, include_str!("book/views.md")),
-        chapter("events", build, include_str!("book/events.md")),
-        chapter("routing", build, include_str!("book/routing.md")),
-        chapter("keys", build, include_str!("book/keys.md")),
+
+        chapter("dispatch-app", examples, include_str!("book/dispatch-app.md")),
+        chapter("fieldnotes", examples, include_str!("book/fieldnotes.md")),
+        chapter("roster", examples, include_str!("book/roster.md")),
+        chapter("gin", examples, include_str!("book/gin.md")),
+
+        chapter("http", service, include_str!("book/http.md")),
+        chapter("openapi", service, include_str!("book/openapi.md")),
+        chapter("identity", service, include_str!("book/identity.md")),
+        chapter("security", service, include_str!("book/security.md")),
+        chapter("files", service, include_str!("book/files.md")),
+        chapter("streams", service, include_str!("book/streams.md")),
+
+        chapter("state", data, include_str!("book/state.md")),
+        chapter("sql", data, include_str!("book/sql.md")),
+        chapter("postgres", data, include_str!("book/postgres.md")),
+        chapter("jobs", data, include_str!("book/jobs.md")),
+        chapter("redis", data, include_str!("book/redis.md")),
+
+        chapter("model", interface, include_str!("book/model.md")),
+        chapter("views", interface, include_str!("book/views.md")),
+        chapter("events", interface, include_str!("book/events.md")),
+        chapter("routing", interface, include_str!("book/routing.md")),
+        chapter("keys", interface, include_str!("book/keys.md")),
+        chapter("browser", interface, include_str!("book/browser.md")),
+
+        chapter("deployment", run, include_str!("book/deployment.md")),
+        chapter("native", run, include_str!("book/native.md")),
+        chapter("platform", run, include_str!("book/platform.md")),
+        chapter("operations", run, include_str!("book/operations.md")),
+
+        chapter("packages", reference, include_str!("book/packages.md")),
         chapter("session", reference, include_str!("book/session.md")),
         chapter("dispatch", reference, include_str!("book/dispatch.md")),
-        chapter("packages", reference, include_str!("book/packages.md")),
-        chapter("deployment", reference, include_str!("book/deployment.md")),
+        chapter("benchmark", reference, include_str!("book/benchmark.md")),
     ]
 }
 

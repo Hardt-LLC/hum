@@ -104,6 +104,15 @@ test('the overview and guide are independent Hum sessions, including a delayed s
   const binding = plain.locator('strong').filter({hasText:'127.0.0.1'});
   assert.equal(await binding.locator('code').textContent(), '127.0.0.1');
   assert.doesNotMatch(await binding.innerText(), /`/);
+  // Direct links reveal their chapter, and other topics work without JavaScript.
+  const chapters = plain.getByRole('navigation', {name: 'Chapters', exact: true});
+  await chapters.locator('a[aria-current="page"]').waitFor();
+  const sql = chapters.getByRole('link', {name: 'SQL databases'});
+  assert.equal(await sql.isVisible(), false);
+  await chapters.getByText('Data and jobs', {exact: true}).press('Enter');
+  await sql.click();
+  await plain.waitForURL(`${base}/docs/sql.html`);
+  assert.equal(await sql.getAttribute('aria-current'), 'page');
   await plain.close();
 
   await page.getByRole('navigation', {name: 'Main'}).getByRole('link', {name: 'Docs'}).click();
@@ -119,8 +128,13 @@ test('the overview and guide are independent Hum sessions, including a delayed s
   release();
   await page.waitForURL(`${base}/docs/events.html#reset`);
   await page.getByRole('heading', {name: 'Keep the next draft'}).waitFor();
-  await page.locator('summary').click();
-  await page.getByRole('link', {name: 'Your first app'}).click();
+  const browse = page.getByText('Browse docs', {exact: true});
+  await browse.click();
+  const menu = page.getByRole('navigation', {name: 'Chapters', exact: true});
+  const {x, width} = await browse.boundingBox();
+  const bounds = await menu.boundingBox();
+  assert.ok(bounds.x + bounds.width >= x + width - 1, 'the mobile menu spans both columns');
+  await menu.getByRole('link', {name: 'Your first app'}).click();
   const source = await readFile('examples/counter/src/main.rt', 'utf8');
   assert.equal(await page.locator('.source code').textContent(), source.trimEnd());
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));

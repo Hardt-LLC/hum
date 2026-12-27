@@ -62,7 +62,7 @@ impl App for Site<'_> {
         }
         ui.el(Footer).class("footer").with(|ui| {
             ui.el(P).with(|ui| {
-                ui.el(A).href(&format!("{}index.html#site", quickstart)).text("Built with Hum");
+                ui.el(A).href("https://github.com/Hardt-LLC/hum/tree/main/site").text("Built with Hum");
                 ui.text(". An independent experiment.");
             });
             ui.el(Nav).label("Footer").with(|ui| {
