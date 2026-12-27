@@ -11,6 +11,7 @@ const command = join(root, 'hum');
 const args = ['worker', 'site'];
 const types = {
   '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.webp': 'image/webp',
+  '.jpg': 'image/jpeg', '.mp4': 'video/mp4',
   '.woff2': 'font/woff2', '.svg': 'image/svg+xml', '.txt': 'text/plain; charset=utf-8', '.gz': 'application/gzip',
 };
 function manifest(name) {

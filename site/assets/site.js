@@ -20,6 +20,38 @@ root.addEventListener('click', async event => {
   clearFeedback = setTimeout(() => { feedback.textContent = ''; }, 2200);
 });
 
+// The static site links straight to the movie without JS. Only load it on request.
+const film = root.querySelector('.film:not([download])');
+if (film && typeof HTMLDialogElement !== 'undefined') film.addEventListener('click', event => {
+  if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey || event.button !== 0) return;
+  event.preventDefault();
+  const player = document.createElement('dialog');
+  player.className = 'player';
+  player.setAttribute('aria-label', 'Team inbox demo');
+  const video = document.createElement('video');
+  video.controls = true;
+  video.playsInline = true;
+  video.autoplay = true;
+  video.src = film.href;
+  const download = document.createElement('a');
+  download.href = film.href;
+  download.download = 'inbox.mp4';
+  download.textContent = 'Download MP4';
+  const close = document.createElement('button');
+  close.textContent = 'Close';
+  close.autofocus = true;
+  close.addEventListener('click', () => player.close());
+  const footer = document.createElement('footer');
+  footer.append(download, close);
+  player.append(video, footer);
+  player.addEventListener('close', () => {
+    video.pause();
+    player.remove();
+  });
+  document.body.append(player);
+  player.showModal();
+});
+
 const tablist = root.querySelector('[role="tablist"]');
 if (tablist) {
   const tabs = [...tablist.children];

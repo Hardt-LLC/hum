@@ -20,6 +20,16 @@ To find your work, select **Assigned to me** and **Apply filters**. Search by ti
 
 If someone saves first, your stale form shows a conflict instead of overwriting their work. Copy your unsaved text, open the latest issue and reconcile the two edits.
 
+## Try the same link from another team {#compare}
+
+In the [one-minute demo](../index.html#demo), Avery resolves a leaky tap in Repairs. Riley belongs to Print shop and has no invitation to Repairs. Here’s how to repeat the check on your computer:
+
+1. In the first browser profile, open an issue, mark it **Resolved** and choose **Save changes**. Reload it and copy the issue URL.
+2. On the same computer, open the preview sign-up link in a separate browser profile. Create another throwaway account and its own workspace. Don’t invite it to the first workspace.
+3. Open the copied URL in the second profile. Expect **Not found**, without the issue title or details. The first profile should still show the resolved issue.
+
+If the second account can see the issue, stop the preview. Ask the agent to fix access and repeat the check. This exercise tests one read. Ask what the preview tested for edits, too. You can [share the step that confused you](https://github.com/Hardt-LLC/hum/issues/74) without posting links, screenshots or account details.
+
 ## Leave a handoff note {#discussion}
 
 On the issue, open **Team discussion**. Under **Your comment**, enter `Reproduced with the sample receipt.` and choose **Post comment**. Accepted teammates can see your note and its author, even after the issue is resolved. A comment does not change the issue revision or use another issue unit.

@@ -82,7 +82,7 @@ fn main() -> io::Result<()> {
     for number in 0..=chapters.len() {
         let chapter = number.checked_sub(1);
         let (file, title, description) = match chapter {
-            None => ("index.html".to_string(), "Hum for Rattle".to_string(), home::INTRO),
+            None => ("index.html".to_string(), "Hum · A web framework for coding agents".to_string(), home::INTRO),
             Some(index) => {
                 let page = &chapters[index];
                 (format!("docs/{}.html", page.slug), format!("{} · Hum docs", page.title), page.description)

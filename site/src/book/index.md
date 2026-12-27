@@ -16,9 +16,9 @@ Read AGENTS.md. Set up an inbox for our repair team. We need to assign requests 
 
 ## Try the preview {#try}
 
-1. Open the local link the agent gives you. Create a throwaway account and a workspace called **Repairs**.
+1. Wait for the checks to finish. The first build can take a few minutes. Open the exact `.localhost` link the agent gives you. Create a throwaway account and a workspace called **Repairs**.
 2. [Create an issue](triage.html#workflow) called **Leaky tap**. Assign it to yourself, set its status to **Resolved** and save. Reopen it to check the change.
-3. Ask the agent which access checks passed and what it didn’t test. To try both sides of a handoff, [invite a second test account](triage.html#team).
+3. Ask the agent which access checks passed and what it didn’t test. [Try the issue link as another team](triage.html#compare) before [inviting a teammate](triage.html#team).
 
 Ask the agent to stop the preview when you’re done. The test accounts and issues disappear. Your project files stay.
 

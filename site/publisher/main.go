@@ -130,7 +130,12 @@ func document(p page, body string) string {
 	}
 	if p.canonical != "" {
 		b.WriteString(`<link rel="canonical" href="` + e(p.canonical) + `">`)
-		for _, pair := range [][2]string{{"title", p.title}, {"description", p.description}, {"type", "website"}, {"url", p.canonical}, {"image", origin + "assets/hummingbird.webp"}} {
+		image := origin + "assets/hummingbird.webp"
+		if p.canonical == origin {
+			image = origin + "assets/hum-inbox.jpg"
+			b.WriteString(`<meta name="twitter:card" content="summary_large_image"><meta property="og:image:alt" content="Hum: Build with your agent. Check who gets in.">`)
+		}
+		for _, pair := range [][2]string{{"title", p.title}, {"description", p.description}, {"type", "website"}, {"url", p.canonical}, {"image", image}} {
 			b.WriteString(`<meta property="og:` + pair[0] + `" content="` + e(pair[1]) + `">`)
 		}
 	}
