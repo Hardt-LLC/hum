@@ -109,7 +109,7 @@ func binaries(output, stage, base string, hostOnly bool) {
 		cmd.Env = append(buildEnv(), "GOOS="+platform, "GOARCH="+arch, "GOPROXY=off")
 		check(cmd.Run())
 		hash := digest(path)
-		fmt.Fprintf(&pins, "        %s) expected=%s ;;\n", target, hash)
+		fmt.Fprintf(&pins, "        %s) expected=%s size=%d ;;\n", target, hash, must(os.Stat(path)).Size())
 		fmt.Fprintf(&manifest, "%s  %s\n", hash, binary)
 	}
 	installer := strings.NewReplacer("@VERSION@", version, "@BASE@", base, "        # @PINS@\n", pins.String()).Replace(string(read("native/portable/install.sh")))
