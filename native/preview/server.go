@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"unicode/utf8"
@@ -96,7 +97,6 @@ type observationKey struct{}
 
 func (e *engine) handler(host string, css []byte) http.Handler {
 	slot := make(chan struct{}, 1)
-	admission := make(chan struct{}, 32)
 	app := NewAccounts(host).Protect(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		typ, body, status := input(r)
 		if status != 0 {
@@ -142,25 +142,59 @@ func (e *engine) handler(host string, css []byte) http.Handler {
 			obs.route, obs.verdict = rep.Route, verdict
 		}
 		w.Header().Set("X-Request-ID", id)
-		if rep.Allow != "" {
-			w.Header().Set("Allow", rep.Allow)
-		}
-		switch rep.Kind {
-		case "html":
-			w.Header().Set("Content-Type", "text/html; charset=utf-8")
-			rep.Body = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>` + html.EscapeString(rep.Title) + `</title><link rel="stylesheet" href="/app.css"></head><body><div id="hum-root">` + rep.Body + `</div></body></html>`
-		case "json":
-			w.Header().Set("Content-Type", "application/json; charset=utf-8")
-		case "text":
-			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-		case "redirect":
-			w.Header().Set("Location", rep.Location)
-		}
-		w.WriteHeader(rep.Status)
-		if rep.Kind != "redirect" && rep.Kind != "empty" && r.Method != "HEAD" {
-			io.WriteString(w, rep.Body)
-		}
+		writeReply(w, r.Method, rep, true)
 	}))
+	return protectHTTP(app)
+}
+
+func writeReply(w http.ResponseWriter, method string, rep reply, stylesheet bool) {
+	if rep.Allow != "" {
+		w.Header().Set("Allow", rep.Allow)
+	}
+	var prefix, suffix string
+	switch rep.Kind {
+	case "html":
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		var css string
+		if stylesheet {
+			css = `<link rel="stylesheet" href="/app.css">`
+		}
+		prefix = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>` + html.EscapeString(rep.Title) + `</title>` + css + `</head><body><div id="hum-root">`
+		suffix = `</div></body></html>`
+	case "json":
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	case "text":
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	case "redirect":
+		w.Header().Set("Location", rep.Location)
+		rep.Body = ""
+	case "empty":
+		rep.Body = ""
+	}
+	if rep.Status == 204 || rep.Status == 304 {
+		w.WriteHeader(rep.Status)
+		return
+	}
+	if rep.Status == 205 {
+		w.Header().Set("Content-Length", "0")
+		w.WriteHeader(rep.Status)
+		return
+	}
+	w.Header().Set("Content-Length", strconv.Itoa(len(prefix)+len(rep.Body)+len(suffix)))
+	w.WriteHeader(rep.Status)
+	if method != "HEAD" {
+		if prefix != "" {
+			io.WriteString(w, prefix)
+		}
+		io.WriteString(w, rep.Body)
+		if suffix != "" {
+			io.WriteString(w, suffix)
+		}
+	}
+}
+
+func protectHTTP(app http.Handler) http.Handler {
+	admission := make(chan struct{}, 32)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("Content-Security-Policy", csp)

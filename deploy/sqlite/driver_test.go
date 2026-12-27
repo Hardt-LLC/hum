@@ -1,3 +1,5 @@
+//go:build cgo
+
 package sqlite
 
 import (
@@ -113,6 +115,14 @@ func TestRollback(t *testing.T) {
 	c.check(openNotes, `true`)
 	c.check(`["begin",true]`, `true`)
 	c.check(queryNotes, `[{"body":"saved"}]`)
+}
+
+func TestDurableRefusesTrial(t *testing.T) {
+	c := connect(t, t.TempDir())
+	c.check(openWorkspace, `true`)
+	c.check(`["begin",false]`, `true`)
+	c.check(`["trial",1]`, `null`)
+	c.check(`["commit"]`, `null`)
 }
 
 func TestTypedResultsAndLimits(t *testing.T) {

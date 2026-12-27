@@ -29,7 +29,7 @@ type process struct {
 	out *bufio.Reader
 }
 
-func launch(ctx context.Context, args ...string) (*process, error) {
+func launcher(ctx context.Context, args ...string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, "./hum", args...)
 	// Never pass database, authentication, app overrides or arbitrary environment
 	// variables to a launcher. Worker stderr may contain private application data.
@@ -39,6 +39,10 @@ func launch(ctx context.Context, args ...string) (*process, error) {
 			cmd.Env = append(cmd.Env, key+"="+value)
 		}
 	}
+	return cmd
+}
+
+func startProcess(cmd *exec.Cmd) (*process, error) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
 	in, err := cmd.StdinPipe()

@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+# Exercise the distributed binary, not a development build or a project on PATH.
+set -euo pipefail
+cli=$1
+work=$(mktemp -d)
+work=$(cd -P -- "$work" && pwd)
+trap 'rm -rf -- "$work"' EXIT
+mkdir "$work/bin"
+ln -s "$cli" "$work/bin/hum"
+for cmd in bash dirname; do ln -s "$(type -P "$cmd")" "$work/bin/$cmd"; done
+cd "$work"
+run() { env -i HOME="$work" PATH="$work/bin" "$@"; }
+refuse() {
+    if run "$@" >"$work/output" 2>"$work/error"; then
+        echo 'Unexpected success when the checked starter cannot be used.' >&2; exit 1
+    fi
+    test ! -s "$work/output"
+    grep -qi 'offline' "$work/error"
+}
+run hum new --triage --ci inbox
+run hum new counter
+run hum licenses notices
+test -s notices/rattle-licenses.tar.gz && test -s notices/elf-license.txt
+cd inbox
+run ./hum preview --offline --check > "$work/result.json"
+grep -q '"ok":true' "$work/result.json"
+grep -q '"workspaceWrites":\["' "$work/result.json"
+test ! -e .hum
+refuse HUM_BUILD_MODE=docker hum preview --check --offline
+refuse HUM_NATIVE_KEYS=keys hum dev --offline
+refuse HUM_LOCAL_RATTLE= hum dev --offline
+mkdir hum_packages
+refuse hum preview --offline --check
+rmdir hum_packages
+printf 'extra' > app/src/other.rt
+refuse hum preview --offline --check
+rm app/src/other.rt
+mv app/src/pages.rt app/src/other.rt
+ln -s other.rt app/src/pages.rt
+refuse hum preview --offline --check
+rm app/src/pages.rt
+mv app/src/other.rt app/src/pages.rt
+printf '\n// edit\n' >> lib/hum/src/lib.rt
+refuse hum preview --offline --check
+# Automatic mode must audit new code, not run a cached app after a failed build.
+if run hum preview --check > "$work/output" 2> "$work/error"; then exit 1; fi
+grep -q 'preview stopped at audit' "$work/error"
+cd ../counter
+refuse hum preview --offline --check
+printf '#!/bin/sh\nexit 0\n' > hum
+refuse hum dev --offline
+printf '%s\n' 'Verified offline startup and refusal of edits, links, added inputs and explicit build or service settings.'

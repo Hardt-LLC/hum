@@ -103,7 +103,7 @@ fi
 if [[ $example = api || $example = dispatch || $example = jobs || $example = triage || $example = fieldnotes || $example = oncall || $example = roster ]]; then
     copy host/pg-tunnel.sh host/pg-tunnel.sh
     for file in Dockerfile main.go go.mod go.sum; do copy "deploy/pg-tunnel/$file" "deploy/pg-tunnel/$file"; done
-    for file in .dockerignore Dockerfile go.mod main.go cmd/main.go process_linux.go process_darwin.go protocol.go storage.go driver.go driver.c driver.h driver_test.go backup.go backup_test.go preview.go preview_test.go; do
+    for file in .dockerignore Dockerfile go.mod go.sum main.go cmd/main.go process_linux.go process_darwin.go protocol.go storage.go sql.go driver.go driver_nocgo.go driver.c driver.h driver_test.go backup.go backup_test.go preview.go preview_test.go; do
         copy "deploy/sqlite/$file" "deploy/sqlite/$file"
     done
 fi

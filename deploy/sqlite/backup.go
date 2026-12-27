@@ -1,3 +1,5 @@
+//go:build cgo
+
 package sqlite
 
 import (
@@ -180,18 +182,6 @@ func checkImage(ctx context.Context, path string, steps []migration) error {
 		return errors.New("SQLite integrity check failed")
 	}
 	return db.checkForeignKeys()
-}
-
-func (db *database) checkForeignKeys() error {
-	s, err := db.prepare("PRAGMA foreign_key_check", nil)
-	if err != nil {
-		return err
-	}
-	defer s.close()
-	if row, err := s.next(); row || err != nil {
-		return errors.New("SQLite foreign key check failed")
-	}
-	return nil
 }
 
 // Cancellation is checked between reads, not just once a large file is copied.

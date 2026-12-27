@@ -46,10 +46,33 @@ func Run(args []string) error {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGHUP, syscall.SIGTERM)
 	defer stop()
-	return serve(ctx, pkg, checkOnly)
+	return serve(ctx, pkg, checkOnly, func(ctx context.Context) (*exec.Cmd, *exec.Cmd, error) {
+		// Prepare the immutable driver image before starting the frame deadline.
+		// Local Linux and sandboxed builds use a separately installed driver.
+		prepare := exec.CommandContext(ctx, "./hum", "preview-db", "prepare")
+		prepare.Stderr = os.Stderr
+		image, err := prepare.Output()
+		return launcher(ctx, "worker", pkg), launcher(ctx, "preview-db", strings.TrimSpace(string(image))), err
+	})
 }
 
-func serve(parent context.Context, pkg string, checkOnly bool) error {
+func starterWorker(ctx context.Context, executable, name string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, executable, "starter-worker", name)
+	cmd.Env = []string{}
+	cmd.Dir = "/"
+	return cmd
+}
+
+// Bundled runs a checked starter with the CLI's own two fixed workers. The
+// session store, live policy checks and transaction protocol are identical
+// to a fresh build. No executable is looked up in the project or on PATH.
+func Bundled(ctx context.Context, checkOnly bool, executable string) error {
+	return serve(ctx, "app", checkOnly, func(ctx context.Context) (*exec.Cmd, *exec.Cmd, error) {
+		return starterWorker(ctx, executable, "native-triage"), starterWorker(ctx, executable, "sqlite"), nil
+	})
+}
+
+func serve(parent context.Context, pkg string, checkOnly bool, workers func(context.Context) (*exec.Cmd, *exec.Cmd, error)) error {
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 	e := engine{ctx: ctx, cancel: cancel}
@@ -69,20 +92,16 @@ func serve(parent context.Context, pkg string, checkOnly bool) error {
 	if err != nil {
 		return stop()
 	}
-	// Prepare the immutable driver image before starting the frame deadline.
-	// Local Linux and sandboxed builds use a separately installed driver.
-	prepare := exec.Command("./hum", "preview-db", "prepare")
-	prepare.Stderr = os.Stderr
-	image, err := prepare.Output()
+	app, db, err := workers(ctx)
 	if err != nil {
 		return stop()
 	}
-	e.db, err = launch(ctx, "preview-db", strings.TrimSpace(string(image)))
+	e.db, err = startProcess(db)
 	if err != nil {
 		return stop()
 	}
 	defer e.db.close()
-	e.app, err = launch(ctx, "worker", pkg)
+	e.app, err = startProcess(app)
 	if err != nil {
 		return stop()
 	}

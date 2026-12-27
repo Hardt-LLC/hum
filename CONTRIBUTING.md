@@ -12,11 +12,12 @@ Edit [the chapters](site/src/book/) and their [navigation](site/src/book.rt). Ke
 
 - Run `./hum watch site` and open `http://127.0.0.1:4321/` for live editing.
 - Run `HUM_BROWSER=chrome ./hum test site` to build the site and demos and check the publisher, downloads, search and browser examples.
-- Run `./hum export site` for static hosting. Publish only `.hum/site/` with directory indexes enabled. The first export downloads and verifies the pinned browser SQLite files.
+- Run `./hum export site` for static hosting. Publish only `.hum/site/` with directory indexes enabled. Full builds audit and compile the two bundled starters from their generated folders. The first export downloads and verifies pinned Go modules and browser SQLite files.
 
 ## Choose a focused check
 
-- `node --test tests/new.test.mjs` builds just the host CLI and checks offline installation, verification and startup. `bash site/build.sh --cli DIR` creates the same distribution in a new directory.
+- `node --test tests/new.test.mjs` checks offline installation, verification and generation. `bash site/build.sh --cli DIR` creates the same standard-library-only host test build, without embedded app workers.
+- `bash tests/first-run.sh /absolute/path/to/hum` checks the actual release binary with no compiler or container tools on its search path. Run `CGO_ENABLED=0 go -C deploy/sqlite test -run '^TestPreview' .` for its in-memory SQLite driver.
 - `HUM_TEST_TRIAGE_PREVIEW_BUILD=1 node --test --test-name-pattern='preview checks custom routes' tests/triage.test.mjs` builds one modified project and checks actual role grants.
 - `./hum test bench` checks the load generator and evidence readers without building apps.
 - `./hum test http` builds the native counter and exercises real sockets, descriptor limits and shutdown. Use `--no-build` only for harness edits; it reuses the previous executable.

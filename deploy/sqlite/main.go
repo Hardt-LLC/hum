@@ -1,7 +1,11 @@
+//go:build cgo
+
 // Package sqlite serves the native Hum transaction protocol over a private Unix socket.
 package sqlite
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"net"
@@ -13,9 +17,64 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 )
 
 const socketPath = "/tmp/hum-sqlite.sock"
+
+// Keep reading one request ahead so EOF can interrupt an expensive sqlite3_step
+// via its progress handler. A partial frame at EOF is never dispatched. Drain
+// an oversized frame without allocating it and return a single null for it.
+func frames(conn net.Conn, requests chan<- []byte, done <-chan struct{}, cancel cancelFlag) {
+	defer close(requests)
+	defer cancel.stop()
+	r := bufio.NewReaderSize(conn, maxFrame+1)
+	for {
+		line, err := readFrame(r)
+		if err != nil {
+			return
+		}
+		select {
+		case requests <- bytes.Clone(line):
+		case <-done:
+			return
+		}
+	}
+}
+func serve(ctx context.Context, conn net.Conn, dir string, timeout time.Duration) {
+	defer conn.Close()
+	cancel := makeFlag()
+	if cancel.p == nil {
+		return
+	}
+	defer cancel.free()
+	// Child exit must interrupt SQLite even if the reader is holding a pipelined
+	// frame and cannot observe socket EOF until the previous call completes.
+	stopped := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() { cancel.stop(); conn.Close(); close(stopped) })
+	defer func() {
+		if !stop() {
+			<-stopped
+		}
+	}()
+	s := session{dir: dir, openDurable: storage, cancel: cancel, timeout: timeout}
+	defer func() { s.db.close() }()
+	requests := make(chan []byte)
+	done := make(chan struct{})
+	readerDone := make(chan struct{})
+	go func() { defer close(readerDone); frames(conn, requests, done, cancel) }()
+	defer func() { close(done); conn.Close(); <-readerDone }()
+	for line := range requests {
+		if ctx.Err() != nil {
+			return
+		}
+		answer := s.handle(line)
+		b := net.Buffers{answer, []byte{'\n'}}
+		if _, err := b.WriteTo(conn); err != nil || s.fatal {
+			return
+		}
+	}
+}
 
 // Go's default unlink-on-close would also unlink a replacement socket.
 // In our protected parent directory only the caller can move the bound name.

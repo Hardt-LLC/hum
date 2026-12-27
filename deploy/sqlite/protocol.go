@@ -3,9 +3,7 @@ package sqlite
 import (
 	"bufio"
 	"bytes"
-	"context"
 	"encoding/json"
-	"net"
 	"regexp"
 	"strconv"
 	"strings"
@@ -165,8 +163,10 @@ type session struct {
 	db                       *database
 	timeout                  time.Duration
 	active, readOnly, failed bool
-	fatal, preview           bool
-	calls                    int
+	fatal                    bool
+	// Only the native socket server supplies a durable storage capability.
+	openDurable func(string, string, []migration, cancelFlag) (*database, int, error)
+	calls       int
 }
 
 func (s *session) run(mode string, pair []json.RawMessage) ([]byte, error) {
@@ -218,18 +218,18 @@ func (s *session) request(line []byte) ([]byte, error) {
 	s.cancel.start(budget)
 	switch mode {
 	case "open", "status", "migrate":
-		if s.active || s.db != nil || len(a) != 2 || (s.preview && mode != "open") {
+		if s.active || s.db != nil || len(a) != 2 || (s.openDurable == nil && mode != "open") {
 			return nil, invalid
 		}
 		steps, err := manifest(a[1])
 		if err != nil {
 			return nil, err
 		}
-		if s.preview {
+		if s.openDurable == nil {
 			s.db, err = openPreview(steps, s.cancel)
 			return yes, err
 		}
-		db, count, err := storage(s.dir, mode, steps, s.cancel)
+		db, count, err := s.openDurable(s.dir, mode, steps, s.cancel)
 		if err != nil {
 			return nil, err
 		}
@@ -263,7 +263,7 @@ func (s *session) request(line []byte) ([]byte, error) {
 		s.calls = 0
 		return yes, nil
 	case "trial":
-		if !s.preview || !s.active {
+		if s.openDurable != nil || !s.active {
 			return nil, invalid
 		}
 		return s.trial(a[1:])
@@ -345,58 +345,4 @@ func readFrame(r *bufio.Reader) ([]byte, error) {
 		return nil, err
 	}
 	return line[:len(line)-1], nil
-}
-
-// Keep reading one request ahead so EOF can interrupt an expensive sqlite3_step
-// via its progress handler. A partial frame at EOF is never dispatched. Drain
-// an oversized frame without allocating it and return a single null for it.
-func frames(conn net.Conn, requests chan<- []byte, done <-chan struct{}, cancel cancelFlag) {
-	defer close(requests)
-	defer cancel.stop()
-	r := bufio.NewReaderSize(conn, maxFrame+1)
-	for {
-		line, err := readFrame(r)
-		if err != nil {
-			return
-		}
-		select {
-		case requests <- bytes.Clone(line):
-		case <-done:
-			return
-		}
-	}
-}
-func serve(ctx context.Context, conn net.Conn, dir string, timeout time.Duration) {
-	defer conn.Close()
-	cancel := makeFlag()
-	if cancel.p == nil {
-		return
-	}
-	defer cancel.free()
-	// Child exit must interrupt SQLite even if the reader is holding a pipelined
-	// frame and cannot observe socket EOF until the previous call completes.
-	stopped := make(chan struct{})
-	stop := context.AfterFunc(ctx, func() { cancel.stop(); conn.Close(); close(stopped) })
-	defer func() {
-		if !stop() {
-			<-stopped
-		}
-	}()
-	s := session{dir: dir, cancel: cancel, timeout: timeout}
-	defer func() { s.db.close() }()
-	requests := make(chan []byte)
-	done := make(chan struct{})
-	readerDone := make(chan struct{})
-	go func() { defer close(readerDone); frames(conn, requests, done, cancel) }()
-	defer func() { close(done); conn.Close(); <-readerDone }()
-	for line := range requests {
-		if ctx.Err() != nil {
-			return
-		}
-		answer := s.handle(line)
-		b := net.Buffers{answer, []byte{'\n'}}
-		if _, err := b.WriteTo(conn); err != nil || s.fatal {
-			return
-		}
-	}
 }

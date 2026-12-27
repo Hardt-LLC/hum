@@ -46,6 +46,12 @@ if [[ ${1:-} = identity ]]; then
 fi
 cd -- "$root"
 if [[ ${1:-} = package ]]; then exec bash host/tools.sh "$@"; fi
+# Give the verified CLI the first choice on an unchanged standalone starter.
+# Its normal source path sets HUM_CLI before handing back to this launcher.
+if [[ $native_project = true && ${1:-dev} = dev && -z ${HUM_CLI+x} ]]; then
+    cli=$(type -P hum || :)
+    if [[ $cli = /* && -x $cli && ! $cli -ef ./hum ]]; then exec "$cli" dev "${@:2}"; fi
+fi
 if [[ -n ${HUM_SANDBOX_RATTLE+x} && -n ${HUM_LOCAL_RATTLE+x} ]]; then
     echo 'Select either the isolated or the local Linux toolchain, not both.' >&2
     exit 2
@@ -77,7 +83,10 @@ cache=${HUM_BAZEL_CACHE:-hum-bazel-3237c14}
 container=(docker run --rm --platform linux/amd64 --cap-drop ALL --security-opt no-new-privileges)
 
 default=app
-if [[ -f host/new.mjs ]]; then default=examples/desk; fi
+if [[ -f host/new.mjs ]]; then
+    default=examples/native
+    case ${1:-dev} in export|release|worker) default=examples/desk ;; esac
+fi
 usage() {
     echo 'Usage: ./hum {dev|watch|serve|native} [package] [port] | ./hum {build|check|pack|routes|openapi} [package] | ./hum worker [package] [args...] | ./hum test | ./hum release [--native] [package] [image:tag]' >&2
     echo 'Review source without building: ./hum audit [package] [--json]' >&2
@@ -151,7 +160,7 @@ build() (
     # The guide needs a matching route manifest. Render it with the candidate
     # executable before publishing either half of a watched build.
     if [[ -n ${HUM_WATCH_DIR:-} ]]; then
-        if [[ $native_project = true ]]; then
+        if [[ $native_project = true || $package = examples/native ]]; then
             local probe=router
             if [[ -n ${HUM_NATIVE_KEYS+x}${HUM_NATIVE_STORE+x}${HUM_NATIVE_PG_SOCKET+x}${HUM_NATIVE_PG_TCP_CONTAINER+x}${HUM_NATIVE_PG_TUNNEL+x}${HUM_NATIVE_PG_PORT+x}${HUM_NATIVE_SQLITE+x} ]]; then
                 probe=auth
@@ -280,10 +289,10 @@ if [[ $command = migrate ]]; then
 fi
 native_image=false
 native_start=''
-if [[ $native_project = true ]]; then
+if [[ $native_project = true || ( -f host/new-native.sh && ${2:-$default} = examples/native && $command != release ) ]]; then
     # An unconfigured inbox starts only after checking the real routes. Explicit
     # persistent service settings select the native keyed listener instead.
-    if [[ $command = dev && $# -le 1 && -f host/preview.sh &&
+    if [[ $native_project = true && $command = dev && $# -le 1 && -f host/preview.sh &&
           -z ${!HUM_NATIVE_@} && -z ${HUM_DATABASE+x}${HUM_ACCOUNTS+x}${HUM_KEYS+x}${HUM_IDENTITY+x}${HUM_AUTH_MODE+x}${HUM_ORIGIN+x}${HUM_VISITS+x} ]]; then
         exec bash host/tools.sh preview
     fi
@@ -388,13 +397,15 @@ case "$command" in
             -v "$cache:/root/.cache/bazel" -w /workspace "$image" ;;
     check)
         [[ $# -le 2 ]] || usage
-        if [[ $native_project = true || -n ${HUM_LOCAL_RATTLE+x}${HUM_SANDBOX_RATTLE+x} ]]; then build test "$package"; exit; fi
+        if [[ $native_project = true || $package = examples/native || $package = examples/triage ||
+              -n ${HUM_LOCAL_RATTLE+x}${HUM_SANDBOX_RATTLE+x} ]]; then build test "$package"; exit; fi
         build test "$package" 2>&1 | node host/diagnostics.mjs "$package" >&2
         exit ;;
     openapi|routes)
         [[ $# -le 2 || ( $command = routes && $# = 3 && $3 = --json ) ]] || usage
         build build "$package" >&2
-        if [[ $native_project = true || -n ${HUM_LOCAL_RATTLE+x}${HUM_SANDBOX_RATTLE+x} ]]; then
+        if [[ $native_project = true || -n ${HUM_LOCAL_RATTLE+x}${HUM_SANDBOX_RATTLE+x} ||
+              ( -f host/new-native.sh && ( $package = examples/server || $package = examples/native || $package = examples/triage ) ) ]]; then
             flag=--hum-$command
             if [[ ${3:-} = --json ]]; then flag=--hum-routes-json; fi
             inspect_native "$binary" "$flag"
@@ -435,6 +446,7 @@ case "$command" in
                 site)
                     GO111MODULE=off go test ./site/publisher
                     ./hum export site
+                    bash tests/first-run.sh "$PWD/.hum/site/builds/${GITHUB_SHA:-local}/hum-$(go env GOOS)-$(go env GOARCH)"
                     node --test tests/site-downloads.test.mjs tests/site.test.mjs
                     exec node --test tests/export.test.mjs ;;
             esac

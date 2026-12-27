@@ -10,6 +10,7 @@
 !preview_test.go
 !storage.go
 !driver.go
+!sql.go
 !driver.h
 !driver.c
 !driver_test.go
