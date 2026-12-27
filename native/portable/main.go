@@ -1,5 +1,5 @@
-// Built by site/publisher with the standard library and the same safe archive
-// reader as the Linux toolchain CLI. Only the publisher assembles bundle/.
+// Built by site/publisher with the same safe archive reader as the Linux
+// toolchain CLI. Only the publisher assembles bundle/.
 package main
 
 import (
@@ -26,6 +26,9 @@ var bundle embed.FS
 
 var version string
 
+// The fast, standard-library-only source tests do not package Rattle apps.
+var starterCommand func([]string) (bool, error)
+
 const usage = `hum new --list
 hum new [--native] [--STARTER] [--ci] [--dry-run] DIRECTORY
 hum new --hosted [--STARTER] [--postgres] [--ci] [--dry-run] DIRECTORY
@@ -43,7 +46,7 @@ hum account list FILE | id USER FILE | {add|rotate|roles|remove} USER FILE [--ro
 hum --version
 
 Start a private team inbox: hum new --triage inbox
-Inside a trusted native project run hum doctor, then hum dev.`
+Inside a trusted native project run hum dev. Check build prerequisites with ./hum doctor.`
 
 func main() {
 	if err := run(os.Args[1:]); err != nil {
@@ -60,9 +63,18 @@ func main() {
 }
 
 func run(args []string) error {
+	if starterCommand != nil && len(args) != 0 {
+		if handled, err := starterCommand(args); handled {
+			return err
+		}
+	}
 	switch {
 	case len(args) == 0 || len(args) == 1 && (args[0] == "-h" || args[0] == "--help"):
 		fmt.Println(usage)
+		if starterCommand != nil {
+			fmt.Println("Unchanged starters: hum dev --offline | hum preview --offline [--check] (Triage)")
+			fmt.Println("Extract bundled runtime notices: hum licenses DIRECTORY")
+		}
 	case slices.Equal(args, []string{"--version"}):
 		fmt.Println(version)
 	case args[0] == "new":
@@ -191,6 +203,13 @@ func start(args []string) error {
 		fmt.Printf("Would create %s from %s. No files written.\n", dest, name)
 	} else {
 		fmt.Printf("Created %s from %s (%s).\n", dest, name, version)
+	}
+	if starterCommand != nil && (name == "native" || name == "native-triage") {
+		fmt.Println("Inside the new folder, run hum dev for a local preview. No build needed until you edit the project.")
+		if name == "native-triage" {
+			fmt.Println("Open that folder in your coding agent. Read AGENTS.md and use sample data only.")
+		}
+		return nil
 	}
 	switch name {
 	case "triage", "native-triage":

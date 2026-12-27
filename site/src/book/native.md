@@ -20,6 +20,10 @@ To keep the tasks or sign in across restarts, [give the executable private direc
 
 ## Build a site without Node.js {#project}
 
+To try the counter with the installed CLI, run `hum new score`, `cd score`, then `hum dev --offline`. This starts the checked Rattle app on loopback using an isolated WebAssembly interpreter. Open `http://127.0.0.1:4317/` and click **Increment and show JSON**. This preview is anonymous and temporary. Writes need a matching `Origin` header. It does not enable keys, uploads or storage. Use `hum dev --offline app 4318` to choose another port.
+
+For a private inbox, use `hum new --triage inbox`, `cd inbox`, then `hum dev --offline`. The [sign-up link](triage.html#preview) appears only after the checks pass. The CLI compares the project against its own starter before launch. It never uses a prior `.hum/bin` build. These previews work on macOS and Linux, including ARM64. They do not compile edited Rattle code.
+
 The default build uses Bash, `tar`, standard Unix utilities and [Docker Engine 28+](index.html#prerequisites) on the build machine. The first build fetches the pinned `linux/amd64` Rattle toolchain and Bazel dependencies. Start from a Hum checkout:
 
 ```sh

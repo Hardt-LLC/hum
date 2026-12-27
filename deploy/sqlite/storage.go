@@ -1,3 +1,5 @@
+//go:build cgo
+
 package sqlite
 
 import (
@@ -9,11 +11,6 @@ import (
 	"path/filepath"
 	"syscall"
 )
-
-const applicationID = 0x48756d33
-const ledger = "CREATE TABLE hum_migrations (step INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, sql TEXT NOT NULL) STRICT"
-
-type migration struct{ id, sql string }
 
 func owned(info os.FileInfo) bool { return info.Sys().(*syscall.Stat_t).Uid == uint32(os.Geteuid()) }
 func regular(info os.FileInfo) bool {
@@ -65,91 +62,6 @@ func inspect(dir, path string) (os.FileInfo, error) {
 		return nil, invalid
 	}
 	return actual, nil
-}
-
-func (db *database) history(steps []migration) (int, error) {
-	for _, check := range []struct {
-		sql  string
-		want any
-	}{
-		{"PRAGMA application_id", int64(applicationID)},
-		{"PRAGMA journal_mode", "delete"},
-		{"SELECT sql FROM sqlite_schema WHERE name='hum_migrations' AND type='table'", ledger},
-		// Neither hosted nor native Hum can declare a view or trigger. In
-		// particular, never fire an externally added trigger on the ledger.
-		{"SELECT count(*) FROM sqlite_schema WHERE type IN ('trigger','view')", int64(0)},
-	} {
-		v, err := db.scalar(check.sql)
-		if err != nil || v != check.want {
-			return 0, invalid
-		}
-	}
-	s, err := db.prepare("SELECT step,id,sql FROM hum_migrations ORDER BY step", nil)
-	if err != nil {
-		return 0, err
-	}
-	defer s.close()
-	for i := 0; ; i++ {
-		ok, err := s.next()
-		if err != nil {
-			return 0, err
-		}
-		if !ok {
-			return i, nil
-		}
-		if i >= len(steps) {
-			return 0, invalid
-		}
-		for col, want := range []any{int64(i + 1), steps[i].id, steps[i].sql} {
-			v, err := s.value(col, 8192)
-			if err != nil || v != want {
-				return 0, invalid
-			}
-		}
-	}
-}
-func (db *database) apply(steps []migration, fresh bool) error {
-	if err := db.exec("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL; PRAGMA fullfsync=ON; PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE"); err != nil {
-		return err
-	}
-	committed := false
-	defer func() {
-		if !committed && !db.idle() {
-			db.rollbackActive()
-		}
-	}()
-	var next int
-	if fresh {
-		if err := db.exec("PRAGMA application_id=0x48756d33; " + ledger); err != nil {
-			return err
-		}
-	} else {
-		var err error
-		next, err = db.history(steps)
-		if err != nil {
-			return err
-		}
-	}
-	for i := next; i < len(steps); i++ {
-		step := steps[i]
-		if _, err := db.operation("migrate", step.sql, nil); err != nil {
-			return err
-		}
-		s, err := db.prepare("INSERT INTO hum_migrations(step,id,sql) VALUES (?,?,?)", []any{int64(i + 1), step.id, step.sql})
-		if err != nil {
-			return err
-		}
-		ok, err := s.next()
-		s.close()
-		if ok || err != nil {
-			return invalid
-		}
-	}
-	if err := db.exec("COMMIT"); err != nil {
-		return err
-	}
-	committed = true
-	return nil
 }
 
 func initialize(dir, path string, steps []migration, cancel cancelFlag) error {

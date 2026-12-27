@@ -4,7 +4,7 @@ Build a private team inbox with your coding agent. You’ll try it on your own c
 
 ## Open the starter {#private}
 
-On macOS or Linux, start [Docker](#prerequisites) and open a terminal in a trusted folder without secrets. The [installer](deployment.html#install) checks the download and installs one binary for your computer. If you already have Hum, start at `hum new`.
+On macOS or Linux, open a terminal in a trusted folder without secrets. The [installer](deployment.html#install) checks the download and installs one binary for your computer. If you already have the current Hum release, start at `hum new`.
 
 ```sh
 curl -qfsS https://hardt-llc.github.io/hum/install.sh | sh
@@ -16,7 +16,7 @@ hum dev
 
 Open the new `inbox` folder in a coding agent you trust. It includes the app and `AGENTS.md`. Already have a trusted Triage project? Open it instead. If you downloaded an archive, [verify it first](deployment.html#verify).
 
-In a new Triage project, `hum dev` runs the nine access and rollback checks, then opens sign-up on a private local server. No JavaScript is required.
+In a new Triage project, `hum dev` runs nine access and rollback checks, then opens sign-up on a private local server. No Docker, Node.js or compiler is needed to try the unchanged starter.
 
 Tell the agent what you want to do and who should have access. You can ask in your own language.
 
@@ -28,7 +28,7 @@ Read AGENTS.md. Set up an inbox for our repair team. We need to assign requests 
 
 ## Try the preview {#try}
 
-1. Wait for the checks to finish. The first build can take a few minutes. Open the exact `.localhost` link printed by `hum dev`. Create a throwaway account and a workspace called **Repairs**.
+1. Wait for the checks to finish. Open the exact `.localhost` link printed by `hum dev`. Create a throwaway account and a workspace called **Repairs**.
 2. [Create an issue](triage.html#workflow) called **Leaky tap**. Assign it to yourself, set its status to **Resolved** and save. Reopen it to check the change.
 3. Ask the agent which access checks passed and what it didn’t test. [Try the issue link as another team](triage.html#compare) before [inviting a teammate](triage.html#team).
 
@@ -46,7 +46,9 @@ Keep sign-in on. Ask: “Explain what failed without showing private data. Fix t
 
 ## What you need {#prerequisites}
 
-Creating the folder works offline once Hum is installed. Running a preview needs the tools below. Ask your agent to run `./hum doctor` and explain anything missing before installing software.
+The verified CLI includes checked copies of the counter and private inbox. In a fresh, unconfigured project, `hum dev` uses the matching copy. `hum dev --offline` refuses to build if the project doesn’t match. `hum preview --offline --check` checks the inbox without leaving a server running.
+
+After you edit the source, install a package, select a compiler or configure a service, expect a real build. Ask your agent to run `./hum doctor` before installing anything. The default build needs:
 
 - Bash, `tar` and standard Unix tools.
 - Docker Engine 28+ with `linux/amd64`, AVX2 support and at least 8 GiB of memory.

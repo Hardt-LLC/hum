@@ -12,7 +12,7 @@ import (
 	"strings"
 )
 
-const cliVersion = "v0.1.0-alpha.34"
+const cliVersion = "v0.1.0-alpha.35"
 
 func revision() string {
 	rev := os.Getenv("GITHUB_SHA")
@@ -34,12 +34,20 @@ func digest(path string) string {
 	return fmt.Sprintf("%x", h.Sum(nil))
 }
 
+func buildEnv() []string {
+	env := []string{"CGO_ENABLED=0", "GO111MODULE=on", "GOWORK=off", "GOENV=off", "GOTOOLCHAIN=local"}
+	for _, key := range []string{"HOME", "PATH", "TMPDIR", "GOCACHE", "GOMODCACHE", "XDG_CACHE_HOME"} {
+		if value, ok := os.LookupEnv(key); ok {
+			env = append(env, key+"="+value)
+		}
+	}
+	return env
+}
+
 // Build in an empty directory, outside the SQLite-linked Linux runtime module.
-// Only the verified starter trees and the private generator inputs are embedded.
 func binaries(output, stage, base string, hostOnly bool) {
 	command := filepath.Join(stage, "command")
 	bundle := filepath.Join(command, "bundle")
-	save(command, "go.mod", []byte("module hum\n\ngo 1.25.0\n"))
 	for _, src := range []string{"native/portable/main.go", "native/portable/setup.go", "native/portable/build.go", "native/cli/new.go", "native/cli/files.go"} {
 		copyFile(".", src, filepath.Join(command, filepath.Base(src)))
 	}
@@ -64,6 +72,11 @@ func binaries(output, stage, base string, hostOnly bool) {
 		check(os.Link(starter, filepath.Join(bundle, name)))
 		fmt.Fprintf(&manifest, "%s  %s\n", digest(starter), name)
 	}
+	if hostOnly {
+		save(command, "go.mod", []byte("module hum\n\ngo 1.25.0\n"))
+	} else {
+		bundleStarters(stage, command, bundle)
+	}
 	rev := revision()
 	version := cliVersion + "+" + rev
 	save(output, "REVISION", []byte(rev+"\n"))
@@ -76,14 +89,9 @@ func binaries(output, stage, base string, hostOnly bool) {
 		platform, arch, _ := strings.Cut(target, "-")
 		binary := "hum-" + target
 		path := must(filepath.Abs(filepath.Join(output, binary)))
-		cmd := exec.Command("go", "build", "-trimpath", "-buildvcs=false", "-ldflags", "-s -w -X main.version="+version, "-o", path, ".")
+		cmd := exec.Command("go", "build", "-mod=readonly", "-trimpath", "-buildvcs=false", "-ldflags", "-s -w -X main.version="+version, "-o", path, ".")
 		cmd.Dir, cmd.Stderr = command, os.Stderr
-		cmd.Env = []string{"GOOS=" + platform, "GOARCH=" + arch, "CGO_ENABLED=0", "GO111MODULE=on", "GOWORK=off", "GOENV=off", "GOTOOLCHAIN=local", "GOPROXY=off"}
-		for _, key := range []string{"HOME", "PATH", "TMPDIR", "GOCACHE", "XDG_CACHE_HOME"} {
-			if value, ok := os.LookupEnv(key); ok {
-				cmd.Env = append(cmd.Env, key+"="+value)
-			}
-		}
+		cmd.Env = append(buildEnv(), "GOOS="+platform, "GOARCH="+arch, "GOPROXY=off")
 		check(cmd.Run())
 		hash := digest(path)
 		fmt.Fprintf(&pins, "        %s) expected=%s ;;\n", target, hash)

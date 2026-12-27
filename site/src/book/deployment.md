@@ -51,14 +51,14 @@ Open `http://127.0.0.1:4317/` and [add a task](native.html#board). Stop with Ctr
 
 ## Work on a local app {#cli}
 
-Run these commands in the project folder. Most default to `app` in a starter and `examples/desk` in the framework checkout. Check the [prerequisites](index.html#prerequisites) before the first build.
+Run these commands in the project folder. The default is `app` in a starter. In the framework checkout, `dev`, `watch`, `build`, `check` and `serve` default to the native counter. Use `./hum dev examples/desk` for the hosted checklist. Check the [prerequisites](index.html#prerequisites) before the first build.
 
 `./hum doctor`
 : Check the tools and actual build mode without pulling an image or connecting to your database. The default Docker build can access the network, read the whole workspace and write to the build cache. Keep secrets outside the project. A manually configured local compiler runs as your user. Use `hum doctor --native` to check a native build environment.
 `./hum preview`
-: Start the [private inbox preview](triage.html#preview) with temporary accounts and data. Use `./hum preview --check` to run the nine access and rollback checks without leaving a server running.
+: Start the [private inbox preview](triage.html#preview) with temporary accounts and data. Use `./hum preview --check` to run the nine access and rollback checks without leaving a server running. With the installed CLI, use `hum preview --offline --check` to forbid a build.
 `./hum dev [package] [port]`
-: Build and serve locally. Unconfigured native Triage selects its disposable sign-up preview. Other apps may allow anonymous requests. Never use this as a fallback for a failed private preview.
+: Run locally. The installed CLI can run the unchanged counter or inbox without building. `hum dev --offline` stops instead of building if the starter doesn’t match. Unconfigured native Triage selects its disposable sign-up preview. Other apps may allow anonymous requests. Never use them as a fallback for a failed private preview.
 `./hum watch [package] [port]`
 : Rebuild on save. After a failed check the last working version can still be running. Fix the error in the terminal and wait for a successful check before refreshing.
 `./hum fmt [package] --check`

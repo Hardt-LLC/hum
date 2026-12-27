@@ -118,13 +118,18 @@ func requireLive(pkg, binary string) {
 		fail("expected live document from %s", pkg)
 	}
 }
-func demos(output string) {
+func emulator() []byte {
 	var pin struct{ SHA256 string }
 	check(json.Unmarshal(read("web/emulator.json"), &pin))
 	emu := read("web/emu.wasm")
 	if fmt.Sprintf("%x", sha256.Sum256(emu)) != pin.SHA256 {
 		fail("bundled elf-in-browser checksum mismatch: web/emu.wasm")
 	}
+	return emu
+}
+
+func demos(output string) {
+	emu := emulator()
 	for _, demo := range [][2]string{{"counter", "Counter · Hum"}, {"desk", "Release checklist · Hum"}, {"dispatch", "Dispatch · Hum"}} {
 		name := demo[0]
 		pkg := "examples/" + name

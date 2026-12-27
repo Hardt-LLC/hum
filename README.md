@@ -6,7 +6,7 @@ Hum is an experimental [Rattle](https://github.com/anthropics/rattle) web framew
 
 ## Make a private inbox
 
-On macOS or Linux (ARM64 or x86-64), start Docker and run these commands in a trusted folder. The [installer](https://hardt-llc.github.io/hum/docs/deployment.html#install) checks the binary before installing it. No sudo, Python or compiler required.
+On macOS or Linux (ARM64 or x86-64), run these commands in a trusted folder. The [installer](https://hardt-llc.github.io/hum/docs/deployment.html#install) verifies one binary. You can try the new inbox without Docker, Node.js or a compiler.
 
 ```sh
 curl -qfsS https://hardt-llc.github.io/hum/install.sh | sh
@@ -16,11 +16,13 @@ cd inbox
 hum dev
 ```
 
-Open the new `inbox` folder in your coding agent. The starter and `AGENTS.md` come from the verified binary. For the default native preview, you need [Docker, not Node.js](https://hardt-llc.github.io/hum/docs/index.html#prerequisites). Tell the agent who should have access. For example:
+Open the new `inbox` folder in your coding agent. The starter and `AGENTS.md` come from the verified binary. Tell the agent who should have access. For example:
 
 > Read AGENTS.md. Set up a support inbox where our team can assign requests and mark them resolved. Show me a local preview with made-up requests. Check that another team can’t read or edit them. Tell me what you tested.
 
 Open the local link, create a throwaway account and try assigning a request. Stopping the preview discards the test accounts and requests, not your changes to the app.
+
+The installed CLI includes checked builds of the inbox and counter. Use `hum dev --offline` to refuse a build. After a source change, `hum dev` needs a [Rattle build environment](https://hardt-llc.github.io/hum/docs/index.html#prerequisites), normally Docker. Hum never substitutes the original app for your edits.
 
 New workspace pages and actions in this starter default to the owner. Existing issues and comments stay shared with members. [Try a change and check permissions](https://hardt-llc.github.io/hum/docs/triage.html#access).
 
@@ -44,4 +46,4 @@ Open the printed sign-up link. Press Ctrl+C to stop. If a check fails, [fix it b
 
 ## License
 
-Hum is an independent project, not affiliated with Anthropic. Hum is released under the [MIT License](LICENSE). Browser exports include [elf-in-browser](web/elf-license.txt) under the MIT License and the Rattle distribution notices in `rattle-licenses.tar.gz`. Keep these files with your app. The Dispatch demo includes sql.js, its license and contributor list. The site bundles [Geist](site/assets/geist-license.txt) and [Newsreader](site/assets/newsreader-license.txt) under the SIL Open Font License 1.1 and [Phosphor icons](site/assets/phosphor-license.txt) under the MIT License.
+Hum is an independent project, not affiliated with Anthropic. Hum is released under the [MIT License](LICENSE). Use `hum licenses notices` to extract the CLI’s runtime notices to a new folder. Browser exports include [elf-in-browser](web/elf-license.txt) under the MIT License and the Rattle distribution notices in `rattle-licenses.tar.gz`. Keep these files with your app. The Dispatch demo includes sql.js, its license and contributor list. The site bundles [Geist](site/assets/geist-license.txt) and [Newsreader](site/assets/newsreader-license.txt) under the SIL Open Font License 1.1 and [Phosphor icons](site/assets/phosphor-license.txt) under the MIT License.

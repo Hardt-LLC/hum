@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Run after building site, counter, desk and dispatch. No modules or downloads
-# are needed to compile the publisher; the two browser dependencies are pinned.
+# Run after building site, counter, desk and dispatch. The publisher itself
+# uses only the standard library. Full distributions build two checked starters.
 set -euo pipefail
 unset CDPATH
 cd -P -- "$(dirname "$0")/.."

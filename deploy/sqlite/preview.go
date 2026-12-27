@@ -1,10 +1,5 @@
 package sqlite
 
-/*
-#include "driver.h"
-*/
-import "C"
-
 import (
 	"bufio"
 	"crypto/sha256"
@@ -15,7 +10,6 @@ import (
 	"math"
 	"strconv"
 	"strings"
-	"unsafe"
 )
 
 // Preview serves one private in-memory session over LF-delimited JSON. Neither
@@ -26,7 +20,7 @@ func Preview(in io.Reader, out io.Writer) error {
 		return invalid
 	}
 	defer cancel.free()
-	s := session{preview: true, cancel: cancel, timeout: operationTimeout}
+	s := session{cancel: cancel, timeout: operationTimeout}
 	defer func() { s.db.close() }()
 	r := bufio.NewReaderSize(in, maxFrame+1)
 	w := bufio.NewWriter(out)
@@ -54,7 +48,7 @@ func Preview(in io.Reader, out io.Writer) error {
 }
 
 func openPreview(steps []migration, cancel cancelFlag) (*database, error) {
-	db, err := openDriver(":memory:", false, cancel)
+	db, err := openMemory(cancel)
 	if err != nil {
 		return nil, err
 	}
@@ -163,10 +157,10 @@ func (db *database) snapshot(team int64) (snapshot, error) {
 func (db *database) scanTable(name string, team int64, digests [2]hash.Hash) error {
 	// Only the schema enumeration is privileged. The ordinary read policy
 	// remains in force for table expressions, exactly as for an app query.
-	if C.hum_policy(db.p, C.HUM_READ) != C.SQLITE_OK {
+	if db.setPolicy(policyRead) != nil {
 		return invalid
 	}
-	defer C.hum_policy(db.p, C.HUM_INTERNAL)
+	defer db.setPolicy(policyInternal)
 	st, err := db.prepare(`SELECT * FROM main."`+strings.ReplaceAll(name, `"`, `""`)+`" NOT INDEXED`, nil)
 	if err != nil {
 		return err
@@ -176,15 +170,15 @@ func (db *database) scanTable(name string, team int64, digests [2]hash.Hash) err
 	if name == "triage_workspaces" {
 		key = "id"
 	}
-	n := int(C.sqlite3_column_count(st.p))
-	ownerColumn := C.int(-1)
+	n := st.count()
+	ownerColumn := -1
 	for i := range n {
-		p := C.sqlite3_column_name(st.p, C.int(i))
-		if p == nil {
-			return invalid
+		col, err := st.name(i)
+		if err != nil {
+			return err
 		}
-		if C.GoString(p) == key {
-			ownerColumn = C.int(i)
+		if col == key {
+			ownerColumn = i
 		}
 	}
 	var header [9]byte
@@ -204,37 +198,29 @@ func (db *database) scanTable(name string, team int64, digests [2]hash.Hash) err
 			return invalid
 		}
 		h := digests[outside]
-		if ownerColumn >= 0 && C.sqlite3_column_type(st.p, ownerColumn) == C.SQLITE_INTEGER && int64(C.sqlite3_column_int64(st.p, ownerColumn)) == team {
+		if ownerColumn >= 0 && st.kind(ownerColumn) == sqlInteger && st.integer(ownerColumn) == team {
 			h = digests[own]
 		}
 		header[0] = 'R'
 		binary.BigEndian.PutUint64(header[1:], uint64(n))
 		h.Write(header[:])
-		for j := range n {
-			i := C.int(j)
-			kind := C.sqlite3_column_type(st.p, i)
+		for i := range n {
+			kind := st.kind(i)
 			header[0] = byte(kind)
 			var bits uint64
 			var payload []byte
 			switch kind {
-			case C.SQLITE_NULL:
-			case C.SQLITE_INTEGER:
-				bits = uint64(C.sqlite3_column_int64(st.p, i))
-			case C.SQLITE_FLOAT:
-				bits = math.Float64bits(float64(C.sqlite3_column_double(st.p, i)))
-			case C.SQLITE_TEXT, C.SQLITE_BLOB:
-				var p unsafe.Pointer
-				if kind == C.SQLITE_TEXT {
-					p = unsafe.Pointer(C.sqlite3_column_text(st.p, i))
-				} else {
-					p = C.sqlite3_column_blob(st.p, i)
+			case sqlNull:
+			case sqlInteger:
+				bits = uint64(st.integer(i))
+			case sqlFloat:
+				bits = math.Float64bits(st.real(i))
+			case sqlText, sqlBlob:
+				payload, err = st.raw(i, kind)
+				if err != nil {
+					return err
 				}
-				if p == nil && (kind == C.SQLITE_TEXT || C.sqlite3_errcode(db.p) == C.SQLITE_NOMEM) {
-					return invalid
-				}
-				size := int(C.sqlite3_column_bytes(st.p, i))
-				payload = unsafe.Slice((*byte)(p), size)
-				bits = uint64(size)
+				bits = uint64(len(payload))
 			default:
 				return invalid
 			}

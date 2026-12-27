@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"strings"
 	"testing"
+	"time"
 )
 
 // Drive the same bounded, line-oriented interface as the parent process.
@@ -81,11 +82,37 @@ func TestPreviewRefusesDurableCommands(t *testing.T) {
 		[2]string{`["open",[{"id":"bad","sql":"ATTACH DATABASE 'file' AS other"}]]`, `null`},
 		[2]string{openWorkspace, `true`}, [2]string{`["begin",true]`, `true`},
 		[2]string{`["query","SELECT * FROM hum_migrations",[]]`, `null`}, [2]string{`["rollback"]`, `true`})
-	c := connect(t, t.TempDir())
-	c.check(openWorkspace, `true`)
-	c.check(`["begin",false]`, `true`)
-	c.check(`["trial",1]`, `null`)
-	c.check(`["commit"]`, `null`)
+}
+
+func TestPreviewDeniedSQLPoisonsWrite(t *testing.T) {
+	for _, bad := range []string{
+		`["query","SELECT * FROM pragma_table_info('items')",[]]`,
+		`["query","SELECT * FROM sqlite_schema",[]]`,
+		`["query","SELECT load_extension('unused')",[]]`,
+		`["execute","DELETE FROM 'HuM_MiGrAtIoNs'",[]]`,
+		`["query","SELECT 9223372036854775807",[]]`,
+	} {
+		previewScript(t, [2]string{openWorkspace, `true`}, [2]string{`["begin",false]`, `true`},
+			[2]string{`["execute","DELETE FROM items",[]]`, `2`}, [2]string{bad, `null`},
+			[2]string{`["commit"]`, `null`}, [2]string{`["begin",true]`, `true`},
+			[2]string{`["query","SELECT count(*) AS n FROM items",[]]`, `[{"n":2}]`})
+	}
+}
+
+func TestPreviewMigrationsAreAtomic(t *testing.T) {
+	const create = `{"id":"create","sql":"CREATE TABLE notes(id INTEGER PRIMARY KEY) STRICT"}`
+	const seed = `{"id":"seed","sql":"INSERT INTO notes VALUES(1)"}`
+	const alter = `{"id":"alter","sql":"ALTER TABLE notes ADD COLUMN score BIGINT NOT NULL DEFAULT 0 CHECK(score >= 0)"}`
+	previewScript(t,
+		[2]string{`["open",[` + create + `,` + seed + `,{"id":"bad","sql":"DROP TABLE hum_migrations"}]]`, `null`},
+		[2]string{`["open",[` + create + `,` + seed + `,` + alter + `]]`, `true`},
+		[2]string{`["begin",true]`, `true`}, [2]string{`["query","SELECT id,score FROM notes",[]]`, `[{"id":1,"score":0}]`})
+}
+
+func TestPreviewAggregate(t *testing.T) {
+	previewScript(t, [2]string{`["open",[]]`, `true`}, [2]string{`["begin",true]`, `true`},
+		[2]string{`["query","SELECT hum_sum(n) AS s FROM (SELECT 9223372036854775807 AS n UNION ALL SELECT 9223372036854775807 UNION ALL SELECT 3 UNION ALL SELECT -9223372036854775807 UNION ALL SELECT -9223372036854775807)",[]]`, `[{"s":3}]`},
+		[2]string{`["query","SELECT hum_sum(1.5) AS s, hum_sum(NULL) AS t, hum_sum(9007199254740992) AS u",[]]`, `[{"s":null,"t":null,"u":null}]`})
 }
 
 func TestPreviewSnapshotLimits(t *testing.T) {
@@ -94,6 +121,34 @@ func TestPreviewSnapshotLimits(t *testing.T) {
 		[2]string{`["batch",[["INSERT INTO n SELECT * FROM n",[]],["INSERT INTO n SELECT * FROM n",[]],["INSERT INTO n SELECT * FROM n",[]],["INSERT INTO n SELECT * FROM n",[]],["INSERT INTO n SELECT * FROM n",[]],["INSERT INTO n SELECT * FROM n",[]],["INSERT INTO n SELECT * FROM n",[]],["INSERT INTO n SELECT * FROM n",[]]]]`, `[1,2,4,8,16,32,64,128]`},
 		[2]string{`["execute","INSERT INTO n VALUES(1)",[]]`, `1`}, [2]string{`["trial",1]`, `null`},
 		[2]string{`["begin",true]`, `true`}, [2]string{`["query","SELECT count(*) AS n FROM n",[]]`, `[{"n":1}]`})
+}
+
+// An expired request must roll back earlier successful writes, and a fresh
+// transaction must receive a fresh deadline (including on the portable driver).
+func TestPreviewExpiredRequestRollsBack(t *testing.T) {
+	flag := makeFlag()
+	defer flag.free()
+	s := session{cancel: flag, timeout: operationTimeout}
+	defer func() { s.db.close() }()
+	check := func(line, want string) {
+		t.Helper()
+		if got := string(s.handle([]byte(line))); got != want || s.fatal {
+			t.Fatalf("%s: got %s, fatal %t; want %s", line, got, s.fatal, want)
+		}
+	}
+	check(openWorkspace, "true")
+	check(`["begin",false]`, "true")
+	check(`["execute","DELETE FROM items",[]]`, "2")
+	// Each workspace has two rows. A full count would visit 2^26 tuples;
+	// the SQLite VM progress callback must abort a step that is already running.
+	product := `["query","SELECT count(*) AS n FROM ` + strings.Repeat("triage_workspaces,", 25) + `triage_workspaces WHERE ?=1",[`
+	check(product+`0]]`, `[{"n":0}]`)
+	s.timeout = 20 * time.Millisecond
+	check(product+`1]]`, "null")
+	s.timeout = operationTimeout
+	check(`["commit"]`, "null")
+	check(`["begin",true]`, "true")
+	check(`["query","SELECT count(*) AS n FROM items",[]]`, `[{"n":2}]`)
 }
 
 func TestPreviewBoundedFrames(t *testing.T) {
