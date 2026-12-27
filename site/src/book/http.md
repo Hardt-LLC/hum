@@ -4,17 +4,17 @@ Serve a web page and a JSON API from one Rattle program. Add a task in a browser
 
 ## Start a server {#start}
 
-**Without Node.js:** [create a native board](native.html#project) with `hum new --native --server board` or [download it](../hum-native-server.tar.gz). Run `./hum dev` there and try the same form and JSON calls below. The native board is in memory unless you configure [a snapshot](native.html#store). The rest of this walkthrough uses the hosted SQLite starter.
+**Without Node.js:** [create a native board](native.html#project) with `hum new --native --server board`. Run `./hum dev` there and try the same form and JSON calls below. The native board is in memory unless you configure [a snapshot](native.html#store). The rest of this walkthrough uses the hosted SQLite starter.
 
-Check the [build prerequisites](index.html#prerequisites). [Download the server starter](../hum-server.tar.gz) and unpack it in an empty directory:
+[Install Hum](deployment.html#install) and check the [build prerequisites](index.html#prerequisites). Create the server:
 
 ```
-mkdir board && tar -xzf hum-server.tar.gz -C board
+hum new --server board
 cd board
 ./hum dev
 ```
 
-From a full Hum checkout, use `./hum new --server ../board` instead of unpacking the archive. Or run the same example in place with `./hum dev examples/server`.
+From a full Hum checkout, use `./hum new --server ../board` instead. Or run the same example in place with `./hum dev examples/server`.
 
 Open `http://127.0.0.1:4317/` and add **Check the links**. Select **View JSON**. On a fresh server, the new task has ID 3. In a second terminal, read it and mark it complete:
 

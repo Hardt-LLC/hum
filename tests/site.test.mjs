@@ -124,6 +124,9 @@ test('the overview and guide are independent Hum sessions, including a delayed s
   await page.getByRole('navigation', {name: 'Main'}).getByRole('link', {name: 'Docs'}).click();
   await page.getByRole('heading', {name: 'Quickstart'}).waitFor();
   assert.notEqual(await root.getAttribute('data-hum-session'), home);
+  const setup = await page.locator('main pre code').first().innerText();
+  assert.ok(setup.includes('https://hardt-llc.github.io/hum/install.sh | sh'));
+  assert.ok(setup.includes('hum new --triage inbox'));
   await page.keyboard.press('/');
   const search = page.getByRole('textbox', {name: 'Search docs'});
   await search.fill('not-an-existing-topic');

@@ -4,10 +4,10 @@ Run the starter counter, then change one click from one point to two.
 
 ## Start the counter {#package}
 
-Check the [build prerequisites](index.html#prerequisites). [Download the starter](../hum-starter.tar.gz) and run this beside the archive:
+[Install Hum](deployment.html#install) and check the [build prerequisites](index.html#prerequisites). Create your project in a new folder:
 
 ```sh
-mkdir score && tar -xzf hum-starter.tar.gz -C score && cd score
+hum new score && cd score
 ```
 
 If you have the full Hum checkout, use this instead, from its root:

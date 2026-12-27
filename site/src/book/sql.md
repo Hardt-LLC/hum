@@ -23,7 +23,7 @@ To reverse part of an expense, read `GET /entries/:id` and submit the quoted bal
 
 ## Build a versioned records API {#records}
 
-Start a standalone service with the [installed generator](deployment.html#install), or use `./hum new` from a checkout. The [API archive](../hum-api.tar.gz) contains the same app, local package and tests without the optional CI workflow.
+Start a standalone service with the [installed generator](deployment.html#install), or use `./hum new` from a checkout. Omit `--ci` to create the app, local package and tests without the optional CI workflow.
 
 ```
 hum new --api --ci records

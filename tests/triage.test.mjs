@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -96,6 +96,8 @@ test('the private check reports workspace pages and APIs without treating writes
       assert.ok(report.workspaceWrites.includes('POST ' + root + path), `missing POST ${root + path}`);
     }
   }
+  assert.ok(report.checks.includes('accepted member access to workspace reads and writes'));
+  assert.ok(report.checks.includes('delegated admin access to workspace reads and writes'));
   assert.ok(report.workspaceWrites.includes('PATCH /api/workspaces/:team/issues/:issue'));
   assert.ok(report.workspaceWrites.includes('POST /workspaces/:team/issues/:issue/edit'));
   assert.doesNotMatch(result.stdout, /http:|password=|hum=|local\.|test-[0-9a-f]{16}/);
@@ -141,6 +143,64 @@ if (pkg !== 'app') test('a generated project stops rather than using a sample th
   assert.equal(report.ok, false);
   assert.equal(report.route, route);
   assert.doesNotMatch(result.stdout + result.stderr, /private-sample|http:|password=|hum=/);
+});
+
+if (pkg !== 'app') test('preview refuses access overrides for built-ins, unknown methods and unregistered routes', async t => {
+  const {createProject} = await import('../host/new.mjs');
+  const dir = mkdtempSync(join(tmpdir(), 'hum-access-'));
+  t.after(() => rmSync(dir, {recursive:true, force:true}));
+  const cwd = createProject(join(dir, 'inbox'), 'triage');
+  mkdirSync(join(cwd, '.hum/bin/app'), {recursive:true});
+  copyFileSync('.hum/bin/examples/triage/triage', join(cwd, '.hum/bin/app/app'));
+  for (const key of ['GET /api/workspaces/:team/billing', 'POST /api/workspaces/:team/grant', 'GET /',
+    'HEAD /api/workspaces/:team/admin', 'GET /api/workspaces/:team/missing']) {
+    writeFileSync(join(cwd, 'app/preview.json'), JSON.stringify({access:{[key]:'member'}}));
+    const result = spawnSync(process.execPath, ['host/triage-preview.mjs', 'app', '--check'], {cwd, encoding:'utf8', timeout:15000});
+    assert.equal(result.status, 1, key);
+    assert.match(JSON.parse(result.stdout).reason, /access.*new registered route/i);
+  }
+});
+
+// The usual --no-build suite uses the prebuilt inbox. Opt in to compile one
+// editable project with intentional runtime grants, independent of preview.json.
+if (pkg !== 'app') test('preview checks custom routes against actual accepted member and delegated admin grants', {
+  skip: !process.env.HUM_TEST_TRIAGE_PREVIEW_BUILD,
+}, async t => {
+  const {createProject} = await import('../host/new.mjs');
+  const dir = mkdtempSync(join(tmpdir(), 'hum-role-fixture-'));
+  t.after(() => rmSync(dir, {recursive:true, force:true}));
+  const cwd = createProject(join(dir, 'inbox'), 'triage');
+  const readRoute = '/api/workspaces/:team/issues/:issue/report', writeRoute = '/api/workspaces/:team/requests';
+  const get = `GET ${readRoute}`, post = `POST ${writeRoute}`;
+  // The opposite verbs exist too, but are deliberately left owner-only.
+  const ownerRead = `GET ${writeRoute}`, ownerWrite = `POST ${readRoute}`;
+  const source = join(cwd, 'app/src/main.rt');
+  writeFileSync(source, readFileSync(source, 'utf8')
+    .replace('    match transport {', `    app.try_read("${readRoute}", detail);
+    app.try_read("${writeRoute}", queue);
+    app.post("${readRoute}", |db, req| submitted(req, new_issue(db, req)));
+    app.post("${writeRoute}", |db, req| submitted(req, new_issue(db, req)));
+    match transport {`)
+    .replace('        _ => Access::Owner,', `        ("GET", "${readRoute}") => Access::Member,
+        ("POST", "${writeRoute}") => Access::Manager,
+        _ => Access::Owner,`));
+  execFileSync('./hum', ['build','app'], {cwd});
+  function check(access, ok) {
+    const sample = {json:{title:'Shared request',details:'Sample only'}};
+    writeFileSync(join(cwd, 'app/preview.json'), JSON.stringify({[post]:sample, [ownerWrite]:sample, access}));
+    const result = spawnSync(process.execPath, ['host/triage-preview.mjs','app','--check'], {cwd, encoding:'utf8', timeout:30000});
+    assert.equal(result.status, ok ? 0 : 1, result.stderr);
+    return JSON.parse(result.stdout);
+  }
+  for (const [access, route, stage] of [[{},readRoute,'accepted member'], [{[get]:'member'},writeRoute,'delegated admin'],
+    [{[get]:'member',[post]:'member'},writeRoute,'accepted member']]) {
+    const report = check(access, false);
+    assert.equal(report.route, route);
+    assert.ok(report.failed.startsWith(stage));
+  }
+  assert.match(check({[get]:200}, false).reason, /member or manager/);
+  const access = {[get]:'member',[post]:'manager'};
+  assert.deepEqual(check(access, true).customRouteAccess, {...access, [ownerRead]:'owner', [ownerWrite]:'owner'});
 });
 
 if (pkg !== 'app') test('an app with login but no workspace contract cannot open a private preview', () => {

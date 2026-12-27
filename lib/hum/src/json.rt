@@ -17,25 +17,27 @@ pub(crate) enum Output { Full, Response }
 impl Output {
     pub(crate) fn hides(self, name: &str) -> bool {
         if matches!(self, Self::Full) || name.len() < 3 { return false; }
-        let mut previous = "";
+        let (mut before, mut previous) = ("", "");
         for part in name.split(|c: char| !c.is_ascii_alphabetic()) {
             if part.is_empty() { continue; }
             // Check the whole component first (including mixed case like "toKen"),
             // then split camelCase and acronym boundaries such as "SSOToken".
-            if private_word(previous, part) { return true; }
+            if private_word(before, previous, part) { return true; }
             let bytes = part.as_bytes();
             let mut start = 0;
             for i in 1..bytes.len() {
                 if bytes[i].is_ascii_uppercase() && (bytes[i-1].is_ascii_lowercase() ||
                     bytes.get(i+1).is_some_and(|b| b.is_ascii_lowercase())) {
                     let word = &part[start..i];
-                    if private_word(previous, word) { return true; }
+                    if private_word(before, previous, word) { return true; }
+                    before = previous;
                     previous = word;
                     start = i;
                 }
             }
             let last = &part[start..];
-            if start != 0 && private_word(previous, last) { return true; }
+            if start != 0 && private_word(before, previous, last) { return true; }
+            before = previous;
             previous = last;
         }
         false
@@ -44,7 +46,7 @@ impl Output {
 
 // Match words, not substrings ("secretary" and "authorized" are public).
 // Only fold short ASCII words. Long identifiers still get split into words.
-fn private_word(previous: &str, word: &str) -> bool {
+fn private_word(before: &str, previous: &str, word: &str) -> bool {
     let mut lower = [0u8; 16];
     if word.len() > lower.len() { return false; }
     for (i, b) in word.bytes().enumerate() { lower[i] = b.to_ascii_lowercase(); }
@@ -52,7 +54,7 @@ fn private_word(previous: &str, word: &str) -> bool {
         b"password" | b"passwd" | b"pwd" | b"passphrase" | b"passcode" | b"passwordhash" | b"passworddigest" |
         b"hashedpassword" | b"passwordsalt" | b"token" | b"tokens" | b"accesstoken" | b"refreshtoken" |
         b"authtoken" | b"idtoken" | b"resettoken" | b"sessiontoken" | b"tokenhash" | b"jwt" | b"bearer" |
-        b"csrf" | b"xsrf" | b"otp" | b"totp" |
+        b"csrf" | b"xsrf" | b"otp" | b"totp" | b"onetimecode" | b"onetimepassword" |
         b"secret" | b"secrets" | b"secretkey" | b"clientsecret" | b"credential" | b"credentials" |
         b"apikey" | b"accesskey" | b"authkey" | b"privatekey" | b"signingkey" | b"sessionkey" | b"sessionid" |
         b"authorization" | b"cookie" | b"cookies" | b"setcookie" |
@@ -60,6 +62,7 @@ fn private_word(previous: &str, word: &str) -> bool {
         b"isstaff" | b"staffonly" | b"delegated" => true,
         b"key" => ["api", "access", "auth", "signing", "session"].iter().any(|s| previous.eq_ignore_ascii_case(s)),
         b"id" => previous.eq_ignore_ascii_case("session"),
+        b"code" => previous.eq_ignore_ascii_case("onetime") || (before.eq_ignore_ascii_case("one") && previous.eq_ignore_ascii_case("time")),
         b"staff" => previous.eq_ignore_ascii_case("is"),
         b"only" => previous.eq_ignore_ascii_case("staff"),
         _ => false,

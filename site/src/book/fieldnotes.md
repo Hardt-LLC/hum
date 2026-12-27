@@ -13,7 +13,7 @@ mkdir -p -m 700 .hum/uploads
 HUM_UPLOAD_DIR="$PWD/.hum/uploads" HUM_ACCOUNTS=.hum/data/accounts.sqlite ./hum dev
 ```
 
-Alternatively, unpack the [Fieldnotes starter](../hum-fieldnotes.tar.gz) in an empty directory and run the last two commands there. Open `http://hum-4317.localhost:4317/`. Select **Create an account** and use a new test password. With accounts enabled, every visit to the application requires sign-in. Without an authentication source on the local host, the reading room is public and the writing desk is disabled.
+Open `http://hum-4317.localhost:4317/`. Select **Create an account** and use a new test password. With accounts enabled, every visit to the application requires sign-in. Without an authentication source on the local host, the reading room is public and the writing desk is disabled.
 
 Choose **Writing desk**, then **Write a new post**. Save a title and a passage. On the draft page, **Illustrate this draft** lets you choose a PNG and **Attach image**. After attachment you return to the draft; the picture is inline and its revision has advanced. Open a separate browser profile and create a second account. Its writing desk is empty; the first draft’s URL and `/posts/ID/image` both return `404`. Back in the first profile, choose **Publish post**. Readers can now see the post and its illustration, but neither can be changed.
 

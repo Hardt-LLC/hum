@@ -2,6 +2,7 @@
 // public generator, including embedded links and optional adapter metadata.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -36,9 +37,36 @@ function compare(want, got, relative = '') {
   }
 }
 
-test('published CLI and source archives include reviewed inputs and embed links', t => {
-  const members = execFileSync('tar', ['-tzf', join(site, 'hum-cli.tar.gz')], {encoding:'utf8'}).trimEnd().split('\n');
-  assert.deepEqual(members.sort(), [...cliFiles].sort());
+const revision = readFileSync(join(site, 'REVISION'), 'utf8').trim();
+const dist = join(site, 'builds', revision);
+const cli = join(dist, `hum-${process.platform}-${process.arch === 'x64' ? 'amd64' : process.arch}`);
+
+test('the site ships real, pinned executables for both architectures on macOS and Linux', () => {
+  const sums = readFileSync(join(dist, 'SHA256SUMS'), 'utf8');
+  const installer = readFileSync(join(site, 'install.sh'), 'utf8');
+  assert.match(revision, /^(local|[0-9a-f]{40})$/);
+  assert.ok(installer.includes(`https://hardt-llc.github.io/hum/builds/${revision}/`));
+  for (const [os, arch, cpu] of [
+    ['darwin','arm64',0x100000c], ['darwin','amd64',0x1000007],
+    ['linux','arm64',183], ['linux','amd64',62],
+  ]) {
+    const name = `hum-${os}-${arch}`;
+    const bytes = readFileSync(join(dist, name));
+    if (os === 'darwin') {
+      assert.equal(bytes.readUInt32LE(0), 0xfeedfacf);
+      assert.equal(bytes.readUInt32LE(4), cpu);
+    } else {
+      assert.equal(bytes.readUInt32BE(0), 0x7f454c46);
+      assert.equal(bytes.readUInt16LE(18), cpu);
+    }
+    const sum = createHash('sha256').update(bytes).digest('hex');
+    assert.ok(sums.includes(`${sum}  ${name}\n`));
+    assert.ok(installer.includes(`${os}-${arch}) expected=${sum} ;;`));
+  }
+  assert.ok(execFileSync(cli, ['--version'], {encoding:'utf8'}).trimEnd().endsWith(`+${revision}`));
+});
+
+test('the source archive includes reviewed inputs and embed links', t => {
   const dir = mkdtempSync(join(tmpdir(), 'hum-source-'));
   t.after(() => rmSync(dir, {recursive:true, force:true}));
   execFileSync('tar', ['-xzf', join(site, 'hum.tar.gz'), '-C', dir]);
@@ -58,6 +86,7 @@ for (const [example, app] of starters) {
     const generated = join(temp, 'generated'), downloaded = join(temp, 'downloaded');
     if (native) execFileSync(join(root, 'hum'), ['new', '--native', ...(name === 'native' ? [] : [`--${name.slice(7)}`]), generated]);
     else createProject(generated, example);
+    execFileSync(cli, ['verify', join(site, `hum-${name}.tar.gz`)], {env:{PATH:''}});
     unpack(name, downloaded);
     compare(generated, downloaded);
   });

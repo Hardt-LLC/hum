@@ -1,4 +1,4 @@
-. README.md CONTRIBUTING.md package.json install-hum.py
+. README.md CONTRIBUTING.md package.json
 examples/desk BUILD.bazel app.css src/main.rt src/screen.rt
 examples/gateway BUILD.bazel app.css src/main.rt
 examples/ledger BUILD.bazel src/main.rt
@@ -11,13 +11,16 @@ bench/reliability app/BUILD.bazel app/src/main.rt run.sh drill.mjs postgres.sh p
 tests native-control.py audit.test.mjs
 tests serve.mjs native-cli.sh auth.test.mjs browser.test.mjs catalog.test.mjs export.test.mjs fieldnotes.test.mjs files.test.mjs gateway.test.mjs generate.test.mjs http.test.mjs ledger.test.mjs live.test.mjs new.test.mjs operations.test.mjs policy.test.mjs release.test.mjs security.test.mjs tools.test.mjs service.test.mjs site.test.mjs site-downloads.test.mjs sql.test.mjs state.test.mjs store.test.mjs streams.test.mjs watch.test.mjs dispatch.test.mjs identity.test.mjs jobs.test.mjs native.test.mjs postgres.test.mjs redis.test.mjs package.test.mjs pg-tunnel.test.mjs relay-browser.test.mjs s3.test.mjs triage-browser.test.mjs visits.test.mjs oncall-browser.test.mjs generate-native.test.mjs native-live.test.mjs native-login.test.mjs native-sqlite.test.mjs native-objects.test.mjs native-models.sh
 site build.mjs build.sh dispatch.html dispatch.js dispatch-worker.js BUILD.bazel source.files assets.files
-site/publisher main.go archives.go demos.go main_test.go
+site/publisher main.go archives.go cli.go demos.go main_test.go
+native/portable main.go install.sh
+tests installed-cli.mjs
 deploy/rattle notices.patch
 native/cli go.mod go.sum main.go build.go new.go files.go runtime.go accounts.go keys/keys.go exclusive/rename_linux.go exclusive/rename_darwin.go cli_test.go accounts_test.go
 native/cli backup.go backup_test.go dev.go dev_diagnostics.go dev_process.go dev_process_darwin.go dev_process_linux.go dev_source.go dev_test.go
 native/edge go.mod go.sum main.go gateway.go gateway_test.go failover.go failover_test.go tls.go tls_test.go
 native/edge/identity service.go store.go oidc.go page.go style.css identity_test.go oidc_test.go
 native/edge/objects store.go input.go local.go fs_linux.go fs_darwin.go s3.go store_test.go s3_test.go
+native/cli doctor.go workflow_test.go
 native package.sh
 tests native-platform.sh native-platform-browser.mjs native-failover.sh native-dev.sh roster.test.mjs
 site/src main.rt home.rt docs.rt book.rt prose.rt listing.rt

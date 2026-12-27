@@ -4,7 +4,7 @@ Use a sample workspace to report an issue, hand it to a teammate and check a cha
 
 ## Open a disposable preview {#preview}
 
-Triage is Hum’s team inbox starter. Unpack the [hosted starter](../hum-triage.tar.gz) in a fresh folder. Open that folder with your agent and ask: “Run `./hum doctor` and `./hum preview`. Give me the local sign-up link.” If the project is missing `AGENTS.md` or the preview command, start with a fresh copy. If a check fails, fix the cause; do not disable sign-in or use an old build.
+Triage is Hum’s team inbox starter. [Install Hum](deployment.html#install) and run `hum new --triage inbox`. Open the new `inbox` folder with your agent and ask: “Run `./hum doctor` and `./hum preview`. Give me the local sign-up link.” If a check fails, fix the cause; do not disable sign-in or use an old build.
 
 Open the printed link and choose **Create an account**. Use a throwaway username and password. **Your workspaces** starts empty: the checks use their own workspaces, not yours. Anyone on this computer can create a test account, but that does not admit them to your team.
 
@@ -58,16 +58,19 @@ Tell your agent what each person should see or be able to change. For example: �
 
 In the current Triage starter, **new workspace routes are owner-only** unless explicitly shared. Delegated admins are not owners. Existing shared pages and responses stay shared: adding a staff note to a shared response does not make it private. Ask the agent to put a made-up marker in the note and check the member’s actual page, JSON response and download, not just what is visible on screen.
 
-After an edit, ask the agent to run `./hum preview --check` in the project. Expect exit code zero and `ok: true`. Have it show the new GET in `workspaceReads` or the method and pattern in `workspaceWrites`, then try the feature yourself in a fresh preview. Hum checks for access across workspaces; it cannot decide which roles you meant to share with inside one. Test those roles separately.
+After an edit, ask the agent to run `./hum preview --check`. Expect exit code zero and `ok: true`. Ask it to show who was allowed in `customRouteAccess` and compare that with what you asked for. Hum tries new pages and actions as an owner, an accepted member and a delegated admin as well as someone outside the team. Try the feature yourself in a fresh preview.
 
 ## Builder reference: check a new page or API {#preview-reads}
 
 Keep the root membership guard and [workspace row scope](sql.html#row-scope). In `app/src/main.rt`, use `:team` for new routes and keep record and revision checks in place. To share one route, add its exact method and registered pattern to `workspace_access`: `Access::Member` for accepted teammates, `Access::Manager` for the owner and delegated admins. HEAD follows GET. A grant for one page does not grant its API, download or writes. If the [source audit](index.html#audit) stops a preview before it builds, `./hum audit --json` locates the finding.
 
-Preview discovers registered GET routes and supplies `:team` and `:issue`. If a route takes another path parameter, give it a sample in `app/preview.json` in the generated project:
+In `app/preview.json`, record each approved exception separately under `access`. Use `member` for all accepted members or `manager` for owners and delegated admins. This tells the check what to expect; it grants nothing. Omit owner-only routes. Only exact methods and patterns for new routes are accepted. A denied team member must receive `403` without changing any data.
+
+Preview supplies `:team` and `:issue`. For example, to check a report shared with the whole team, give it an extra `:month` sample and its expected audience:
 
 ```json
 {
+  "access": {"GET /api/workspaces/:team/reports/:month": "member"},
   "/api/workspaces/:team/reports/:month": {"month": "2026-01"}
 }
 ```
@@ -93,7 +96,7 @@ For every new POST, PUT, PATCH or DELETE, add a sample to the same `app/preview.
 - Use either `form` with string values or `json` with flat strings, safe integers, booleans or null. A successful example must change rows in the owner’s workspace only. Return `200`, `201` or `204`, or `303` for a non-API page.
 - The check expects signed-out requests to get `401` and nonmembers, pending invitees and removed members to get `404` without writing. Invitation acceptance has its own check. Unscoped changes, changes to another workspace or no change on success fail the trial. Keep each sample table to 256 rows or fewer; scheduled job routers are not supported.
 
-Use only trusted code and local samples. Preview rolls back database trials, **not** email, charges or other external effects. Do not connect live integrations. A passing sample does not prove the right issue changed within the team, cover every role or prove deployment is safe. Check the intended record and one that should be untouched.
+Use invented values. Hum rejects common credential names and formats but cannot recognize every secret. Preview rolls back database trials, **not** email, charges or other external effects. Do not connect live integrations. A passing sample does not prove the right issue changed within the team or that deployment is safe. Check the intended record and one that should be untouched.
 
 ## Keep an inbox with hosted accounts {#start}
 

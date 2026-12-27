@@ -178,6 +178,9 @@ func TestDoctorReportsIndependentFailuresWithoutSecrets(t *testing.T) {
 		t.Fatal("reported missing project and tools as healthy")
 	}
 	text := report.String() + err.Error()
+	if !strings.Contains(text, "runs as your account") || !strings.Contains(text, "without secrets") || !strings.Contains(text, "./hum") {
+		t.Fatalf("missing local execution boundary or project launcher guidance: %q", text)
+	}
 	if strings.Contains(text, secret) || !strings.Contains(text, "HUM_LOCAL_RATTLE") || !strings.Contains(text, "Bazel") || !strings.Contains(text, "project") {
 		t.Fatalf("unsafe or unactionable report: %q", text)
 	}

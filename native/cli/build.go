@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sync"
 	"syscall"
 )
 
@@ -51,6 +52,8 @@ func unmanagedProject() error {
 	}
 	return nil
 }
+
+var buildNotice sync.Once // dev rebuilds after edits in the same process.
 
 // Dev owns the command lifecycle and checks its source revision just before
 // publication. Pack consumes the same checked candidate, not a previous build.
@@ -97,6 +100,7 @@ func checkedBuild(check bool, run func(*exec.Cmd) error, publish func(string) er
 	if check {
 		args = append(args, "//lib/hum:hum_test")
 	}
+	buildNotice.Do(func() { fmt.Fprintln(os.Stderr, nativeBuildBoundary) })
 	cmd := exec.Command("bazel", args...)
 	if err := run(cmd); err != nil {
 		return fmt.Errorf("bazel %s: %w", op, err)

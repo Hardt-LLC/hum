@@ -204,6 +204,87 @@ test('compiler type mismatches point to the annotated type rather than a missing
   assert.doesNotMatch(run.stderr, /delimiter|String|&str/);
 });
 
+// Exercise the generated launcher, replacing only tools that would need a
+// daemon, a particular host CPU or a real compiler checkout.
+function diagnosticProject(t, native) {
+  const tmp = project(t), cwd = join(tmp, 'repairs'), bin = join(tmp, 'bin');
+  mkdirSync(bin);
+  symlinkSync(process.execPath, join(bin, 'node'));
+  const tool = (name, body) => writeFileSync(join(bin, name), '#!/bin/sh\n' + body + '\n', {mode:0o755});
+  const env = {PATH:`${bin}:/usr/bin:/bin`, HOME:tmp, HUM_BAZEL_CACHE:'private-cache-value'};
+  const create = spawnSync('/bin/bash', [join(host, '../hum'), 'new', ...(native ? ['--native'] : []), '--triage', cwd], {env, encoding:'utf8'});
+  assert.equal(create.status, 0, create.stderr);
+  const run = (...args) => spawnSync('/bin/bash', ['./hum', ...args], {cwd, env, encoding:'utf8'});
+  return {cwd, env, tool, run};
+}
+
+for (const native of [false, true]) {
+  const kind = native ? 'native' : 'hosted';
+  test(`${kind} doctor distinguishes the networked Docker build from the hosted preview worker`, t => {
+    const {cwd, tool, run} = diagnosticProject(t, native);
+    tool('docker', 'echo private-engine-endpoint >&2; exit 1');
+    const result = run('doctor');
+    const text = result.stdout + result.stderr;
+    assert.notEqual(result.status, 0);
+    assert.match(text, /Docker.*default/i);
+    assert.match(text, /entire project.*read.only/i);
+    assert.match(text, /build[^\n]*network/i);
+    assert.match(text, /trusted[^\n]*writable[^\n]*cache/i);
+    assert.match(text, /fresh[^\n]*without secrets/i);
+    assert.match(text, /Docker Engine unavailable/i);
+    if (!native) assert.match(text, /preview app worker[^\n]*no network/i);
+    assert.ok(!text.includes(cwd));
+    assert.doesNotMatch(text, /private-engine-endpoint|private-cache-value/);
+    tool('docker', 'case "$1" in info) echo "28.1.0-private-suffix 8589934592";; image) exit 1;; *) exit 9;; esac');
+    const ready = run('doctor');
+    assert.equal(ready.status, 0, ready.stdout + ready.stderr);
+    assert.match(ready.stdout, /first build downloads/i);
+    assert.doesNotMatch(ready.stdout + ready.stderr, /private-suffix/);
+  });
+
+  test(`${kind} doctor checks inherited local Rattle without trying Docker or disclosing paths`, t => {
+    const {cwd, env, tool, run} = diagnosticProject(t, native);
+    const rattle = join(cwd, '..', 'private-toolchain');
+    env.HUM_LOCAL_RATTLE = rattle;
+    for (const dir of ['build/checked', 'build/notices']) mkdirSync(join(rattle, dir), {recursive:true});
+    for (const path of ['MODULE.bazel', 'build/notices/README.md', '../NOTICE', '../LICENSE', 'build/rattle']) {
+      writeFileSync(join(rattle, path), 'fixture', {mode:0o755});
+    }
+    tool('uname', 'printf "Linux x86_64\\n"');
+    tool('timeout', 'exit 0');
+    tool('docker', 'exit 1');
+    tool('bazel', 'echo private-bazel-version; exit 0');
+    const result = run('doctor');
+    const text = result.stdout + result.stderr;
+    assert.equal(result.status, 0, text);
+    assert.match(text, /local Linux.*HUM_LOCAL_RATTLE/i);
+    assert.match(text, /runs? as your (user|account)/i);
+    assert.match(text, /unset HUM_LOCAL_RATTLE/i);
+    if (!native) assert.match(text, /preview app worker[^\n]*not network.isolated/i);
+    assert.ok(!text.includes(cwd) && !text.includes(rattle));
+    assert.doesNotMatch(text, /Docker Engine unavailable|private-bazel-version|private-cache-value/);
+    tool('bazel', 'echo private-bazel-error >&2; exit 2');
+    const failed = run('doctor');
+    assert.notEqual(failed.status, 0);
+    assert.match(failed.stdout + failed.stderr, /Bazel/i);
+    assert.doesNotMatch(failed.stdout + failed.stderr, /private-bazel-error/);
+    env.HUM_LOCAL_RATTLE = '';
+    const empty = run('doctor');
+    assert.equal(empty.status, 2);
+    assert.match(empty.stdout + empty.stderr, /unset HUM_LOCAL_RATTLE/i);
+    assert.doesNotMatch(empty.stdout + empty.stderr, /Docker Engine unavailable/i);
+  });
+}
+
+test('preview reports its boundary before starting the build, on stderr only', t => {
+  const {tool, run} = diagnosticProject(t, false);
+  tool('docker', 'printf "builder reached\\n" >&2; exit 1');
+  const result = run('preview', '--check');
+  assert.notEqual(result.status, 0);
+  assert.equal(result.stdout, '');
+  assert.match(result.stderr, /Docker.*default[\s\S]*preview app worker[^\n]*no network[\s\S]*builder reached/i);
+});
+
 test('doctor reports a missing locked package and altered vendor input even without Docker', t => {
   const cwd = project(t);
   const run = (script, args) => spawnSync(process.execPath, [join(host, script), ...args],
@@ -218,6 +299,12 @@ test('doctor reports a missing locked package and altered vendor input even with
   assert.equal(r.status, 1);
   assert.match(r.stdout, /FAIL[^\n]*hum_csv[^\n]*package restore/);
   assert.match(r.stdout, /FAIL[^\n]*hum_records[^\n]*outside hum_packages/);
+  writeFileSync(join(cwd, 'hum-packages.lock'), JSON.stringify({version:1, packages:[{
+    name:'hum_records', source:{type:'catalog', version:'0.1.0-alpha.11'}, files:{'lib.rt':'0'.repeat(64), '/private-lock-path':'x'}
+  }]}));
+  const invalid = run('doctor.mjs', ['unused']);
+  assert.match(invalid.stdout, /FAIL[^\n]*hum-packages\.lock/);
+  assert.doesNotMatch(invalid.stdout + invalid.stderr, /private-lock-path/);
 });
 
 test('formatter refuses a linked package source instead of replacing a file outside the package', t => {

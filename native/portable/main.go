@@ -1,0 +1,236 @@
+// Built by site/publisher with the standard library and the same safe archive
+// reader as the Linux toolchain CLI. Only the publisher assembles bundle/.
+package main
+
+import (
+	"crypto/sha256"
+	"embed"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"syscall"
+)
+
+//go:embed bundle
+var bundle embed.FS
+
+var version string
+
+const usage = `hum new --list
+hum new [--native] [--STARTER] [--ci] [--postgres] [--dry-run] DIRECTORY
+hum verify hum-STARTER.tar.gz
+hum doctor [--native]
+hum generate resource NAME FIELD:TYPE... [--native] [--ci] [--dry-run]
+hum generate models NAME SCHEMA.json [--native] [--admin] [--ci] [--dry-run]
+hum generate models NAME SCHEMA.json [--native] --update [--previous OLD.json] [--check|--plan-json|--apply]
+hum account list FILE | id USER FILE | {add|rotate|roles|remove} USER FILE [--roles LIST]
+hum --version
+
+Start a private team inbox: hum new --triage inbox
+Inside a trusted project use ./hum doctor, then ./hum preview for the hosted inbox.`
+
+func main() {
+	if err := run(os.Args[1:]); err != nil {
+		var exit *exec.ExitError
+		if errors.As(err, &exit) && exit.ExitCode() > 0 {
+			os.Exit(exit.ExitCode())
+		}
+		fmt.Fprintln(os.Stderr, "hum:", err)
+		os.Exit(1)
+	}
+}
+
+func run(args []string) error {
+	switch {
+	case len(args) == 0 || len(args) == 1 && (args[0] == "-h" || args[0] == "--help"):
+		fmt.Println(usage)
+	case slices.Equal(args, []string{"--version"}):
+		fmt.Println(version)
+	case args[0] == "new":
+		return start(args[1:])
+	case args[0] == "verify" && len(args) == 2:
+		return verify(args[1])
+	case args[0] == "generate" || args[0] == "doctor" || args[0] == "account":
+		return tools(args)
+	default:
+		return errors.New("use hum --help for commands; run ./hum inside a trusted project")
+	}
+	return nil
+}
+
+func start(args []string) error {
+	if slices.Equal(args, []string{"--list"}) {
+		fmt.Println("Default: counter. Hosted starters: --server --api --sql --jobs --fieldnotes --relay --triage --oncall")
+		fmt.Println("--native (no Node): counter, or --" + strings.Join(variants, " --"))
+		return nil
+	}
+	invalid := errors.New("usage: hum new [--native] [--STARTER] [--ci] [--postgres] [--dry-run] DIRECTORY; see hum new --list")
+	if len(args) == 0 || args[len(args)-1] == "" || strings.HasPrefix(args[len(args)-1], "-") {
+		return invalid
+	}
+	dest := args[len(args)-1]
+	var native, ci, postgres, dry bool
+	var starter string
+	for _, opt := range args[:len(args)-1] {
+		switch {
+		case opt == "--native" && !native:
+			native = true
+		case opt == "--ci" && !ci:
+			ci = true
+		case opt == "--postgres" && !postgres:
+			postgres = true
+		case opt == "--dry-run" && !dry:
+			dry = true
+		case starter == "" && strings.HasPrefix(opt, "--") && (slices.Contains(variants, opt[2:]) || opt == "--fieldnotes"):
+			starter = opt[2:]
+		default:
+			return invalid
+		}
+	}
+	if native && starter == "fieldnotes" || !native && starter == "roster" || postgres && (native || !slices.Contains([]string{"api", "sql", "jobs", "fieldnotes", "oncall", "triage"}, starter)) {
+		return invalid
+	}
+	name, workflow := starter, "ci.yml"
+	if native {
+		name, workflow = strings.TrimSuffix("native-"+starter, "-"), "native-ci.yml"
+	} else if name == "" {
+		name = "starter"
+	}
+	f, err := bundle.Open("bundle/hum-" + name + ".tar.gz")
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	// Publish with the caller's permissions only once every file is in place.
+	mask := syscall.Umask(0077)
+	syscall.Umask(mask)
+	finish := func(root *os.Root) error {
+		if ci {
+			if err := extra(root, workflow, ".github/workflows/hum.yml"); err != nil {
+				return err
+			}
+		}
+		if postgres {
+			for _, file := range []string{"package.json", "package-lock.json"} {
+				if err := extra(root, file, "host/"+file); err != nil {
+					return err
+				}
+			}
+		}
+		return root.Chmod(".", 0755&^fs.FileMode(mask))
+	}
+	if err := createConfigured(dest, dry, f, io.Discard, finish); err != nil {
+		if errors.Is(err, fs.ErrExist) {
+			return fmt.Errorf("destination already exists: %s", dest)
+		}
+		return err
+	}
+	if dry {
+		fmt.Printf("Would create %s from %s. No files written.\n", dest, name)
+	} else {
+		fmt.Printf("Created %s from %s (%s).\n", dest, name, version)
+	}
+	switch name {
+	case "triage":
+		fmt.Println("Open that folder in your coding agent. Use sample data. Run ./hum doctor, then ./hum preview for a disposable private inbox.")
+	case "relay":
+		fmt.Println("Inside the project run ./hum doctor, then ./hum add websocket and HUM_PAGE_SCRIPT=\"$PWD/app/app.js\" ./hum watch.")
+	case "fieldnotes":
+		fmt.Println("Inside the project run ./hum doctor, then HUM_ACCOUNTS=.hum/data/accounts.sqlite ./hum watch.")
+	case "oncall":
+		fmt.Println("Inside the project run ./hum doctor, then HUM_VISITS=1 ./hum watch.")
+	default:
+		fmt.Println("Inside the project run ./hum doctor, then ./hum dev. Use ./hum audit for an offline source check.")
+	}
+	if native && slices.Contains([]string{"api", "sql", "jobs", "triage", "oncall", "roster"}, starter) {
+		fmt.Println("Before starting, configure native keys and storage. See https://hardt-llc.github.io/hum/docs/native.html#sqlite")
+	}
+	if postgres {
+		fmt.Println("For PostgreSQL run npm ci --prefix host --ignore-scripts and set HUM_DATABASE. Private preview always uses disposable SQLite.")
+	}
+	return nil
+}
+
+func extra(root *os.Root, file, dest string) error {
+	b, err := bundle.ReadFile("bundle/" + file)
+	if err != nil {
+		return err
+	}
+	if err := root.MkdirAll(filepath.Dir(dest), 0755); err != nil {
+		return err
+	}
+	f, err := root.OpenFile(dest, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0644)
+	if err != nil {
+		return err
+	}
+	_, err = f.Write(b)
+	return errors.Join(err, f.Close())
+}
+
+// Compare against this build, never a manifest provided by the download.
+func verify(path string) error {
+	name := filepath.Base(path)
+	if !strings.HasPrefix(name, "hum-") || !strings.HasSuffix(name, ".tar.gz") {
+		return errors.New("expected the original hum-STARTER.tar.gz filename")
+	}
+	want, err := bundle.Open("bundle/" + name)
+	if err != nil {
+		return errors.New("unknown starter for this version of Hum")
+	}
+	defer want.Close()
+	dir, err := os.OpenRoot(filepath.Dir(path))
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	got, err := regular(dir, name)
+	if err != nil {
+		return err
+	}
+	defer got.Close()
+	a, b := sha256.New(), sha256.New()
+	n, err := io.Copy(a, want)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(b, io.LimitReader(got, n+1)); err != nil {
+		return err
+	}
+	if !slices.Equal(a.Sum(nil), b.Sum(nil)) {
+		return fmt.Errorf("starter does not match Hum %s; do not open or run it", version)
+	}
+	fmt.Printf("Verified %s against Hum %s (%x).\n", name, version, a.Sum(nil))
+	return nil
+}
+
+// Keep the framework's database generators and diagnostics shared with ./hum.
+// Never search the user's current directory for a launcher or installed sources.
+func tools(args []string) error {
+	f, err := bundle.Open("bundle/tools.tar.gz")
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	dir, err := os.MkdirTemp("", "hum-tools-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(dir)
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	if err := unpack(root, f, nil); err != nil {
+		return err
+	}
+	cmd := exec.Command("/bin/bash", append([]string{filepath.Join(dir, "hum")}, args...)...)
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+	return cmd.Run()
+}

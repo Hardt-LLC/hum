@@ -100,7 +100,9 @@ fn private_fields_in_large_and_duplicate_objects_never_reach_error_responses() {
                 "ACCESS_TOKEN", "accessToken", "reset-token", "tokenHash", "credential", "sessionKey",
                 "private", "admin_only", "internalId", "is_admin", "admin", "authorization", "set-cookie",
                 "api.secret", "SSOToken", "toKen", "token", "token", "delegated", "csrf", "otp",
-                "customerAuthenticationAccessToken", "auth_key", "staffOnly", "isSuperuser"] {
+                "customerAuthenticationAccessToken", "auth_key", "staffOnly", "isSuperuser", "api_key", "clientSecret",
+                "sessionId", "bearer", "OTP", "SSORefreshToken", "requestCSRFToken", "totp_seed", "oneTimeCode",
+                "accountSignInPrivateKey", "ssoAPIKey", "API_kEy", "one_time_code", "passwordDigest"] {
         fields.push((key.to_string(), Json::string("never return this")));
     }
     for key in ["id", "authorized", "author", "session", "role", "revision", "secretary", "tokenizer", "administration", "공개"] {

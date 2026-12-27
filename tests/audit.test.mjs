@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { previewWrite, readSamples, workspacePath } from '../host/triage-samples.mjs';
 
 function project(t, ...options) {
   const cwd = join(mkdtempSync(join(tmpdir(), 'hum-audit-')), 'new project');
@@ -76,6 +77,52 @@ fn report(db: &Database, req: &Request) -> Reply {
   assert.equal(readFileSync(join(cwd, file), 'utf8'), source);
 });
 
+// These identifiers also exercise public response filtering in http_tests.rt.
+const credentialNames = ['api_key', 'accessToken', 'clientSecret', 'password_hash', 'sessionId', 'bearer', 'OTP',
+  'SSORefreshToken', 'requestCSRFToken', 'totp_seed', 'oneTimeCode', 'one_time_code', 'accountSignInPrivateKey', 'ssoAPIKey',
+  'API_kEy', 'passwordDigest', 'toKen'];
+const publicNames = ['author', 'authorized', 'status', 'secretary', 'tokenizer', 'keyboard', 'adopted'];
+const credentialValues = ['Bearer PRIVATE_MARKER', 'Authorization: bEARer PRIVATE_MARKER==',
+  '-----BEGIN OPENSSH PRIVATE KEY-----', 'https://reviewer:PRIVATE_MARKER@example.invalid/demo', 'redis://:PRIVATE_MARKER@cache.invalid',
+  'eyJhbGciOiJub25lIn0.eyJzdWIiOiJzYW1wbGUifQ.PRIVATE_MARKER'];
+
+test('offline audit finds credential literals and captured values without substring matches or disclosure', t => {
+  const cwd = project(t, '--native', '--server');
+  const lines = credentialNames.map(name => `let ${name} = "PRIVATE_MARKER";`);
+  lines.push(...credentialNames.map(name => `eprintln!("{${name}:?}");`));
+  lines.push(...credentialValues.map(value => `let sample = "${value}";`));
+  const expected = lines.map((_, i) => [i + 1, i >= credentialNames.length && i < credentialNames.length * 2 ? 'sensitive-log' : 'hardcoded-credential']);
+  lines.push(...publicNames.map(name => `let ${name} = "static/token.css"; eprintln!("{${name}}");`));
+  lines.push('let prefix = "Bearer ";', 'let address = "https://example.invalid/a:b@c";');
+  writeFileSync(join(cwd, 'app/src/sample.rt'), lines.join('\n'));
+  assert.deepEqual(audit(cwd, 1).findings.map(f => [f.line, f.code]), expected);
+});
+
+test('preview reserves credential and workspace fields in every input, not public names or static assets', () => {
+  const base = '/workspaces/:team/issues/:issue';
+  for (const key of [...credentialNames, 'workspaceId', 'team_id', 'TEAM', 'Issue', 'session']) {
+    const fields = {[key]:'sample'};
+    assert.equal(workspacePath(`${base}/:${key}`, 2, 7, fields), null, key);
+    for (const source of ['form', 'json']) assert.equal(previewWrite(base, 2, 7, {[source]:fields}), null, key);
+  }
+  for (const value of credentialValues) {
+    assert.equal(workspacePath(`${base}/:note`, 2, 7, {note:value}), null);
+    for (const source of ['form', 'json']) assert.equal(previewWrite(base, 2, 7, {[source]:{note:value}}), null);
+  }
+  for (const key of publicNames) {
+    assert.equal(workspacePath(`${base}/:${key}`, 2, 7, {[key]:'token.css'}), '/workspaces/2/issues/7/token.css');
+    assert.deepEqual(previewWrite(base, 2, 7, {json:{[key]:'static/token.css'}}).data, {[key]:'static/token.css'});
+  }
+  assert.equal(workspacePath('/workspaces/:Team/test', 2, 7, {Team:'5'}), null);
+});
+
+test('malformed preview JSON cannot expose a sample in parser diagnostics', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'hum-samples-'));
+  t.after(() => rmSync(dir, {recursive:true, force:true}));
+  writeFileSync(join(dir, 'preview.json'), '{"note":PRIVATE_MARKER}');
+  assert.throws(() => readSamples(dir), error => !String(error).includes('PRIVATE_MARKER') && /preview/i.test(error.message));
+});
+
 test('a database address containing a password is reported without disclosing the address', t => {
   const cwd = project(t);
   writeFileSync(join(cwd,'app/src/config.rt'), `const LOCAL: &str = "postgres://localhost:5432/demo";
@@ -95,7 +142,7 @@ fn sample<'a>(db: &Database, req: &'a Request, data: &Json) -> Reply {
     let guide = r##"A raw string: "# // not a comment
         eprintln!("{}", password); /* "##;
     let escaped = "say \"let password = 1\"";
-    let password_hint = "Not a password";
+    let sign_in_hint = "Not a password";
     eprintln!("request={}", req.request_id().unwrap_or("-"));
     let snapshot = data.encode();
     let rows = db.query("SELECT COUNT(*) AS total FROM contacts", vec![])?;
