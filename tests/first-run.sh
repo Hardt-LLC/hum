@@ -29,8 +29,27 @@ test ! -e .hum
 refuse HUM_BUILD_MODE=docker hum preview --check --offline
 refuse HUM_NATIVE_KEYS=keys hum dev --offline
 refuse HUM_LOCAL_RATTLE= hum dev --offline
+refuse hum dev --offline --vm
+# An explicit VM build must never invoke a fallback or an edited project script.
+vmrefuse() {
+    if run "$@" >"$work/output" 2>"$work/error"; then exit 1; fi
+    test ! -s "$work/output"
+    grep -qi 'VM' "$work/error"
+}
+vmrefuse HUM_NATIVE_KEYS=keys hum dev --vm
+vmrefuse HUM_BUILD_MODE=docker hum preview --check --vm
+vmrefuse hum preview --check --vm --vm
+vmrefuse hum build --vm --unproved
+vmrefuse hum watch app --vm
+# A missing kit must be the reason this valid starter fails. A stale library
+# pin or accidental dependence on the project launcher is not equivalent.
+if run hum preview --vm --check >"$work/output" 2>"$work/error"; then exit 1; fi
+test ! -s "$work/output"
+grep -q 'cannot use VM compiler' "$work/error"
+test ! -e .hum
 mkdir hum_packages
 refuse hum preview --offline --check
+vmrefuse hum preview --vm --check
 rmdir hum_packages
 printf 'extra' > app/src/other.rt
 refuse hum preview --offline --check
@@ -38,10 +57,12 @@ rm app/src/other.rt
 mv app/src/pages.rt app/src/other.rt
 ln -s other.rt app/src/pages.rt
 refuse hum preview --offline --check
+vmrefuse hum preview --vm --check
 rm app/src/pages.rt
 mv app/src/other.rt app/src/pages.rt
 printf '\n// edit\n' >> lib/hum/src/lib.rt
 refuse hum preview --offline --check
+vmrefuse hum preview --vm --check
 # Automatic mode must audit new code, not run a cached app after a failed build.
 if run hum preview --check > "$work/output" 2> "$work/error"; then exit 1; fi
 grep -q 'preview stopped at audit' "$work/error"

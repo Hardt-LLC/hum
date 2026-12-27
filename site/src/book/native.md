@@ -1,10 +1,10 @@
 # Native HTTP listener
 
-Run a website and JSON API directly over TCP. The compiled Rattle process accepts a connection, dispatches a Hum route, and writes the response. No Node process sits between the browser and the application. Choose the counter for a minimal example, the [task board](#board) for forms and an API reference, [Dispatch on SQLite](#sqlite) for durable notes, or [Relay](streams.html#native-relay) for live updates.
+Serve HTML and JSON directly from Rattle, without Node.js. Try the [counter](#project), [task board](#board), [Dispatch on SQLite](#sqlite) or [live room](streams.html#native-relay).
 
 ## Run the prebuilt board {#prebuilt}
 
-Need a database instead of an in-memory board? The [Linux CLI bundle](platform.html#run) includes the On-call incident desk, SQLite and an optional browser gateway. It runs without a shell or a separate driver installation.
+For a database-backed example, use the [Linux CLI with SQLite](platform.html#run).
 
 On a trusted **x86-64-v3 Linux** machine, download the [board executable and licenses](https://github.com/Hardt-LLC/hum/releases/download/v0.1.0-alpha.32/hum-board-linux-amd64.tar.gz) and [SHA256SUMS](https://github.com/Hardt-LLC/hum/releases/download/v0.1.0-alpha.32/SHA256SUMS) into an empty directory. This is the prebuilt archive, not the [editable starter](../hum-native-server.tar.gz). As an unprivileged user, check the archive before extracting it:
 
@@ -20,11 +20,11 @@ To keep the tasks or sign in across restarts, [give the executable private direc
 
 ## Build a site without Node.js {#project}
 
-To try the counter with the installed CLI, run `hum new score`, `cd score`, then `hum dev --offline`. This starts the checked Rattle app on loopback using an isolated WebAssembly interpreter. Open `http://127.0.0.1:4317/` and click **Increment and show JSON**. This preview is anonymous and temporary. Writes need a matching `Origin` header. It does not enable keys, uploads or storage. Use `hum dev --offline app 4318` to choose another port.
+Run `hum new score`, `cd score`, then `hum dev --offline`. Open `http://127.0.0.1:4317/` and click **Increment and show JSON**. The anonymous preview has no keys, uploads or storage. Writes require a matching `Origin`. Change ports with `hum dev --offline app 4318`.
 
-For a private inbox, use `hum new --triage inbox`, `cd inbox`, then `hum dev --offline`. The [sign-up link](triage.html#preview) appears only after the checks pass. The CLI compares the project against its own starter before launch. It never uses a prior `.hum/bin` build. These previews work on macOS and Linux, including ARM64. They do not compile edited Rattle code.
+For a [private inbox](triage.html#preview), use `hum new --triage inbox`, `cd inbox`, then `hum dev --offline`. Both previews interpret the checked starter, never an old `.hum/bin` build. For edits, use [VM mode](#vm).
 
-The default build uses Bash, `tar`, standard Unix utilities and [Docker Engine 28+](index.html#prerequisites) on the build machine. The first build fetches the pinned `linux/amd64` Rattle toolchain and Bazel dependencies. Start from a Hum checkout:
+To build the board from a checkout, follow the [Docker prerequisites](index.html#prerequisites):
 
 ```sh
 ./hum new --server ../board
@@ -33,7 +33,7 @@ cd ../board
 ./hum dev
 ```
 
-With the [installed generator](deployment.html#install), use `hum new` instead of `./hum new`. No package installation, JavaScript runtime or database is needed. Open `http://127.0.0.1:4317/`, add a task and read it at `/api/tasks/3`. Follow **API reference** for the interactive contract. The default board resets on restart. Enable a [snapshot](#store) before starting to keep your edits.
+With the [installed CLI](deployment.html#install), use `hum new`. Open `http://127.0.0.1:4317/`, add a task and read `/api/tasks/3`. Enable [snapshots](#store) to retain edits across restarts.
 
 Stop with Ctrl-C. Run `./hum watch` to check changes under `app` and `lib`, then restart on a successful build. A compile error leaves the previous executable serving. `./hum build` compiles without starting HTTP; `./hum serve` runs the last build. Both `dev` and `serve` accept a package and port, for example `./hum serve app 4319`. Keep this experimental service private. Anonymous access is the default unless the app requires [machine keys](#keys).
 
@@ -63,15 +63,30 @@ Stop with Ctrl-C. Run `./hum watch` to check changes under `app` and `lib`, then
 
 For persistent SQL projects, choose [SQLite](#sqlite) or [PostgreSQL](#postgres) before `dev` or `serve`. `--postgres` is only for the `--hosted` adapter. Use `./hum package` to manage native Rattle libraries without npm. For invitation signup, OpenID Connect and private files, see the [native browser gateway](platform.html#invite). Live visits and browser export use the hosted toolchain.
 
+## Edit without Docker {#vm}
+
+In a native counter or Triage inbox, run these as a regular user. Allow 5 GiB of disk space and 12 GiB of RAM. The one-time download is about 850 MB.
+
+- **Mac:** use macOS 15+ with virtualization and, on Apple Silicon, Rosetta for Linux. Hum downloads signed vfkit, not Rosetta. Intel Macs need AVX2.
+- **Linux:** requires `/usr/bin/qemu-system-x86_64`. Emulation is slower, particularly on ARM. On x86-64, prefer the [Linux sandbox](#local-rattle).
+
+```sh
+hum toolchain install --vm
+hum doctor --vm
+hum dev --vm
+```
+
+Edit `app/src/main.rt`, other Rattle modules under `app/src`, or the inbox’s `app/app.css`. Stop with Ctrl+C and rerun `hum dev --vm`. To check inbox permissions without starting a server, run `hum preview --vm --check`.
+
+The VM gets a source snapshot, no network or home directory. Keep secrets out of source. `dev --vm` interprets the new result with disposable data. `hum build --vm` saves a checked **x86-64 Linux** executable to `.hum/bin/app/app`. Neither falls back to Docker. Use regular builds for packages, custom build rules, library changes, persistent services and full tests.
+
 ## Build with a local Linux compiler {#local-rattle}
 
-**Apple Silicon and ARM64.** The [upstream toolchain](https://github.com/anthropics/rattle/tree/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle) targets x86-64 Linux. On a Mac use a Linux/amd64 Docker environment with AVX2 support or a separate Linux build host. This produces a Linux ELF, not a native macOS program. The [Darwin Stage 0 work](https://github.com/anthropics/rattle/pull/3) and [scalar AArch64 experiment](https://github.com/anthropics/rattle/pull/228) do not establish support for Hum’s Linux sockets, threads, filesystem calls or checked backend. See the [upstream platform discussion](https://github.com/anthropics/rattle/issues/48).
+On **x86-64 Linux**, check the [sandbox prerequisites](index.html#prerequisites) and run `hum toolchain install` for isolated offline builds. Choose Docker explicitly with `HUM_BUILD_MODE=docker`.
 
-Use the installed `hum` inside a project, or its `./hum` launcher. No Node.js or npm is needed. Docker is the default compiler environment. For isolated offline builds on Linux/amd64, see the [managed toolchain prerequisites](index.html#prerequisites) and run `hum toolchain install`. Set `HUM_BUILD_MODE=docker` to use Docker explicitly. On **x86-64 Linux** you can instead set `HUM_LOCAL_RATTLE` to an absolute path to a trusted, built Rattle checkout. It needs `build/rattle`, `build/checked`, the build notices and upstream license files, plus `bazel` and `timeout` on `PATH`. The compiler and build rules run with your user privileges; do not use an untrusted checkout or build cache.
+For a manual build, use a trusted checkout and cache: the build rules run as your user. Bootstrap the [pinned Rattle revision](https://github.com/anthropics/rattle/tree/3237c1496bb7566637d2bacf51c67d8c984d4e56), run `bootstrap/pack-checked.sh` from `rattle/` and extract `build/checked.tar.gz` into `build/`. Run `bootstrap/notices.sh` for the licenses. If Cargo rejects `serde_core`, apply [the notices patch](https://github.com/Hardt-LLC/hum/blob/main/deploy/rattle/notices.patch) with `patch -p1` from the repository root and retry.
 
-Use the [pinned upstream revision](https://github.com/anthropics/rattle/tree/3237c1496bb7566637d2bacf51c67d8c984d4e56). After bootstrapping, run `bootstrap/pack-checked.sh` from the upstream `rattle/` directory and extract `build/checked.tar.gz` into `build/`. For redistribution, run `bootstrap/notices.sh` as well. If Cargo rejects the yanked `serde_core` version, apply [Hum’s notice collector patch](https://github.com/Hardt-LLC/hum/blob/main/deploy/rattle/notices.patch) from the upstream repository root with `patch -p1 < /path/to/hum/deploy/rattle/notices.patch`, then rerun the collector. It restores the original AnTT lock file for each scratch manifest, without changing the dependencies used by the compiler. The [default image](https://github.com/martinshane/rattle-toolchain) already includes notices.
-
-From a generated native project, point the launcher at the directory **containing** `build/`:
+With `bazel` and `timeout` on `PATH`, point the project at the directory **containing** `build/`:
 
 ```sh
 export HUM_LOCAL_RATTLE=/absolute/path/to/rattle
@@ -156,9 +171,7 @@ Append models, scalar fields with typed defaults, and indexes only. References b
 
 ## Start the counter {#start}
 
-With the [installed generator](deployment.html#install), run `hum new listener`, then `cd listener && ./hum dev`. In a starter, use `app` in place of `examples/native` in the commands below.
-
-Use a full Hum checkout, Bash, tar, and Docker Engine 28 or newer with a working `linux/amd64` environment, AVX2 support and at least 8 GiB of memory available for the build. Older engines can expose a [loopback-published port](https://docs.docker.com/engine/network/port-publishing/) to other machines on the local network. The first build needs network access to the pinned toolchain image and Bazel dependencies. The container must be allowed to create TCP sockets. The native listener does not run in the browser emulator or inside the usual network-disabled worker container.
+To run the TCP listener rather than the preview, use a checkout with the [Docker prerequisites](index.html#prerequisites). Use Engine 28+ to avoid [exposing loopback ports](https://docs.docker.com/engine/network/port-publishing/) to nearby machines. In a generated starter, replace `examples/native` with `app`.
 
 ```
 ./hum build examples/native

@@ -14,10 +14,10 @@ import (
 
 // Counter serves a disposable, trusted in-memory starter. Only this goroutine
 // talks to the worker: one unprefixed request gets one unprefixed JSON reply.
-func Counter(parent context.Context, port int, executable string) error {
+func (s Starter) Counter(parent context.Context, port int) error {
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
-	p, err := startProcess(starterWorker(ctx, executable, "native"))
+	p, err := startProcess(s.worker(ctx, "native"))
 	if err != nil {
 		return errWorker
 	}

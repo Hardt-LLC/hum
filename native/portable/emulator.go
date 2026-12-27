@@ -112,7 +112,7 @@ func (m *machine) step(input []byte) error {
 	return err
 }
 
-func emulate(name string) error {
+func emulate(elf []byte) error {
 	ctx := context.Background()
 	runtime := wazero.NewRuntimeWithConfig(ctx, wazero.NewRuntimeConfig().WithMemoryLimitPages(8192))
 	defer runtime.Close(ctx)
@@ -132,10 +132,6 @@ func emulate(name string) error {
 		return err
 	}
 	m.mod, err = runtime.Instantiate(ctx, wasm)
-	if err != nil {
-		return err
-	}
-	elf, err := bundle.ReadFile("bundle/" + name + ".elf")
 	if err != nil {
 		return err
 	}

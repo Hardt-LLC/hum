@@ -6,11 +6,6 @@ import (
 	"unsafe"
 )
 
-func owned(s os.FileInfo) bool {
-	st, ok := s.Sys().(*syscall.Stat_t)
-	return ok && st.Uid == uint32(os.Geteuid())
-}
-
 // The frozen syscall package does not name renameat2 on linux/amd64. Use the
 // x86-64 syscall ABI directly; never emulate RENAME_NOREPLACE with stat/rename.
 func publish(parent *os.Root, old, name string) error {

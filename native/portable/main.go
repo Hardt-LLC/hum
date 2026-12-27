@@ -73,6 +73,8 @@ func run(args []string) error {
 		fmt.Println(usage)
 		if starterCommand != nil {
 			fmt.Println("Unchanged starters: hum dev --offline | hum preview --offline [--check] (Triage)")
+			fmt.Println("Edited counter or inbox: hum toolchain install --vm | hum doctor --vm")
+			fmt.Println("Local VM: hum build --vm | hum dev --vm | hum preview --vm [--check] (Triage)")
 			fmt.Println("Extract bundled runtime notices: hum licenses DIRECTORY")
 		}
 	case slices.Equal(args, []string{"--version"}):

@@ -1,8 +1,10 @@
 package main
 
 import (
+	"crypto/rand"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -80,6 +82,66 @@ func regular(parent *os.Root, name string) (*os.File, error) {
 		return nil, fmt.Errorf("file changed: %s", name)
 	}
 	return f, nil
+}
+
+// Both local Bazel and the VM provide checked, already-open build outputs.
+func publishOutput(f io.Reader, size int64, output string, mode fs.FileMode, pin string, beforePublish func() error) (err error) {
+	r, err := os.OpenRoot(".")
+	if err != nil {
+		return err
+	}
+	for dir := range strings.SplitSeq(".hum/bin/"+filepath.Dir(output), "/") {
+		if dir == "." {
+			continue
+		}
+		next, err := childDir(r, dir, true)
+		r.Close()
+		if err != nil {
+			return err
+		}
+		r = next
+	}
+	defer r.Close()
+	base := filepath.Base(output)
+	if old, err := r.Lstat(base); err == nil && !old.Mode().IsRegular() {
+		return fmt.Errorf("refusing to replace non-regular output: %s", base)
+	} else if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	name := ".app-" + rand.Text()
+	out, err := r.OpenFile(name, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0600)
+	if err != nil {
+		return err
+	}
+	defer r.Remove(name)
+	n, err := io.Copy(out, f)
+	if err == nil && n != size {
+		err = errors.New("build output changed while copying")
+	}
+	if err == nil {
+		err = out.Chmod(mode)
+	}
+	if err = errors.Join(err, out.Close()); err != nil {
+		return err
+	}
+	// Link the candidate, never the shared published name. A simultaneous
+	// hum build may replace app immediately after our rename.
+	if pin != "" {
+		if err := r.Link(name, pin); err != nil {
+			return err
+		}
+		defer func() {
+			if err != nil {
+				err = errors.Join(err, r.Remove(pin))
+			}
+		}()
+	}
+	if beforePublish != nil {
+		if err := beforePublish(); err != nil {
+			return err
+		}
+	}
+	return r.Rename(name, base)
 }
 
 func physicalCWD() (string, error) {

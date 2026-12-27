@@ -56,19 +56,29 @@ func Run(args []string) error {
 	})
 }
 
-func starterWorker(ctx context.Context, executable, name string) *exec.Cmd {
-	cmd := exec.CommandContext(ctx, executable, "starter-worker", name)
+// Starter keeps the database worker separate from the application interpreter.
+// Program is nil for the bundled app, otherwise an open VM verdict descriptor.
+type Starter struct {
+	Executable string
+	Program    *os.File
+}
+
+func (s Starter) worker(ctx context.Context, name string) *exec.Cmd {
+	var inputs []*os.File
+	if s.Program != nil && name != "sqlite" {
+		name, inputs = "verdict", []*os.File{s.Program}
+	}
+	cmd := exec.CommandContext(ctx, s.Executable, "starter-worker", name)
+	cmd.ExtraFiles = inputs
 	cmd.Env = []string{}
 	cmd.Dir = "/"
 	return cmd
 }
 
-// Bundled runs a checked starter with the CLI's own two fixed workers. The
-// session store, live policy checks and transaction protocol are identical
-// to a fresh build. No executable is looked up in the project or on PATH.
-func Bundled(ctx context.Context, checkOnly bool, executable string) error {
-	return serve(ctx, "app", checkOnly, func(ctx context.Context) (*exec.Cmd, *exec.Cmd, error) {
-		return starterWorker(ctx, executable, "native-triage"), starterWorker(ctx, executable, "sqlite"), nil
+// Inbox runs both fixed workers without looking up a project executable.
+func (s Starter) Inbox(ctx context.Context, pkg string, checkOnly bool) error {
+	return serve(ctx, pkg, checkOnly, func(ctx context.Context) (*exec.Cmd, *exec.Cmd, error) {
+		return s.worker(ctx, "native-triage"), s.worker(ctx, "sqlite"), nil
 	})
 }
 
