@@ -67,13 +67,19 @@ For persistent SQL projects, choose [SQLite](#sqlite) or [PostgreSQL](#postgres)
 
 Inside a native counter or Triage inbox, choose one option. Run as a regular user and allow 5 GiB of disk space. Only `install` downloads the compiler.
 
-**Apple Silicon, no VM (experimental).** This uses an [unofficial Rattle compiler port](https://github.com/roscopeco/rattle/tree/5a4ea32c0131410eeeecd852e735c43165920990/port-macos) in the macOS sandbox. It runs natively on your Mac without Rosetta. The compiler itself is not formally verified. The download is about 734 MB.
+**Apple Silicon, Mac app (experimental).** Build and run the app natively without Rosetta, a VM or Xcode. The download is about 814 MB, or 80 MB if you already installed `--mac`.
 
 ```sh
-hum toolchain install --mac
-hum doctor --mac
-hum dev --mac
+hum toolchain install --mac-native
+hum doctor --mac-native
+hum dev --mac-native
 ```
+
+`hum dev --mac-native` runs a fresh ARM64 worker in the macOS sandbox. Hum handles HTTP and disposable data separately. For an inbox, run `hum preview --mac-native --check` to check permissions without starting a server.
+
+`hum build --mac-native` writes a command-line executable to `.hum/bin/app/app-macos-arm64`. It leaves Linux builds untouched. **Running the file yourself is not sandboxed.** For a trusted counter only, run `.hum/bin/app/app-macos-arm64 --hum-local 4317` and open `http://127.0.0.1:4317/`. Stop with Ctrl+C. For an inbox, use the preview above for sign-in and temporary storage.
+
+**Apple Silicon, Linux app (experimental).** Use `--mac` in place of `--mac-native` for Linux x86-64 output, also without a VM or Rosetta (about 734 MB). Both Mac modes use an [unofficial Rattle compiler port](https://github.com/roscopeco/rattle/tree/5a4ea32c0131410eeeecd852e735c43165920990/port-macos). Rattle checks the same program in both modes, but its proofs do not cover the ARM64 translation or Mac runtime. The compiler itself is not formally verified.
 
 **Local VM.** Allow 10 GiB of RAM for the VM. The download is about 850 MB.
 
@@ -86,9 +92,9 @@ hum doctor --vm
 hum dev --vm
 ```
 
-Edit `app/src/main.rt`, other Rattle modules under `app/src`, or the inbox’s `app/app.css`. Stop with Ctrl+C and rerun the same `dev` command. To test inbox permissions without a server, run `hum preview --mac --check` or `hum preview --vm --check`.
+Edit `app/src/main.rt`, other Rattle modules under `app/src`, or the inbox’s `app/app.css`. Stop with Ctrl+C and rerun the same `dev` command. The Linux modes interpret the new build in preview. Use `hum preview --mac --check` or `hum preview --vm --check` to test inbox permissions, and `hum build --mac` or `hum build --vm` to save `.hum/bin/app/app`.
 
-Both compile a fresh snapshot without network or home directory access. Keep secrets out of source. `dev` interprets the new result with disposable data. `hum build --mac` and `hum build --vm` both save a checked **x86-64 Linux** executable to `.hum/bin/app/app`, not a Mac app. Neither switches to Docker on failure. Use regular builds for packages, custom build rules, library changes, persistent services and full tests.
+Each mode builds a fresh snapshot without network or home directory access. None switches to Docker on failure. Keep secrets out of source. Use regular builds for packages, custom build rules, library changes, persistent services and full tests.
 
 ## Build with a local Linux compiler {#local-rattle}
 

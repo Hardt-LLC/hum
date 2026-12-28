@@ -16,6 +16,7 @@ import (
 	"slices"
 	"syscall"
 
+	"hum/preview"
 	"hum/toolchain"
 
 	"github.com/klauspost/compress/zstd"
@@ -54,8 +55,8 @@ func compilerSetup(args []string, mode string) error {
 	} else if !(install && len(args) == 3 || slices.Equal(args, []string{"doctor", mode}) || slices.Equal(args, []string{"toolchain", "status", mode})) {
 		return fmt.Errorf("use hum toolchain install %[1]s [--from /absolute/folder] or hum toolchain status %[1]s", mode)
 	}
-	if mode == "--mac" {
-		return toolchain.PrepareMac(install, from)
+	if mode == "--mac" || mode == "--mac-native" {
+		return toolchain.PrepareMac(mode, install, from)
 	}
 	return toolchain.PrepareVM(install, from, unpackKernel)
 }
@@ -183,7 +184,7 @@ func vmSources(stage string, optimized bool) (err error) {
 	return errors.Join(err, tw.Close())
 }
 
-// All three Rattle paths target the same upstream Linux runtime.
+// Both targets include the same Rattle standard library.
 func publishRuntimeNotices() error {
 	const name = "rattle-licenses.tar.gz"
 	f, err := bundle.Open("bundle/notices.tar.gz")
@@ -209,8 +210,8 @@ func publishRuntimeNotices() error {
 }
 
 func compileSnapshot(ctx context.Context, mode, stage string, optimize bool) (*os.File, int64, error) {
-	if mode == "--mac" {
-		return toolchain.CompileMac(ctx, stage, optimize)
+	if mode == "--mac" || mode == "--mac-native" {
+		return toolchain.CompileMac(ctx, mode, stage, optimize)
 	}
 	if err := vmSources(stage, optimize); err != nil {
 		return nil, 0, err
@@ -273,16 +274,33 @@ func runChecked(ctx context.Context, mode, name, action string, checkOnly bool, 
 		return nil
 	}
 	if action == "build" {
-		return publishOutput(program, size, "app/app", 0755, "", func() error {
+		output := "app/app"
+		if mode == "--mac-native" {
+			// Never leave a Mac executable where a Linux service expects ELF.
+			output = "app/app-macos-arm64"
+		}
+		if err := publishOutput(program, size, output, 0755, "", func() error {
 			if err := current(); err != nil {
 				return err
 			}
 			return publishRuntimeNotices()
-		})
+		}); err != nil {
+			return err
+		}
+		if mode == "--mac-native" {
+			fmt.Fprintln(os.Stderr, "Built .hum/bin/"+output+". Running it directly is not sandboxed; use hum dev --mac-native for preview.")
+		}
+		return nil
 	}
 	if err := current(); err != nil {
 		return err
 	}
 	fmt.Fprintln(os.Stderr, "Checked edited app. Isolated preview with disposable data.")
-	return startPreview(ctx, name, filepath.Join(stage, "app"), program, checkOnly, port)
+	var app preview.Starter
+	if mode == "--mac-native" {
+		app.NativeApp = program.Name()
+	} else {
+		app.Program = program
+	}
+	return startPreview(ctx, name, filepath.Join(stage, "app"), app, checkOnly, port)
 }

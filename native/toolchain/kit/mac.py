@@ -95,6 +95,10 @@ def write_kit(names, inputs, deps, port, cargo, target):
         [file] = (cargo / 'registry/src').glob('*/' + name)
         entries['licenses/mac/' + name] = file
 
+    write_archive(entries, target, (pack.COMPILER,))
+
+
+def write_archive(entries, target, executables):
     # WalkDir visits directory children in bytewise name order, depth first.
     tree = hashlib.sha256()
     for name in sorted(entries, key=lambda p: p.split('/')):
@@ -108,7 +112,7 @@ def write_kit(names, inputs, deps, port, cargo, target):
                 while buf := src.read(1 << 20):
                     tree.update(buf)
     with target.open('xb') as f, gzip.GzipFile(filename='', fileobj=f, mode='wb', mtime=0, compresslevel=2) as z:
-        pack.write_tar(entries, z)
+        pack.write_tar(entries, z, executables)
     print('tree', tree.hexdigest(), 'bytes', target.stat().st_size, 'sha256', digest(target))
 
 
