@@ -58,9 +58,9 @@ Run these commands in the project folder. The default is `app` in a starter. In 
 `./hum preview`
 : Start the [private inbox preview](triage.html#preview) with temporary accounts and data. Use `./hum preview --check` to run the nine access and rollback checks without leaving a server running. With the installed CLI, use `hum preview --offline --check` to forbid a build.
 `./hum dev [package] [port]`
-: Run locally. The installed CLI can run the unchanged counter or inbox without building. `hum dev --offline` stops instead of building if the starter doesn’t match. Unconfigured native Triage selects its disposable sign-up preview. Other apps may allow anonymous requests. Never use them as a fallback for a failed private preview.
+: Run locally. In an unconfigured counter or inbox, the CLI picks an installed [preview compiler](native.html#vm) or runs the unchanged starter. `hum dev --offline` accepts only the unchanged starter. Triage checks access before opening sign-up. Never substitute an anonymous app for a failed private preview.
 `./hum watch [package] [port]`
-: Rebuild on save. With a [VM or Mac flag](native.html#vm), both `dev` and `watch` reload browser pages and block the old app when a check fails. Preview data resets on each rebuild. Without these flags, `./hum watch` can keep serving the last working version after a failed build.
+: With a preview compiler, `dev` and `watch` reload browser pages on save. Each rebuild resets preview data and blocks the old app until checks pass. Regular builds can keep serving the last working version on failure.
 `./hum fmt [package] --check`
 : Check formatting without changing files. Omit `--check` to format them.
 `./hum check [package]`

@@ -45,6 +45,21 @@ vmrefuse hum preview --check --fresh
 vmrefuse hum doctor --vm --fresh
 refuse hum dev --offline --fresh
 refuse hum watch --offline
+# With no compiler, an edited app must not run the project launcher, start
+# Docker or reuse the unedited inbox. A requested regular build still routes.
+cp app/src/main.rt "$work/original.rt"
+cp hum "$work/launcher"
+printf '\n// local change\n' >> app/src/main.rt
+printf '#!/bin/sh\necho called > ../invoked\nexit 1\n' > hum
+for command in dev watch 'preview --check'; do
+    if run hum $command >"$work/output" 2>"$work/error"; then exit 1; fi
+    test ! -s "$work/output" && test ! -e "$work/invoked" || exit 1
+    grep -Eq 'hum toolchain install --(vm|mac-native)' "$work/error"
+done
+if run HUM_BUILD_MODE=docker hum dev 2>"$work/error"; then exit 1; fi
+test -s "$work/invoked"
+mv "$work/launcher" hum
+mv "$work/original.rt" app/src/main.rt
 vmrefuse hum watch --fresh
 vmrefuse hum watch app --vm
 vmrefuse HUM_NATIVE_KEYS=keys hum watch --vm
@@ -89,11 +104,17 @@ mv app/src/other.rt app/src/pages.rt
 printf '\n// edit\n' >> lib/hum/src/lib.rt
 refuse hum preview --offline --check
 vmrefuse hum preview --vm --check
-# Automatic mode must audit new code, not run a cached app after a failed build.
+# A library change cannot silently switch a private preview to the project
+# launcher. An explicitly chosen regular build must still start with audit.
 if run hum preview --check > "$work/output" 2> "$work/error"; then exit 1; fi
+test ! -s "$work/output"
+grep -q 'No other builder was started' "$work/error"
+if run HUM_BUILD_MODE=docker hum preview --check > "$work/output" 2> "$work/error"; then exit 1; fi
 grep -q 'preview stopped at audit' "$work/error"
 cd ../counter
 refuse hum preview --offline --check
 printf '#!/bin/sh\nexit 0\n' > hum
 refuse hum dev --offline
-printf '%s\n' 'Verified offline startup and refusal of edits, links, added inputs and explicit build or service settings.'
+if run hum dev app 4318 >"$work/output" 2>"$work/error"; then exit 1; fi
+grep -q 'hum toolchain install' "$work/error"
+printf '%s\n' 'Verified offline startup, compiler guidance and refusal of unsafe inputs or silent build changes.'

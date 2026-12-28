@@ -204,6 +204,35 @@ func stableVMDir(path string) error {
 	return nil
 }
 
+// PreviewMode returns the installed preview target or, if none is present,
+// the flag to suggest for installation. Presence is only a selection hint:
+// CompileMac and CompileVM still verify the chosen kit before any cache hit.
+// A broken link or an unreadable slot must not trigger a different builder.
+func PreviewMode() (mode string, installed bool) {
+	home := os.Getenv("HOME")
+	present := func(slot string) bool {
+		if home == "" {
+			return false
+		}
+		_, err := os.Lstat(filepath.Join(home, ".local/share/hum", slot))
+		return !errors.Is(err, fs.ErrNotExist)
+	}
+	recommended := "--vm"
+	if runtime.GOOS == "darwin" && runtime.GOARCH == "arm64" {
+		recommended = "--mac-native"
+		if present(macBackend.directory) {
+			return "--mac-native", true
+		}
+		if present(macCompiler.directory) {
+			return "--mac", true
+		}
+	}
+	if present(vmDirectory) {
+		return "--vm", true
+	}
+	return recommended, false
+}
+
 func vmBase(create bool) (*os.Root, error) {
 	if os.Geteuid() == 0 {
 		return nil, errors.New("run the VM toolchain as an unprivileged user")
@@ -249,8 +278,7 @@ func vmPath() (string, error) {
 	return r.Name(), nil
 }
 
-// PrepareVM installs to a separate immutable directory; selecting VM mode
-// never changes the default build or the existing Linux sandbox installation.
+// PrepareVM installs separately from the existing Linux sandbox.
 func PrepareVM(install bool, from string, extract kernelExtractor) error {
 	p, err := vmBase(install)
 	if err != nil {
@@ -280,6 +308,6 @@ func PrepareVM(install bool, from string, extract kernelExtractor) error {
 		return fmt.Errorf("cannot verify VM compiler; move %s aside before reinstalling with hum toolchain install --vm: %w", filepath.Join(p.Name(), vmDirectory), err)
 	}
 	fmt.Println("Verified local VM tools:", filepath.Join(p.Name(), vmDirectory))
-	fmt.Println("Use hum dev --vm to build a counter or Triage project locally without Docker.")
+	fmt.Println("Run hum dev in a counter or Triage project. Use hum dev --vm to select the VM explicitly.")
 	return nil
 }

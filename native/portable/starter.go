@@ -2,6 +2,7 @@ package main
 
 import (
 	"archive/tar"
+	"bytes"
 	"compress/gzip"
 	"context"
 	"crypto/sha256"
@@ -143,6 +144,27 @@ func matchesStarter(name string, editable bool) bool {
 	}) == nil
 }
 
+// Dispatch only. Never use this test to authorize a build: checkedSnapshot
+// still validates all source, library and build inputs for every revision.
+func previewProject(name string) bool {
+	if _, err := os.Lstat("host/new.mjs"); !errors.Is(err, fs.ErrNotExist) {
+		return false
+	}
+	if _, err := os.Lstat("host/native.sh"); err != nil {
+		return false
+	}
+	if name == "native-triage" {
+		return true
+	}
+	root, err := os.OpenRoot(".")
+	if err != nil {
+		return false
+	}
+	defer root.Close()
+	target, err := bundle.ReadFile("bundle/counter.bazel")
+	return err == nil && sameFile(root, "app/BUILD.bazel", bytes.NewReader(target), int64(len(target)), nil)
+}
+
 func runStarter(args []string) (bool, error) {
 	mode := ""
 	fresh := false
@@ -161,9 +183,6 @@ func runStarter(args []string) (bool, error) {
 		}
 	}
 	build := mode != "" && mode != "--offline"
-	if fresh && !build && (args[0] == "build" || args[0] == "dev" || args[0] == "watch" || args[0] == "preview") {
-		return true, errors.New("--fresh requires a VM or Mac build, not --offline")
-	}
 	switch args[0] {
 	case "doctor", "toolchain":
 		if build {
@@ -171,7 +190,7 @@ func runStarter(args []string) (bool, error) {
 		}
 		return false, nil
 	case "build":
-		if !build {
+		if !build && !fresh {
 			return false, nil
 		}
 	case "licenses":
@@ -223,9 +242,6 @@ func runStarter(args []string) (bool, error) {
 		if mode == "--offline" {
 			return true, errors.New("watch requires a compiler; use hum dev --offline for an unchanged starter")
 		}
-		if !build {
-			return false, nil
-		}
 	case "dev", "preview":
 	default:
 		if build {
@@ -234,25 +250,40 @@ func runStarter(args []string) (bool, error) {
 		return false, nil
 	}
 
-	miss := func() (bool, error) {
-		if build {
-			return true, fmt.Errorf("use hum build %[1]s, hum dev %[1]s or hum preview %[1]s [--check] inside an unconfigured counter or Triage project, without other build or service settings", mode)
-		}
-		if mode == "--offline" {
-			return true, errors.New("offline preview requires the unchanged, unconfigured counter or Triage starter from this Hum version; no build was attempted")
-		}
-		return false, nil
-	}
-	if !unconfigured() {
-		return miss()
-	}
 	name := "native"
 	if _, err := os.Lstat("host/preview.sh"); err == nil {
 		name = "native-triage"
 	}
+	plain := unconfigured()
+	automatic := mode == "" && args[0] != "build" && plain && previewProject(name)
+	var suggested string
+	if automatic {
+		suggested, build = toolchain.PreviewMode()
+		if build {
+			mode = suggested
+		}
+	}
+	if fresh && !build {
+		return true, errors.New("--fresh requires a VM or Mac build, not --offline")
+	}
+	miss := func() (bool, error) {
+		if build {
+			return true, fmt.Errorf("use hum build %[1]s, hum dev %[1]s, hum watch %[1]s or hum preview %[1]s [--check] inside an unconfigured counter or Triage project, without other build or service settings", mode)
+		}
+		if mode == "--offline" {
+			return true, errors.New("offline preview requires the unchanged, unconfigured counter or Triage starter from this Hum version; no build was attempted")
+		}
+		if automatic {
+			return true, errors.New("use hum dev or hum watch (optional app and port for the counter), or hum preview [--check] in Triage")
+		}
+		return false, nil
+	}
+	if !plain {
+		return miss()
+	}
 	port, checkOnly := 4317, false
 	options := args[1:]
-	if mode != "" {
+	if !automatic && mode != "" || fresh {
 		options = slices.DeleteFunc(slices.Clone(options), func(s string) bool { return s == mode || s == "--fresh" })
 	}
 	if args[0] == "preview" {
@@ -276,13 +307,24 @@ func runStarter(args []string) (bool, error) {
 			port = int(p)
 		}
 	}
-	if !build && !matchesStarter(name, false) {
-		return miss()
+	if !build && (args[0] == "watch" || !matchesStarter(name, false)) {
+		if !automatic {
+			return miss()
+		}
+		// Never hand an unconfigured starter to its launcher just because
+		// a checked preview is unavailable, even if the launcher was edited.
+		if !matchesStarter(name, true) {
+			return true, errors.New("these files do not match a supported preview project. Check the libraries and build rules with ./hum doctor before choosing a regular build. No other builder was started")
+		}
+		return true, fmt.Errorf("a compiler is required to preview edits or watch for saves. Run hum toolchain install %s, then retry. No download or other build was started", suggested)
 	}
 	// Once selected, errors are terminal. Never retry with another runtime.
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGHUP, syscall.SIGTERM)
 	defer stop()
 	if build {
+		if automatic {
+			fmt.Fprintln(os.Stderr, "Auto-selected preview compiler:", mode)
+		}
 		run := func(ctx context.Context, app preview.Starter) error {
 			return runChecked(ctx, mode, name, args[0], checkOnly, fresh, port, app)
 		}
