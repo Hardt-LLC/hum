@@ -16,6 +16,7 @@ import (
 	"strings"
 	"syscall"
 
+	"hum/check"
 	"hum/packages"
 	"hum/preview"
 	"hum/relay"
@@ -28,6 +29,7 @@ var version string
 
 // The fast, standard-library-only source tests do not package Rattle apps.
 var starterCommand func([]string) (bool, error)
+var checkPreview func(check.Request) (bool, int)
 
 const usage = `hum new --list
 hum new [--native] [--STARTER] [--ci] [--dry-run] DIRECTORY
@@ -35,6 +37,7 @@ hum new --hosted [--STARTER] [--postgres] [--ci] [--dry-run] DIRECTORY
 hum verify hum-STARTER.tar.gz
 hum doctor [--native | --vm | --mac | --mac-native] [--json]
 hum doctor --json [--offline]    Diagnose development without running the app
+hum check [package] --json [--vm | --mac | --mac-native] [--fresh]
 hum dev | watch | build | check | test | audit | routes | openapi | pack
 hum preview [--check]
 hum package {search|versions|install|update|list|status|verify|restore} ...
@@ -51,7 +54,7 @@ Inside a trusted native project run hum dev. Check build prerequisites with ./hu
 
 func main() {
 	if err := run(os.Args[1:]); err != nil {
-		if errors.Is(err, errDoctorUsage) {
+		if errors.Is(err, errIncomplete) {
 			os.Exit(2)
 		}
 		if errors.Is(err, packages.ErrStatus) || errors.Is(err, errDiagnosis) {
@@ -67,6 +70,21 @@ func main() {
 }
 
 func run(args []string) error {
+	if check.Requested(args) {
+		r, ok := check.Parse(args[1:])
+		if !ok {
+			return checkStatus(check.Usage())
+		}
+		if checkPreview != nil {
+			if handled, status := checkPreview(r); handled {
+				return checkStatus(status)
+			}
+		}
+		if err := project(); err != nil {
+			return checkStatus(check.Blocked("", "none", "project_required", "A native project is required.", "Run inside a trusted native project with a regular launcher and app/src/main.rt."))
+		}
+		return checkStatus(r.Project())
+	}
 	if starterCommand != nil && len(args) != 0 {
 		if handled, err := starterCommand(args); handled {
 			return err

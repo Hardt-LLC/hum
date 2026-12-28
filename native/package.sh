@@ -20,7 +20,7 @@ echo "${checksum#--checksum=sha256:}  $stage/sqlite.tar.gz" | sha256sum -c -
 cp deploy/sqlite/{go.mod,*.go,driver.c,driver.h} "$stage/deploy/sqlite/"
 cp deploy/sqlite/cmd/main.go "$stage/deploy/sqlite/cmd/"
 tar -xzf "$stage/sqlite.tar.gz" -C "$stage/deploy/sqlite" --strip-components=1 --wildcards '*/sqlite3.c' '*/sqlite3.h'
-cp -R native/{cli,packages,preview} "$stage/native/"
+cp -R native/{cli,check,packages,preview} "$stage/native/"
 (
     cd "$stage/native/cli"
     export CGO_ENABLED=1

@@ -38,6 +38,10 @@ grep -Fq '"next":["hum","preview","--offline","--check"]' "$work/report"
 diagnose 2 usage hum doctor --vm --json --mac
 diagnose 2 usage hum doctor --json --json
 diagnose 2 usage hum doctor --json --from private-value
+diagnose 2 usage hum check --vm --json --mac
+diagnose 2 usage ./hum check --json --offline
+diagnose 2 usage hum check --json ../private-value
+diagnose 2 preview_required HUM_BUILD_MODE=docker hum check --json --vm
 diagnose 1 configured HUM_NATIVE_KEYS=private-value hum doctor --json --offline
 diagnose 1 build_conflict HUM_LOCAL_RATTLE=private-value HUM_BUILD_MODE=docker hum doctor --json
 printf 'echo private-value > "%s/hook"\n' "$work" >"$work/unsafe-hook"
@@ -85,6 +89,16 @@ case $(<"$work/report") in
         grep -Fq '"next":[]' "$work/report" ;;
     *) echo 'Expected an actionable missing compiler or prerequisite.' >&2; exit 1 ;;
 esac
+# A prebuilt sample cannot establish a verdict, even for an unchanged app.
+for source in changed original; do
+    if [[ $source = original ]]; then cp "$work/original.rt" app/src/main.rt; fi
+    status=0
+    run hum check --json >"$work/report" 2>"$work/error" || status=$?
+    test "$status" = 2 && test ! -s "$work/error" && test ! -e "$work/invoked" || exit 1
+    grep -Eq '"code":"(compiler_missing|vm_runner_missing|unprivileged_user_required)"' "$work/report"
+    grep -Fq '"stage":"setup"' "$work/report"
+done
+printf '\n// local change\n' >> app/src/main.rt
 test ! -e "$work/.local"
 for command in dev watch 'preview --check'; do
     if run hum $command >"$work/output" 2>"$work/error"; then exit 1; fi

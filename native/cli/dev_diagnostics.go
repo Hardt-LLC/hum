@@ -1,88 +1,36 @@
 package main
 
 import (
-	"bytes"
 	"crypto/sha256"
 	"encoding/base64"
 	"fmt"
 	"html"
 	"net/http"
-	"regexp"
-	"strings"
 	"sync"
 	"sync/atomic"
+
+	"hum/check"
 )
 
-// Bazel output can contain source excerpts, command lines and environment
-// values. Export only a validated project location and fixed diagnostic hints,
-// never the raw stream (including in the terminal). hum check is the explicit
-// opt-in to full compiler output. Never open a path reported by the compiler.
-var devLocation = regexp.MustCompile(`(?:^|[/[:space:]])((?:app|lib)/(?:[A-Za-z0-9_-][A-Za-z0-9_.-]*/)*(?:[A-Za-z0-9_-][A-Za-z0-9_.-]*\.(?:rt|rs|antt|bzl)|BUILD(?:\.bazel)?):[1-9][0-9]{0,8}(?::[1-9][0-9]{0,8})?)(?:$|[[:space:]:])`)
+type devBuildLog struct{ *check.Log }
 
-type devBuildLog struct {
-	line                          []byte
-	overflow                      bool
-	location, bazelLocation, hint string
-}
-
-func (log *devBuildLog) Write(p []byte) (int, error) {
-	n := len(p)
-	for len(p) > 0 {
-		part, rest, newline := bytes.Cut(p, []byte{'\n'})
-		if len(part) > 4096-len(log.line) {
-			log.overflow = true
-		}
-		if !log.overflow {
-			log.line = append(log.line, part...)
-		}
-		if !newline {
-			break
-		}
-		log.endLine()
-		p = rest
-	}
-	return n, nil
-}
-
-func (log *devBuildLog) endLine() {
-	if !log.overflow {
-		line := strings.TrimSpace(string(log.line))
-		if log.location == "" && strings.HasPrefix(line, "-->") {
-			if m := devLocation.FindStringSubmatch(line); len(m) > 0 {
-				log.location = m[1]
-			}
-		} else if log.bazelLocation == "" && strings.HasPrefix(line, "ERROR:") {
-			if m := devLocation.FindStringSubmatch(line); len(m) > 0 {
-				log.bazelLocation = m[1]
-			}
-		}
-		if log.hint == "" && strings.HasPrefix(line, "error:") {
-			switch {
-			case strings.Contains(line, "moved"), strings.Contains(line, "borrow"):
-				log.hint = "Check ownership and borrowing at the reported use."
-			case strings.Contains(line, "expected"), strings.Contains(line, "delimiter"):
-				log.hint = "Check the marked expression and preceding declaration against the compiler's expected form."
-			case strings.Contains(line, "in scope"), strings.Contains(line, "unresolved import"):
-				log.hint = "Check the name, imports and BUILD.bazel dependencies."
-			case strings.Contains(line, "proof"), strings.Contains(line, "precondition"):
-				log.hint = "Check the function contract, its callers and the indicated proof."
-			}
-		}
-	}
-	log.line = log.line[:0]
-	log.overflow = false
-}
+func newDevBuildLog() *devBuildLog { return &devBuildLog{check.NewLog("app", "local")} }
 
 func (log *devBuildLog) detail() string {
-	log.endLine()
+	f := log.First()
 	msg := "Run hum check in this project for the full compiler and test output. Save a source edit to retry."
-	if log.hint != "" {
-		msg = log.hint + " " + msg
+	if f.Fix != "" {
+		msg = f.Fix + " " + msg
 	}
-	if log.location != "" {
-		msg = log.location + "\n" + msg
-	} else if log.bazelLocation != "" {
-		msg = log.bazelLocation + "\n" + msg
+	if f.File != "" {
+		where := f.File
+		if f.Line != 0 {
+			where += fmt.Sprintf(":%d", f.Line)
+		}
+		if f.Column != 0 {
+			where += fmt.Sprintf(":%d", f.Column)
+		}
+		msg = where + "\n" + msg
 	}
 	return msg
 }

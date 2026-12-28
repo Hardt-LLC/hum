@@ -11,6 +11,7 @@ lib/hum/proofs Lib.antt
 lib/hum/specs Lib.antt
 host format.sh build.sh bazel.sh accounts.sh owners.sh audit.sh audit.awk sandbox.sh tools.sh
 native/packages go.mod install.go manifest.go run.go source.go status.go tree.go cmd/main.go
+native/check go.mod check.go advice.go diagnostic.go cmd/main.go
 lib/hum_csv BUILD.bazel src/lib.rt
 lib/hum_keyset BUILD.bazel src/lib.rt
 lib/hum_selection BUILD.bazel src/lib.rt

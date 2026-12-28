@@ -23,7 +23,10 @@ import (
 	"hum/toolchain"
 )
 
-func init() { starterCommand = runStarter }
+func init() {
+	starterCommand = runStarter
+	checkPreview = checkWithKit
+}
 
 // Don't replace a configured service, explicit builder or managed installation
 // (including a broken one) with an anonymous, disposable session.
@@ -333,7 +336,7 @@ func runStarter(args []string) (bool, error) {
 			fmt.Fprintln(os.Stderr, "Auto-selected preview compiler:", mode)
 		}
 		run := func(ctx context.Context, app preview.Starter) error {
-			return runChecked(ctx, mode, name, args[0], checkOnly, fresh, port, app)
+			return runChecked(ctx, mode, name, args[0], checkOnly, fresh, port, app, os.Stderr)
 		}
 		if args[0] == "dev" || args[0] == "watch" {
 			return true, preview.Watch(ctx, port, name == "native-triage", watchSources(name), run)

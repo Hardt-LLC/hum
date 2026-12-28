@@ -14,6 +14,7 @@ site build.mjs build.sh dispatch.html dispatch.js dispatch-worker.js BUILD.bazel
 site/publisher main.go archives.go cli.go demos.go starters.go guest.go main_test.go
 native/portable main.go setup.go build.go install.sh starter.go emulator.go vm.go changes.go doctor.go cli.mod cli.sum
 native/packages packages_test.go source_test.go
+native/check check_test.go
 native/preview accounts_test.go checks_test.go samples_test.go worker_test.go counter.go counter_test.go watch.go reload.go watch_test.go
 native/relay go.mod relay.go
 native/toolchain go.mod install.go registry.go extract.go publish_linux_amd64.go publish_other.go extract_test.go publish_linux_amd64_test.go status_linux_amd64_test.go testdata/SHA256SUMS

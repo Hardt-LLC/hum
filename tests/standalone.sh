@@ -23,6 +23,15 @@ ln -s "$cli" bin/hum
         hum audit --json | grep -F '"ok":true'
         cd ..
     done
+    (
+        cd journal
+        # This starter always uses a regular build. Docker is absent here.
+        status=0
+        HUM_BUILD_MODE=docker ./hum check --json >../report 2>../err || status=$?
+        test "$status" = 2 && test ! -s ../err || exit 1
+        grep -Fq '"mode":"docker","stage":"setup"' ../report
+        grep -Fq '"code":"check_incomplete"' ../report
+    )
     cd inbox
     test -s AGENTS.md
     hum package install hum_records 0.1.0-alpha.10

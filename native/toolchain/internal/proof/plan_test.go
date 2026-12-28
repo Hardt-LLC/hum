@@ -46,6 +46,14 @@ func TestPlanRequiresBothProofs(t *testing.T) {
 	}
 }
 
+func TestDiagnosticKeepsOneCauseAndLocation(t *testing.T) {
+	var d Diagnostic
+	d.Write([]byte("warning: unused value\n --> app/src/main.rt:2:2\nerror: expected `u32`, found `Private`\n --> app/src/pages.rt:31:6\nerror: moved\n --> app/src/main.rt:22:7"))
+	if got := d.Summary(); got != ": type mismatch at app/src/pages.rt:31:6" {
+		t.Fatalf("mixed diagnoses: %q", got)
+	}
+}
+
 func TestDiagnosticDoesNotEchoSource(t *testing.T) {
 	var d Diagnostic
 	d.Write([]byte("error: expected secret_identifier, found secret_value\n --> app/src/secret_module.rt:"))

@@ -12,7 +12,7 @@ import (
 	"strings"
 )
 
-const cliVersion = "v0.1.0-alpha.43"
+const cliVersion = "v0.1.0-alpha.44"
 
 func revision() string {
 	rev := os.Getenv("GITHUB_SHA")
@@ -54,7 +54,7 @@ func binaries(output, stage, base string, hostOnly bool) {
 	for _, manifest := range []string{"host/native.files", "host/preview.files", "site/source.files"} {
 		for _, src := range fileList(manifest) {
 			switch filepath.Dir(src) {
-			case "native/packages", "native/preview", "native/toolchain", "native/toolchain/internal/proof", "native/relay":
+			case "native/check", "native/packages", "native/preview", "native/toolchain", "native/toolchain/internal/proof", "native/relay":
 				if strings.HasSuffix(src, ".go") && !strings.HasSuffix(src, "_test.go") {
 					dst := filepath.Join(command, strings.TrimPrefix(src, "native/"))
 					mustMkdir(filepath.Dir(dst))

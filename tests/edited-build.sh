@@ -51,8 +51,12 @@ if [[ $mode != --vm ]]; then
     # The production inputs are unchanged. A bad test must still stop the build.
     cp app/src/main.rt "$work/main.rt"
     printf '\n#[test]\nfn invalid_test() { missing_counter(); }\n' >> app/src/main.rt
-    if run build "$mode" >"$work/out" 2>"$work/err"; then exit 1; fi
-    grep -F 'Rattle compiler: test theorem' "$work/err" || { cat "$work/err" >&2; exit 1; }
+    status=0
+    run check "$mode" --json >"$work/out" 2>"$work/err" || status=$?
+    test "$status" = 1 && grep -Fq '"stage":"test_theorem"' "$work/out" || { cat "$work/out" >&2; exit 1; }
+    grep -Fq '"code":"name_resolution"' "$work/out"
+    grep -Eq '"file":"app/src/main.rt","line":[1-9][0-9]*,"column":[1-9]' "$work/out"
+    if grep -Fq -e missing_counter -e "$work" "$work/out" "$work/err"; then exit 1; fi
     cmp "$app" "$work/good"
     cp "$work/main.rt" app/src/main.rt
     cat >> app/src/main.rt <<'TEST'
@@ -78,11 +82,19 @@ if [[ $mode = --mac-native ]]; then
     grep -q 'Training counter' "$work/replies"
     cp "$app" "$work/good"
 fi
+cp app/src/main.rt "$work/saved.rt"
 printf '\nfn broken( {\n' >> app/src/main.rt
 if run build "$mode" >"$work/out" 2>"$work/err"; then exit 1; fi
 test ! -s "$work/out"
 grep -Ei 'Rattle compiler: (bodies|test theorem|application theorem)' "$work/err"
 cmp "$app" "$work/good"
+mv "$work/saved.rt" app/src/main.rt
+# A check can reuse the verified candidate, but must not publish over the app.
+printf 'unchanged output\n' > "$app"
+run check app --json "$mode" >"$work/out"
+grep -Fq '"ok":true' "$work/out"
+grep -Fq "\"mode\":\"${mode#--}\",\"stage\":\"verdict\",\"findings\":[]" "$work/out"
+grep -qx 'unchanged output' "$app"
 cd ../inbox
 # The extra route has to appear in the running router. A cached starter cannot pass.
 sed '/app.try_read("\/api\/workspaces\/:team\/issues", queue);/a\
