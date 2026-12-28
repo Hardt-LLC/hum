@@ -146,14 +146,14 @@ func matchesStarter(name string, editable bool) bool {
 func runStarter(args []string) (bool, error) {
 	mode := ""
 	for _, arg := range args[1:] {
-		if arg == "--vm" || arg == "--mac" || arg == "--offline" {
+		if arg == "--vm" || arg == "--mac" || arg == "--mac-native" || arg == "--offline" {
 			if mode != "" {
-				return true, errors.New("choose --offline, --vm or --mac exactly once")
+				return true, errors.New("choose --offline, --vm, --mac or --mac-native exactly once")
 			}
 			mode = arg
 		}
 	}
-	build := mode == "--vm" || mode == "--mac"
+	build := mode != "" && mode != "--offline"
 	switch args[0] {
 	case "doctor", "toolchain":
 		if build {
@@ -269,15 +269,15 @@ func runStarter(args []string) (bool, error) {
 		return true, runChecked(ctx, mode, name, args[0], checkOnly, port)
 	}
 	fmt.Fprintln(os.Stderr, "Offline preview: verified starter, isolated Rattle worker, disposable data. No compiler or Docker.")
-	return true, startPreview(ctx, name, "app", nil, checkOnly, port)
+	return true, startPreview(ctx, name, "app", preview.Starter{}, checkOnly, port)
 }
 
-func startPreview(ctx context.Context, name, pkg string, program *os.File, checkOnly bool, port int) error {
+func startPreview(ctx context.Context, name, pkg string, app preview.Starter, checkOnly bool, port int) error {
 	executable, err := os.Executable()
 	if err != nil {
 		return err
 	}
-	app := preview.Starter{Executable: executable, Program: program}
+	app.Executable = executable
 	if name == "native-triage" {
 		return app.Inbox(ctx, pkg, checkOnly)
 	}

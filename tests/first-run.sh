@@ -43,16 +43,20 @@ vmrefuse hum build --vm --unproved
 vmrefuse hum watch app --vm
 vmrefuse hum dev --vm --mac
 refuse hum build --offline --mac
-for command in 'watch app --mac' 'build --mac --unproved' 'preview --mac --mac' 'doctor --mac --from /'; do
+for command in 'watch app --mac' 'build --mac --unproved' 'preview --mac --mac' 'doctor --mac --from /' \
+    'build --mac-native --mac' 'preview --mac-native --vm' 'dev --mac-native --offline' \
+    'watch --mac-native' 'build --mac-native --unproved' 'doctor --mac-native --from /'; do
     if run hum $command >"$work/output" 2>"$work/error"; then exit 1; fi
     test ! -s "$work/output"
     grep -qi 'mac' "$work/error"
 done
-if run HUM_NATIVE_KEYS=keys hum dev --mac >"$work/output" 2>"$work/error"; then exit 1; fi
-grep -qi 'unconfigured' "$work/error"
-if run ./hum preview --mac --check >"$work/output" 2>"$work/error"; then exit 1; fi
-test ! -s "$work/output"
-grep -q 'cannot use Mac compiler' "$work/error"
+for mode in --mac --mac-native; do
+    if run HUM_NATIVE_KEYS=keys hum dev "$mode" >"$work/output" 2>"$work/error"; then exit 1; fi
+    grep -qi 'unconfigured' "$work/error"
+    if run ./hum preview "$mode" --check >"$work/output" 2>"$work/error"; then exit 1; fi
+    test ! -s "$work/output"
+    grep -q 'cannot use Mac compiler' "$work/error"
+done
 # A missing kit must be the reason this valid starter fails. A stale library
 # pin or accidental dependence on the project launcher is not equivalent.
 if run hum preview --vm --check >"$work/output" 2>"$work/error"; then exit 1; fi

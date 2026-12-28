@@ -3,12 +3,96 @@ package preview
 import (
 	"bufio"
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 )
+
+func TestNativeWorkerConfinement(t *testing.T) {
+	if runtime.GOOS != "darwin" || runtime.GOARCH != "arm64" {
+		t.Skip("requires the Apple Silicon sandbox")
+	}
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	app, secret := filepath.Join(dir, "native app"), filepath.Join(dir, "private input")
+	if err := os.WriteFile(secret, []byte("not for the worker"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	// The sibling is readable by this user. Only the sandbox should refuse
+	// it. A loopback bind on an ephemeral port tests networking without traffic.
+	cc := exec.Command("/usr/bin/cc", "-x", "c", "-", "-o", app)
+	cc.Stdin = strings.NewReader(`#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+static int denied(void) { return errno == EPERM || errno == EACCES; }
+int main(void) {
+    char input[4096], cwd[16];
+    int inherited;
+    if (scanf("%d%*c", &inherited) != 1 || !fgets(input, sizeof(input), stdin)) return 1;
+    input[strcspn(input, "\n")] = 0;
+    if (open(input, O_RDONLY) != -1 || !denied()) return puts("private read not denied");
+    if (getenv("HUM_PRIVATE_TEST") || !getcwd(cwd, sizeof(cwd)) || strcmp(cwd, "/")) return puts("inherited host context");
+    if (fcntl(inherited, F_GETFD) != -1 || errno != EBADF) return puts("unexpected descriptor");
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd >= 0) {
+        struct sockaddr_in addr = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+        if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0 || !denied()) return puts("loopback bind not denied");
+        close(fd);
+    } else if (!denied()) return puts("unexpected socket error");
+    pid_t child = fork();
+    if (child == 0) _exit(0);
+    if (child != -1 || !denied()) return puts("fork not denied");
+    execl("/usr/bin/true", "true", (char *)NULL);
+    if (!denied()) return puts("unexpected exec error");
+    puts("confined");
+    return 0;
+}`)
+	if out, err := cc.CombinedOutput(); err != nil {
+		t.Fatalf("compile confinement probe: %v: %s", err, out)
+	}
+	// A launcher may itself have inherited a descriptor without close-on-exec.
+	f, err := os.Open(secret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	inherited, err := syscall.Dup(int(f.Fd()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer syscall.Close(inherited)
+	t.Setenv("HUM_PRIVATE_TEST", "must not be inherited")
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cmd, err := (Starter{NativeApp: app}).appWorker(ctx, "native")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := startProcess(cmd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.close()
+	got, err := p.exchange([]byte(fmt.Sprintf("%d\n%s\n", inherited, secret)))
+	if err != nil || string(got) != "confined" {
+		t.Fatalf("confinement probe: %q, %v", got, err)
+	}
+}
 
 func TestDatabaseControlIsNotAnAppOperation(t *testing.T) {
 	for _, request := range []string{`["commit"]`, `["rollback"]`, `["begin",false]`, `["trial",1]`, `["open",[]]`, `["query", "SELECT",[]]` + "\n" + `["commit"]`, `null`, `[]`} {

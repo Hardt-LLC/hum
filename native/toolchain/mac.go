@@ -21,17 +21,36 @@ import (
 )
 
 const (
-	macSandbox   = "/usr/bin/sandbox-exec"
-	macDirectory = "mac-" + macRelease + "-darwin-arm64"
-	macFile      = "hum-rattle-3237c1496-darwin-arm64.tar.gz"
+	macSandbox = "/usr/bin/sandbox-exec"
+	macFile    = "hum-rattle-3237c1496-darwin-arm64.tar.gz"
+	downloads  = "https://github.com/Hardt-LLC/hum/releases/download/"
 )
 
-var macArchive = vmAsset{macFile, "https://github.com/Hardt-LLC/hum/releases/download/" + macRelease + "/" + macFile, macBytes, macDigest}
+type macKit struct {
+	directory, tree string
+	archive         vmAsset
+	mode            func(string, bool) fs.FileMode
+}
 
-// macTree binds the precise file set, names, lengths and bytes, not just the
+var macCompiler = macKit{
+	directory: "mac-" + macRelease + "-darwin-arm64",
+	tree:      macTreeDigest,
+	archive:   vmAsset{macFile, downloads + macRelease + "/" + macFile, macBytes, macDigest},
+	mode: func(name string, dir bool) fs.FileMode {
+		if !proof.Allowed(name, dir, false) {
+			return 0
+		}
+		if name == proof.Compiler {
+			return 0700
+		}
+		return 0600
+	},
+}
+
+// digest binds the precise file set, names, lengths and bytes, not just the
 // executable. AnTT's dependency proofs belong to this specific compiler build.
 // Hash in WalkDir order, matching kit/mac.py. No project-provided manifest.
-func macTree(r *os.Root) (string, error) {
+func (k macKit) digest(r *os.Root) (string, error) {
 	h := sha256.New()
 	buf := make([]byte, 128<<10)
 	left := int64(4 << 30)
@@ -43,14 +62,15 @@ func macTree(r *os.Root) (string, error) {
 		if err != nil {
 			return err
 		}
-		if !owned(st) || st.Mode().Perm()&0022 != 0 || !proof.Allowed(name, st.IsDir(), false) {
+		mode := k.mode(name, st.IsDir())
+		if !owned(st) || st.Mode().Perm()&0022 != 0 || mode == 0 {
 			return errIntegrity
 		}
 		if st.IsDir() {
 			return nil
 		}
 		if !st.Mode().IsRegular() || st.Sys().(*syscall.Stat_t).Nlink != 1 || st.Size() > left ||
-			(st.Mode().Perm()&0111 != 0) != (name == proof.Compiler) || st.Mode()&(os.ModeSetuid|os.ModeSetgid) != 0 {
+			st.Mode().Perm()&0111 != mode&0111 || st.Mode()&(os.ModeSetuid|os.ModeSetgid) != 0 {
 			return errIntegrity
 		}
 		left -= st.Size()
@@ -72,7 +92,7 @@ func macTree(r *os.Root) (string, error) {
 	return fmt.Sprintf("%x", h.Sum(nil)), err
 }
 
-func unpackMac(r *os.Root, input io.Reader) error {
+func (k macKit) unpack(r *os.Root, input io.Reader) error {
 	t := tar.NewReader(input)
 	left := int64(4 << 30)
 	buf := make([]byte, 128<<10)
@@ -82,16 +102,16 @@ func unpackMac(r *os.Root, input io.Reader) error {
 			return nil
 		}
 		if err != nil || h.Typeflag != tar.TypeReg || h.Linkname != "" || h.Size < 0 || h.Size > left ||
-			h.Name == "plan.json" && h.Size > proof.MaxPlan || !proof.Allowed(h.Name, false, false) {
+			h.Name == "plan.json" && h.Size > proof.MaxPlan {
+			return errIntegrity
+		}
+		mode := k.mode(h.Name, false)
+		if mode == 0 {
 			return errIntegrity
 		}
 		left -= h.Size
 		if err := r.MkdirAll(filepath.Dir(h.Name), 0700); err != nil {
 			return err
-		}
-		mode := fs.FileMode(0600)
-		if h.Name == proof.Compiler {
-			mode = 0700
 		}
 		f, err := r.OpenFile(h.Name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, mode)
 		if err != nil {
@@ -108,16 +128,16 @@ func unpackMac(r *os.Root, input io.Reader) error {
 	return errIntegrity
 }
 
-func installMac(r *os.Root, from string) error {
-	if err := macArchive.fetch(r, from); err != nil {
+func (k macKit) install(r *os.Root, from string) error {
+	if err := k.archive.fetch(r, from); err != nil {
 		return err
 	}
-	f, err := r.Open(macFile)
+	f, err := r.Open(k.archive.name)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
-	if err := r.Remove(macFile); err != nil {
+	if err := r.Remove(k.archive.name); err != nil {
 		return err
 	}
 	z, err := gzip.NewReader(f)
@@ -125,29 +145,11 @@ func installMac(r *os.Root, from string) error {
 		return err
 	}
 	defer z.Close()
-	return unpackMac(r, z)
+	return k.unpack(r, z)
 }
 
-func macPath(install bool, from string) (string, error) {
-	if runtime.GOOS != "darwin" || runtime.GOARCH != "arm64" || os.Geteuid() == 0 {
-		return "", errors.New("--mac requires Apple Silicon and a non-root account")
-	}
-	if st, err := os.Stat(macSandbox); err != nil || !st.Mode().IsRegular() || st.Mode().Perm()&0111 == 0 {
-		return "", errors.New("--mac requires the macOS sandbox; no other builder was started")
-	}
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return "", err
-	}
-	if err := stableVMDir(home); err != nil {
-		return "", err
-	}
-	p, err := parent(install)
-	if err != nil {
-		return "", err
-	}
-	defer p.Close()
-	name := macDirectory
+func (k macKit) path(p *os.Root, install bool, from string) (string, error) {
+	name := k.directory
 	if _, err := p.Lstat(name); install && errors.Is(err, fs.ErrNotExist) {
 		stage, err := os.MkdirTemp(p.Name(), ".install-mac-")
 		if err != nil {
@@ -161,37 +163,74 @@ func macPath(install bool, from string) (string, error) {
 		return "", err
 	}
 	defer r.Close()
-	if name != macDirectory {
-		if err := installMac(r, from); err != nil {
+	if name != k.directory {
+		if err := k.install(r, from); err != nil {
 			return "", err
 		}
 	}
-	sum, err := macTree(r)
+	sum, err := k.digest(r)
 	if err != nil {
 		return "", err
 	}
-	if sum != macTreeDigest {
-		return "", fmt.Errorf("%w: Mac compiler or proof inputs changed", errIntegrity)
+	if sum != k.tree {
+		return "", fmt.Errorf("%w: %s contents changed", errIntegrity, k.directory)
 	}
-	if name != macDirectory {
-		if err := p.Rename(name, macDirectory); err != nil {
+	if name != k.directory {
+		if err := p.Rename(name, k.directory); err != nil {
 			return "", err
 		}
 	}
-	return filepath.Join(p.Name(), macDirectory), nil
+	return filepath.Join(p.Name(), k.directory), nil
+}
+
+// Both targets share the exact compiler and proof inputs. The optional
+// backend is a smaller, independently versioned download.
+func macPaths(mode string, install bool, from string) (string, string, error) {
+	if mode != "--mac" && mode != "--mac-native" {
+		return "", "", errors.New("unknown Mac target")
+	}
+	if runtime.GOOS != "darwin" || runtime.GOARCH != "arm64" || os.Geteuid() == 0 {
+		return "", "", fmt.Errorf("%s requires Apple Silicon and a non-root account", mode)
+	}
+	if st, err := os.Stat(macSandbox); err != nil || !st.Mode().IsRegular() || st.Mode().Perm()&0111 == 0 {
+		return "", "", errors.New("the macOS sandbox is required; no other builder was started")
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", "", err
+	}
+	if err := stableVMDir(home); err != nil {
+		return "", "", err
+	}
+	p, err := parent(install)
+	if err != nil {
+		return "", "", err
+	}
+	defer p.Close()
+	dir, err := macCompiler.path(p, install, from)
+	if err != nil || mode == "--mac" {
+		return dir, "", err
+	}
+	backend, err := macBackend.path(p, install, from)
+	return dir, backend, err
 }
 
 // PrepareMac only installs files. No compiler or user code runs at install time.
-func PrepareMac(install bool, from string) error {
-	dir, err := macPath(install, from)
+func PrepareMac(mode string, install bool, from string) error {
+	dir, backend, err := macPaths(mode, install, from)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) && !install {
-			return errors.New("no Mac compiler installed; run hum toolchain install --mac")
+			return fmt.Errorf("missing Mac tools; run hum toolchain install %s", mode)
 		}
 		return fmt.Errorf("cannot verify Mac compiler: %w", err)
 	}
 	fmt.Println("Verified experimental Apple Silicon cross-compiler:", dir)
-	fmt.Println("Use hum dev --mac to preview locally. hum build --mac produces a Linux x86-64 executable.")
+	if backend != "" {
+		fmt.Println("Verified macOS ARM64 backend:", backend)
+		fmt.Println("Use hum dev --mac-native for a sandboxed preview or hum build --mac-native for a Mac executable.")
+	} else {
+		fmt.Println("Use hum dev --mac to preview locally. hum build --mac produces a Linux x86-64 executable.")
+	}
 	return nil
 }
 
@@ -199,15 +238,19 @@ func PrepareMac(install bool, from string) error {
 // earlier products, but can write only its own declared outputs. No network,
 // home, subprocess creation, application launch, or other project files.
 // Parameters are passed as data, never interpolated into the sandbox policy.
-const macPolicy = `(version 1)
+const macToolPolicy = `(version 1)
 (deny default)
 (import "dyld-support.sb")
 (allow sysctl-read (sysctl-name-prefix "hw.") (sysctl-name "kern.osrelease" "kern.osversion" "kern.ostype" "kern.argmax"))
 (allow process-exec (literal (param "BIN")))
 (allow file-read* file-map-executable (literal (param "BIN")) (subpath "/usr/lib") (subpath "/System/Library"))
+(allow file-read* (literal "/dev/null") (literal "/dev/urandom") (literal "/dev/random"))
+`
+
+const macPolicy = macToolPolicy + `
 (allow file-read-metadata (path-ancestors (param "KIT")) (path-ancestors (param "SOURCE")) (path-ancestors (param "OUT")))
 (allow file-read* (literal (param "WORK")) (subpath (param "KIT")) (subpath (param "SOURCE")) (subpath (param "BUILD"))
-    (literal (param "EXTERNAL")) (literal "/dev/null") (literal "/dev/urandom") (literal "/dev/random"))
+    (literal (param "EXTERNAL")))
 (allow file-write* (subpath (param "CACHE")) (literal (param "OUT")) (literal (param "EXTRA")))`
 
 func macCommand(ctx context.Context, bin, kit, work, product string, args []string) *exec.Cmd {
@@ -223,7 +266,11 @@ func macCommand(ctx context.Context, bin, kit, work, product string, args []stri
 	flags := []string{"-D", "BIN=" + bin, "-D", "KIT=" + kit, "-D", "WORK=" + work, "-D", "SOURCE=" + filepath.Join(work, "app/src"),
 		"-D", "BUILD=" + filepath.Join(work, "bazel-out"), "-D", "EXTERNAL=" + filepath.Join(work, "external"),
 		"-D", "OUT=" + out, "-D", "CACHE=" + out + ".cache", "-D", "EXTRA=" + extra, "-p", macPolicy, bin}
-	cmd := exec.CommandContext(ctx, macSandbox, append(flags, args...)...)
+	return sandboxTool(ctx, work, append(flags, args...))
+}
+
+func sandboxTool(ctx context.Context, work string, args []string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, macSandbox, args...)
 	cmd.Dir, cmd.Env = work, []string{"HOME=/var/empty", "TMPDIR=/var/empty", "LC_ALL=C"}
 	cmd.WaitDelay = 2 * time.Second
 	return cmd
@@ -264,15 +311,15 @@ func macStage(ctx context.Context, dir, work string, i int, args []string) error
 	return nil
 }
 
-// CompileMac runs the native compiler, not the resulting Linux executable.
-// Keep inputs on disk between builds, never a project cache or previous result.
-func CompileMac(parent context.Context, work string, optimize bool) (*os.File, int64, error) {
+// CompileMac always checks the complete Linux verdict. Only after that succeeds
+// may the optional backend lower the very same MIR to an unproved Mach-O.
+func CompileMac(parent context.Context, mode, work string, optimize bool) (*os.File, int64, error) {
 	if err := stableVMDir(work); err != nil {
 		return nil, 0, err
 	}
-	dir, err := macPath(false, "")
+	dir, backend, err := macPaths(mode, false, "")
 	if err != nil {
-		return nil, 0, fmt.Errorf("cannot use Mac compiler; check hum doctor --mac: %w", err)
+		return nil, 0, fmt.Errorf("cannot use Mac compiler; check hum doctor %s: %w", mode, err)
 	}
 	data, err := os.ReadFile(filepath.Join(dir, "plan.json"))
 	if err != nil {
@@ -317,5 +364,9 @@ func CompileMac(parent context.Context, work string, optimize bool) (*os.File, i
 		f.Close()
 		return nil, 0, errors.New("verdict is not a Linux x86-64 executable")
 	}
-	return f, st.Size(), nil
+	if backend == "" {
+		return f, st.Size(), nil
+	}
+	f.Close()
+	return emitMacApp(ctx, dir, backend, work, commands[3])
 }

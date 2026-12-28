@@ -75,7 +75,7 @@ func run(args []string) error {
 			fmt.Println("Unchanged starters: hum dev --offline | hum preview --offline [--check] (Triage)")
 			fmt.Println("Edited counter or inbox: hum toolchain install --vm | hum doctor --vm")
 			fmt.Println("Local VM: hum build --vm | hum dev --vm | hum preview --vm [--check] (Triage)")
-			fmt.Println("Apple Silicon: replace --vm with --mac for the experimental sandboxed cross-compiler (Linux x86-64 output)")
+			fmt.Println("Apple Silicon (experimental): use --mac-native for macOS ARM64 or --mac for Linux x86-64 in place of --vm")
 			fmt.Println("Extract bundled runtime notices: hum licenses DIRECTORY")
 		}
 	case slices.Equal(args, []string{"--version"}):

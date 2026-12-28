@@ -14,6 +14,9 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -56,29 +59,68 @@ func Run(args []string) error {
 	})
 }
 
-// Starter keeps the database worker separate from the application interpreter.
-// Program is nil for the bundled app, otherwise an open checked verdict descriptor.
+// Starter keeps SQLite separate from the application. Use at most one of
+// Program (an open checked verdict) and NativeApp (the canonical absolute path
+// to the freshly built private Mach-O). Neither is needed for the bundled app.
 type Starter struct {
 	Executable string
 	Program    *os.File
+	NativeApp  string
 }
 
-func (s Starter) worker(ctx context.Context, name string) *exec.Cmd {
-	var inputs []*os.File
-	if s.Program != nil && name != "sqlite" {
-		name, inputs = "verdict", []*os.File{s.Program}
-	}
-	cmd := exec.CommandContext(ctx, s.Executable, "starter-worker", name)
-	cmd.ExtraFiles = inputs
+// The worker gets only its own image, the system loader, and its stdio pipes.
+// Pass the image path as sandbox data, not as part of the policy language.
+const nativeAppPolicy = `(version 1)
+(deny default)
+(import "dyld-support.sb")
+(allow process-exec (literal (param "APP")))
+(allow file-read* file-map-executable (literal (param "APP")))`
+
+func cleanCommand(ctx context.Context, path string, args ...string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, path, args...)
 	cmd.Env = []string{}
 	cmd.Dir = "/"
 	return cmd
 }
 
+func (s Starter) appWorker(ctx context.Context, name string) (*exec.Cmd, error) {
+	if s.NativeApp == "" {
+		if s.Program == nil {
+			return cleanCommand(ctx, s.Executable, "starter-worker", name), nil
+		}
+		cmd := cleanCommand(ctx, s.Executable, "starter-worker", "verdict")
+		cmd.ExtraFiles = []*os.File{s.Program}
+		return cmd, nil
+	}
+	if runtime.GOOS != "darwin" || runtime.GOARCH != "arm64" || s.Program != nil || !filepath.IsAbs(s.NativeApp) {
+		return nil, errors.New("native preview requires one absolute Apple Silicon program path")
+	}
+	// Go opens its own files close-on-exec, but descriptors inherited by the
+	// host need not have that bit set. Explicit nil slots close them in the
+	// child, without altering the host or passing capabilities to the app.
+	fds, err := os.ReadDir("/dev/fd")
+	if err != nil {
+		return nil, err
+	}
+	last := 2
+	for _, entry := range fds {
+		if n, err := strconv.Atoi(entry.Name()); err == nil && n > last {
+			last = n
+		}
+	}
+	cmd := cleanCommand(ctx, "/usr/bin/sandbox-exec", "-D", "APP="+s.NativeApp, "-p", nativeAppPolicy, s.NativeApp)
+	cmd.ExtraFiles = make([]*os.File, last-2)
+	return cmd, nil
+}
+
 // Inbox runs both fixed workers without looking up a project executable.
 func (s Starter) Inbox(ctx context.Context, pkg string, checkOnly bool) error {
 	return serve(ctx, pkg, checkOnly, func(ctx context.Context) (*exec.Cmd, *exec.Cmd, error) {
-		return s.worker(ctx, "native-triage"), s.worker(ctx, "sqlite"), nil
+		app, err := s.appWorker(ctx, "native-triage")
+		if err != nil {
+			return nil, nil, err
+		}
+		return app, cleanCommand(ctx, s.Executable, "starter-worker", "sqlite"), nil
 	})
 }
 

@@ -148,14 +148,14 @@ def kit_members(graph, execroot, seed):
     return entries
 
 
-def write_tar(entries, dest):
+def write_tar(entries, dest, executables=(COMPILER,)):
     # Explicit USTAR headers: no source timestamps, UID/GID, pax records,
     # hardlinks, or host-dependent mode bits. Do not buffer the kit in RAM.
     with tarfile.open(fileobj=dest, mode='w|', format=tarfile.USTAR_FORMAT,
                       bufsize=65536, copybufsize=65536) as archive:
         for name, data in sorted(entries.items()):
             header = tarfile.TarInfo(name)
-            header.mode = 0o755 if name == COMPILER else 0o644
+            header.mode = 0o755 if name in executables else 0o644
             if isinstance(data, bytes):
                 header.size = len(data)
                 archive.addfile(header, io.BytesIO(data))

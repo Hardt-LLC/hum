@@ -14,10 +14,10 @@ func TestMacKitIdentity(t *testing.T) {
 	for _, change := range []string{"content", "added", "link", "mode", "removed"} {
 		t.Run(change, func(t *testing.T) {
 			r := privateRoot(t)
-			if err := unpackMac(r, archive(t, entry{"external/a", tar.TypeReg, ""})); err != nil {
+			if err := macCompiler.unpack(r, archive(t, entry{"external/a", tar.TypeReg, ""})); err != nil {
 				t.Fatal(err)
 			}
-			sum, err := macTree(r)
+			sum, err := macCompiler.digest(r)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -36,7 +36,7 @@ func TestMacKitIdentity(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if got, err := macTree(r); err == nil && got == sum {
+			if got, err := macCompiler.digest(r); err == nil && got == sum {
 				t.Fatal("accepted a changed compiler tree")
 			}
 		})
@@ -50,9 +50,87 @@ func TestMacKitRejectsArchiveAliases(t *testing.T) {
 		{{"external/a", tar.TypeReg, ""}, {"external/a", tar.TypeReg, ""}},
 		{{"app/src/main.rt", tar.TypeReg, ""}},
 	} {
-		if err := unpackMac(privateRoot(t), archive(t, bad...)); err == nil {
+		if err := macCompiler.unpack(privateRoot(t), archive(t, bad...)); err == nil {
 			t.Fatalf("accepted unsafe archive: %v", bad)
 		}
+	}
+}
+
+func TestMacBackendRejectsUnexpectedTools(t *testing.T) {
+	for _, bad := range []entry{
+		{"clang", tar.TypeReg, ""},
+		{"../llc", tar.TypeReg, ""},
+		{"licenses/../llc", tar.TypeReg, ""},
+		{"rust-lld", tar.TypeSymlink, "/bin/sh"},
+		{"plan.json", tar.TypeReg, ""},
+	} {
+		if err := macBackend.unpack(privateRoot(t), archive(t, bad)); err == nil {
+			t.Fatalf("accepted foreign backend entry: %v", bad)
+		}
+	}
+	r := privateRoot(t)
+	if err := macBackend.unpack(r, archive(t, entry{"llc", tar.TypeReg, ""}, entry{"runtime.o", tar.TypeReg, ""})); err != nil {
+		t.Fatal(err)
+	}
+	before, err := macBackend.digest(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.WriteFile("runtime.o", []byte("y"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if after, err := macBackend.digest(r); err == nil && before == after {
+		t.Fatal("accepted modified runtime object")
+	}
+	if err := r.Chmod("runtime.o", 0700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := macBackend.digest(r); err == nil {
+		t.Fatal("accepted executable runtime object")
+	}
+}
+
+func TestMacBackendBoundary(t *testing.T) {
+	if runtime.GOOS != "darwin" || runtime.GOARCH != "arm64" {
+		t.Skip("Apple Silicon only")
+	}
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	kit, build := filepath.Join(base, "kit"), filepath.Join(base, "build with spaces")
+	for _, dir := range []string{kit, build} {
+		if err := os.Mkdir(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	input, other := filepath.Join(kit, "input"), filepath.Join(base, "private")
+	for _, file := range []string{input, other} {
+		if err := os.WriteFile(file, []byte("checked"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	copyStep := func(dir, src, dst string) error {
+		return backendStep(t.Context(), kit, "/bin", build, "cp", filepath.Join(build, dir, "out"), src, dst)
+	}
+	first := filepath.Join(build, "first/out")
+	if err := copyStep("first", input, first); err != nil {
+		t.Fatal(err)
+	}
+	if err := copyStep("second", other, filepath.Join(build, "second/out")); err == nil {
+		t.Fatal("backend read outside the checked inputs")
+	}
+	if err := os.Chmod(first, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(input, []byte("replacement"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := copyStep("third", input, first); err == nil {
+		t.Fatal("backend wrote outside its output directory")
+	}
+	if got, err := os.ReadFile(first); err != nil || string(got) != "checked" {
+		t.Fatalf("backend changed an earlier product: %q, %v", got, err)
 	}
 }
 

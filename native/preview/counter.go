@@ -17,7 +17,11 @@ import (
 func (s Starter) Counter(parent context.Context, port int) error {
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
-	p, err := startProcess(s.worker(ctx, "native"))
+	cmd, err := s.appWorker(ctx, "native")
+	if err != nil {
+		return err
+	}
+	p, err := startProcess(cmd)
 	if err != nil {
 		return errWorker
 	}
