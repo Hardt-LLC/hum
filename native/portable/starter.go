@@ -145,15 +145,25 @@ func matchesStarter(name string, editable bool) bool {
 
 func runStarter(args []string) (bool, error) {
 	mode := ""
+	fresh := false
 	for _, arg := range args[1:] {
-		if arg == "--vm" || arg == "--mac" || arg == "--mac-native" || arg == "--offline" {
+		switch arg {
+		case "--vm", "--mac", "--mac-native", "--offline":
 			if mode != "" {
 				return true, errors.New("choose --offline, --vm, --mac or --mac-native exactly once")
 			}
 			mode = arg
+		case "--fresh":
+			if fresh {
+				return true, errors.New("use --fresh only once with a VM or Mac build")
+			}
+			fresh = true
 		}
 	}
 	build := mode != "" && mode != "--offline"
+	if fresh && !build && (args[0] == "build" || args[0] == "dev" || args[0] == "preview") {
+		return true, errors.New("--fresh requires a VM or Mac build, not --offline")
+	}
 	switch args[0] {
 	case "doctor", "toolchain":
 		if build {
@@ -236,7 +246,7 @@ func runStarter(args []string) (bool, error) {
 	port, checkOnly := 4317, false
 	options := args[1:]
 	if mode != "" {
-		options = slices.DeleteFunc(slices.Clone(options), func(s string) bool { return s == mode })
+		options = slices.DeleteFunc(slices.Clone(options), func(s string) bool { return s == mode || s == "--fresh" })
 	}
 	if args[0] == "preview" {
 		checkOnly = slices.Equal(options, []string{"--check"})
@@ -266,7 +276,7 @@ func runStarter(args []string) (bool, error) {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGHUP, syscall.SIGTERM)
 	defer stop()
 	if build {
-		return true, runChecked(ctx, mode, name, args[0], checkOnly, port)
+		return true, runChecked(ctx, mode, name, args[0], checkOnly, fresh, port)
 	}
 	fmt.Fprintln(os.Stderr, "Offline preview: verified starter, isolated Rattle worker, disposable data. No compiler or Docker.")
 	return true, startPreview(ctx, name, "app", preview.Starter{}, checkOnly, port)

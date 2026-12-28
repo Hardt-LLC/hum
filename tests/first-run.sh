@@ -40,6 +40,10 @@ vmrefuse HUM_NATIVE_KEYS=keys hum dev --vm
 vmrefuse HUM_BUILD_MODE=docker hum preview --check --vm
 vmrefuse hum preview --check --vm --vm
 vmrefuse hum build --vm --unproved
+vmrefuse hum build --vm --fresh --fresh
+vmrefuse hum preview --check --fresh
+vmrefuse hum doctor --vm --fresh
+refuse hum dev --offline --fresh
 vmrefuse hum watch app --vm
 vmrefuse hum dev --vm --mac
 refuse hum build --offline --mac

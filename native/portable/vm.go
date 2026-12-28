@@ -63,11 +63,17 @@ func compilerSetup(args []string, mode string) error {
 
 var checkedSource = regexp.MustCompile(`^app/src/([A-Za-z0-9_-]+/)*[A-Za-z0-9_-]+\.(rt|css|sql|txt|md)$`)
 
+// The compiler sees app/src only. Preview samples are still pinned until
+// handoff, but editing a test expectation must not invalidate machine code.
+type snapshotID struct {
+	source, all [sha256.Size]byte
+}
+
 // Read audited files once into a private snapshot. Neither the project launcher
 // nor its audit rules run on the host. The application cannot see preview.json,
 // a source checkout, a previous build, other project files or host credentials.
-func checkedSnapshot(name, stage string) ([32]byte, error) {
-	var fingerprint [32]byte
+func checkedSnapshot(name, stage string) (snapshotID, error) {
+	var fingerprint snapshotID
 	if !matchesStarter(name, true) {
 		return fingerprint, errors.New("VM and Mac builds require the matching native counter or Triage project with unchanged libraries and build rules; no Docker fallback")
 	}
@@ -131,6 +137,7 @@ func checkedSnapshot(name, stage string) ([32]byte, error) {
 	if info, err := root.Lstat("app/src/main.rt"); err != nil || !info.Mode().IsRegular() {
 		return fingerprint, errors.New("missing app/src/main.rt")
 	}
+	h.Sum(fingerprint.source[:0])
 	if name == "native-triage" {
 		if _, err := root.Lstat("app/preview.json"); err == nil {
 			if err := copyInput("app/preview.json", "app/preview.json"); err != nil {
@@ -145,7 +152,7 @@ func checkedSnapshot(name, stage string) ([32]byte, error) {
 			}
 		}
 	}
-	h.Sum(fingerprint[:0])
+	h.Sum(fingerprint.all[:0])
 	return fingerprint, nil
 }
 
@@ -209,21 +216,21 @@ func publishRuntimeNotices() error {
 	}
 }
 
-func compileSnapshot(ctx context.Context, mode, stage string, optimize bool) (*os.File, int64, error) {
+func compileSnapshot(ctx context.Context, mode, stage string, inputs toolchain.BuildInputs) (*os.File, int64, error) {
 	if mode == "--mac" || mode == "--mac-native" {
-		return toolchain.CompileMac(ctx, mode, stage, optimize)
+		return toolchain.CompileMac(ctx, mode, stage, inputs)
 	}
-	if err := vmSources(stage, optimize); err != nil {
+	if err := vmSources(stage, inputs.Optimize); err != nil {
 		return nil, 0, err
 	}
 	initrd, err := bundle.ReadFile("bundle/initrd.gz")
 	if err != nil {
 		return nil, 0, err
 	}
-	return toolchain.CompileVM(ctx, stage, initrd)
+	return toolchain.CompileVM(ctx, stage, initrd, inputs)
 }
 
-func runChecked(ctx context.Context, mode, name, action string, checkOnly bool, port int) error {
+func runChecked(ctx context.Context, mode, name, action string, checkOnly, fresh bool, port int) error {
 	stage, err := os.MkdirTemp("", "hum-checked-")
 	if err != nil {
 		return err
@@ -261,7 +268,9 @@ func runChecked(ctx context.Context, mode, name, action string, checkOnly bool, 
 	if err := audit.Run(); err != nil {
 		return fmt.Errorf("%s build stopped at source audit: %w", mode, err)
 	}
-	program, size, err := compileSnapshot(ctx, mode, stage, name == "native")
+	program, size, err := compileSnapshot(ctx, mode, stage, toolchain.BuildInputs{
+		Source: start.source, Version: version, Optimize: name == "native", Fresh: fresh,
+	})
 	if err != nil {
 		return err
 	}
