@@ -28,6 +28,7 @@ jobs:
       suite: ${{ steps.select.outputs.suite }}
       checks: ${{ steps.select.outputs.checks }}
       fingerprint: ${{ steps.select.outputs.fingerprint }}
+      image: ${{ steps.select.outputs.image }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -43,7 +44,7 @@ jobs:
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
           FORCED: ${{ github.event.forced }}
-          FINGERPRINT: ${{ hashFiles('hum', 'host/build.sh', 'host/bazel.sh', '.bazelrc', '.bazelversion', 'MODULE.bazel', 'lib/**') }}
+          FINGERPRINT: ${{ hashFiles('host/build.sh', 'host/bazel.sh', '.bazelrc', '.bazelversion', 'MODULE.bazel', 'lib/**') }}
           GH_TOKEN: ${{ github.token }}
         run: |
           suite=full
@@ -55,19 +56,18 @@ jobs:
              [[ $scope != full || $GITHUB_EVENT_NAME == push ]] &&
              published=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/pages.yml/runs?branch=main&event=push&head_sha=$BASE&status=success&per_page=1" --jq '.workflow_runs[0].head_sha') &&
              [[ $published == "$BASE" ]]; then
-            case "$scope" in
-              guide|guide+http|guide+audit|guide+http+audit)
-                suite=guide
-                echo "checks=$scope" | tee -a "$GITHUB_OUTPUT" ;;
-              full)
-                if bash .github/verified-merge.sh "$(git rev-parse HEAD^{tree})"; then
-                  suite=guide
-                fi ;;
-            esac
+            if [[ $scope =~ ^guide(\+http)?(\+audit)?(\+native)?$ ]]; then
+              suite=guide
+              echo "checks=$scope" | tee -a "$GITHUB_OUTPUT"
+            elif [[ $scope == distribution && $GITHUB_EVENT_NAME == pull_request ]]; then
+              suite=distribution
+            elif [[ $GITHUB_EVENT_NAME == push ]] &&
+                 bash .github/verified-merge.sh "$(git rev-parse 'HEAD^{tree}')" "$scope"; then
+              suite=guide
+            fi
           fi
           echo "suite=$suite" | tee -a "$GITHUB_OUTPUT"
-          test -n "$FINGERPRINT"
-          echo "fingerprint=$FINGERPRINT" >> "$GITHUB_OUTPUT"
+          bash .github/compiler-key.sh "$FINGERPRINT" < hum >> "$GITHUB_OUTPUT"
 
   guide:
     needs: scope
@@ -95,8 +95,8 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/hum-actions
-          key: hum-actions-v1-${{ needs.scope.outputs.fingerprint }}
-          restore-keys: &publisher-key hum-publisher-v1-${{ needs.scope.outputs.fingerprint }}
+          key: hum-actions-v2-${{ needs.scope.outputs.fingerprint }}
+          restore-keys: &publisher-key hum-publisher-v2-${{ needs.scope.outputs.fingerprint }}
       - &mount-actions
         name: Prepare the action cache for the unprivileged compiler container
         run: |
@@ -104,6 +104,9 @@ jobs:
           # The container runs as root without DAC_OVERRIDE.
           sudo chown -R root:root "$RUNNER_TEMP/hum-actions"
           echo "HUM_BAZEL_ACTION_CACHE=$RUNNER_TEMP/hum-actions" >> "$GITHUB_ENV"
+      - name: Test native CLI, preview, packages and compiler integration
+        if: contains(needs.scope.outputs.checks, '+native')
+        run: ./hum test native
       - name: Rebuild the guide, browser demos and all downloads
         env:
           HUM_BROWSER: chrome
@@ -159,8 +162,67 @@ jobs:
         with:
           path: .hum/site
 
+  # Produce one set of checked executables. Runtime, packaging and starter
+  # checks consume this run's immutable artifact, not an earlier PR's build.
   build:
     needs: scope
+    if: needs.scope.outputs.suite == 'full' || needs.scope.outputs.suite == 'distribution'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - *checkout
+      - *node
+      - *install
+      - *restore-actions
+      - *mount-actions
+      - name: Check prerequisites and native tools
+        run: |
+          ./hum doctor
+          ./hum test native
+      - name: Compile all application and benchmark targets and run library tests
+        if: needs.scope.outputs.suite == 'full'
+        run: ./hum test hosted --build-only
+      - name: Check the installer and generators and build only the Linux package apps
+        if: needs.scope.outputs.suite == 'distribution'
+        run: |
+          node --test tests/audit.test.mjs tests/new.test.mjs tests/generate.test.mjs
+          ./hum build examples/oncall
+          ./hum build examples/roster
+      - name: Render the guide and test release binaries and browser exports
+        env:
+          HUM_BROWSER: chrome
+          SUITE: ${{ needs.scope.outputs.suite }}
+        run: |
+          if [[ $SUITE == distribution ]]; then
+            ./hum test site
+          else
+            GO111MODULE=off go test ./site/publisher
+            bash site/build.sh
+            bash tests/first-run.sh "$PWD/.hum/site/builds/$GITHUB_SHA/hum-linux-amd64"
+            node --test tests/site-downloads.test.mjs
+            npm run test:site
+            npm run test:export
+          fi
+      - name: Bundle checked executables and packaging inputs with executable bits
+        run: |
+          tar -cf "$RUNNER_TEMP/checked.tar" .hum/site/hum-*.tar.gz \
+            ".hum/site/builds/$GITHUB_SHA"/{install.sh,hum-linux-amd64} .hum/bin
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: checked-inputs
+          path: ${{ runner.temp }}/checked.tar
+          if-no-files-found: error
+          retention-days: 2
+      - name: Share checked actions with this run's integration jobs
+        if: steps.actions.outputs.cache-hit != 'true' && steps.actions.outputs.cache-primary-key != ''
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/hum-actions
+          key: ${{ steps.actions.outputs.cache-primary-key }}
+      - *pages
+
+  runtime:
+    needs: [scope, build]
     if: needs.scope.outputs.suite == 'full'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -186,8 +248,20 @@ jobs:
       - *checkout
       - *node
       - *install
+      - &download
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: checked-inputs
+          path: ${{ runner.temp }}
+      - &extract
+        name: Restore checked binaries and starter archives
+        run: tar -xf "$RUNNER_TEMP/checked.tar"
       - *restore-actions
       - *mount-actions
+      - name: Prepare the pinned image before timed runtime tests
+        env:
+          IMAGE: ${{ needs.scope.outputs.image }}
+        run: docker pull --platform linux/amd64 "$IMAGE"
       - name: Fetch the pinned S3 test server
         working-directory: ${{ runner.temp }}
         run: |
@@ -195,7 +269,7 @@ jobs:
             https://github.com/versity/versitygw/releases/download/v1.12.0/versitygw_v1.12.0_Linux_x86_64.tar.gz
           echo '15b44981a0e50e3c96eaa44c416b396a12122fe3f625e71f2db1c26cf36d508e  gateway.tar.gz' | sha256sum -c -
           tar -xzf gateway.tar.gz versitygw_v1.12.0_Linux_x86_64/versitygw
-      - name: Check Rattle verdicts, CLI, host and both SQL drivers
+      - name: Exercise checked apps, host, CLI and both SQL drivers
         env:
           HUM_BROWSER: chrome
           HUM_TEST_NATIVE_PG: '1'
@@ -224,9 +298,7 @@ jobs:
           docker exec ${{ job.services.redis.id }} redis-cli -e ACL SETUSER hum-ci reset on '>hum-ci-only' '~hum:*' \
             +ping +info '+client|setinfo' +eval +time +get +getdel +set +del +exists +expire \
             +zadd +zcard +zrem +zremrangebyscore +llen +lpop +rpush
-          ./hum doctor
-          ./hum test native
-          ./hum test hosted
+          ./hum test hosted --no-build
       - name: Check worker loss, unavailable storage and guarded app rollback
         env:
           HUM_BROWSER: chrome
@@ -257,42 +329,15 @@ jobs:
           test "$(curl -fsS -X POST "$base/api/count")" = 1
           test "$(curl -sS -o /dev/null -w '%{http_code}' -X POST -H 'Origin: https://example.org' "$base/api/count")" = 403
           test "$(curl -fsS "$base/api/count")" = 1
-      - name: Render the guide and export the tested binaries
-        run: |
-          GO111MODULE=off go test ./site/publisher
-          bash site/build.sh
-          node --test tests/site-downloads.test.mjs
       - name: Check native accounts, OIDC, cutover and streaming storage against VersityGW
         working-directory: native/edge
         env:
           HUM_TEST_S3_GATEWAY: ${{ runner.temp }}/versitygw_v1.12.0_Linux_x86_64/versitygw
         run: go test -mod=readonly -race -count=1 -v ./...
-      - name: Exercise the HTTP host, guide and static apps in Chrome
+      - name: Exercise the HTTP host in Chrome
         env:
           HUM_BROWSER: chrome
-        run: |
-          npm run test:browser
-          npm run test:site
-          npm run test:export
-      # Preserve executable bits and only hand off inputs from this workflow run.
-      - name: Bundle checked packaging and starter inputs
-        run: |
-          tar -cf "$RUNNER_TEMP/checked.tar" .hum/site/hum-*.tar.gz \
-            ".hum/site/builds/$GITHUB_SHA"/{install.sh,hum-linux-amd64} \
-            .hum/bin/rattle-licenses.tar.gz .hum/bin/examples/{oncall/oncall,roster/roster}
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: checked-inputs
-          path: ${{ runner.temp }}/checked.tar
-          if-no-files-found: error
-          retention-days: 2
-      - name: Share checked actions with packaging and starter builds
-        if: steps.actions.outputs.cache-hit != 'true' && steps.actions.outputs.cache-primary-key != ''
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ runner.temp }}/hum-actions
-          key: ${{ steps.actions.outputs.cache-primary-key }}
-      - *pages
+        run: npm run test:browser
 
   platform:
     needs: [scope, build]
@@ -302,17 +347,13 @@ jobs:
       - *checkout
       - *node
       - *install
-      - &download
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: checked-inputs
-          path: ${{ runner.temp }}
-      - &extract
-        name: Restore checked binaries and starter archives
-        run: tar -xf "$RUNNER_TEMP/checked.tar"
+      - *download
+      - *extract
       - *restore-actions
       - *mount-actions
       - name: Package the Linux CLI and exercise On-call with an empty PATH
+        env:
+          IMAGE: ${{ needs.scope.outputs.image }}
         run: |
           bash native/package.sh "$RUNNER_TEMP/platform"
           HUM_BROWSER=chrome bash tests/native-platform.sh "$RUNNER_TEMP/platform/hum-linux-amd64.tar.gz"
@@ -323,7 +364,7 @@ jobs:
             -v "$RUNNER_TEMP/platform/hum-linux-amd64:/tools:ro" -v hum-bazel-3237c14:/root/.cache/bazel \
             -v "$HUM_BAZEL_ACTION_CACHE:/hum-actions" \
             -v "$PWD/tests/native-dev.sh:/dev-test.sh:ro" -e HUM_LOCAL_RATTLE=/opt/rattle/rattle -w /tmp \
-            ghcr.io/martinshane/rattle-toolchain@sha256:31c9d8ccd5b2340cdeeaab08a767a8aa426a063632bd0c123c2c7d358234e137 \
+            "$IMAGE" \
             bash -ec '/tools/hum new --native --oncall desk; cd desk
               HUM_BAZEL_ACTION_CACHE=/hum-actions /tools/hum check
               /tools/hum routes --json; bash /dev-test.sh'
@@ -660,11 +701,11 @@ jobs:
           api "$base/api/tasks/3" | jq -e '.title == "Check restart"'
 
   deploy:
-    needs: [scope, guide, build, board, platform, models, starters]
+    needs: [scope, guide, build, runtime, board, platform, models, starters]
     if: >-
       github.ref == 'refs/heads/main' && !cancelled() && needs.scope.result == 'success' &&
       ((needs.scope.outputs.suite == 'guide' && needs.guide.result == 'success') ||
-       (needs.scope.outputs.suite == 'full' && needs.build.result == 'success' &&
+       (needs.scope.outputs.suite == 'full' && needs.build.result == 'success' && needs.runtime.result == 'success' &&
         needs.board.result == 'success' && needs.platform.result == 'success' &&
         needs.models.result == 'success' && needs.starters.result == 'success'))
     runs-on: ubuntu-24.04

@@ -21,9 +21,9 @@ gh() {
                 head_repository:{full_name:"org/hum"},head_sha:env.head,pull_requests:[],
                 run_attempt:2,status:"completed",conclusion:"success",updated_at:"2026-01-01T11:59:00Z"}]}' | jq "$run_filter" ;;
         repos/org/hum/actions/runs/42/attempts/2/jobs)
-            jq -n --arg merge "$merge" '{total_count:8, jobs:[
+            jq -n --arg merge "$merge" '{total_count:9, jobs:[
                 {name:"scope",conclusion:"success",steps:[{name:("Select checks for refs/pull/7/merge at " + $merge),conclusion:"success"}]},
-                ("board","build","platform","starters","models" | {name:.,conclusion:"success"}),
+                ("board","build","platform","starters","models","runtime" | {name:.,conclusion:"success"}),
                 ("guide","deploy" | {name:.,conclusion:"skipped"})
             ]}' | jq "$jobs_filter" ;;
         "repos/org/hum/git/commits/$merge")
@@ -34,11 +34,17 @@ gh() {
 }
 export -f gh
 export pull_filter=. run_filter=. jobs_filter=. commit_filter=. api_status=0
-verified() { bash .github/verified-merge.sh "$tree"; }
+verified() { bash .github/verified-merge.sh "$tree" "${suite:-full}"; }
 must_refuse() {
     if verified; then echo "Unexpectedly trusted $1" >&2; exit 1; fi
 }
 verified
+distribution='(.jobs[] | select(.name=="board" or .name=="runtime")).conclusion="skipped"'
+suite=distribution jobs_filter="$distribution" verified
+jobs_filter="$distribution" must_refuse 'distribution run for a framework change'
+suite=distribution jobs_filter="$distribution | .jobs[4].conclusion=\"skipped\"" must_refuse 'missing starter coverage'
+suite=distribution jobs_filter="$distribution | .jobs[6].conclusion=\"failure\"" must_refuse 'failed extra check'
+suite=unknown must_refuse 'unrecognized scope'
 GITHUB_EVENT_NAME=workflow_dispatch must_refuse 'manual run'
 GITHUB_EVENT_NAME=pull_request must_refuse 'PR run'
 GITHUB_REF=refs/heads/other must_refuse 'non-main push'
@@ -56,6 +62,9 @@ jobs_filter='.jobs[4].conclusion="failure"' must_refuse 'failed starters'
 jobs_filter='.jobs[5].conclusion="skipped"' must_refuse 'skipped models'
 jobs_filter='del(.jobs[5]) | .total_count -= 1' must_refuse 'old run without models'
 jobs_filter='.jobs[5].name="starters"' must_refuse 'duplicate starters instead of models'
+jobs_filter='.jobs[6].conclusion="skipped"' must_refuse 'skipped runtime and database tests'
+jobs_filter='del(.jobs[6]) | .total_count -= 1' must_refuse 'old run without an independent runtime job'
+jobs_filter='.total_count += 1' must_refuse 'incomplete metadata'
 jobs_filter='.jobs[0].steps=[]' must_refuse 'missing merge evidence'
 jobs_filter='.jobs[0].steps[0].name |= sub("/7/";"/9/")' must_refuse 'another PR at the same head'
 commit_filter='.parents[0].sha="other"' must_refuse 'different tested base'

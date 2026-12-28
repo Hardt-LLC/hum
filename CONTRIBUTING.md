@@ -35,6 +35,8 @@ HUM_BROWSER=chrome npm run test:site
 HUM_BROWSER=chrome npm run test:export
 ```
 
+For host-only edits, `./hum test hosted --build-only` builds the full target set and runs the library tests. Repeat `HUM_BROWSER=chrome ./hum test hosted --no-build` against those executables. This does **not** check source freshness. After changing Rattle code, build rules or the compiler, run the combined command again.
+
 Optional integration tests create and drop tables. Use **eight separate empty disposable PostgreSQL databases** for `HUM_TEST_POSTGRES`, `HUM_TEST_RECOVERY_POSTGRES`, `HUM_TEST_DISPATCH`, `HUM_TEST_CATALOG`, `HUM_TEST_FIELDNOTES`, `HUM_TEST_TRIAGE`, `HUM_TEST_ONCALL` and `HUM_TEST_JOBS`. Use a disposable Redis URL for `HUM_TEST_REDIS`. Never use an application database.
 
 Set `HUM_TEST_NATIVE_PG=1` and `HUM_TEST_NATIVE_TLS=1` for isolated Docker clusters, `HUM_TEST_OTLP_TLS=1` for collector certificate checks or `HUM_TEST_S3_GATEWAY` to the [VersityGW v1.12.0](https://github.com/versity/versitygw/releases/tag/v1.12.0) executable. `HUM_TEST_PACKAGE_GITHUB=1` checks a pinned public dependency.
@@ -43,7 +45,7 @@ Set `HUM_TEST_NATIVE_PG=1` and `HUM_TEST_NATIVE_TLS=1` for isolated Docker clust
 
 The launcher pins an [unofficial compiler image](https://github.com/martinshane/rattle-toolchain). The default `checked=take` trusts prechecked upstream results and checks Hum’s own contracts. To recheck upstream, use a [local Linux toolchain](https://hardt-llc.github.io/hum/docs/native.html#local-rattle) and `bazel build --override_module=rattle="$HUM_LOCAL_RATTLE" --config=recheck //examples/desk`. Use only trusted action caches from the same toolchain. Tests still run on a cache hit.
 
-[Pages CI](https://github.com/Hardt-LLC/hum/actions/workflows/pages.yml) selects focused checks only on a successfully published base. The HTTP tutorial runs in a fresh server; audit edits also exercise a packaged private preview. Full checks run Linux packaging, model upgrades and starters in parallel. For an exact match to a fully checked PR, `main` rebuilds the site and downloads rather than publishing PR artifacts. Select **Run workflow** on `main` for full checks and Linux release archives.
+[Pages CI](https://github.com/Hardt-LLC/hum/actions/workflows/pages.yml) narrows checks only on a successfully published base. Guide edits keep the matching tutorial, audit or native preview checks. CLI distribution changes also exercise installed starters, model upgrades and Linux packaging. Shared or unrecognized changes get the full suite, including the native board and runtime integration tests. These tests use binaries from the same run. For an exact match to a verified PR, `main` rebuilds the site and downloads rather than publishing PR artifacts. Select **Run workflow** on `main` for full checks and Linux release archives.
 
 Pages publishes the installer and four CLI binaries under `builds/COMMIT/`. For a tagged release, use a clean checkout of the checked commit, set `cliVersion` in `site/publisher/cli.go` before tagging and run `GITHUB_SHA=$(git rev-parse HEAD) bash site/build.sh --release DIR`. Publish the contents together on the matching GitHub release. The installer in that directory pins the release assets, not the rolling Pages build.
 
