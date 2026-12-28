@@ -18,7 +18,7 @@ native/preview accounts_test.go checks_test.go samples_test.go worker_test.go co
 native/relay go.mod relay.go
 native/toolchain go.mod install.go registry.go extract.go publish_linux_amd64.go publish_other.go extract_test.go publish_linux_amd64_test.go status_linux_amd64_test.go testdata/SHA256SUMS
 native/toolchain vm.go vm_install.go vm_pin.go vm_test.go reuse.go reuse_test.go
-native/toolchain mac.go mac_test.go mac_pin.go macho.go
+native/toolchain mac.go mac_test.go mac_pin.go macho.go modules.go
 native/toolchain/internal/proof diagnostic.go plan.go plan_test.go
 native/toolchain/guest archive.go archive_test.go compiler_linux.go main_linux.go
 native/toolchain/kit build.sh pack.py test_pack.py mac.py macho.py darwin.c darwin_test.c

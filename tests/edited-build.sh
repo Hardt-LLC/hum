@@ -43,6 +43,37 @@ printf 'not the checked app\n' > "$app"
 run build "$mode" 2>"$work/rebuild"
 grep -F 'Reused checked build' "$work/rebuild"
 cmp "$app" "$work/good"
+if [[ $mode != --vm ]]; then
+    # The production inputs are unchanged. A bad test must still stop the build.
+    cp app/src/main.rt "$work/main.rt"
+    printf '\n#[test]\nfn invalid_test() { missing_counter(); }\n' >> app/src/main.rt
+    if run build "$mode" >"$work/out" 2>"$work/err"; then exit 1; fi
+    grep -F 'Rattle compiler: test theorem' "$work/err" || { cat "$work/err" >&2; exit 1; }
+    cmp "$app" "$work/good"
+    cp "$work/main.rt" app/src/main.rt
+    cat >> app/src/main.rt <<'TEST'
+
+#[test]
+fn count_as_json() {
+    let mut app = Router::new(7u32);
+    routes!(app; "/api/count" => { read: count }, );
+    assert_eq!(app.handle("GET", "/api/count", "", "").body(), "7");
+}
+TEST
+    run build "$mode" 2>"$work/test-only" && grep -F 'Reused checked build for identical verdict inputs' "$work/test-only" ||
+        { cat "$work/test-only" >&2; exit 1; }
+    cmp "$app" "$work/good"
+fi
+if [[ $mode = --mac-native ]]; then
+    # A text edit must reach the binary even when its code modules match.
+    sed 's/Workshop counter/Training counter/g' app/src/main.rt > changed
+    mv changed app/src/main.rt
+    run build "$mode" 2>"$work/module" && grep -F 'Reused ARM64 object' "$work/module" ||
+        { cat "$work/module" >&2; exit 1; }
+    printf 'GET\t/\t\t\t\n' | env -i "$app" > "$work/replies"
+    grep -q 'Training counter' "$work/replies"
+    cp "$app" "$work/good"
+fi
 printf '\nfn broken( {\n' >> app/src/main.rt
 if run build "$mode" >"$work/out" 2>"$work/err"; then exit 1; fi
 test ! -s "$work/out"

@@ -102,7 +102,7 @@ func CompileVM(parent context.Context, work string, initrd []byte, inputs BuildI
 	if err != nil {
 		return nil, 0, fmt.Errorf("cannot use VM compiler; check hum toolchain status --vm: %w", err)
 	}
-	return inputs.compile(parent, "--vm", work, initrd, func() (*os.File, int64, error) {
+	return inputs.compile(parent, "--vm", work, initrd, func(_ *buildCache) (*os.File, int64, error) {
 		return runVMCompiler(parent, dir, work, initrd)
 	})
 }

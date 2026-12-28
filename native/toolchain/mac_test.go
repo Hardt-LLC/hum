@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"runtime"
 	"testing"
+
+	"hum/toolchain/internal/proof"
 )
 
 func TestMacKitIdentity(t *testing.T) {
@@ -143,24 +145,30 @@ func TestMacCompilerBoundary(t *testing.T) {
 		t.Fatal(err)
 	}
 	kit, work := filepath.Join(base, "kit"), filepath.Join(base, "work with spaces")
-	for _, dir := range []string{kit, filepath.Join(work, "app/src")} {
+	for _, dir := range []string{kit, filepath.Join(work, "app/src"), filepath.Join(work, proof.AppOut)} {
 		if err := os.MkdirAll(dir, 0700); err != nil {
 			t.Fatal(err)
 		}
 	}
-	for _, name := range []string{"app/src/main.rt", "app/preview.json", "../other", "../kit/input"} {
+	for _, name := range []string{"app/src/main.rt", "app/preview.json", "../other", "../kit/input", proof.AppOut + "/app.rtb", proof.AppOut + "/app.theorem", proof.AppOut + "/app.tests.theorem"} {
 		path := filepath.Join(work, name)
 		if err := os.WriteFile(path, []byte("input"), 0600); err != nil {
 			t.Fatal(err)
 		}
-		cmd := macCommand(context.Background(), "/bin/cat", kit, work, "app.rtb", []string{path})
-		data, err := cmd.Output()
-		if name == "app/src/main.rt" || name == "../kit/input" {
-			if err != nil || !bytes.Equal(data, []byte("input")) {
-				t.Fatalf("compiler input %s: %q, %v", name, data, err)
+		for _, product := range []string{"app.rtb", "app.verdict"} {
+			cmd := macCommand(context.Background(), "/bin/cat", kit, work, product, []string{path})
+			data, err := cmd.Output()
+			allowed := name != "app/preview.json" && name != "../other"
+			if product == "app.verdict" {
+				allowed = name == "../kit/input" || name == proof.AppOut+"/app.rtb" || name == proof.AppOut+"/app.theorem"
 			}
-		} else if err == nil || len(data) != 0 {
-			t.Fatalf("exposed %s outside compiler inputs", name)
+			if allowed {
+				if err != nil || !bytes.Equal(data, []byte("input")) {
+					t.Fatalf("%s input %s: %q, %v", product, name, data, err)
+				}
+			} else if err == nil || len(data) != 0 {
+				t.Fatalf("%s read undeclared input %s", product, name)
+			}
 		}
 	}
 }

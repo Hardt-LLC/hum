@@ -40,8 +40,8 @@ var macBackend = macKit{
 // One private output directory per invocation: LLVM may use temporary files
 // and rename, but cannot write earlier products or run the resulting app.
 const backendPolicy = macToolPolicy + `
-(allow file-read-metadata (path-ancestors (param "KIT")) (path-ancestors (param "TOOLS")) (path-ancestors (param "BUILD")))
-(allow file-read* (subpath (param "KIT")) (subpath (param "TOOLS")) (subpath (param "BUILD")))
+(allow file-read-metadata (path-ancestors (param "KIT")) (path-ancestors (param "TOOLS")) (path-ancestors (param "INPUT")) (path-ancestors (param "OUT")))
+(allow file-read* (subpath (param "KIT")) (subpath (param "TOOLS")) (subpath (param "INPUT")) (subpath (param "OUT")))
 (allow file-write* (subpath (param "OUT")))`
 
 // The port reports unsupported instructions on stderr even on a zero exit.
@@ -53,14 +53,13 @@ func (d *toolDiagnostic) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-func backendStep(ctx context.Context, kit, tools, build, tool, output string, args ...string) error {
-	out := filepath.Dir(output)
+func backendRun(ctx context.Context, kit, tools, input, tool, out string, args ...string) error {
 	if err := os.Mkdir(out, 0700); err != nil {
 		return err
 	}
 	bin := filepath.Join(tools, tool)
 	flags := []string{"-D", "BIN=" + bin, "-D", "KIT=" + kit, "-D", "TOOLS=" + tools,
-		"-D", "BUILD=" + build, "-D", "OUT=" + out, "-p", backendPolicy, bin}
+		"-D", "INPUT=" + input, "-D", "OUT=" + out, "-p", backendPolicy, bin}
 	cmd := sandboxTool(ctx, out, append(flags, args...))
 	var warning toolDiagnostic
 	cmd.Stdout, cmd.Stderr = &warning, &warning
@@ -73,6 +72,17 @@ func backendStep(ctx context.Context, kit, tools, build, tool, output string, ar
 	if warning {
 		return fmt.Errorf("Mac ARM64 %s reported unsupported code or a warning; no executable published", tool)
 	}
+	return nil
+}
+
+func backendStep(ctx context.Context, kit, tools, input, tool, output string, args ...string) error {
+	if err := backendRun(ctx, kit, tools, input, tool, filepath.Dir(output), args...); err != nil {
+		return err
+	}
+	return sealOutput(tool, output)
+}
+
+func sealOutput(tool, output string) error {
 	st, err := os.Lstat(output)
 	if err != nil || !st.Mode().IsRegular() || st.Size() == 0 || !owned(st) || st.Sys().(*syscall.Stat_t).Nlink != 1 {
 		return fmt.Errorf("invalid Mac ARM64 %s output", tool)
@@ -80,11 +90,11 @@ func backendStep(ctx context.Context, kit, tools, build, tool, output string, ar
 	return os.Chmod(output, 0400)
 }
 
-func emitMacApp(ctx context.Context, kit, tools, work string, verdict []string) (*os.File, int64, error) {
+func emitMacApp(ctx context.Context, kit, tools, work string, verdict []string, cache *buildCache) (*os.File, int64, error) {
 	fmt.Fprintln(os.Stderr, "Generating experimental macOS ARM64 code. Rattle checks the input; the ARM64 backend is not formally verified.")
 	build := filepath.Join(work, proof.AppOut)
-	ir := filepath.Join(build, "ir/app.ll")
-	obj := filepath.Join(build, "obj/app.o")
+	ir := filepath.Join(build, "ir")
+	obj := filepath.Join(build, "obj")
 	app := filepath.Join(build, "mac/app")
 	// Feed only the bodies from the validated verdict invocation, in order.
 	// Do not invoke rattlec: it would parse the sources again without proofs.
@@ -98,18 +108,31 @@ func emitMacApp(ctx context.Context, kit, tools, work string, verdict []string) 
 			args = append(args, filepath.Join(base, verdict[i+1]))
 		}
 	}
-	if err := backendStep(ctx, kit, tools, build, "rattle-arm64", ir, args...); err != nil {
+	// An output directory selects the port's split-module translation.
+	if err := backendRun(ctx, kit, tools, filepath.Join(build, "app.rtb"), "rattle-arm64", ir, args...); err != nil {
 		return nil, 0, err
 	}
-	if err := backendStep(ctx, kit, tools, build, "llc", obj, "-O0", "-filetype=obj", "-relocation-model=pic", "-o", obj, ir); err != nil {
+	objects, pending, err := compileModules(ctx, kit, tools, ir, obj, cache)
+	if err != nil {
 		return nil, 0, err
 	}
-	if err := backendStep(ctx, kit, tools, build, "rust-lld", app, "-flavor", "darwin", "-arch", "arm64",
-		"-platform_version", "macos", "14.4", "14.4", "-Z", "-adhoc_codesign", "-dead_strip", "-pie", "-o", app,
-		obj, filepath.Join(tools, "runtime.o"), filepath.Join(tools, "libSystem.tbd")); err != nil {
+	link := []string{"-flavor", "darwin", "-arch", "arm64", "-platform_version", "macos", "14.4", "14.4",
+		"-Z", "-adhoc_codesign", "-dead_strip", "-pie", "-o", app}
+	link = append(link, objects...)
+	link = append(link, filepath.Join(tools, "runtime.o"), filepath.Join(tools, "libSystem.tbd"))
+	if err := backendStep(ctx, kit, tools, obj, "rust-lld", app, link...); err != nil {
 		return nil, 0, err
 	}
-	return openMacApp(app)
+	f, size, err := openMacApp(app)
+	if err == nil && ctx.Err() == nil {
+		for _, object := range pending {
+			if err := object.save(cache); err != nil {
+				fmt.Fprintln(os.Stderr, "Could not cache ARM64 objects; using the new build directly.")
+				break
+			}
+		}
+	}
+	return f, size, err
 }
 
 // Only the linker's fresh private output can become a native preview worker.
