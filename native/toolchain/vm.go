@@ -62,7 +62,7 @@ func virtualMachine(ctx context.Context, dir, work string) *exec.Cmd {
 	disks := []string{filepath.Join(dir, "compiler.tar"), filepath.Join(work, "sources.tar"), filepath.Join(work, "result")}
 	if runtime.GOOS == "darwin" {
 		const flags = "console=hvc0 quiet panic=1"
-		args := []string{"--log-level", "error", "--cpus", "4", "--memory", "12288", "--kernel", kernel, "--initrd", filepath.Join(work, "initrd"), "--kernel-cmdline", flags,
+		args := []string{"--log-level", "error", "--cpus", "4", "--memory", "10240", "--kernel", kernel, "--initrd", filepath.Join(work, "initrd"), "--kernel-cmdline", flags,
 			"--device", "virtio-rng", "--device", "virtio-serial,logFilePath=" + filepath.Join(work, "boot.log")}
 		if runtime.GOARCH == "arm64" {
 			// Never request Rosetta installation or ignore a missing translator.
@@ -81,7 +81,7 @@ func virtualMachine(ctx context.Context, dir, work string) *exec.Cmd {
 	// host binfmt registration, /dev/kvm or an existing container daemon.
 	const flags = "console=ttyS0 quiet panic=1"
 	args := []string{"-nodefaults", "-no-user-config", "-display", "none", "-serial", "null", "-monitor", "none", "-nic", "none", "-no-reboot",
-		"-machine", "q35", "-accel", "tcg,thread=multi", "-cpu", "max", "-smp", "4", "-m", "12288", "-kernel", kernel, "-initrd", filepath.Join(work, "initrd"), "-append", flags, "-device", "virtio-rng-pci"}
+		"-machine", "q35", "-accel", "tcg,thread=multi", "-cpu", "max", "-smp", "4", "-m", "10240", "-kernel", kernel, "-initrd", filepath.Join(work, "initrd"), "-append", flags, "-device", "virtio-rng-pci"}
 	for i, path := range disks {
 		d := fmt.Sprintf("id=d%d,if=none,format=raw,file=%s", i, path)
 		if i < 2 {

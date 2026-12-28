@@ -1,4 +1,4 @@
-package main
+package proof
 
 import (
 	"encoding/json"
@@ -9,17 +9,17 @@ import (
 
 func TestPlanRequiresBothProofs(t *testing.T) {
 	argv := [][]string{
-		{compiler, "bodies", "--crate-name", "app", "--output", appOut + "/app.rtb", "--export-output", appOut + "/app.rtg", "app/src/main.rt"},
-		{compiler, "theorem", "--crate-name", "app", "--tests", "--output", appOut + "/app.tests.theorem", "app/src/main.rt"},
-		{compiler, "theorem", "--crate-name", "app", "--output", appOut + "/app.theorem", "app/src/main.rt"},
-		{compiler, "verdict", "--crate-name", "app", "--output", appOut + "/app.verdict", "--bodies", appOut + "/app.rtb", appOut + "/app.theorem"},
+		{Compiler, "bodies", "--crate-name", "app", "--output", AppOut + "/app.rtb", "--export-output", AppOut + "/app.rtg", "app/src/main.rt"},
+		{Compiler, "theorem", "--crate-name", "app", "--tests", "--output", AppOut + "/app.tests.theorem", "app/src/main.rt"},
+		{Compiler, "theorem", "--crate-name", "app", "--output", AppOut + "/app.theorem", "app/src/main.rt"},
+		{Compiler, "verdict", "--crate-name", "app", "--output", AppOut + "/app.verdict", "--bodies", AppOut + "/app.rtb", AppOut + "/app.theorem"},
 	}
 	data, err := json.Marshal(argv)
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, optimize := range []bool{false, true} {
-		got, err := parsePlan(data, optimize)
+		got, err := Parse(data, optimize)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -40,17 +40,17 @@ func TestPlanRequiresBothProofs(t *testing.T) {
 		strings.Replace(string(data), `"verdict"`, `"verdict","-O3"`, 1),
 		strings.Replace(string(data), `app/app.theorem"]]`, `app/previous.theorem"]]`, 1),
 	} {
-		if _, err := parsePlan([]byte(bad), false); err == nil {
+		if _, err := Parse([]byte(bad), false); err == nil {
 			t.Fatal("accepted a plan that bypasses a required proof or the optimization marker")
 		}
 	}
 }
 
 func TestDiagnosticDoesNotEchoSource(t *testing.T) {
-	var d diagnostic
+	var d Diagnostic
 	d.Write([]byte("error: expected secret_identifier, found secret_value\n --> app/src/secret_module.rt:"))
 	d.Write([]byte("23:4\n  23 | secret_literal\n"))
-	if got := d.kind + d.location; got != ": syntax or type error at application source:23:4" {
+	if got := d.Summary(); got != ": syntax or type error at application source:23:4" {
 		t.Fatalf("unexpected diagnostic: %q", got)
 	}
 }

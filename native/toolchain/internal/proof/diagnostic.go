@@ -1,4 +1,4 @@
-package main
+package proof
 
 import (
 	"bytes"
@@ -10,13 +10,13 @@ import (
 // and literals can all occur in an otherwise legitimate diagnostic.
 var sourceLocation = regexp.MustCompile(`^-->\s+app/src/(?:[A-Za-z0-9_.-]+/)*([A-Za-z0-9_.-]+\.rt):([1-9][0-9]{0,7})(?::([1-9][0-9]{0,7}))?\s*$`)
 
-type diagnostic struct {
+type Diagnostic struct {
 	line           []byte
 	overflow       bool
 	kind, location string
 }
 
-func (d *diagnostic) Write(p []byte) (int, error) {
+func (d *Diagnostic) Write(p []byte) (int, error) {
 	n := len(p)
 	for len(p) != 0 {
 		part, rest, newline := bytes.Cut(p, []byte{'\n'})
@@ -35,7 +35,7 @@ func (d *diagnostic) Write(p []byte) (int, error) {
 	return n, nil
 }
 
-func (d *diagnostic) finishLine() {
+func (d *Diagnostic) finishLine() {
 	if !d.overflow {
 		s := strings.TrimSpace(string(d.line))
 		if d.location == "" && strings.HasPrefix(s, "-->") {
@@ -70,4 +70,9 @@ func (d *diagnostic) finishLine() {
 	}
 	d.line = d.line[:0]
 	d.overflow = false
+}
+
+func (d *Diagnostic) Summary() string {
+	d.finishLine()
+	return d.kind + d.location
 }

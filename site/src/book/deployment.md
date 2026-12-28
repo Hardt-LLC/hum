@@ -54,7 +54,7 @@ Open `http://127.0.0.1:4317/` and [add a task](native.html#board). Stop with Ctr
 Run these commands in the project folder. The default is `app` in a starter. In the framework checkout, `dev`, `watch`, `build`, `check` and `serve` default to the native counter. Use `./hum dev examples/desk` for the hosted checklist. Check the [prerequisites](index.html#prerequisites) before the first build.
 
 `./hum doctor`
-: Check the tools and actual build mode without pulling an image or connecting to your database. The default Docker build can access the network, read the whole workspace and write to the build cache. Keep secrets outside the project. A manually configured local compiler runs as your user. Use `hum doctor --native` to check a native build environment or `hum doctor --vm` to verify the [local compiler files](native.html#vm).
+: Check the tools and actual build mode without pulling an image or connecting to your database. The default Docker build can access the network, read the whole workspace and write to the build cache. Keep secrets outside the project. A manually configured local compiler runs as your user. Use `hum doctor --native` to check a native build environment or `hum doctor --vm` or `hum doctor --mac` to verify the [local compiler files](native.html#vm).
 `./hum preview`
 : Start the [private inbox preview](triage.html#preview) with temporary accounts and data. Use `./hum preview --check` to run the nine access and rollback checks without leaving a server running. With the installed CLI, use `hum preview --offline --check` to forbid a build.
 `./hum dev [package] [port]`

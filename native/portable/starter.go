@@ -91,7 +91,7 @@ func matchesStarter(name string, editable bool) bool {
 		path := strings.TrimPrefix(h.Name, "./")
 		switch h.Typeflag {
 		case tar.TypeReg:
-			// The VM never runs project scripts or ships a checkout. Only
+			// Isolated builds never run project scripts. Only
 			// libraries, build rules and the app target constrain its recipe.
 			if !editable || strings.HasPrefix(path, "lib/") || path == "app/BUILD.bazel" ||
 				path == ".bazelrc" || path == ".bazelversion" || path == "MODULE.bazel" {
@@ -144,15 +144,24 @@ func matchesStarter(name string, editable bool) bool {
 }
 
 func runStarter(args []string) (bool, error) {
-	vm := slices.Contains(args[1:], "--vm")
+	mode := ""
+	for _, arg := range args[1:] {
+		if arg == "--vm" || arg == "--mac" || arg == "--offline" {
+			if mode != "" {
+				return true, errors.New("choose --offline, --vm or --mac exactly once")
+			}
+			mode = arg
+		}
+	}
+	build := mode == "--vm" || mode == "--mac"
 	switch args[0] {
 	case "doctor", "toolchain":
-		if vm {
-			return true, vmSetup(args)
+		if build {
+			return true, compilerSetup(args, mode)
 		}
 		return false, nil
 	case "build":
-		if !vm {
+		if !build {
 			return false, nil
 		}
 	case "licenses":
@@ -183,10 +192,16 @@ func runStarter(args []string) (bool, error) {
 				}
 				defer f.Close()
 				info, err := f.Stat()
-				if err != nil || !info.Mode().IsRegular() || info.Size() <= 48 || info.Size() > 32<<20 {
+				if err != nil || !info.Mode().IsRegular() || info.Size() > 32<<20 {
 					return true, errGuest
 				}
-				elf := make([]byte, info.Size()-48)
+				// VM records include a 48-byte envelope. The Mac compiler
+				// passes a bare ELF. Both descriptors point at the first byte.
+				offset, err := f.Seek(0, io.SeekCurrent)
+				if err != nil || offset != 0 && offset != 48 || info.Size() <= offset {
+					return true, errGuest
+				}
+				elf := make([]byte, info.Size()-offset)
 				if _, err := io.ReadFull(f, elf); err != nil {
 					return true, errGuest
 				}
@@ -196,18 +211,17 @@ func runStarter(args []string) (bool, error) {
 		return true, errors.New("invalid starter worker")
 	case "dev", "preview":
 	default:
-		if vm {
-			return true, errors.New("unsupported VM command; no other builder was started")
+		if build {
+			return true, errors.New("unsupported VM or Mac command; no other builder was started")
 		}
 		return false, nil
 	}
 
-	offline := slices.Contains(args[1:], "--offline")
 	miss := func() (bool, error) {
-		if vm {
-			return true, errors.New("use hum build --vm, hum dev --vm or hum preview --vm [--check] inside an unconfigured counter or Triage project, without other build or service settings")
+		if build {
+			return true, fmt.Errorf("use hum build %[1]s, hum dev %[1]s or hum preview %[1]s [--check] inside an unconfigured counter or Triage project, without other build or service settings", mode)
 		}
-		if offline {
+		if mode == "--offline" {
 			return true, errors.New("offline preview requires the unchanged, unconfigured counter or Triage starter from this Hum version; no build was attempted")
 		}
 		return false, nil
@@ -221,11 +235,8 @@ func runStarter(args []string) (bool, error) {
 	}
 	port, checkOnly := 4317, false
 	options := args[1:]
-	if vm || offline {
-		options = slices.DeleteFunc(slices.Clone(options), func(s string) bool { return s == "--offline" || s == "--vm" })
-		if len(options) != len(args)-2 {
-			return true, errors.New("choose --offline or --vm exactly once")
-		}
+	if mode != "" {
+		options = slices.DeleteFunc(slices.Clone(options), func(s string) bool { return s == mode })
 	}
 	if args[0] == "preview" {
 		checkOnly = slices.Equal(options, []string{"--check"})
@@ -248,14 +259,14 @@ func runStarter(args []string) (bool, error) {
 			port = int(p)
 		}
 	}
-	if !vm && !matchesStarter(name, false) {
+	if !build && !matchesStarter(name, false) {
 		return miss()
 	}
 	// Once selected, errors are terminal. Never retry with another runtime.
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGHUP, syscall.SIGTERM)
 	defer stop()
-	if vm {
-		return true, runVM(ctx, name, args[0], checkOnly, port)
+	if build {
+		return true, runChecked(ctx, mode, name, args[0], checkOnly, port)
 	}
 	fmt.Fprintln(os.Stderr, "Offline preview: verified starter, isolated Rattle worker, disposable data. No compiler or Docker.")
 	return true, startPreview(ctx, name, "app", nil, checkOnly, port)

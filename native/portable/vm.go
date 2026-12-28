@@ -46,30 +46,29 @@ func unpackKernel(src io.Reader, file string, size int64, out io.Writer) error {
 	}
 }
 
-func vmSetup(args []string) error {
-	if slices.Equal(args, []string{"doctor", "--vm"}) || slices.Equal(args, []string{"toolchain", "status", "--vm"}) {
-		return toolchain.PrepareVM(false, "", unpackKernel)
+func compilerSetup(args []string, mode string) error {
+	install := len(args) >= 3 && slices.Equal(args[:3], []string{"toolchain", "install", mode})
+	from := ""
+	if install && len(args) == 5 && args[3] == "--from" && filepath.IsAbs(args[4]) {
+		from = args[4]
+	} else if !(install && len(args) == 3 || slices.Equal(args, []string{"doctor", mode}) || slices.Equal(args, []string{"toolchain", "status", mode})) {
+		return fmt.Errorf("use hum toolchain install %[1]s [--from /absolute/folder] or hum toolchain status %[1]s", mode)
 	}
-	if len(args) >= 3 && slices.Equal(args[:3], []string{"toolchain", "install", "--vm"}) {
-		if len(args) == 3 {
-			return toolchain.PrepareVM(true, "", unpackKernel)
-		}
-		if len(args) == 5 && args[3] == "--from" && filepath.IsAbs(args[4]) {
-			return toolchain.PrepareVM(true, args[4], unpackKernel)
-		}
+	if mode == "--mac" {
+		return toolchain.PrepareMac(install, from)
 	}
-	return errors.New("use hum toolchain install --vm [--from /absolute/folder] or hum toolchain status --vm")
+	return toolchain.PrepareVM(install, from, unpackKernel)
 }
 
-var vmSource = regexp.MustCompile(`^app/src/([A-Za-z0-9_-]+/)*[A-Za-z0-9_-]+\.(rt|css|sql|txt|md)$`)
+var checkedSource = regexp.MustCompile(`^app/src/([A-Za-z0-9_-]+/)*[A-Za-z0-9_-]+\.(rt|css|sql|txt|md)$`)
 
 // Read audited files once into a private snapshot. Neither the project launcher
 // nor its audit rules run on the host. The application cannot see preview.json,
 // a source checkout, a previous build, other project files or host credentials.
-func vmSnapshot(name, stage string) ([32]byte, error) {
+func checkedSnapshot(name, stage string) ([32]byte, error) {
 	var fingerprint [32]byte
 	if !matchesStarter(name, true) {
-		return fingerprint, errors.New("VM builds require the matching native counter or Triage project with unchanged libraries and build rules; no Docker fallback")
+		return fingerprint, errors.New("VM and Mac builds require the matching native counter or Triage project with unchanged libraries and build rules; no Docker fallback")
 	}
 	root, err := os.OpenRoot(".")
 	if err != nil {
@@ -90,7 +89,7 @@ func vmSnapshot(name, stage string) ([32]byte, error) {
 		}
 		count++
 		if info.Sys().(*syscall.Stat_t).Nlink != 1 || count > 511 || info.Size() > left {
-			return errors.New("VM inputs must be private regular files (at most 511 files and 8 MiB total)")
+			return errors.New("VM and Mac inputs must be private regular files (at most 511 files and 8 MiB total)")
 		}
 		left -= info.Size()
 		fmt.Fprintf(h, "%s\x00%d\x00", dst, info.Size())
@@ -109,7 +108,7 @@ func vmSnapshot(name, stage string) ([32]byte, error) {
 		}
 		n, err := io.Copy(w, io.LimitReader(f, info.Size()+1))
 		if err != nil || n != info.Size() {
-			return errors.New("source changed while taking the VM snapshot")
+			return errors.New("source changed while taking the build snapshot")
 		}
 		return nil
 	}
@@ -120,8 +119,8 @@ func vmSnapshot(name, stage string) ([32]byte, error) {
 		if path == "app/src/app.css" && name == "native-triage" {
 			return copyInput("app/app.css", path)
 		}
-		if !vmSource.MatchString(path) || !d.Type().IsRegular() {
-			return errors.New("VM builds accept only unlinked Rattle modules and text assets under app/src")
+		if !checkedSource.MatchString(path) || !d.Type().IsRegular() {
+			return errors.New("VM and Mac builds accept only unlinked Rattle modules and text assets under app/src")
 		}
 		return copyInput(path, path)
 	})
@@ -184,8 +183,8 @@ func vmSources(stage string, optimized bool) (err error) {
 	return errors.Join(err, tw.Close())
 }
 
-// The bundled starter and the verified VM kit use the same upstream runtime.
-func publishVMNotices() error {
+// All three Rattle paths target the same upstream Linux runtime.
+func publishRuntimeNotices() error {
 	const name = "rattle-licenses.tar.gz"
 	f, err := bundle.Open("bundle/notices.tar.gz")
 	if err != nil {
@@ -209,8 +208,22 @@ func publishVMNotices() error {
 	}
 }
 
-func runVM(ctx context.Context, name, action string, checkOnly bool, port int) error {
-	stage, err := os.MkdirTemp("", "hum-vm-")
+func compileSnapshot(ctx context.Context, mode, stage string, optimize bool) (*os.File, int64, error) {
+	if mode == "--mac" {
+		return toolchain.CompileMac(ctx, stage, optimize)
+	}
+	if err := vmSources(stage, optimize); err != nil {
+		return nil, 0, err
+	}
+	initrd, err := bundle.ReadFile("bundle/initrd.gz")
+	if err != nil {
+		return nil, 0, err
+	}
+	return toolchain.CompileVM(ctx, stage, initrd)
+}
+
+func runChecked(ctx context.Context, mode, name, action string, checkOnly bool, port int) error {
+	stage, err := os.MkdirTemp("", "hum-checked-")
 	if err != nil {
 		return err
 	}
@@ -219,7 +232,7 @@ func runVM(ctx context.Context, name, action string, checkOnly bool, port int) e
 	if err != nil {
 		return err
 	}
-	start, err := vmSnapshot(name, stage)
+	start, err := checkedSnapshot(name, stage)
 	if err != nil {
 		return err
 	}
@@ -245,24 +258,17 @@ func runVM(ctx context.Context, name, action string, checkOnly bool, port int) e
 	audit.Dir, audit.Env = stage, []string{"PATH=/usr/bin:/bin"}
 	audit.Stderr, audit.Stdout = os.Stderr, os.Stderr
 	if err := audit.Run(); err != nil {
-		return fmt.Errorf("VM build stopped at source audit: %w", err)
+		return fmt.Errorf("%s build stopped at source audit: %w", mode, err)
 	}
-	if err := vmSources(stage, name == "native"); err != nil {
-		return err
-	}
-	initrd, err := bundle.ReadFile("bundle/initrd.gz")
-	if err != nil {
-		return err
-	}
-	program, size, err := toolchain.CompileVM(ctx, stage, initrd)
+	program, size, err := compileSnapshot(ctx, mode, stage, name == "native")
 	if err != nil {
 		return err
 	}
 	defer program.Close()
 	current := func() error {
-		end, err := vmSnapshot(name, "")
+		end, err := checkedSnapshot(name, "")
 		if err != nil || end != start || ctx.Err() != nil {
-			return errors.New("VM build interrupted or sources changed; run again to verify the current files")
+			return errors.New("build interrupted or sources changed; run again to verify the current files")
 		}
 		return nil
 	}
@@ -271,7 +277,7 @@ func runVM(ctx context.Context, name, action string, checkOnly bool, port int) e
 			if err := current(); err != nil {
 				return err
 			}
-			return publishVMNotices()
+			return publishRuntimeNotices()
 		})
 	}
 	if err := current(); err != nil {

@@ -22,7 +22,7 @@ To keep the tasks or sign in across restarts, [give the executable private direc
 
 Run `hum new score`, `cd score`, then `hum dev --offline`. Open `http://127.0.0.1:4317/` and click **Increment and show JSON**. The anonymous preview has no keys, uploads or storage. Writes require a matching `Origin`. Change ports with `hum dev --offline app 4318`.
 
-For a [private inbox](triage.html#preview), use `hum new --triage inbox`, `cd inbox`, then `hum dev --offline`. Both previews interpret the checked starter, never an old `.hum/bin` build. For edits, use [VM mode](#vm).
+For a [private inbox](triage.html#preview), use `hum new --triage inbox`, `cd inbox`, then `hum dev --offline`. Both previews interpret the checked starter, never an old `.hum/bin` build. For edits, [choose a compiler](#vm).
 
 To build the board from a checkout, follow the [Docker prerequisites](index.html#prerequisites):
 
@@ -65,7 +65,17 @@ For persistent SQL projects, choose [SQLite](#sqlite) or [PostgreSQL](#postgres)
 
 ## Edit without Docker {#vm}
 
-In a native counter or Triage inbox, run these as a regular user. Allow 5 GiB of disk space and 12 GiB of RAM. The one-time download is about 850 MB.
+Inside a native counter or Triage inbox, choose one option. Run as a regular user and allow 5 GiB of disk space. Only `install` downloads the compiler.
+
+**Apple Silicon, no VM (experimental).** This uses an [unofficial Rattle compiler port](https://github.com/roscopeco/rattle/tree/5a4ea32c0131410eeeecd852e735c43165920990/port-macos) in the macOS sandbox. It runs natively on your Mac without Rosetta. The compiler itself is not formally verified. The download is about 734 MB.
+
+```sh
+hum toolchain install --mac
+hum doctor --mac
+hum dev --mac
+```
+
+**Local VM.** Allow 10 GiB of RAM for the VM. The download is about 850 MB.
 
 - **Mac:** use macOS 15+ with virtualization and, on Apple Silicon, Rosetta for Linux. Hum downloads signed vfkit, not Rosetta. Intel Macs need AVX2.
 - **Linux:** requires `/usr/bin/qemu-system-x86_64`. Emulation is slower, particularly on ARM. On x86-64, prefer the [Linux sandbox](#local-rattle).
@@ -76,9 +86,9 @@ hum doctor --vm
 hum dev --vm
 ```
 
-Edit `app/src/main.rt`, other Rattle modules under `app/src`, or the inbox’s `app/app.css`. Stop with Ctrl+C and rerun `hum dev --vm`. To check inbox permissions without starting a server, run `hum preview --vm --check`.
+Edit `app/src/main.rt`, other Rattle modules under `app/src`, or the inbox’s `app/app.css`. Stop with Ctrl+C and rerun the same `dev` command. To test inbox permissions without a server, run `hum preview --mac --check` or `hum preview --vm --check`.
 
-The VM gets a source snapshot, no network or home directory. Keep secrets out of source. `dev --vm` interprets the new result with disposable data. `hum build --vm` saves a checked **x86-64 Linux** executable to `.hum/bin/app/app`. Neither falls back to Docker. Use regular builds for packages, custom build rules, library changes, persistent services and full tests.
+Both compile a fresh snapshot without network or home directory access. Keep secrets out of source. `dev` interprets the new result with disposable data. `hum build --mac` and `hum build --vm` both save a checked **x86-64 Linux** executable to `.hum/bin/app/app`, not a Mac app. Neither switches to Docker on failure. Use regular builds for packages, custom build rules, library changes, persistent services and full tests.
 
 ## Build with a local Linux compiler {#local-rattle}
 

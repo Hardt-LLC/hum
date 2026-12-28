@@ -57,7 +57,7 @@ func Run(args []string) error {
 }
 
 // Starter keeps the database worker separate from the application interpreter.
-// Program is nil for the bundled app, otherwise an open VM verdict descriptor.
+// Program is nil for the bundled app, otherwise an open checked verdict descriptor.
 type Starter struct {
 	Executable string
 	Program    *os.File
