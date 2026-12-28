@@ -60,7 +60,7 @@ Run these commands in the project folder. The default is `app` in a starter. In 
 `./hum dev [package] [port]`
 : Run locally. The installed CLI can run the unchanged counter or inbox without building. `hum dev --offline` stops instead of building if the starter doesn’t match. Unconfigured native Triage selects its disposable sign-up preview. Other apps may allow anonymous requests. Never use them as a fallback for a failed private preview.
 `./hum watch [package] [port]`
-: Rebuild on save. After a failed check the last working version can still be running. Fix the error in the terminal and wait for a successful check before refreshing.
+: Rebuild on save. With a [VM or Mac flag](native.html#vm), both `dev` and `watch` reload browser pages and block the old app when a check fails. Preview data resets on each rebuild. Without these flags, `./hum watch` can keep serving the last working version after a failed build.
 `./hum fmt [package] --check`
 : Check formatting without changing files. Omit `--check` to format them.
 `./hum check [package]`

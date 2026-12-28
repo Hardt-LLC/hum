@@ -48,7 +48,7 @@ cd -- "$root"
 if [[ ${1:-} = package ]]; then exec bash host/tools.sh "$@"; fi
 for option in "$@"; do
     if [[ $option = --vm || $option = --mac || $option = --mac-native ]]; then
-        if [[ $native_project = true && -z ${HUM_CLI+x} && ( $1 = build || $1 = doctor || $1 = dev || $1 = preview ) ]]; then
+        if [[ $native_project = true && -z ${HUM_CLI+x} && ( $1 = build || $1 = doctor || $1 = dev || $1 = watch || $1 = preview ) ]]; then
             cli=$(type -P hum || :)
             if [[ $cli = /* && -x $cli && ! $cli -ef ./hum ]]; then exec "$cli" "$@"; fi
         fi

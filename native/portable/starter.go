@@ -161,7 +161,7 @@ func runStarter(args []string) (bool, error) {
 		}
 	}
 	build := mode != "" && mode != "--offline"
-	if fresh && !build && (args[0] == "build" || args[0] == "dev" || args[0] == "preview") {
+	if fresh && !build && (args[0] == "build" || args[0] == "dev" || args[0] == "watch" || args[0] == "preview") {
 		return true, errors.New("--fresh requires a VM or Mac build, not --offline")
 	}
 	switch args[0] {
@@ -219,6 +219,13 @@ func runStarter(args []string) (bool, error) {
 			}
 		}
 		return true, errors.New("invalid starter worker")
+	case "watch":
+		if mode == "--offline" {
+			return true, errors.New("watch requires a compiler; use hum dev --offline for an unchanged starter")
+		}
+		if !build {
+			return false, nil
+		}
 	case "dev", "preview":
 	default:
 		if build {
@@ -276,7 +283,13 @@ func runStarter(args []string) (bool, error) {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGHUP, syscall.SIGTERM)
 	defer stop()
 	if build {
-		return true, runChecked(ctx, mode, name, args[0], checkOnly, fresh, port)
+		run := func(ctx context.Context, app preview.Starter) error {
+			return runChecked(ctx, mode, name, args[0], checkOnly, fresh, port, app)
+		}
+		if args[0] == "dev" || args[0] == "watch" {
+			return true, preview.Watch(ctx, port, name == "native-triage", watchSources(name), run)
+		}
+		return true, run(ctx, preview.Starter{})
 	}
 	fmt.Fprintln(os.Stderr, "Offline preview: verified starter, isolated Rattle worker, disposable data. No compiler or Docker.")
 	return true, startPreview(ctx, name, "app", preview.Starter{}, checkOnly, port)

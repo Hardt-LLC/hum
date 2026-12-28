@@ -230,7 +230,7 @@ func compileSnapshot(ctx context.Context, mode, stage string, inputs toolchain.B
 	return toolchain.CompileVM(ctx, stage, initrd, inputs)
 }
 
-func runChecked(ctx context.Context, mode, name, action string, checkOnly, fresh bool, port int) error {
+func runChecked(ctx context.Context, mode, name, action string, checkOnly, fresh bool, port int, app preview.Starter) error {
 	stage, err := os.MkdirTemp("", "hum-checked-")
 	if err != nil {
 		return err
@@ -305,7 +305,7 @@ func runChecked(ctx context.Context, mode, name, action string, checkOnly, fresh
 		return err
 	}
 	fmt.Fprintln(os.Stderr, "Checked edited app. Isolated preview with disposable data.")
-	var app preview.Starter
+	app.Revision = start.all
 	if mode == "--mac-native" {
 		app.NativeApp = program.Name()
 	} else {

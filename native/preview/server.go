@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"html"
+	"html/template"
 	"io"
 	"mime"
 	"net/http"
@@ -147,6 +148,15 @@ func (e *engine) handler(host string, css []byte) http.Handler {
 	return protectHTTP(app)
 }
 
+// Only a development GET writer can opt in. Preview probes, account writes
+// and production responses retain the script-free policy.
+func reloadTag(w http.ResponseWriter) template.HTML {
+	if live, ok := w.(interface{ reload() template.HTML }); ok {
+		return live.reload()
+	}
+	return ""
+}
+
 func writeReply(w http.ResponseWriter, method string, rep reply, stylesheet bool) {
 	if rep.Allow != "" {
 		w.Header().Set("Allow", rep.Allow)
@@ -159,7 +169,7 @@ func writeReply(w http.ResponseWriter, method string, rep reply, stylesheet bool
 		if stylesheet {
 			css = `<link rel="stylesheet" href="/app.css">`
 		}
-		prefix = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>` + html.EscapeString(rep.Title) + `</title>` + css + `</head><body><div id="hum-root">`
+		prefix = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>` + html.EscapeString(rep.Title) + `</title>` + css + string(reloadTag(w)) + `</head><body><div id="hum-root">`
 		suffix = `</div></body></html>`
 	case "json":
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
