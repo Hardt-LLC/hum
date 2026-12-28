@@ -2,7 +2,7 @@
 # Fast, offline host checks; no Rattle build, Node, registry, browser or Docker.
 set -euo pipefail
 export GOWORK=off GOPROXY=off GOENV=off GOTOOLCHAIN=local
-for module in preview packages toolchain relay; do
+for module in check preview packages toolchain relay; do
     CGO_ENABLED=0 go -C "native/$module" test -mod=readonly ./...
 done
 go -C deploy/sqlite test -mod=readonly -run '^TestPreview' .

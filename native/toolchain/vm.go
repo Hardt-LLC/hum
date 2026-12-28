@@ -19,6 +19,12 @@ import (
 
 const resultSize = 32 << 20
 
+// CompilerError distinguishes a compiler response from a host or runner error.
+// A guest response must still be validated before use in a structured report.
+type CompilerError string
+
+func (e CompilerError) Error() string { return "Rattle compiler: " + string(e) }
+
 // The compiler never writes a host path. The only writable device is a fresh,
 // fixed-length result disk. A poweroff or a zero exit status is not a verdict.
 func readVerdict(f *os.File) (int64, error) {
@@ -44,7 +50,7 @@ func readVerdict(f *os.File) (int64, error) {
 		}) >= 0 {
 			return 0, bad
 		}
-		return 0, fmt.Errorf("Rattle compiler: %s", bytes.TrimSpace(msg))
+		return 0, CompilerError(bytes.TrimSpace(msg))
 	}
 	var ident [20]byte
 	if _, err := f.ReadAt(ident[:], offset); n < 64 || err != nil || string(ident[:7]) != "\x7fELF\x02\x01\x01" || binary.LittleEndian.Uint16(ident[18:]) != 62 {

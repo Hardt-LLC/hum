@@ -299,7 +299,7 @@ func macStage(ctx context.Context, dir, work string, i int, args []string) error
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		return fmt.Errorf("Rattle compiler: %s (%v)%s", stage.Label, err, log.Summary())
+		return CompilerError(fmt.Sprintf("%s (%v)%s", stage.Label, err, log.Summary()))
 	}
 	if err := os.RemoveAll(cache); err != nil {
 		return err

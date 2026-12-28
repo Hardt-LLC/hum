@@ -189,9 +189,9 @@ func dev(port string) (result error) {
 				return err
 			}
 			pin := ".dev-" + rand.Text()
-			var output devBuildLog
+			output := newDevBuildLog()
 			err := watchDevCheck(ctx, project, previous, func(check context.Context, current func() error) error {
-				return checkedBuild(true, func(cmd *exec.Cmd) error { return runDevBuild(check, cmd, &output) }, func(path string) error {
+				return checkedBuild(true, func(cmd *exec.Cmd) error { return runDevBuild(check, cmd, output) }, func(path string) error {
 					if err := publishCurrentApp(path, pin, current); err != nil {
 						return err
 					}

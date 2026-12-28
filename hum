@@ -49,6 +49,11 @@ if [[ ${1:-} = identity ]]; then
 fi
 cd -- "$root"
 if [[ ${1:-} = package ]]; then exec bash host/tools.sh "$@"; fi
+if [[ ${1:-} = check ]]; then
+    for option in "${@:2}"; do
+        if [[ $option = --json ]]; then exec bash host/tools.sh "$@"; fi
+    done
+fi
 # JSON is a separate stdout protocol. Only fixed labels and messages go
 # through this formatter, never paths, subprocess output or option values.
 machine_doctor=false
@@ -145,6 +150,7 @@ fi
 usage() {
     echo 'Usage: ./hum {dev|watch|serve|native} [package] [port] | ./hum {build|check|pack|routes|openapi} [package] | ./hum worker [package] [args...] | ./hum test | ./hum release [--native] [package] [image:tag]' >&2
     echo 'Review source without building: ./hum audit [package] [--json]' >&2
+    echo 'Check a trusted build for an agent: ./hum check [package] --json' >&2
     echo 'Manage native accounts: ./hum account {add|rotate|roles|remove} USER FILE [--roles LIST] | ./hum account id USER FILE | ./hum account list FILE' >&2
     if [[ -f host/preview.sh || -f host/triage-preview.mjs ]]; then echo 'Private team inbox with sample data: ./hum preview [--check]' >&2; fi
     if [[ $native_project = true ]]; then exit 2; fi

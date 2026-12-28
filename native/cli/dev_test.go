@@ -74,7 +74,7 @@ func TestDevCancelBuildTree(t *testing.T) {
 			}
 			cmd.ExtraFiles = []*os.File{writeEnd}
 			done := make(chan error, 1)
-			go func() { done <- runDevBuild(ctx, cmd, &devBuildLog{}) }()
+			go func() { done <- runDevBuild(ctx, cmd, newDevBuildLog()) }()
 			if err := ready.SetReadDeadline(time.Now().Add(4 * time.Second)); err != nil {
 				t.Fatal(err)
 			}
@@ -240,7 +240,7 @@ func TestDevSourceSnapshot(t *testing.T) {
 }
 
 func TestDevLocalDiagnostics(t *testing.T) {
-	var output devBuildLog
+	output := newDevBuildLog()
 	for _, part := range []string{"ERROR: /workspace/app/BUILD.bazel:4:14: build failed\nAuthorization: Bearer PRIVATE\nerror: this value may ", "have been moved\n  --> /workspace/app/src/main.rt:17:9\n", "  | <script>PRIVATE</script>\n"} {
 		_, _ = output.Write([]byte(part))
 	}

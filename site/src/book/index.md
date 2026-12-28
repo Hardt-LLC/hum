@@ -42,7 +42,7 @@ New pages and actions in this inbox start [owner-only](triage.html#access). Exis
 
 ## If a check fails {#audit}
 
-Keep sign-in on. Ask: “Explain what failed without showing private data. Fix the cause and run the checks again.” A [source audit](deployment.html#audit) can flag mistakes before a build. It doesn’t replace [trying the app with different accounts](triage.html#preview).
+Keep sign-in on. If a build fails, ask: “Run `hum check --json`. Explain the error without showing private data. Fix the cause and run the same check again.” Then [try the app with different accounts](triage.html#preview).
 
 ## What you need {#prerequisites}
 

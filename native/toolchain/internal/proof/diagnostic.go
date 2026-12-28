@@ -14,6 +14,7 @@ type Diagnostic struct {
 	line           []byte
 	overflow       bool
 	kind, location string
+	header, done   bool
 }
 
 func (d *Diagnostic) Write(p []byte) (int, error) {
@@ -36,9 +37,13 @@ func (d *Diagnostic) Write(p []byte) (int, error) {
 }
 
 func (d *Diagnostic) finishLine() {
-	if !d.overflow {
+	if !d.overflow && !d.done {
 		s := strings.TrimSpace(string(d.line))
-		if d.location == "" && strings.HasPrefix(s, "-->") {
+		if d.header && (strings.HasPrefix(s, "error:") || strings.HasPrefix(s, "warning:")) {
+			// Never pair the first cause with another diagnostic's location.
+			d.done = true
+		}
+		if d.header && d.location == "" && strings.HasPrefix(s, "-->") {
 			if m := sourceLocation.FindStringSubmatch(s); m != nil {
 				file := "application source"
 				switch m[1] {
@@ -53,7 +58,8 @@ func (d *Diagnostic) finishLine() {
 				}
 			}
 		}
-		if d.kind == "" && strings.HasPrefix(s, "error:") {
+		if !d.header && strings.HasPrefix(s, "error:") {
+			d.header = true
 			switch {
 			case strings.Contains(s, "borrow"), strings.Contains(s, "moved"):
 				d.kind = ": ownership error"
@@ -61,6 +67,8 @@ func (d *Diagnostic) finishLine() {
 				d.kind = ": proof obligation failed"
 			case strings.Contains(s, "delimiter"), strings.Contains(s, "never closed"):
 				d.kind = ": syntax error"
+			case strings.Contains(s, "expected `") && strings.Contains(s, "`, found `"):
+				d.kind = ": type mismatch"
 			case strings.Contains(s, "type"), strings.Contains(s, "expected"):
 				d.kind = ": syntax or type error"
 			case strings.Contains(s, "in scope"), strings.Contains(s, "unresolved"):

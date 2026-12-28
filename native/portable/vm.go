@@ -11,11 +11,14 @@ import (
 	"io/fs"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strings"
 	"syscall"
 
+	"hum/check"
 	"hum/preview"
 	"hum/toolchain"
 
@@ -230,7 +233,56 @@ func compileSnapshot(ctx context.Context, mode, stage string, inputs toolchain.B
 	return toolchain.CompileVM(ctx, stage, initrd, inputs)
 }
 
-func runChecked(ctx context.Context, mode, name, action string, checkOnly, fresh bool, port int, app preview.Starter) error {
+var errSourcesChanged = errors.New("build interrupted or sources changed; run again to verify the current files")
+var errPreviewInputs = errors.New("invalid preview inputs")
+var errSourceAudit = errors.New("source audit")
+
+// Follow dev's compiler selection, but never substitute an offline starter
+// for a compiler verdict. Only a regular project can delegate to ./hum.
+func checkWithKit(r check.Request) (bool, int) {
+	name := starterName()
+	if !previewProject(name) || !unconfigured() {
+		if r.Target == "" && !r.Fresh {
+			return false, 0
+		}
+		return true, check.Blocked(r.Package, "none", "preview_required", "This project cannot use the requested preview mode.", "Use an unconfigured native counter or inbox. Review build settings with the owner.")
+	}
+	if r.Package != "" && r.Package != "app" {
+		return true, check.Usage()
+	}
+	mode := r.Target
+	if mode == "" {
+		mode, _ = toolchain.PreviewMode()
+	}
+	target := strings.TrimPrefix(mode, "--")
+	log := check.NewLog("app", target)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGHUP, syscall.SIGTERM)
+	defer stop()
+	err := runChecked(ctx, mode, name, "check", false, r.Fresh, 0, preview.Starter{}, log)
+	if err == nil {
+		return true, log.Finish(nil)
+	}
+	var compiler toolchain.CompilerError
+	switch {
+	case errors.Is(err, errSourcesChanged):
+		return true, check.Blocked("app", target, "sources_changed", "The check was interrupted or its inputs changed.", "Save your changes and check the current files again.")
+	case errors.Is(err, errPreviewInputs):
+		return true, check.Blocked("app", target, "preview_inputs", "The project does not match the preview build inputs.", "Review source files, links, libraries and build rules against the matching starter.")
+	case errors.Is(err, errSourceAudit):
+		if log.First().Code == "" {
+			return true, check.Blocked("app", target, "audit_incomplete", "The source audit could not finish.", "Run ./hum audit --json and resolve the blocker before compiling.")
+		}
+	case errors.As(err, &compiler):
+		fmt.Fprintln(log, compiler)
+	default:
+		if code, detail := toolchain.PreviewStatus(mode); code != "ready" {
+			return true, check.Blocked("app", target, code, detail, "Run hum doctor --json "+mode+" and ask before making changes.")
+		}
+	}
+	return true, log.Finish(err)
+}
+
+func runChecked(ctx context.Context, mode, name, action string, checkOnly, fresh bool, port int, app preview.Starter, auditOutput io.Writer) error {
 	stage, err := os.MkdirTemp("", "hum-checked-")
 	if err != nil {
 		return err
@@ -242,7 +294,17 @@ func runChecked(ctx context.Context, mode, name, action string, checkOnly, fresh
 	}
 	start, err := checkedSnapshot(name, stage)
 	if err != nil {
+		if action == "check" {
+			return errPreviewInputs
+		}
 		return err
+	}
+	current := func() error {
+		end, err := checkedSnapshot(name, "")
+		if err != nil || end != start || ctx.Err() != nil {
+			return errSourcesChanged
+		}
+		return nil
 	}
 	if err := os.Mkdir(filepath.Join(stage, "host"), 0700); err != nil {
 		return err
@@ -264,23 +326,29 @@ func runChecked(ctx context.Context, mode, name, action string, checkOnly, fresh
 	}
 	audit := exec.CommandContext(ctx, "/bin/bash", "host/audit.sh", "app")
 	audit.Dir, audit.Env = stage, []string{"PATH=/usr/bin:/bin"}
-	audit.Stderr, audit.Stdout = os.Stderr, os.Stderr
+	audit.Stderr, audit.Stdout = auditOutput, auditOutput
 	if err := audit.Run(); err != nil {
-		return fmt.Errorf("%s build stopped at source audit: %w", mode, err)
+		if action == "check" {
+			if changed := current(); changed != nil {
+				return changed
+			}
+		}
+		return fmt.Errorf("%s build stopped at %w: %w", mode, errSourceAudit, err)
 	}
 	program, size, err := compileSnapshot(ctx, mode, stage, toolchain.BuildInputs{
 		Source: start.source, Version: version, Optimize: name == "native", Fresh: fresh,
 	})
 	if err != nil {
+		if action == "check" {
+			if changed := current(); changed != nil {
+				return changed
+			}
+		}
 		return err
 	}
 	defer program.Close()
-	current := func() error {
-		end, err := checkedSnapshot(name, "")
-		if err != nil || end != start || ctx.Err() != nil {
-			return errors.New("build interrupted or sources changed; run again to verify the current files")
-		}
-		return nil
+	if action == "check" {
+		return current()
 	}
 	if action == "build" {
 		output := "app/app"

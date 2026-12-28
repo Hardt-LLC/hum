@@ -68,6 +68,8 @@ Run these commands in the project folder. The default is `app` in a starter. In 
 : Check formatting without changing files. Omit `--check` to format them.
 `./hum check [package]`
 : Compile and run the library checks without starting a listener.
+`hum check --json`
+: Ask your agent to fix a build error in a trusted native project and rerun this command. Exit 1 gives `findings` with the cause, suggested fix and location when known. Exit 2 means the check could not finish. Require exit 0 and `ok: true`. A [preview compiler](native.html#vm) checks app and test code without starting or publishing the app (`stage: verdict`). Regular builds run library tests and save the executable (`stage: test`). Neither checks user permissions.
 `./hum build [package]`
 : Write the checked executable to `.hum/bin/`. Use only trusted caches from the same toolchain.
 `./hum serve [package] [port]`

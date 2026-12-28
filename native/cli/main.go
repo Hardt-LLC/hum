@@ -13,16 +13,17 @@ import (
 	"syscall"
 	"time"
 
+	"hum/check"
 	"hum/packages"
 	"hum/preview"
 	"hum/sqlite"
 )
 
-const usage = "usage: hum new [--native] [--STARTER] [--dry-run] NAME | new --list | doctor [--json] | build | check | test | pack DEST | dev [PORT] | serve [PORT] | preview [--check] | routes [--json] | openapi | migrate [--manifest|--plan|--status|--check] | backup FILE | restore FILE | account ... | package ... | --version"
+const usage = "usage: hum new [--native] [--STARTER] [--dry-run] NAME | new --list | doctor [--json] | build | check [--json] | test | pack DEST | dev [PORT] | serve [PORT] | preview [--check] | routes [--json] | openapi | migrate [--manifest|--plan|--status|--check] | backup FILE | restore FILE | account ... | package ... | --version"
 
 func main() {
 	if err := run(os.Args[1:]); err != nil {
-		if errors.Is(err, errDoctorUsage) {
+		if errors.Is(err, errIncomplete) {
 			os.Exit(2)
 		}
 		if errors.Is(err, packages.ErrStatus) || errors.Is(err, errDiagnosis) {
@@ -43,6 +44,18 @@ func main() {
 func run(args []string) error {
 	if len(args) == 0 {
 		return errors.New(usage)
+	}
+	if check.Requested(args) {
+		r, ok := check.Parse(args[1:])
+		if !ok || r.Target != "" || r.Fresh || r.Package != "" && r.Package != "app" {
+			return checkStatus(check.Usage())
+		}
+		log := check.NewLog("app", "local")
+		err := checkedBuild(true, func(cmd *exec.Cmd) error {
+			cmd.Stdout, cmd.Stderr = log, log
+			return cmd.Run()
+		}, publishApp)
+		return checkStatus(log.Finish(err))
 	}
 	cmd := args[0]
 	args = args[1:]
