@@ -18,7 +18,7 @@ For an edited native inbox or counter, stick with the person's chosen target. Us
 - `--mac` on Apple Silicon: experimental cross-compiler, Linux x86-64 output (about 734 MB).
 - `--vm` on Mac or Linux: local VM, Linux x86-64 output (about 850 MB).
 
-Run the inbox checks after every change, including edits to `app/preview.json`. Hum can reuse the authenticated program when compiler inputs match, never a permission check or database. Use the normal commands for fast iteration. Add `--fresh` to `build`, `dev` or `preview` with one of these targets to bypass cache reads and writes. Never launch `.hum/bin` or a cache entry to skip a failed check.
+Run the inbox checks after every change, including edits to `app/preview.json`. Use the normal commands: Hum rechecks changed source and can reuse authenticated builds or unchanged ARM64 objects, never a permission check or database. A test theorem is not a test run. Add `--fresh` to `build`, `dev` or `preview` with one of these targets to bypass all build cache reads and writes. Never launch `.hum/bin` or a cache entry to skip a failed check.
 
 Otherwise run `./hum doctor` and explain the selected build mode before rebuilding. Docker can read the whole project and use the network; keep secrets outside it. `HUM_LOCAL_RATTLE` runs trusted code as the current user, not in a container. Stop if this is unexpected. Without an installed CLI, source projects need Go 1.25+ for the native tools. Do not install software, change Docker settings or connect an external database to get past a missing prerequisite.
 

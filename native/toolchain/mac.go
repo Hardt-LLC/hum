@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"syscall"
 	"time"
 
@@ -250,21 +251,27 @@ const macToolPolicy = `(version 1)
 const macPolicy = macToolPolicy + `
 (allow file-read-metadata (path-ancestors (param "KIT")) (path-ancestors (param "SOURCE")) (path-ancestors (param "OUT")))
 (allow file-read* (literal (param "WORK")) (subpath (param "KIT")) (subpath (param "SOURCE")) (subpath (param "BUILD"))
-    (literal (param "EXTERNAL")))
+    (literal (param "EXTERNAL")) (literal (param "LIB")) (literal (param "DEPS"))
+    (subpath (param "CACHE")) (literal (param "OUT")) (literal (param "EXTRA")))
 (allow file-write* (subpath (param "CACHE")) (literal (param "OUT")) (literal (param "EXTRA")))`
 
 func macCommand(ctx context.Context, bin, kit, work, product string, args []string) *exec.Cmd {
 	out := filepath.Join(work, proof.AppOut, product)
+	source, build := filepath.Join(work, "app/src"), filepath.Join(work, "bazel-out")
 	extra := out
 	switch product {
 	case "app.rtb":
 		extra = filepath.Join(work, proof.AppOut, "app.rtg")
 	case "app.verdict":
-		// Rattle writes then renames this sibling, never the whole directory.
+		// The only variable inputs to this action. In particular, the
+		// verdict cannot consult sources, test proofs or earlier caches.
+		source = filepath.Join(work, proof.AppOut, "app.rtb")
+		build = filepath.Join(work, proof.AppOut, "app.theorem")
 		extra = out + ".0.partial"
 	}
-	flags := []string{"-D", "BIN=" + bin, "-D", "KIT=" + kit, "-D", "WORK=" + work, "-D", "SOURCE=" + filepath.Join(work, "app/src"),
-		"-D", "BUILD=" + filepath.Join(work, "bazel-out"), "-D", "EXTERNAL=" + filepath.Join(work, "external"),
+	flags := []string{"-D", "BIN=" + bin, "-D", "KIT=" + kit, "-D", "WORK=" + work, "-D", "SOURCE=" + source,
+		"-D", "BUILD=" + build, "-D", "EXTERNAL=" + filepath.Join(work, "external"),
+		"-D", "LIB=" + filepath.Join(work, proof.Bin, "lib"), "-D", "DEPS=" + filepath.Join(work, proof.Bin, "external"),
 		"-D", "OUT=" + out, "-D", "CACHE=" + out + ".cache", "-D", "EXTRA=" + extra, "-p", macPolicy, bin}
 	return sandboxTool(ctx, work, append(flags, args...))
 }
@@ -301,7 +308,9 @@ func macStage(ctx context.Context, dir, work string, i int, args []string) error
 	}
 	for _, name := range products {
 		st, err := os.Lstat(name)
-		if err != nil || !st.Mode().IsRegular() || !owned(st) || st.Sys().(*syscall.Stat_t).Nlink != 1 {
+		// With no tests, Rattle deliberately writes an empty test theorem.
+		if err != nil || !st.Mode().IsRegular() || !owned(st) || st.Sys().(*syscall.Stat_t).Nlink != 1 ||
+			(name == out && stage.Product != "app.tests.theorem" && st.Size() == 0) {
 			return fmt.Errorf("%s: missing or invalid compiler output", stage.Label)
 		}
 		if err := os.Chmod(name, 0400); err != nil {
@@ -312,7 +321,7 @@ func macStage(ctx context.Context, dir, work string, i int, args []string) error
 }
 
 // CompileMac verifies the installed tools even on a hit. Only a complete
-// Linux verdict authorizes lowering the same MIR to an unproved Mach-O.
+// Rattle verdict authorizes lowering the same bodies to an unproved Mach-O.
 func CompileMac(parent context.Context, mode, work string, inputs BuildInputs) (*os.File, int64, error) {
 	if err := stableVMDir(work); err != nil {
 		return nil, 0, err
@@ -325,16 +334,21 @@ func CompileMac(parent context.Context, mode, work string, inputs BuildInputs) (
 	if err != nil {
 		return nil, 0, err
 	}
-	commands, err := proof.Parse(data, inputs.Optimize)
+	commands, err := proof.Parse(data, inputs.Optimize && backend == "")
 	if err != nil {
 		return nil, 0, err
 	}
-	return inputs.compile(parent, mode, work, nil, func() (*os.File, int64, error) {
-		return runMacCompiler(parent, dir, backend, work, commands)
+	if backend != "" {
+		// Same check_program, without building a throwaway Linux executable.
+		// Only Hum may select this output format, never the input plan.
+		commands[3] = slices.Insert(commands[3], 2, "--mir")
+	}
+	return inputs.compile(parent, mode, work, nil, func(cache *buildCache) (*os.File, int64, error) {
+		return runMacCompiler(parent, dir, backend, work, commands, cache)
 	})
 }
 
-func runMacCompiler(parent context.Context, dir, backend, work string, commands [][]string) (*os.File, int64, error) {
+func runMacCompiler(parent context.Context, dir, backend, work string, commands [][]string, cache *buildCache) (*os.File, int64, error) {
 	if err := os.MkdirAll(filepath.Join(work, proof.AppOut), 0700); err != nil {
 		return nil, 0, err
 	}
@@ -346,12 +360,36 @@ func runMacCompiler(parent context.Context, dir, backend, work string, commands 
 	ctx, cancel := context.WithTimeout(parent, 15*time.Minute)
 	defer cancel()
 	fmt.Fprintln(os.Stderr, "Checking Rattle with the experimental Apple Silicon cross-compiler. macOS sandbox, no network or VM.")
-	for i, args := range commands {
+	for i, args := range commands[:3] {
 		if err := macStage(ctx, dir, work, i, args); err != nil {
 			return nil, 0, err
 		}
 	}
-	path := filepath.Join(work, proof.AppOut, "app.verdict")
+	build := filepath.Join(work, proof.AppOut)
+	if cache != nil {
+		// Never reuse AnTT scratch state. Only reuse a completed program
+		// after rechecking the tests and reproducing both verdict inputs.
+		id, err := cache.actionID(filepath.Join(build, "app.rtb"), filepath.Join(build, "app.theorem"))
+		if err != nil {
+			return nil, 0, err
+		}
+		cache.verdict = id
+		if program, size := cache.lookup(work, "verdict"); program != nil {
+			return program, size, nil
+		}
+	}
+	if err := macStage(ctx, dir, work, 3, commands[3]); err != nil {
+		return nil, 0, err
+	}
+	path := filepath.Join(build, "app.verdict")
+	if backend != "" {
+		// The port consumes the checked .rtb files, not the whole-program
+		// MIR container. Never publish or execute that intermediate.
+		if err := os.Remove(path); err != nil {
+			return nil, 0, err
+		}
+		return emitMacApp(ctx, dir, backend, work, commands[3], cache)
+	}
 	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, 0, err
@@ -370,9 +408,5 @@ func runMacCompiler(parent context.Context, dir, backend, work string, commands 
 		f.Close()
 		return nil, 0, errors.New("verdict is not a Linux x86-64 executable")
 	}
-	if backend == "" {
-		return f, st.Size(), nil
-	}
-	f.Close()
-	return emitMacApp(ctx, dir, backend, work, commands[3])
+	return f, st.Size(), nil
 }

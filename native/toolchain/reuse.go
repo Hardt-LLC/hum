@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"io/fs"
 	"os"
@@ -26,29 +27,23 @@ type BuildInputs struct {
 // Cache only completed compiler results, never proof scratch directories,
 // preview data, access decisions or failures. The caller checks the installed
 // kit first and rechecks the snapshot before publishing or running either path.
-func (b BuildInputs) compile(ctx context.Context, mode, work string, guest []byte, run func() (*os.File, int64, error)) (*os.File, int64, error) {
+func (b BuildInputs) compile(ctx context.Context, mode, work string, guest []byte, run func(*buildCache) (*os.File, int64, error)) (*os.File, int64, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, 0, err
 	}
 	if b.Fresh || b.Version == "" {
-		return run()
+		return run(nil)
 	}
 	c, err := b.cache(mode, guest)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "Private build cache unavailable; compiling from source.")
-		return run()
+		return run(nil)
 	}
 	defer c.dir.Close()
-	if program, size, err := c.restore(work); err == nil {
-		fmt.Fprintln(os.Stderr, "Reused checked build for identical compiler inputs.")
-		if c.native {
-			fmt.Fprintln(os.Stderr, "The experimental ARM64 backend is not formally verified.")
-		}
+	if program, size := c.lookup(work, "compiler"); program != nil {
 		return program, size, nil
-	} else if !errors.Is(err, fs.ErrNotExist) {
-		fmt.Fprintln(os.Stderr, "Ignored an invalid cached build; compiling from source.")
 	}
-	program, size, err := run()
+	program, size, err := run(c)
 	if err == nil && ctx.Err() == nil {
 		if saveErr := c.save(program, size); saveErr != nil {
 			fmt.Fprintln(os.Stderr, "Could not save the build cache; using the new build directly.")
@@ -59,25 +54,29 @@ func (b BuildInputs) compile(ctx context.Context, mode, work string, guest []byt
 
 const cacheKey = ".checked-build-key"
 
-type buildCache struct {
-	dir    *os.Root
-	slot   string
-	native bool
-	id     [sha256.Size]byte
-	key    [sha256.Size]byte
+type cacheEntry struct {
+	slot    string
+	id      [sha256.Size]byte
+	verdict [sha256.Size]byte // Only set after both Mac theorem stages succeed.
 }
 
-// At most one result per starter and target, even across upgrades and projects.
-// Changing any compiler input invalidates the entire result. Version includes
-// the CLI revision. The kit digests cover the proof plan and its dependencies.
+type buildCache struct {
+	cacheEntry
+	dir    *os.Root
+	native bool
+	key    [sha256.Size]byte
+	recipe [sha256.Size]byte
+}
+
+// One program per starter and target. All action IDs include the project,
+// CLI revision, host, mode and kits (including the pinned proof plan).
 func (b BuildInputs) cache(mode string, guest []byte) (*buildCache, error) {
 	cwd, err := os.Getwd()
 	if err != nil {
 		return nil, err
 	}
 	h := sha256.New()
-	fmt.Fprintf(h, "hum-build-v1\x00%s\x00%s\x00%s/%s\x00%s\x00%t\x00%s\x00", cwd, b.Version, runtime.GOOS, runtime.GOARCH, mode, b.Optimize, LibraryDigest)
-	h.Write(b.Source[:])
+	fmt.Fprintf(h, "hum-build-v2\x00%s\x00%s\x00%s/%s\x00%s\x00%t\x00%s\x00", cwd, b.Version, runtime.GOOS, runtime.GOARCH, mode, b.Optimize, LibraryDigest)
 	switch mode {
 	case "--vm":
 		_, image := kernel()
@@ -100,12 +99,15 @@ func (b BuildInputs) cache(mode string, guest []byte) (*buildCache, error) {
 	if err := p.Mkdir(name, 0700); err != nil && !errors.Is(err, fs.ErrExist) {
 		return nil, err
 	}
-	c := &buildCache{slot: mode[2:], native: mode == "--mac-native"}
+	c := &buildCache{native: mode == "--mac-native"}
+	c.slot = mode[2:]
 	if b.Optimize {
 		c.slot += "-counter"
 	} else {
 		c.slot += "-inbox"
 	}
+	h.Sum(c.recipe[:0])
+	h.Write(b.Source[:])
 	h.Sum(c.id[:0])
 	c.dir, err = openDir(p, name, true)
 	if err != nil {
@@ -116,6 +118,43 @@ func (b BuildInputs) cache(mode string, guest []byte) (*buildCache, error) {
 		return nil, err
 	}
 	return c, nil
+}
+
+// Hash each file separately so changing the boundary between two inputs is
+// never a hit. Callers supply only sealed outputs of earlier sandbox steps.
+func (c *buildCache) actionID(paths ...string) ([sha256.Size]byte, error) {
+	var id [sha256.Size]byte
+	h := sha256.New()
+	h.Write(c.recipe[:])
+	for _, path := range paths {
+		f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+		if err != nil {
+			return id, err
+		}
+		part := sha256.New()
+		_, err = io.Copy(part, f)
+		if err = errors.Join(err, f.Close()); err != nil {
+			return id, err
+		}
+		h.Write(part.Sum(nil))
+	}
+	h.Sum(id[:0])
+	return id, nil
+}
+
+func (c *buildCache) lookup(work, step string) (*os.File, int64) {
+	program, size, err := c.restore(work)
+	if err != nil {
+		if !errors.Is(err, fs.ErrNotExist) {
+			fmt.Fprintln(os.Stderr, "Ignored an invalid cached build; compiling from source.")
+		}
+		return nil, 0
+	}
+	fmt.Fprintf(os.Stderr, "Reused checked build for identical %s inputs.\n", step)
+	if c.native {
+		fmt.Fprintln(os.Stderr, "The experimental ARM64 backend is not formally verified.")
+	}
+	return program, size
 }
 
 // The key lives outside the cache and both compiler sandboxes. As with the
@@ -162,7 +201,14 @@ func privateFile(dir *os.Root, name string) (*os.File, int64, error) {
 	return f, st.Size(), nil
 }
 
-// One atomic record: input ID || exact executable bytes || HMAC(ID || bytes).
+// Authenticate the format and slot as well as both IDs and the payload. An
+// object file can never be substituted for a program or a different module.
+func (c *buildCache) authenticator(slot string) hash.Hash {
+	mac := hmac.New(sha256.New, c.key[:])
+	fmt.Fprintf(mac, "hum-record-v2\x00%s\x00", slot)
+	return mac
+}
+
 // The VM descriptor starts after a disk envelope. Neither copy that header nor
 // advance the caller's position: preview inherits the very same descriptor.
 func (c *buildCache) save(program *os.File, size int64) error {
@@ -170,16 +216,23 @@ func (c *buildCache) save(program *os.File, size int64) error {
 	if err != nil {
 		return err
 	}
+	return c.store(c.cacheEntry, io.NewSectionReader(program, start, size), size)
+}
+
+func (c *buildCache) store(entry cacheEntry, src io.Reader, size int64) error {
 	name := ".writing-" + rand.Text()
 	f, err := c.dir.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
 		return err
 	}
 	defer c.dir.Remove(name)
-	mac := hmac.New(sha256.New, c.key[:])
+	mac := c.authenticator(entry.slot)
 	w := io.MultiWriter(f, mac)
-	if _, err = w.Write(c.id[:]); err == nil {
-		_, err = io.CopyN(w, io.NewSectionReader(program, start, size), size)
+	if _, err = w.Write(entry.id[:]); err == nil {
+		_, err = w.Write(entry.verdict[:])
+	}
+	if err == nil {
+		_, err = io.CopyN(w, src, size)
 	}
 	if err == nil {
 		_, err = f.Write(mac.Sum(nil))
@@ -187,47 +240,64 @@ func (c *buildCache) save(program *os.File, size int64) error {
 	if err = errors.Join(err, f.Close()); err != nil {
 		return err
 	}
-	return c.dir.Rename(name, c.slot)
+	return c.dir.Rename(name, entry.slot)
 }
 
-func (c *buildCache) restore(work string) (*os.File, int64, error) {
-	f, n, err := privateFile(c.dir, c.slot)
+func (c *buildCache) materialize(entry cacheEntry, work string) (string, int64, error) {
+	f, n, err := privateFile(c.dir, entry.slot)
 	if err != nil {
-		return nil, 0, err
+		return "", 0, err
 	}
 	defer f.Close()
-	size := n - 2*sha256.Size
+	size := n - 3*sha256.Size
 	if size <= 0 || size > resultSize {
-		return nil, 0, errIntegrity
+		return "", 0, errIntegrity
 	}
-	var id, tag [sha256.Size]byte
+	var id, verdict, tag [sha256.Size]byte
 	if _, err := io.ReadFull(f, id[:]); err != nil {
-		return nil, 0, err
+		return "", 0, err
 	}
-	if id != c.id {
-		return nil, 0, fs.ErrNotExist
+	if _, err := io.ReadFull(f, verdict[:]); err != nil {
+		return "", 0, err
+	}
+	if entry.verdict == [sha256.Size]byte{} {
+		if id != entry.id {
+			return "", 0, fs.ErrNotExist
+		}
+	} else if verdict != entry.verdict {
+		return "", 0, fs.ErrNotExist
 	}
 	// Authenticate the bytes being copied, not a path we would reopen later.
 	// No cache file is ever mapped, made executable or passed to a worker.
 	out, err := os.CreateTemp(work, "image-")
 	if err != nil {
+		return "", 0, err
+	}
+	mac := c.authenticator(entry.slot)
+	mac.Write(id[:])
+	mac.Write(verdict[:])
+	_, err = io.CopyN(io.MultiWriter(out, mac), f, size)
+	if err = errors.Join(err, out.Close()); err != nil {
+		os.Remove(out.Name())
+		return "", 0, err
+	}
+	if _, err := io.ReadFull(f, tag[:]); err != nil || !hmac.Equal(mac.Sum(nil), tag[:]) {
+		os.Remove(out.Name())
+		return "", 0, errIntegrity
+	}
+	return out.Name(), size, nil
+}
+
+func (c *buildCache) restore(work string) (*os.File, int64, error) {
+	path, size, err := c.materialize(c.cacheEntry, work)
+	if err != nil {
 		return nil, 0, err
 	}
-	path := out.Name()
 	defer func() {
 		if path != "" {
 			os.Remove(path)
 		}
 	}()
-	mac := hmac.New(sha256.New, c.key[:])
-	mac.Write(c.id[:])
-	_, err = io.CopyN(io.MultiWriter(out, mac), f, size)
-	if err = errors.Join(err, out.Close()); err != nil {
-		return nil, 0, err
-	}
-	if _, err := io.ReadFull(f, tag[:]); err != nil || !hmac.Equal(mac.Sum(nil), tag[:]) {
-		return nil, 0, errIntegrity
-	}
 	if c.native {
 		app, size, err := openMacApp(path)
 		if err == nil {

@@ -110,6 +110,133 @@ func TestReuseBindsCompiledBytesToInputs(t *testing.T) {
 	assertImage(loaded, n)
 }
 
+func TestReuseVerdictRequiresBothCheckedInputs(t *testing.T) {
+	isolatedHome(t)
+	work := t.TempDir()
+	bodies, theorem := filepath.Join(work, "app.rtb"), filepath.Join(work, "app.theorem")
+	in := BuildInputs{Version: "v1", Source: sha256.Sum256([]byte("first"))}
+	open := func(b BuildInputs, code, proof string) *buildCache {
+		t.Helper()
+		c, err := b.cache("--mac", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { c.dir.Close() })
+		if err := os.WriteFile(bodies, []byte(code), 0400); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(theorem, []byte(proof), 0400); err != nil {
+			t.Fatal(err)
+		}
+		c.verdict, err = c.actionID(bodies, theorem)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, path := range []string{bodies, theorem} {
+			if err := os.Remove(path); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return c
+	}
+	first := open(in, "ab", "c")
+	if err := first.store(first.cacheEntry, bytes.NewBufferString("checked"), 7); err != nil {
+		t.Fatal(err)
+	}
+	in.Source = sha256.Sum256([]byte("second"))
+	check := func(c *buildCache, hit bool) {
+		t.Helper()
+		f, _, err := c.restore(work)
+		if !hit {
+			if err == nil {
+				f.Close()
+				t.Fatal("used an executable without matching verified inputs")
+			}
+			return
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		if got, err := io.ReadAll(f); err != nil || string(got) != "checked" {
+			t.Fatalf("wrong executable: %q, %v", got, err)
+		}
+	}
+	check(open(in, "ab", "c"), true)
+	check(open(in, "xy", "c"), false)
+	check(open(in, "ab", "d"), false)
+	check(open(in, "a", "bc"), false)
+	other := in
+	other.Version = "v2"
+	check(open(other, "ab", "c"), false)
+	// Even a matching replacement verdict ID must not authorize another image.
+	tampered := open(in, "xy", "z")
+	record, err := first.dir.ReadFile(first.slot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	record = bytes.Replace(record, first.verdict[:], tampered.verdict[:], 1)
+	if err := first.dir.WriteFile(first.slot, record, 0600); err != nil {
+		t.Fatal(err)
+	}
+	check(tampered, false)
+	check(first, false)
+}
+
+func TestReuseObjectAuthenticatesModuleAndSlot(t *testing.T) {
+	isolatedHome(t)
+	work := t.TempDir()
+	c, err := (BuildInputs{Version: "v1"}).cache("--mac-native", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.dir.Close()
+	ir := filepath.Join(work, "000.ll")
+	module := func(text string) cacheEntry {
+		t.Helper()
+		if err := os.WriteFile(ir, []byte(text), 0600); err != nil {
+			t.Fatal(err)
+		}
+		id, err := c.actionID(ir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cacheEntry{slot: c.slot + "-000", id: id}
+	}
+	original := module("return 1")
+	if err := c.store(original, bytes.NewBufferString("object A"), 8); err != nil {
+		t.Fatal(err)
+	}
+	path, _, err := c.materialize(original, work)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reject := func(entry cacheEntry) {
+		t.Helper()
+		if _, _, err := c.materialize(entry, work); err == nil {
+			t.Fatal("reused the wrong object")
+		}
+	}
+	reject(module("return 2"))
+	record, err := c.dir.ReadFile(original.slot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := original
+	other.slot = c.slot
+	if err := c.dir.WriteFile(other.slot, record, 0600); err != nil {
+		t.Fatal(err)
+	}
+	reject(other)
+	if err := c.dir.WriteFile(original.slot, bytes.Replace(record, []byte("object A"), []byte("object B"), 1), 0600); err != nil {
+		t.Fatal(err)
+	}
+	reject(original)
+	if got, err := os.ReadFile(path); err != nil || string(got) != "object A" {
+		t.Fatalf("cached bytes changed after authentication: %q, %v", got, err)
+	}
+}
+
 func TestReuseDoesNotTrustLinkedOrSharedFiles(t *testing.T) {
 	base := isolatedHome(t)
 	work := t.TempDir()
