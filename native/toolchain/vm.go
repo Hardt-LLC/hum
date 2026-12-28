@@ -93,9 +93,8 @@ func virtualMachine(ctx context.Context, dir, work string) *exec.Cmd {
 }
 
 // CompileVM returns an open, unlinked file positioned at the checked ELF.
-// Preview passes this descriptor directly to its isolated interpreter. Never
-// reopen a cached output, even after a successful build of the same project.
-func CompileVM(parent context.Context, work string, initrd []byte) (*os.File, int64, error) {
+// Preview never opens an executable or receipt from the project directory.
+func CompileVM(parent context.Context, work string, initrd []byte, inputs BuildInputs) (*os.File, int64, error) {
 	if err := stableVMDir(work); err != nil {
 		return nil, 0, err
 	}
@@ -103,6 +102,12 @@ func CompileVM(parent context.Context, work string, initrd []byte) (*os.File, in
 	if err != nil {
 		return nil, 0, fmt.Errorf("cannot use VM compiler; check hum toolchain status --vm: %w", err)
 	}
+	return inputs.compile(parent, "--vm", work, initrd, func() (*os.File, int64, error) {
+		return runVMCompiler(parent, dir, work, initrd)
+	})
+}
+
+func runVMCompiler(parent context.Context, dir, work string, initrd []byte) (*os.File, int64, error) {
 	if err := os.WriteFile(filepath.Join(work, "initrd"), initrd, 0600); err != nil {
 		return nil, 0, err
 	}

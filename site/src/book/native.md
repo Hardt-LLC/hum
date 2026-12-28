@@ -94,7 +94,11 @@ hum dev --vm
 
 Edit `app/src/main.rt`, other Rattle modules under `app/src`, or the inbox’s `app/app.css`. Stop with Ctrl+C and rerun the same `dev` command. The Linux modes interpret the new build in preview. Use `hum preview --mac --check` or `hum preview --vm --check` to test inbox permissions, and `hum build --mac` or `hum build --vm` to save `.hum/bin/app/app`.
 
-Each mode builds a fresh snapshot without network or home directory access. None switches to Docker on failure. Keep secrets out of source. Use regular builds for packages, custom build rules, library changes, persistent services and full tests.
+**Repeating a build or preview.** All three modes check your files and compiler kit every time. If the compiler inputs match, Hum can reuse the last build. Editing code or CSS triggers compilation; editing only `app/preview.json` reruns the inbox checks without recompiling. Permissions and preview data always start fresh.
+
+Add `--fresh` to skip reading and writing the cache, for example `hum preview --mac-native --check --fresh`. Hum keeps one compiled app per starter and target in `~/.local/share/hum/checked-builds`. Delete that directory to clear the cache.
+
+The compiler has no network or home directory access. None of these modes switches to Docker on failure. Keep secrets out of source. Use regular builds for packages, custom build rules, library changes, persistent services and full tests.
 
 ## Build with a local Linux compiler {#local-rattle}
 

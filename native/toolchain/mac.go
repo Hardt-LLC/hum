@@ -311,9 +311,9 @@ func macStage(ctx context.Context, dir, work string, i int, args []string) error
 	return nil
 }
 
-// CompileMac always checks the complete Linux verdict. Only after that succeeds
-// may the optional backend lower the very same MIR to an unproved Mach-O.
-func CompileMac(parent context.Context, mode, work string, optimize bool) (*os.File, int64, error) {
+// CompileMac verifies the installed tools even on a hit. Only a complete
+// Linux verdict authorizes lowering the same MIR to an unproved Mach-O.
+func CompileMac(parent context.Context, mode, work string, inputs BuildInputs) (*os.File, int64, error) {
 	if err := stableVMDir(work); err != nil {
 		return nil, 0, err
 	}
@@ -325,10 +325,16 @@ func CompileMac(parent context.Context, mode, work string, optimize bool) (*os.F
 	if err != nil {
 		return nil, 0, err
 	}
-	commands, err := proof.Parse(data, optimize)
+	commands, err := proof.Parse(data, inputs.Optimize)
 	if err != nil {
 		return nil, 0, err
 	}
+	return inputs.compile(parent, mode, work, nil, func() (*os.File, int64, error) {
+		return runMacCompiler(parent, dir, backend, work, commands)
+	})
+}
+
+func runMacCompiler(parent context.Context, dir, backend, work string, commands [][]string) (*os.File, int64, error) {
 	if err := os.MkdirAll(filepath.Join(work, proof.AppOut), 0700); err != nil {
 		return nil, 0, err
 	}

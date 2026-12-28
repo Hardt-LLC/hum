@@ -37,6 +37,12 @@ test -s .hum/bin/rattle-licenses.tar.gz
 run licenses "$work/notices"
 cmp "$work/notices/rattle-licenses.tar.gz" .hum/bin/rattle-licenses.tar.gz
 cp "$app" "$work/good"
+# Do not use the project output as a cache. A hit must republish the authentic
+# bytes, even if the workspace has supplied a different executable.
+printf 'not the checked app\n' > "$app"
+run build "$mode" 2>"$work/rebuild"
+grep -F 'Reused checked build' "$work/rebuild"
+cmp "$app" "$work/good"
 printf '\nfn broken( {\n' >> app/src/main.rt
 if run build "$mode" >"$work/out" 2>"$work/err"; then exit 1; fi
 test ! -s "$work/out"
@@ -50,6 +56,13 @@ mv changed app/src/main.rt
 run preview "$mode" --check > "$work/report"
 grep -q '"ok":true' "$work/report"
 grep -q '/api/workspaces/:team/workshop' "$work/report"
+# Expectations are not compiler inputs. A hit must still check them against
+# the real app: the route is private, even if the new sample claims otherwise.
+printf '%s\n' '{"access":{"GET /api/workspaces/:team/workshop":"member"}}' > app/preview.json
+if run preview "$mode" --check >"$work/denied" 2>"$work/recheck"; then exit 1; fi
+grep -F 'Reused checked build' "$work/recheck"
+grep -q '"ok":false' "$work/denied"
+grep -q '/api/workspaces/:team/workshop' "$work/denied"
 test ! -e .hum/bin/app/app
 test ! -e .hum/bin/app/app-macos-arm64
-printf '%s\n' 'Verified edited counter, failed candidate preservation and a new checked inbox route.'
+printf '%s\n' 'Verified edited counter, authenticated reuse, failed candidate preservation and fresh inbox access checks.'
