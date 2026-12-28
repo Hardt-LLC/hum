@@ -49,7 +49,7 @@ func Run(args []string) error {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGHUP, syscall.SIGTERM)
 	defer stop()
-	return serve(ctx, pkg, checkOnly, func(ctx context.Context) (*exec.Cmd, *exec.Cmd, error) {
+	return Starter{}.serve(ctx, pkg, checkOnly, func(ctx context.Context) (*exec.Cmd, *exec.Cmd, error) {
 		// Prepare the immutable driver image before starting the frame deadline.
 		// Local Linux and sandboxed builds use a separately installed driver.
 		prepare := exec.CommandContext(ctx, "./hum", "preview-db", "prepare")
@@ -66,6 +66,9 @@ type Starter struct {
 	Executable string
 	Program    *os.File
 	NativeApp  string
+	// Only the installed development command keeps a listener across builds.
+	Revision [32]byte
+	attach   func(context.Context, [32]byte, func(string) http.Handler) (detach func(), err error)
 }
 
 // The worker gets only its own image, the system loader, and its stdio pipes.
@@ -115,7 +118,7 @@ func (s Starter) appWorker(ctx context.Context, name string) (*exec.Cmd, error) 
 
 // Inbox runs both fixed workers without looking up a project executable.
 func (s Starter) Inbox(ctx context.Context, pkg string, checkOnly bool) error {
-	return serve(ctx, pkg, checkOnly, func(ctx context.Context) (*exec.Cmd, *exec.Cmd, error) {
+	return s.serve(ctx, pkg, checkOnly, func(ctx context.Context) (*exec.Cmd, *exec.Cmd, error) {
 		app, err := s.appWorker(ctx, "native-triage")
 		if err != nil {
 			return nil, nil, err
@@ -124,7 +127,7 @@ func (s Starter) Inbox(ctx context.Context, pkg string, checkOnly bool) error {
 	})
 }
 
-func serve(parent context.Context, pkg string, checkOnly bool, workers func(context.Context) (*exec.Cmd, *exec.Cmd, error)) error {
+func (s Starter) serve(parent context.Context, pkg string, checkOnly bool, workers func(context.Context) (*exec.Cmd, *exec.Cmd, error)) error {
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 	e := engine{ctx: ctx, cancel: cancel}
@@ -169,6 +172,20 @@ func serve(parent context.Context, pkg string, checkOnly bool, workers func(cont
 	}
 	if ctx.Err() != nil {
 		return errWorker
+	}
+	if s.attach != nil {
+		// Fresh account store for this revision; probe sessions never enter it.
+		detach, err := s.attach(ctx, s.Revision, func(host string) http.Handler { return e.handler(host, css) })
+		if err != nil {
+			return err
+		}
+		defer detach()
+		fmt.Fprintf(os.Stderr, "Sample inbox checks passed (%d workspace reads, %d writes). Create a throwaway account. Use sample data only.\n", len(report.WorkspaceReads), len(report.WorkspaceWrites))
+		<-ctx.Done()
+		if parent.Err() == nil {
+			return errWorker
+		}
+		return nil
 	}
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {

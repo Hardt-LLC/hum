@@ -24,6 +24,8 @@ Open the local link, create a throwaway account and try assigning a request. Sto
 
 The installed CLI includes checked builds of the inbox and counter. `hum dev --offline` stops if the project changed. To **edit without Docker**, [prepare a local compiler](https://hardt-llc.github.io/hum/docs/native.html#vm) with `hum toolchain install --vm`, then run `hum dev --vm`. On Apple Silicon, use `--mac-native` in both commands to build and preview a Mac executable without a VM or Rosetta, or `--mac` for Linux output. Both Mac options are experimental. Other starters and custom dependencies need the [regular build environment](https://hardt-llc.github.io/hum/docs/index.html#prerequisites).
 
+Leave `hum dev` running with your compiler flag. Save an edit to rebuild and refresh the browser at the same address. Preview data and accounts reset on each rebuild.
+
 New workspace pages and actions in this starter default to the owner. Existing issues and comments stay shared with members. [Try a change and check permissions](https://hardt-llc.github.io/hum/docs/triage.html#access).
 
 > **For local experiments, not production.** Use trusted code, build caches and sample data. Never paste credentials or customer records into chat. Don’t expose the server to the internet. [Rattle security considerations](https://github.com/anthropics/rattle#security-considerations)

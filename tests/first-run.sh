@@ -44,12 +44,15 @@ vmrefuse hum build --vm --fresh --fresh
 vmrefuse hum preview --check --fresh
 vmrefuse hum doctor --vm --fresh
 refuse hum dev --offline --fresh
+refuse hum watch --offline
+vmrefuse hum watch --fresh
 vmrefuse hum watch app --vm
+vmrefuse HUM_NATIVE_KEYS=keys hum watch --vm
 vmrefuse hum dev --vm --mac
 refuse hum build --offline --mac
 for command in 'watch app --mac' 'build --mac --unproved' 'preview --mac --mac' 'doctor --mac --from /' \
     'build --mac-native --mac' 'preview --mac-native --vm' 'dev --mac-native --offline' \
-    'watch --mac-native' 'build --mac-native --unproved' 'doctor --mac-native --from /'; do
+    'watch --mac-native --unproved' 'build --mac-native --unproved' 'doctor --mac-native --from /'; do
     if run hum $command >"$work/output" 2>"$work/error"; then exit 1; fi
     test ! -s "$work/output"
     grep -qi 'mac' "$work/error"
@@ -57,6 +60,9 @@ done
 for mode in --mac --mac-native; do
     if run HUM_NATIVE_KEYS=keys hum dev "$mode" >"$work/output" 2>"$work/error"; then exit 1; fi
     grep -qi 'unconfigured' "$work/error"
+    if run ./hum watch "$mode" >"$work/output" 2>"$work/error"; then exit 1; fi
+    test ! -s "$work/output"
+    grep -q 'cannot use Mac compiler' "$work/error"
     if run ./hum preview "$mode" --check >"$work/output" 2>"$work/error"; then exit 1; fi
     test ! -s "$work/output"
     grep -q 'cannot use Mac compiler' "$work/error"

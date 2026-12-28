@@ -35,26 +35,38 @@ func (s Starter) Counter(parent context.Context, port int) error {
 		}
 		return errWorker
 	}
-	listener, err := net.Listen("tcp4", "127.0.0.1:"+strconv.Itoa(port))
-	if err != nil {
-		return err
-	}
-	defer listener.Close()
-	host := listener.Addr().String()
 	calls := make(chan counterCall)
-	srv := http.Server{
-		Handler: counterHTTP(host, calls), DisableGeneralOptionsHandler: true,
-		ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second,
-		WriteTimeout: 35 * time.Second, IdleTimeout: 30 * time.Second,
-		MaxHeaderBytes: 16384, ErrorLog: log.New(io.Discard, "", 0),
-		BaseContext: func(net.Listener) context.Context { return ctx },
+	handler := func(host string) http.Handler { return counterHTTP(host, calls, ctx.Done()) }
+	var serving chan error
+	if s.attach != nil {
+		detach, err := s.attach(ctx, s.Revision, handler)
+		if err != nil {
+			return err
+		}
+		defer detach()
+		// Release requests waiting for a failed worker before draining them.
+		defer cancel()
+	} else {
+		listener, err := net.Listen("tcp4", "127.0.0.1:"+strconv.Itoa(port))
+		if err != nil {
+			return err
+		}
+		defer listener.Close()
+		host := listener.Addr().String()
+		srv := http.Server{
+			Handler: handler(host), DisableGeneralOptionsHandler: true,
+			ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second,
+			WriteTimeout: 35 * time.Second, IdleTimeout: 30 * time.Second,
+			MaxHeaderBytes: 16384, ErrorLog: log.New(io.Discard, "", 0),
+			BaseContext: func(net.Listener) context.Context { return ctx },
+		}
+		if _, err := fmt.Printf("http://%s/\n", host); err != nil {
+			return err
+		}
+		serving = make(chan error, 1)
+		go func() { serving <- srv.Serve(listener) }()
+		defer srv.Close()
 	}
-	if _, err := fmt.Printf("http://%s/\n", host); err != nil {
-		return err
-	}
-	serving := make(chan error, 1)
-	go func() { serving <- srv.Serve(listener) }()
-	defer srv.Close()
 	for {
 		select {
 		case err := <-serving:
@@ -120,7 +132,7 @@ type counterCall struct {
 	result chan reply
 }
 
-func counterHTTP(host string, calls chan<- counterCall) http.Handler {
+func counterHTTP(host string, calls chan<- counterCall, stopped <-chan struct{}) http.Handler {
 	return protectHTTP(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		line, status := counterFrame(host, r)
 		if status != 0 {
@@ -132,6 +144,9 @@ func counterHTTP(host string, calls chan<- counterCall) http.Handler {
 		defer cancel()
 		select {
 		case calls <- call:
+		case <-stopped:
+			w.WriteHeader(503)
+			return
 		case <-queue.Done():
 			w.WriteHeader(503)
 			return
@@ -139,6 +154,8 @@ func counterHTTP(host string, calls chan<- counterCall) http.Handler {
 		select {
 		case <-r.Context().Done():
 			return
+		case <-stopped:
+			w.WriteHeader(503)
 		case rep := <-call.result:
 			writeReply(w, r.Method, rep, false)
 		}

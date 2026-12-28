@@ -18,7 +18,9 @@ For an edited native inbox or counter, stick with the person's chosen target. Us
 - `--mac` on Apple Silicon: experimental cross-compiler, Linux x86-64 output (about 734 MB).
 - `--vm` on Mac or Linux: local VM, Linux x86-64 output (about 850 MB).
 
-Run the inbox checks after every change, including edits to `app/preview.json`. Use the normal commands: Hum rechecks changed source and can reuse authenticated builds or unchanged ARM64 objects, never a permission check or database. A test theorem is not a test run. Add `--fresh` to `build`, `dev` or `preview` with one of these targets to bypass all build cache reads and writes. Never launch `.hum/bin` or a cache entry to skip a failed check.
+Leave `hum dev` or `hum watch` running with the chosen VM or Mac flag. Saves trigger a rebuild and browser reload at the same address. Wait for the checked update before reporting success. If an update fails, the old app is blocked; correct the error and save again. Each rebuild discards preview accounts and data.
+
+Run the inbox checks after every change, including edits to `app/preview.json`. Hum can reuse authenticated builds or unchanged ARM64 objects, never a permission check or database. A test theorem is not a test run. Add `--fresh` to `build`, `dev`, `watch` or `preview` with one of these targets to bypass all build cache reads and writes. Never launch `.hum/bin` or a cache entry to skip a failed check.
 
 Otherwise run `./hum doctor` and explain the selected build mode before rebuilding. Docker can read the whole project and use the network; keep secrets outside it. `HUM_LOCAL_RATTLE` runs trusted code as the current user, not in a container. Stop if this is unexpected. Without an installed CLI, source projects need Go 1.25+ for the native tools. Do not install software, change Docker settings or connect an external database to get past a missing prerequisite.
 

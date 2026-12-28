@@ -26,7 +26,7 @@ func bundleStarters(stage, command, bundle string) {
 	for _, name := range []string{"audit.sh", "audit.awk"} {
 		copyFile("host", name, filepath.Join(bundle, name))
 	}
-	for _, name := range []string{"starter.go", "emulator.go", "vm.go"} {
+	for _, name := range []string{"starter.go", "emulator.go", "vm.go", "changes.go"} {
 		copyFile("native/portable", name, filepath.Join(command, name))
 	}
 	for _, ext := range []string{"mod", "sum"} {

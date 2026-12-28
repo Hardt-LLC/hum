@@ -4,9 +4,7 @@ Serve HTML and JSON directly from Rattle, without Node.js. Try the [counter](#pr
 
 ## Run the prebuilt board {#prebuilt}
 
-For a database-backed example, use the [Linux CLI with SQLite](platform.html#run).
-
-On a trusted **x86-64-v3 Linux** machine, download the [board executable and licenses](https://github.com/Hardt-LLC/hum/releases/download/v0.1.0-alpha.32/hum-board-linux-amd64.tar.gz) and [SHA256SUMS](https://github.com/Hardt-LLC/hum/releases/download/v0.1.0-alpha.32/SHA256SUMS) into an empty directory. This is the prebuilt archive, not the [editable starter](../hum-native-server.tar.gz). As an unprivileged user, check the archive before extracting it:
+On **x86-64-v3 Linux**, download the [board binary and licenses](https://github.com/Hardt-LLC/hum/releases/download/v0.1.0-alpha.32/hum-board-linux-amd64.tar.gz) and [SHA256SUMS](https://github.com/Hardt-LLC/hum/releases/download/v0.1.0-alpha.32/SHA256SUMS) into an empty directory. As a regular user, verify before extracting:
 
 ```sh
 sha256sum --check --ignore-missing SHA256SUMS &&
@@ -14,9 +12,7 @@ sha256sum --check --ignore-missing SHA256SUMS &&
   HUM_NATIVE_WORKERS=2 ./app serve 4317
 ```
 
-Open `http://127.0.0.1:4317/` and add a task. Visit `/api/tasks/3` to read it as JSON or `/docs` to browse the API. The board accepts anonymous requests on loopback and forgets changes when you stop it with Ctrl-C. Keep the license files with `app`. You do not need Node, Docker or the compiler to run it.
-
-To keep the tasks or sign in across restarts, [give the executable private directories](platform.html#local-storage). No bind mounts or launcher are needed.
+Add a task at `http://127.0.0.1:4317/`. Open `/api/tasks/3` for JSON or `/docs` for the API. Keep the licenses with `app`. The board allows anonymous loopback requests and loses changes on Ctrl+C. To keep data, use [private directories](platform.html#local-storage) or [SQLite](platform.html#run).
 
 ## Build a site without Node.js {#project}
 
@@ -24,7 +20,7 @@ Run `hum new score`, `cd score`, then `hum dev --offline`. Open `http://127.0.0.
 
 For a [private inbox](triage.html#preview), use `hum new --triage inbox`, `cd inbox`, then `hum dev --offline`. Both previews interpret the checked starter, never an old `.hum/bin` build. For edits, [choose a compiler](#vm).
 
-To build the board from a checkout, follow the [Docker prerequisites](index.html#prerequisites):
+To build the [editable board](../hum-native-server.tar.gz) from a checkout, [prepare Docker](index.html#prerequisites):
 
 ```sh
 ./hum new --server ../board
@@ -33,9 +29,9 @@ cd ../board
 ./hum dev
 ```
 
-With the [installed CLI](deployment.html#install), use `hum new`. Open `http://127.0.0.1:4317/`, add a task and read `/api/tasks/3`. Enable [snapshots](#store) to retain edits across restarts.
+With the [installed CLI](deployment.html#install), use `hum new`. Enable [snapshots](#store) to keep tasks. Access is anonymous unless the app requires [machine keys](#keys).
 
-Stop with Ctrl-C. Run `./hum watch` to check changes under `app` and `lib`, then restart on a successful build. A compile error leaves the previous executable serving. `./hum build` compiles without starting HTTP; `./hum serve` runs the last build. Both `dev` and `serve` accept a package and port, for example `./hum serve app 4319`. Keep this experimental service private. Anonymous access is the default unless the app requires [machine keys](#keys).
+Stop with Ctrl+C. In Docker, `./hum watch` rebuilds edits under `app` and `lib`, keeping the old app on failure. `./hum build` compiles only; `./hum serve` runs the last build. Both `dev` and `serve` accept a package and port, e.g. `./hum serve app 4319`.
 
 ```sh
 ./hum check
@@ -75,9 +71,7 @@ hum doctor --mac-native
 hum dev --mac-native
 ```
 
-`hum dev --mac-native` runs a fresh ARM64 worker in the macOS sandbox. Hum handles HTTP and disposable data separately. For an inbox, run `hum preview --mac-native --check` to check permissions without starting a server.
-
-`hum build --mac-native` writes a command-line executable to `.hum/bin/app/app-macos-arm64`. It leaves Linux builds untouched. **Running the file yourself is not sandboxed.** For a trusted counter only, run `.hum/bin/app/app-macos-arm64 --hum-local 4317` and open `http://127.0.0.1:4317/`. Stop with Ctrl+C. For an inbox, use the preview above for sign-in and temporary storage.
+`hum dev --mac-native` runs the app in the macOS sandbox. `hum build --mac-native` saves `.hum/bin/app/app-macos-arm64` separately from Linux builds. **Running the file directly is not sandboxed.** Only for a trusted counter, use `.hum/bin/app/app-macos-arm64 --hum-local 4317`. For inbox sign-in and storage, use `dev`.
 
 **Apple Silicon, Linux app (experimental).** Use `--mac` in place of `--mac-native` for Linux x86-64 output, also without a VM or Rosetta (about 734 MB). Both Mac modes use an [unofficial Rattle compiler port](https://github.com/roscopeco/rattle/tree/5a4ea32c0131410eeeecd852e735c43165920990/port-macos). Rattle checks the same program in both modes, but its proofs do not cover the ARM64 translation or Mac runtime. The compiler itself is not formally verified.
 
@@ -92,11 +86,13 @@ hum doctor --vm
 hum dev --vm
 ```
 
-Edit `app/src/main.rt`, other Rattle modules under `app/src`, or the inbox’s `app/app.css`. Stop with Ctrl+C and rerun the same `dev` command. The Linux modes interpret the new build in preview. Use `hum preview --mac --check` or `hum preview --vm --check` to test inbox permissions, and `hum build --mac` or `hum build --vm` to save `.hum/bin/app/app`.
+**Save to reload.** Leave `hum dev` or `hum watch` running with your compiler flag. Edit `app/src/main.rt`, other modules under `app/src`, or the inbox’s `app/app.css` or `app/preview.json`. Hum checks the latest save and refreshes HTML pages at the same address. Without JavaScript, refresh manually.
 
-**Repeating a build or preview.** Rerun the same command after editing. All three modes check your files and compiler kit every time. Hum can reuse the last build when compiler inputs match. Editing only `app/preview.json` reruns the inbox checks without recompiling. Permissions and preview data always start fresh.
+Each rebuild **clears preview accounts and data** and blocks the old app until checks pass. On failure, fix the error shown in the terminal and save again. If the first build failed, rerun the command. Stop with Ctrl+C.
 
-Both Mac modes recheck changed source, including test code. If the app and its proof are unchanged, Hum can reuse the checked executable. Otherwise `--mac-native` can still reuse unchanged pieces of machine code after Rattle approves the new program.
+For inbox checks alone, run `hum preview --mac-native --check` with your chosen flag. Linux targets interpret the build in preview; `hum build --mac` or `hum build --vm` saves `.hum/bin/app/app`.
+
+Hum rechecks files and the compiler kit before reusing builds. Editing only `app/preview.json` reruns permissions without recompiling. Both Mac modes check changed tests. If the app and proof still match, Hum can reuse the executable. Otherwise `--mac-native` can reuse unchanged ARM64 objects after Rattle approves the new program.
 
 Add `--fresh` to skip all cache reads and writes, for example `hum preview --mac-native --check --fresh`. Delete `~/.local/share/hum/checked-builds` to clear saved builds and ARM64 objects.
 

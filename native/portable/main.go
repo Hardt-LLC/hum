@@ -76,7 +76,8 @@ func run(args []string) error {
 			fmt.Println("Edited counter or inbox: hum toolchain install --vm | hum doctor --vm")
 			fmt.Println("Local VM: hum build --vm | hum dev --vm | hum preview --vm [--check] (Triage)")
 			fmt.Println("Apple Silicon (experimental): use --mac-native for macOS ARM64 or --mac for Linux x86-64 in place of --vm")
-			fmt.Println("VM and Mac: add --fresh to build, dev or preview to skip reading and writing the build cache")
+			fmt.Println("VM and Mac: dev and watch rebuild on save and reload browser pages. Each rebuild resets preview data and accounts.")
+			fmt.Println("Add --fresh to build, dev, watch or preview to skip reading and writing the build cache")
 			fmt.Println("Extract bundled runtime notices: hum licenses DIRECTORY")
 		}
 	case slices.Equal(args, []string{"--version"}):

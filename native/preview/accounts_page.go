@@ -6,7 +6,7 @@ import (
 )
 
 var accountPage = template.Must(template.New("account").Parse(`<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Account · Hum</title><link rel="stylesheet" href="/app.css"></head><body>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Account · Hum</title><link rel="stylesheet" href="/app.css">{{.Reload}}</head><body>
 <main class="access">
 {{if eq .Page "account"}}<header><small>Hum / Private server</small></header>
 <h1>Your session</h1><p>Signed in as {{.Username}}</p>
@@ -23,6 +23,10 @@ var accountPage = template.Must(template.New("account").Parse(`<!doctype html>
 
 func renderAccount(w http.ResponseWriter, status int, page, username, message string) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	tag := reloadTag(w)
 	w.WriteHeader(status)
-	accountPage.Execute(w, struct{ Page, Username, Message string }{page, username, message})
+	accountPage.Execute(w, struct {
+		Page, Username, Message string
+		Reload                  template.HTML
+	}{page, username, message, tag})
 }
