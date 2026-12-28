@@ -12,7 +12,7 @@ tests native-control.py audit.test.mjs
 tests serve.mjs native-cli.sh auth.test.mjs browser.test.mjs catalog.test.mjs export.test.mjs fieldnotes.test.mjs files.test.mjs gateway.test.mjs generate.test.mjs http.test.mjs ledger.test.mjs live.test.mjs new.test.mjs operations.test.mjs policy.test.mjs release.test.mjs security.test.mjs tools.test.mjs service.test.mjs site.test.mjs site-downloads.test.mjs sql.test.mjs state.test.mjs store.test.mjs streams.test.mjs watch.test.mjs dispatch.test.mjs identity.test.mjs jobs.test.mjs native.test.mjs postgres.test.mjs redis.test.mjs package.test.mjs pg-tunnel.test.mjs relay-browser.test.mjs s3.test.mjs triage-browser.test.mjs visits.test.mjs oncall-browser.test.mjs generate-native.test.mjs native-live.test.mjs native-login.test.mjs native-sqlite.test.mjs native-objects.test.mjs native-models.sh
 site build.mjs build.sh dispatch.html dispatch.js dispatch-worker.js BUILD.bazel source.files assets.files
 site/publisher main.go archives.go cli.go demos.go starters.go guest.go main_test.go
-native/portable main.go setup.go build.go install.sh starter.go emulator.go vm.go changes.go cli.mod cli.sum
+native/portable main.go setup.go build.go install.sh starter.go emulator.go vm.go changes.go doctor.go cli.mod cli.sum
 native/packages packages_test.go source_test.go
 native/preview accounts_test.go checks_test.go samples_test.go worker_test.go counter.go counter_test.go watch.go reload.go watch_test.go
 native/relay go.mod relay.go
@@ -30,7 +30,7 @@ native/cli backup.go backup_test.go dev.go dev_diagnostics.go dev_process.go dev
 native/edge go.mod go.sum main.go gateway.go gateway_test.go failover.go failover_test.go tls.go tls_test.go
 native/edge/identity service.go store.go oidc.go page.go style.css identity_test.go oidc_test.go
 native/edge/objects store.go input.go local.go fs_linux.go fs_darwin.go s3.go store_test.go s3_test.go
-native/cli doctor.go workflow_test.go
+native/cli doctor.go report.go workflow_test.go
 native package.sh
 tests native-platform.sh native-platform-browser.mjs native-failover.sh native-dev.sh roster.test.mjs
 site/src main.rt home.rt docs.rt book.rt prose.rt listing.rt

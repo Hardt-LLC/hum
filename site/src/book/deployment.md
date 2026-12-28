@@ -53,6 +53,9 @@ Open `http://127.0.0.1:4317/` and [add a task](native.html#board). Stop with Ctr
 
 Run these commands in the project folder. The default is `app` in a starter. In the framework checkout, `dev`, `watch`, `build`, `check` and `serve` default to the native counter. Use `./hum dev examples/desk` for the hosted checklist. Check the [prerequisites](index.html#prerequisites) before the first build.
 
+`hum doctor --json`
+: Ask your agent to run this in the project if `hum dev` won't start. It checks the selected preview or regular build environment without building the app or installing tools. `mode` identifies the target; `code` and `message` explain the first blocker. `next` lists suggested arguments, not a script. Ask before an install (`requiresApproval: true`). An empty list means review the result, not switch builders. Exit 0 with `ok: true` means the prerequisites passed, 1 means blocked, 2 means invalid options. Run the app checks separately.
+
 `./hum doctor`
 : Check the tools and actual build mode without pulling an image or connecting to your database. The default Docker build can access the network, read the whole workspace and write to the build cache. Keep secrets outside the project. A manually configured local compiler runs as your user. Use `hum doctor --native` to check a native build environment. To verify a [local compiler kit](native.html#vm), run `hum doctor` with its flag: `--mac-native`, `--mac` or `--vm`.
 `./hum preview`

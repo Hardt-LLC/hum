@@ -165,7 +165,17 @@ func previewProject(name string) bool {
 	return err == nil && sameFile(root, "app/BUILD.bazel", bytes.NewReader(target), int64(len(target)), nil)
 }
 
+func starterName() string {
+	if _, err := os.Lstat("host/preview.sh"); err == nil {
+		return "native-triage"
+	}
+	return "native"
+}
+
 func runStarter(args []string) (bool, error) {
+	if args[0] == "doctor" && slices.Contains(args[1:], "--json") {
+		return diagnosePreview(args[1:])
+	}
 	mode := ""
 	fresh := false
 	for _, arg := range args[1:] {
@@ -250,10 +260,7 @@ func runStarter(args []string) (bool, error) {
 		return false, nil
 	}
 
-	name := "native"
-	if _, err := os.Lstat("host/preview.sh"); err == nil {
-		name = "native-triage"
-	}
+	name := starterName()
 	plain := unconfigured()
 	automatic := mode == "" && args[0] != "build" && plain && previewProject(name)
 	var suggested string

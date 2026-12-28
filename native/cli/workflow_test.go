@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -173,7 +174,7 @@ func TestDoctorReportsIndependentFailuresWithoutSecrets(t *testing.T) {
 	t.Setenv("PATH", "/"+secret)
 	t.Setenv("HUM_NATIVE_KEYS", "/"+secret)
 	var report bytes.Buffer
-	err := doctor(&report)
+	err := doctor(&report, false)
 	if err == nil {
 		t.Fatal("reported missing project and tools as healthy")
 	}
@@ -183,5 +184,17 @@ func TestDoctorReportsIndependentFailuresWithoutSecrets(t *testing.T) {
 	}
 	if strings.Contains(text, secret) || !strings.Contains(text, "HUM_LOCAL_RATTLE") || !strings.Contains(text, "Bazel") || !strings.Contains(text, "project") {
 		t.Fatalf("unsafe or unactionable report: %q", text)
+	}
+	report.Reset()
+	err = doctor(&report, true)
+	var result struct {
+		OK                  bool
+		Mode, Code, Message string
+		Next                []string
+	}
+	if !errors.Is(err, errDiagnosis) || json.Unmarshal(report.Bytes(), &result) != nil ||
+		result.OK || result.Mode != "local" || result.Code != "project_inputs" ||
+		result.Message == "" || len(result.Next) != 0 || strings.Contains(report.String(), secret) {
+		t.Fatalf("unsafe or misleading preflight: %v %s", err, report.String())
 	}
 }

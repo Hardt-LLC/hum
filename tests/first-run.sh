@@ -22,6 +22,28 @@ run hum new counter
 run hum licenses notices
 test -s notices/rattle-licenses.tar.gz && test -s notices/elf-license.txt
 cd inbox
+# Keep this runnable with only Bash and the installed CLI on PATH.
+diagnose() {
+    local status=$1 code=$2 got=0
+    shift 2
+    run "$@" >"$work/report" 2>"$work/error" || got=$?
+    test "$got" = "$status"
+    test ! -s "$work/error"
+    test "$(wc -l <"$work/report")" -eq 1
+    grep -Fq "\"code\":\"$code\"" "$work/report"
+    if grep -Fq -e "$work" -e private-value "$work/report"; then exit 1; fi
+}
+diagnose 0 ready ./hum doctor --json
+grep -Fq '"next":["hum","preview","--offline","--check"]' "$work/report"
+diagnose 2 usage hum doctor --vm --json --mac
+diagnose 2 usage hum doctor --json --json
+diagnose 2 usage hum doctor --json --from private-value
+diagnose 1 configured HUM_NATIVE_KEYS=private-value hum doctor --json --offline
+diagnose 1 build_conflict HUM_LOCAL_RATTLE=private-value HUM_BUILD_MODE=docker hum doctor --json
+printf 'echo private-value > "%s/hook"\n' "$work" >"$work/unsafe-hook"
+diagnose 1 tar_missing BASH_ENV="$work/unsafe-hook" hum doctor --native --json
+test ! -e "$work/hook"
+test ! -e "$work/.local"
 run ./hum preview --offline --check > "$work/result.json"
 grep -q '"ok":true' "$work/result.json"
 grep -q '"workspaceWrites":\["' "$work/result.json"
@@ -51,6 +73,19 @@ cp app/src/main.rt "$work/original.rt"
 cp hum "$work/launcher"
 printf '\n// local change\n' >> app/src/main.rt
 printf '#!/bin/sh\necho called > ../invoked\nexit 1\n' > hum
+diagnose 1 offline_mismatch hum doctor --offline --json
+status=0
+run hum doctor --json >"$work/report" 2>"$work/error" || status=$?
+test "$status" = 1 && test ! -s "$work/error" && test ! -e "$work/invoked" || exit 1
+case $(<"$work/report") in
+    *'"code":"compiler_missing"'*)
+        grep -Eq '"next":\["hum","toolchain","install","--(vm|mac-native)"\]' "$work/report"
+        grep -Fq '"requiresApproval":true' "$work/report" ;;
+    *'"code":"vm_runner_missing"'*|*'"code":"unprivileged_user_required"'*)
+        grep -Fq '"next":[]' "$work/report" ;;
+    *) echo 'Expected an actionable missing compiler or prerequisite.' >&2; exit 1 ;;
+esac
+test ! -e "$work/.local"
 for command in dev watch 'preview --check'; do
     if run hum $command >"$work/output" 2>"$work/error"; then exit 1; fi
     test ! -s "$work/output" && test ! -e "$work/invoked" || exit 1
@@ -102,6 +137,8 @@ vmrefuse hum preview --vm --check
 rm app/src/pages.rt
 mv app/src/other.rt app/src/pages.rt
 printf '\n// edit\n' >> lib/hum/src/lib.rt
+diagnose 1 preview_inputs hum doctor --json
+grep -Fq '"next":[]' "$work/report"
 refuse hum preview --offline --check
 vmrefuse hum preview --vm --check
 # A library change cannot silently switch a private preview to the project
@@ -112,6 +149,11 @@ grep -q 'No other builder was started' "$work/error"
 if run HUM_BUILD_MODE=docker hum preview --check > "$work/output" 2> "$work/error"; then exit 1; fi
 grep -q 'preview stopped at audit' "$work/error"
 cd ../counter
+diagnose 0 ready hum doctor --json
+grep -Fq '"next":["hum","dev","--offline"]' "$work/report"
+printf 'private-value' > hum-packages.lock
+diagnose 1 packages_invalid hum doctor --json --native
+rm hum-packages.lock
 refuse hum preview --offline --check
 printf '#!/bin/sh\nexit 0\n' > hum
 refuse hum dev --offline

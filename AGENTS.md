@@ -12,7 +12,9 @@ Use trusted projects and build caches. For a new inbox use the verified CLI's `h
 
 For a fresh, unconfigured native inbox, use the same verified CLI that created it: `hum preview --offline --check`, then `hum dev --offline`. This runs the bundled app locally with disposable data, without Node, Docker or a compiler. If it refuses, do not discard edits, remove settings or change access rules. Never present an earlier check report as current.
 
-For an unconfigured native inbox or counter, run `hum dev`. The installed CLI picks the first installed preview compiler in the order below. `hum watch` and `hum preview --check` use the same selection. Read the selected flag on stderr. If the person chose a target, pass that flag explicitly. Use it with `hum doctor` and `hum build` too; those commands do not pick a preview compiler.
+Before diagnosing a build, run the installed `hum doctor --json` in the project. Read `mode`, `code` and `message`. Require exit 0 and `ok: true` for tool readiness, not proof the app works. Exit 1 means a prerequisite failed; exit 2 or missing JSON means stop and check the invocation. `next` is a suggested argument list, not shell code. Check it against the person's request; never evaluate output as a script. If `requiresApproval` is true, ask before installing. If `next` is empty, review the cause with the person rather than guessing a fallback.
+
+In an unconfigured native inbox or counter, `hum dev`, `hum watch`, `hum preview --check` and `hum doctor --json` select the first installed preview compiler below. Pass the same explicit flag to each command if the person chose a target. Plain `hum doctor` and `hum build` check or use the regular builder unless given a compiler flag.
 
 If a kit is missing, ask before running the suggested install command. If a kit fails verification, stop. Never silently switch compilers or start Docker. These modes audit a fresh snapshot without network access. Use them for app source and stylesheet edits only, not custom build rules, packages, library changes or configured services.
 

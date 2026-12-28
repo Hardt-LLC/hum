@@ -17,12 +17,18 @@ const nativeBuildBoundary = "Build mode: local Linux only. Build code runs as yo
 
 // Do not run project code, open credentials or print arbitrary environment
 // values, filenames or subprocess diagnostics in a shareable preflight.
-func doctor(out io.Writer) error {
-	failed := false
-	_, writeErr := fmt.Fprintln(out, nativeBuildBoundary)
-	check := func(ok bool, label, remedy string) {
-		if !ok {
-			failed = true
+func doctor(out io.Writer, machine bool) error {
+	var writeErr error
+	if !machine {
+		_, writeErr = fmt.Fprintln(out, nativeBuildBoundary)
+	}
+	code, message := "ready", "Local Linux prerequisites passed. Build code runs as your account."
+	check := func(ok bool, id, label, remedy string) {
+		if !ok && code == "ready" {
+			code, message = id, label+": "+remedy
+		}
+		if machine {
+			return
 		}
 		if writeErr == nil {
 			if ok {
@@ -33,14 +39,14 @@ func doctor(out io.Writer) error {
 		}
 	}
 	check(nonemptyInputs("MODULE.bazel", "app/BUILD.bazel", "app/src/main.rt", "lib/hum/BUILD.bazel") == nil,
-		"native project inputs", "run inside the generated project root; restore missing project sources")
-	check(packages.Verify() == nil, "local dependencies", "run hum package status and review changed inputs before restoring")
+		"project_inputs", "native project inputs", "run inside the generated project root; restore missing project sources")
+	check(packages.Verify() == nil, "packages_invalid", "local dependencies", "run hum package status and review changed inputs before restoring")
 	_, err := exec.LookPath("bazel")
-	check(err == nil, "Bazel", "install the project's pinned Bazel on PATH")
+	check(err == nil, "bazel_unavailable", "Bazel", "install the project's pinned Bazel on PATH")
 	rattle := os.Getenv("HUM_LOCAL_RATTLE")
-	check(localToolchain(rattle) == nil, "local Rattle toolchain", "on Linux x86-64, set HUM_LOCAL_RATTLE to the trusted absolute checkout with build/rattle and build/checked")
+	check(localToolchain(rattle) == nil, "local_unavailable", "local Rattle toolchain", "on Linux x86-64, set HUM_LOCAL_RATTLE to the trusted absolute checkout with build/rattle and build/checked")
 	check(filepath.IsAbs(rattle) && nonemptyInputs("LICENSE", filepath.Join(rattle, "../LICENSE"), filepath.Join(rattle, "../NOTICE"), filepath.Join(rattle, "build/notices/README.md")) == nil,
-		"deployment licenses", "restore the project LICENSE and the pinned Rattle source and bootstrap notices before packing")
+		"licenses_missing", "deployment licenses", "restore the project LICENSE and the pinned Rattle source and bootstrap notices before packing")
 	for _, key := range []string{"HUM_NATIVE_KEYS", "HUM_NATIVE_SQLITE"} {
 		if name, set := os.LookupEnv(key); set {
 			dir := key == "HUM_NATIVE_SQLITE"
@@ -48,13 +54,16 @@ func doctor(out io.Writer) error {
 			if dir {
 				remedy = "use an absolute, caller-owned 0700 directory, or unset the variable"
 			}
-			check(privatePath(name, dir) == nil, key+" path", remedy)
+			check(privatePath(name, dir) == nil, "private_path", key+" path", remedy)
 		}
 	}
 	if writeErr != nil {
 		return writeErr
 	}
-	if failed {
+	if machine {
+		return writeDiagnosis(out, "local", code, message)
+	}
+	if code != "ready" {
 		return errors.New("development preflight failed; correct the checks above and rerun hum doctor")
 	}
 	return nil
