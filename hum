@@ -47,12 +47,12 @@ fi
 cd -- "$root"
 if [[ ${1:-} = package ]]; then exec bash host/tools.sh "$@"; fi
 for option in "$@"; do
-    if [[ $option = --vm ]]; then
+    if [[ $option = --vm || $option = --mac ]]; then
         if [[ $native_project = true && -z ${HUM_CLI+x} && ( $1 = build || $1 = doctor || $1 = dev || $1 = preview ) ]]; then
             cli=$(type -P hum || :)
             if [[ $cli = /* && -x $cli && ! $cli -ef ./hum ]]; then exec "$cli" "$@"; fi
         fi
-        echo 'VM mode requires an installed Hum CLI and a native counter or inbox. No other builder was started.' >&2
+        echo 'VM and Mac modes require an installed Hum CLI and a native counter or inbox. No other builder was started.' >&2
         exit 2
     fi
 done

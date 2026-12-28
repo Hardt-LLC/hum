@@ -11,6 +11,8 @@ import (
 	"runtime"
 	"syscall"
 	"time"
+
+	"hum/toolchain/internal/proof"
 )
 
 const (
@@ -91,7 +93,7 @@ func runStage(i int, args []string, id int) error {
 		Chroot:     jail,
 		Credential: &syscall.Credential{Uid: uint32(id), Gid: uint32(id), Groups: []uint32{}},
 	}
-	var log diagnostic
+	var log proof.Diagnostic
 	cmd.Stdout, cmd.Stderr = &log, &log
 	cmd.WaitDelay = 2 * time.Second
 	err := cmd.Run()
@@ -102,18 +104,17 @@ func runStage(i int, args []string, id int) error {
 		return nil
 	}
 	if ctx.Err() != nil {
-		return safeMessage(stages[i].label + ": compiler timed out")
+		return safeMessage(proof.Stages[i].Label + ": compiler timed out")
 	}
 	var exit *exec.ExitError
 	if !errors.As(err, &exit) {
-		return failure("starting "+stages[i].label, err)
+		return failure("starting "+proof.Stages[i].Label, err)
 	}
-	log.finishLine()
 	status := fmt.Sprintf("exit %d", exit.ExitCode())
 	if ws, ok := exit.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
 		status = fmt.Sprintf("signal %d", ws.Signal())
 	}
-	return safeMessage(stages[i].label + " (" + status + ")" + log.kind + log.location)
+	return safeMessage(proof.Stages[i].Label + " (" + status + ")" + log.Summary())
 }
 
 func privateDir(p string, id int) error {
@@ -123,7 +124,7 @@ func privateDir(p string, id int) error {
 	return os.Chown(p, id, id)
 }
 
-func compile() error {
+func compile(files *proofFiles, disk *os.File) error {
 	data, err := os.ReadFile(work + "/plan.json")
 	if err != nil {
 		return failure("reading proof plan", err)
@@ -132,11 +133,11 @@ func compile() error {
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return failure("reading optimization marker", err)
 	}
-	commands, err := parsePlan(data, err == nil)
+	commands, err := proof.Parse(data, err == nil)
 	if err != nil {
 		return safeMessage("invalid proof plan")
 	}
-	dir := work + "/" + appOut
+	dir := work + "/" + proof.AppOut
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return failure("creating output directory", err)
 	}
@@ -146,13 +147,18 @@ func compile() error {
 	}
 	sealed := make(map[string]bool)
 	for i, args := range commands {
-		s := stages[i]
+		s := proof.Stages[i]
+		if s.Verb == "verdict" {
+			if err := files.forVerdict(disk); err != nil {
+				return failure("loading verdict proofs", err)
+			}
+		}
 		id := 1000 + i
 		if err := privateDir(jail+"/tmp", id); err != nil {
 			return failure("creating compiler scratch directory", err)
 		}
 		// Bazel creates declared tree artifact directories before exec.
-		cache := dir + "/" + s.product + ".cache"
+		cache := dir + "/" + s.Product + ".cache"
 		if i != 0 {
 			if err := privateDir(cache, id); err != nil {
 				return failure("creating proof cache", err)
@@ -170,7 +176,7 @@ func compile() error {
 				return failure("removing proof cache", err)
 			}
 		}
-		products := []string{s.product}
+		products := []string{s.Product}
 		if i == 0 {
 			products = append(products, "app.rtg")
 		}
@@ -178,7 +184,7 @@ func compile() error {
 			p := filepath.Join(dir, name)
 			f, err := os.Lstat(p)
 			if err != nil || !f.Mode().IsRegular() || f.Sys().(*syscall.Stat_t).Nlink != 1 {
-				return safeMessage(s.label + ": missing or invalid compiler output")
+				return safeMessage(s.Label + ": missing or invalid compiler output")
 			}
 			if err := os.Chown(p, 0, 0); err != nil {
 				return failure("sealing compiler output", err)
@@ -194,7 +200,7 @@ func compile() error {
 		}
 		for _, entry := range entries {
 			if !sealed[entry.Name()] {
-				return safeMessage(s.label + ": unexpected compiler output")
+				return safeMessage(s.Label + ": unexpected compiler output")
 			}
 		}
 	}

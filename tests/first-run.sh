@@ -41,6 +41,18 @@ vmrefuse HUM_BUILD_MODE=docker hum preview --check --vm
 vmrefuse hum preview --check --vm --vm
 vmrefuse hum build --vm --unproved
 vmrefuse hum watch app --vm
+vmrefuse hum dev --vm --mac
+refuse hum build --offline --mac
+for command in 'watch app --mac' 'build --mac --unproved' 'preview --mac --mac' 'doctor --mac --from /'; do
+    if run hum $command >"$work/output" 2>"$work/error"; then exit 1; fi
+    test ! -s "$work/output"
+    grep -qi 'mac' "$work/error"
+done
+if run HUM_NATIVE_KEYS=keys hum dev --mac >"$work/output" 2>"$work/error"; then exit 1; fi
+grep -qi 'unconfigured' "$work/error"
+if run ./hum preview --mac --check >"$work/output" 2>"$work/error"; then exit 1; fi
+test ! -s "$work/output"
+grep -q 'cannot use Mac compiler' "$work/error"
 # A missing kit must be the reason this valid starter fails. A stale library
 # pin or accidental dependence on the project launcher is not equivalent.
 if run hum preview --vm --check >"$work/output" 2>"$work/error"; then exit 1; fi

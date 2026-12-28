@@ -48,7 +48,7 @@ Keep sign-in on. Ask: “Explain what failed without showing private data. Fix t
 
 The verified CLI includes checked copies of the counter and private inbox. In a fresh, unconfigured project, `hum dev` uses the matching copy. `hum dev --offline` refuses to build if the project doesn’t match. `hum preview --offline --check` checks the inbox without leaving a server running.
 
-**Editing the inbox or counter without Docker?** [Prepare a local VM](native.html#vm) once with `hum toolchain install --vm`. After a change, run `hum dev --vm`. The app is compiled on your machine, with no network access during the build. Ask your agent to check `hum doctor --vm` before installing anything.
+**Editing the inbox or counter without Docker?** [Choose a local compiler](native.html#vm). The experimental Apple Silicon option (`--mac`) needs no VM or Rosetta. The VM option (`--vm`) works on Mac and Linux. Ask your agent to check `hum doctor` with your chosen flag before installing anything.
 
 Other starters, packages, framework changes and configured services need a regular build. Ask your agent to run `./hum doctor` first. The default build needs:
 

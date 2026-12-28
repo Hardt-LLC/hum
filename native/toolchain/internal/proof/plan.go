@@ -1,4 +1,5 @@
-package main
+// Package proof defines the same four checked Rattle actions for each host.
+package proof
 
 import (
 	"encoding/json"
@@ -9,8 +10,38 @@ import (
 	"strings"
 )
 
-var stages = [...]struct {
-	label, verb, product string
+const (
+	Bin      = "bazel-out/k8-fastbuild/bin"
+	Compiler = Bin + "/external/rattle+/rattle"
+	AppOut   = Bin + "/app"
+	MaxPlan  = 1 << 20
+)
+
+var trees = [...]string{"external", Bin + "/external", Bin + "/lib/hum", "lib/hum", "licenses"}
+
+func Allowed(name string, dir, source bool) bool {
+	if name == "." || !fs.ValidPath(name) || strings.ContainsAny(name, "\\\x00") {
+		return false
+	}
+	under := func(tree string) bool {
+		return strings.HasPrefix(name, tree+"/") || dir && (name == tree || strings.HasPrefix(tree, name+"/"))
+	}
+	if source {
+		return under("app/src") || !dir && name == "hum.o3"
+	}
+	if !dir && (name == "plan.json" || name == "library.sha256") {
+		return true
+	}
+	for _, tree := range trees {
+		if under(tree) {
+			return true
+		}
+	}
+	return false
+}
+
+var Stages = [...]struct {
+	Label, Verb, Product string
 }{
 	{"bodies", "bodies", "app.rtb"},
 	{"test theorem", "theorem", "app.tests.theorem"},
@@ -22,14 +53,14 @@ var invalidPlan = errors.New("invalid proof plan")
 
 // The host pins the complete kit. Still restrict its entry points, option
 // vocabulary, and outputs: no shell, test executable or unproved variant.
-func parsePlan(data []byte, optimize bool) ([][]string, error) {
+func Parse(data []byte, optimize bool) ([][]string, error) {
 	var commands [][]string
-	if err := json.Unmarshal(data, &commands); err != nil || len(commands) != len(stages) {
+	if err := json.Unmarshal(data, &commands); err != nil || len(commands) != len(Stages) {
 		return nil, invalidPlan
 	}
-	for i, stage := range stages {
+	for i, stage := range Stages {
 		args := commands[i]
-		if len(args) < 2 || args[0] != compiler || args[1] != stage.verb {
+		if len(args) < 2 || args[0] != Compiler || args[1] != stage.Verb {
 			return nil, invalidPlan
 		}
 		var crate, output, export, tests, source, bodies, proof bool
@@ -43,18 +74,18 @@ func parsePlan(data []byte, optimize bool) ([][]string, error) {
 				tests = true
 				continue
 			case "--untracked":
-				if stage.verb != "theorem" {
+				if stage.Verb != "theorem" {
 					return nil, invalidPlan
 				}
 				continue
 			}
 			if !strings.HasPrefix(opt, "-") {
 				switch {
-				case opt == "app/src/main.rt" && stage.verb != "verdict":
+				case opt == "app/src/main.rt" && stage.Verb != "verdict":
 					source = true
-				case opt == appOut+"/app.theorem" && stage.verb == "verdict":
+				case opt == AppOut+"/app.theorem" && stage.Verb == "verdict":
 					proof = true
-				case stage.verb == "verdict" && allowedEntry(opt, false, false):
+				case stage.Verb == "verdict" && Allowed(opt, false, false):
 				default:
 					return nil, invalidPlan
 				}
@@ -67,12 +98,12 @@ func parsePlan(data []byte, optimize bool) ([][]string, error) {
 			v := args[j]
 			switch opt {
 			case "--output":
-				if output || v != appOut+"/"+stage.product {
+				if output || v != AppOut+"/"+stage.Product {
 					return nil, invalidPlan
 				}
 				output = true
 			case "--export-output":
-				if export || i != 0 || v != appOut+"/app.rtg" {
+				if export || i != 0 || v != AppOut+"/app.rtg" {
 					return nil, invalidPlan
 				}
 				export = true
@@ -92,9 +123,9 @@ func parsePlan(data []byte, optimize bool) ([][]string, error) {
 					return nil, invalidPlan
 				}
 			case "--bodies", "--logic-hashes", "--checked-logic", "--codegen-interface", "--interface", "--contracts":
-				if opt == "--bodies" && i == 3 && v == appOut+"/app.rtb" {
+				if opt == "--bodies" && i == 3 && v == AppOut+"/app.rtb" {
 					bodies = true
-				} else if !allowedEntry(v, false, false) {
+				} else if !Allowed(v, false, false) {
 					return nil, invalidPlan
 				}
 			default:

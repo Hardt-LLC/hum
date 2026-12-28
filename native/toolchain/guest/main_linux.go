@@ -14,6 +14,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"hum/toolchain/internal/proof"
 )
 
 const (
@@ -64,13 +66,13 @@ func disksReady() error {
 	}
 }
 
-func load(path string, source bool) error {
-	f, err := os.Open(path)
+func loadSources() error {
+	f, err := os.Open("/dev/vdb")
 	if err != nil {
 		return err
 	}
 	defer f.Close()
-	return unpack(work, f, source)
+	return unpack(work, f, nil)
 }
 
 func record(magic string, r io.Reader, n int64) error {
@@ -105,7 +107,7 @@ func record(magic string, r io.Reader, n int64) error {
 }
 
 func deliver() error {
-	f, err := os.Open(work + "/" + appOut + "/app.verdict")
+	f, err := os.Open(work + "/" + proof.AppOut + "/app.verdict")
 	if err != nil {
 		return failure("opening verdict", err)
 	}
@@ -144,13 +146,19 @@ func boot() error {
 	if err := setupJail(); err != nil {
 		return failure("preparing compiler filesystem", err)
 	}
-	if err := load("/dev/vda", false); err != nil {
+	disk, err := os.Open("/dev/vda")
+	if err != nil {
+		return failure("opening compiler disk", err)
+	}
+	defer disk.Close()
+	var files proofFiles
+	if err := unpack(work, disk, &files); err != nil {
 		return failure("loading compiler kit", err)
 	}
-	if err := load("/dev/vdb", true); err != nil {
+	if err := loadSources(); err != nil {
 		return failure("loading application sources", err)
 	}
-	if err := compile(); err != nil {
+	if err := compile(&files, disk); err != nil {
 		return err
 	}
 	return deliver()
