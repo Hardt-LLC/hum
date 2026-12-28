@@ -4,6 +4,11 @@
 set -euo pipefail
 [[ $GITHUB_EVENT_NAME == push && $GITHUB_REF == refs/heads/main && $1 =~ ^[0-9a-f]{40}$ ]] || exit 1
 repo="repos/$GITHUB_REPOSITORY"
+case $2 in
+    full) required='["board","build","models","platform","runtime","scope","starters"]' ;;
+    distribution) required='["build","models","platform","scope","starters"]' ;;
+    *) exit 1 ;;
+esac
 
 # GitHub drops the PR association from completed runs after a squash merge.
 pull=$(gh api "$repo/commits/$GITHUB_SHA/pulls?per_page=2" | jq -er '
@@ -29,9 +34,10 @@ read -r id attempt <<< "$run"
 
 # The run's head_sha identifies the branch tip. The scope step records the
 # synthetic merge that checkout actually tested, including the base at the time.
-tested=$(gh api "$repo/actions/runs/$id/attempts/$attempt/jobs" | jq -er --arg pr "$number" '
+tested=$(gh api "$repo/actions/runs/$id/attempts/$attempt/jobs" | jq -er --arg pr "$number" --argjson required "$required" '
     select(.total_count == (.jobs | length)) | .jobs |
-    select([.[] | select(.conclusion == "success") | .name] | sort == ["board","build","models","platform","scope","starters"]) |
+    select(all(.[]; .conclusion == "success" or .conclusion == "skipped")) |
+    select([.[] | select(.conclusion == "success") | .name] | sort == $required) |
     .[] | select(.name == "scope") | .steps[] | select(.conclusion == "success") |
     .name | capture("^Select checks for refs/pull/\($pr)/merge at (?<sha>[0-9a-f]{40})$").sha')
 [[ $tested =~ ^[0-9a-f]{40}$ ]] || exit 1

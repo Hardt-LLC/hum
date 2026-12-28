@@ -162,7 +162,7 @@ usage() {
         echo 'Generate related APIs: ./hum generate models <name> <schema.json> [--native] [--admin] [--ci] [--dry-run]' >&2
         echo 'Plan model changes: ./hum generate models <name> <schema.json> --update [--native | --previous old.json] [--check] [--plan-json]' >&2
         echo 'Apply model changes: ./hum generate models <name> <schema.json> --update [--native | --previous old.json] --apply' >&2
-        if [[ -f site/build.sh ]]; then echo 'Focused repository checks: ./hum test {native|hosted|bench|http [--no-build]|site}' >&2; fi
+        if [[ -f site/build.sh ]]; then echo 'Focused repository checks: ./hum test {native|hosted [--build-only|--no-build]|bench|http [--no-build]|site}' >&2; fi
     fi
     echo 'Check an app: ./hum fmt [package] [--check] | ./hum check [package] | ./hum openapi [package] | ./hum routes [package] [--json]' >&2
     echo 'Manage an app: ./hum doctor [--json] | ./hum add {postgres|identity|websocket|redis|s3} ... | ./hum migrate [package] [--status|--check|--plan|--manifest]' >&2
@@ -488,17 +488,20 @@ case "$command" in
         if [[ $command = routes ]]; then exec node host/openapi.mjs "$package" --routes "${@:3}"; fi
         exec node host/openapi.mjs "$package" ;;
     test)
+        hosted_phase=all
         if [[ $# = 1 && $default != app && -f tests/native-tools.sh ]]; then
             bash tests/native-tools.sh
             build test examples/native examples/triage examples/fieldnotes
             exit
         fi
         if [[ $# -ge 2 && $default != app && -f site/build.sh ]]; then
-            [[ $# = 2 || ( $# = 3 && $2 = http && $3 = --no-build ) ]] || usage
+            [[ $# = 2 || ( $# = 3 && ( ( $2 = http && $3 = --no-build ) ||
+                ( $2 = hosted && ( $3 = --build-only || $3 = --no-build ) ) ) ) ]] || usage
             case $2 in
                 native)
                     exec bash tests/native-tools.sh ;;
                 hosted)
+                    if [[ $# = 3 ]]; then hosted_phase=$3; fi
                     set -- test ;;
                 bench)
                     GO111MODULE=off go test ./bench/http/client
@@ -539,7 +542,26 @@ case "$command" in
             if (( ${#tests[@]} )); then exec node --test "${tests[@]}"; fi
             exit 0
         fi
-        build test examples/desk examples/counter examples/server examples/api examples/ledger examples/gateway examples/native examples/dispatch examples/jobs examples/catalog examples/fieldnotes examples/relay examples/triage examples/oncall examples/roster site bench/routes bench/service/app bench/service/codec bench/batch/app bench/reliability/app
+        # Keep one target list for the combined check and both CI phases.
+        targets=(examples/{desk,counter,server,api,ledger,gateway,native,dispatch,jobs,catalog,fieldnotes,relay,triage,oncall,roster}
+            site bench/{routes,service/app,service/codec,batch/app,reliability/app})
+        if [[ $hosted_phase = --no-build ]]; then
+            echo 'Testing existing executables only. This does not verify changes to Rattle sources.' >&2
+            if [[ ! -s $out/rattle-licenses.tar.gz || -L $out/rattle-licenses.tar.gz || ! -f $out/rattle-licenses.tar.gz ]]; then
+                echo 'Missing compiler notices. Run ./hum test hosted --build-only first.' >&2
+                exit 1
+            fi
+            for target in "${targets[@]}"; do
+                app=$out/$target/${target##*/}
+                if [[ ! -f $app || -L $app || ! -s $app || ! -x $app ]]; then
+                    echo "Missing executable for $target. Run ./hum test hosted --build-only first." >&2
+                    exit 1
+                fi
+            done
+        else
+            build test "${targets[@]}"
+            if [[ $hosted_phase = --build-only ]]; then exit 0; fi
+        fi
         exec node --test bench/batch/driver.test.mjs bench/service/{client,diagnose,regression}.test.mjs tests/{audit,auth,board,catalog,dispatch,fieldnotes,files,gateway,generate,generate-native,http,identity,jobs,ledger,live,native,native-live,native-login,native-sqlite,native-objects,new,oncall,operations,package,pg-tunnel,policy,postgres,records,redis,relay,s3,security,service,sql,state,store,streams,tools,triage,watch}.test.mjs ;;
     watch)
         [[ $# -le 3 ]] || usage
