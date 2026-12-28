@@ -61,14 +61,15 @@ For persistent SQL projects, choose [SQLite](#sqlite) or [PostgreSQL](#postgres)
 
 ## Edit without Docker {#vm}
 
-Inside a native counter or Triage inbox, choose one option. Run as a regular user and allow 5 GiB of disk space. Only `install` downloads the compiler.
+Run `hum dev` in an unconfigured native counter or Triage inbox. It picks the first installed compiler below, as do `hum watch` and `hum preview --check`. An explicit flag wins. A failed check stops the build, never switches compilers or starts Docker.
+
+Without a compiler, `hum dev` runs the unchanged starter or suggests an install command for edits. Only `install` downloads tools. Allow 5 GiB and run as a regular user.
 
 **Apple Silicon, Mac app (experimental).** Build and run the app natively without Rosetta, a VM or Xcode. The download is about 814 MB, or 80 MB if you already installed `--mac`.
 
 ```sh
 hum toolchain install --mac-native
-hum doctor --mac-native
-hum dev --mac-native
+hum dev
 ```
 
 `hum dev --mac-native` runs the app in the macOS sandbox. `hum build --mac-native` saves `.hum/bin/app/app-macos-arm64` separately from Linux builds. **Running the file directly is not sandboxed.** Only for a trusted counter, use `.hum/bin/app/app-macos-arm64 --hum-local 4317`. For inbox sign-in and storage, use `dev`.
@@ -82,15 +83,14 @@ hum dev --mac-native
 
 ```sh
 hum toolchain install --vm
-hum doctor --vm
-hum dev --vm
+hum dev
 ```
 
-**Save to reload.** Leave `hum dev` or `hum watch` running with your compiler flag. Edit `app/src/main.rt`, other modules under `app/src`, or the inbox’s `app/app.css` or `app/preview.json`. Hum checks the latest save and refreshes HTML pages at the same address. Without JavaScript, refresh manually.
+**Save to reload.** Leave `hum dev` running. Edit `app/src/main.rt`, another module under `app/src`, or the inbox’s `app/app.css` or `app/preview.json`. Hum checks the latest save and refreshes HTML pages at the same address. Without JavaScript, refresh manually.
 
 Each rebuild **clears preview accounts and data** and blocks the old app until checks pass. On failure, fix the error shown in the terminal and save again. If the first build failed, rerun the command. Stop with Ctrl+C.
 
-For inbox checks alone, run `hum preview --mac-native --check` with your chosen flag. Linux targets interpret the build in preview; `hum build --mac` or `hum build --vm` saves `.hum/bin/app/app`.
+For inbox checks alone, run `hum preview --check`. To verify a kit or save an executable, pass its flag explicitly to `hum doctor` or `hum build`. Linux targets interpret the build in preview and save it as `.hum/bin/app/app` on `build`.
 
 Hum rechecks files and the compiler kit before reusing builds. Editing only `app/preview.json` reruns permissions without recompiling. Both Mac modes check changed tests. If the app and proof still match, Hum can reuse the executable. Otherwise `--mac-native` can reuse unchanged ARM64 objects after Rattle approves the new program.
 

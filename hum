@@ -56,11 +56,11 @@ for option in "$@"; do
         exit 2
     fi
 done
-# Give the verified CLI the first choice on an unchanged standalone starter.
+# Let the installed CLI select a checked preview for supported starters.
 # Its normal source path sets HUM_CLI before handing back to this launcher.
-if [[ $native_project = true && ${1:-dev} = dev && -z ${HUM_CLI+x} ]]; then
+if [[ $native_project = true && ( ${1:-dev} = dev || ${1:-} = watch ) && -z ${HUM_CLI+x} ]]; then
     cli=$(type -P hum || :)
-    if [[ $cli = /* && -x $cli && ! $cli -ef ./hum ]]; then exec "$cli" dev "${@:2}"; fi
+    if [[ $cli = /* && -x $cli && ! $cli -ef ./hum ]]; then exec "$cli" "${1:-dev}" "${@:2}"; fi
 fi
 if [[ -n ${HUM_SANDBOX_RATTLE+x} && -n ${HUM_LOCAL_RATTLE+x} ]]; then
     echo 'Select either the isolated or the local Linux toolchain, not both.' >&2

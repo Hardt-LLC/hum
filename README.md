@@ -22,9 +22,9 @@ Open the new `inbox` folder in your coding agent. The starter and `AGENTS.md` co
 
 Open the local link, create a throwaway account and try assigning a request. Stopping the preview discards the test accounts and requests, not your changes to the app.
 
-The installed CLI includes checked builds of the inbox and counter. `hum dev --offline` stops if the project changed. To **edit without Docker**, [prepare a local compiler](https://hardt-llc.github.io/hum/docs/native.html#vm) with `hum toolchain install --vm`, then run `hum dev --vm`. On Apple Silicon, use `--mac-native` in both commands to build and preview a Mac executable without a VM or Rosetta, or `--mac` for Linux output. Both Mac options are experimental. Other starters and custom dependencies need the [regular build environment](https://hardt-llc.github.io/hum/docs/index.html#prerequisites).
+**To edit the inbox or counter, run `hum dev`.** Hum picks an installed [preview compiler](https://hardt-llc.github.io/hum/docs/native.html#vm). Without one, you can still try the unchanged starter. For edits, Hum shows the one-time install command instead of downloading anything. Run `hum dev` again after installing.
 
-Leave `hum dev` running with your compiler flag. Save an edit to rebuild and refresh the browser at the same address. Preview data and accounts reset on each rebuild.
+With a compiler, saving rebuilds the app and refreshes the browser at the same address. Each rebuild clears preview data and accounts. `hum dev --offline` runs only the unchanged starter. Other starters and custom dependencies need a [regular build](https://hardt-llc.github.io/hum/docs/index.html#prerequisites).
 
 New workspace pages and actions in this starter default to the owner. Existing issues and comments stay shared with members. [Try a change and check permissions](https://hardt-llc.github.io/hum/docs/triage.html#access).
 

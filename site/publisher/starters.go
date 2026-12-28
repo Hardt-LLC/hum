@@ -22,6 +22,9 @@ func bundleStarters(stage, command, bundle string) {
 		}
 		copyFile(dir, ".hum/bin/app/app", filepath.Join(bundle, name+".elf"))
 	}
+	// Identify the counter before deciding whether to run a project launcher.
+	// Unlike the other native starters, its app target uses the optimized build.
+	copyFile(filepath.Join(stage, "native"), "app/BUILD.bazel", filepath.Join(bundle, "counter.bazel"))
 	save(bundle, "emu.wasm", emulator())
 	for _, name := range []string{"audit.sh", "audit.awk"} {
 		copyFile("host", name, filepath.Join(bundle, name))

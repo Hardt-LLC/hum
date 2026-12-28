@@ -228,9 +228,9 @@ func PrepareMac(mode string, install bool, from string) error {
 	fmt.Println("Verified experimental Apple Silicon cross-compiler:", dir)
 	if backend != "" {
 		fmt.Println("Verified macOS ARM64 backend:", backend)
-		fmt.Println("Use hum dev --mac-native for a sandboxed preview or hum build --mac-native for a Mac executable.")
+		fmt.Println("Run hum dev for a sandboxed preview or hum build --mac-native for a Mac executable.")
 	} else {
-		fmt.Println("Use hum dev --mac to preview locally. hum build --mac produces a Linux x86-64 executable.")
+		fmt.Println("Run hum dev to preview locally. Use --mac to select Linux x86-64 output explicitly.")
 	}
 	return nil
 }

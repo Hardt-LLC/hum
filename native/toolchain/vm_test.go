@@ -7,9 +7,56 @@ import (
 	"errors"
 	"io"
 	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
+
+func TestPreviewMode(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	base := filepath.Join(home, ".local", "share", "hum")
+	apple := runtime.GOOS == "darwin" && runtime.GOARCH == "arm64"
+	recommended := "--vm"
+	if apple {
+		recommended = "--mac-native"
+	}
+	check := func(mode string, installed bool) {
+		t.Helper()
+		got, found := PreviewMode()
+		if got != mode || found != installed {
+			t.Fatalf("got %q, %t; want %q, %t", got, found, mode, installed)
+		}
+	}
+	check(recommended, false)
+	if _, err := os.Stat(filepath.Join(home, ".local")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("discovery created an installation tree")
+	}
+	place := func(slot string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Join(base, slot), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	place("vm-obsolete")
+	place(".install-mac-partial")
+	check(recommended, false)
+	place(vmDirectory)
+	check("--vm", true)
+	place(macCompiler.directory)
+	if apple {
+		check("--mac", true)
+	} else {
+		check("--vm", true)
+	}
+	// A damaged higher-priority slot must reach verification, not silently
+	// fall through to a working compiler or the bundled app.
+	if err := os.Symlink("missing", filepath.Join(base, macBackend.directory)); err != nil {
+		t.Fatal(err)
+	}
+	check(recommended, true)
+}
 
 func TestCompilerDisk(t *testing.T) {
 	payload := append([]byte("\x7fELF\x02\x01\x01"), make([]byte, 100)...)

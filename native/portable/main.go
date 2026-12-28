@@ -73,7 +73,8 @@ func run(args []string) error {
 		fmt.Println(usage)
 		if starterCommand != nil {
 			fmt.Println("Unchanged starters: hum dev --offline | hum preview --offline [--check] (Triage)")
-			fmt.Println("Edited counter or inbox: hum toolchain install --vm | hum doctor --vm")
+			fmt.Println("Counter or inbox: dev, watch and preview choose an installed compiler (--mac-native, --mac, then --vm). No automatic downloads.")
+			fmt.Println("Install once: hum toolchain install --vm | hum doctor --vm")
 			fmt.Println("Local VM: hum build --vm | hum dev --vm | hum preview --vm [--check] (Triage)")
 			fmt.Println("Apple Silicon (experimental): use --mac-native for macOS ARM64 or --mac for Linux x86-64 in place of --vm")
 			fmt.Println("VM and Mac: dev and watch rebuild on save and reload browser pages. Each rebuild resets preview data and accounts.")
@@ -210,7 +211,7 @@ func start(args []string) error {
 		fmt.Printf("Created %s from %s (%s).\n", dest, name, version)
 	}
 	if starterCommand != nil && (name == "native" || name == "native-triage") {
-		fmt.Println("Inside the new folder, run hum dev for a local preview. No build needed until you edit the project.")
+		fmt.Println("Inside the new folder, run hum dev. It uses an installed preview compiler or the unchanged starter. No automatic downloads.")
 		if name == "native-triage" {
 			fmt.Println("Open that folder in your coding agent. Read AGENTS.md and use sample data only.")
 		}
