@@ -18,6 +18,10 @@ run new --triage inbox
 cd counter
 sed 's/Native counter/Workshop counter/g' app/src/main.rt > changed
 mv changed app/src/main.rt
+run doctor "$mode" --json > ../preflight
+grep -Fq '"ok":true' ../preflight
+grep -Fq "\"next\":[\"hum\",\"dev\",\"$mode\"]" ../preflight
+test ! -e .hum
 if [[ $mode = --mac-native ]]; then
     mkdir -p .hum/bin/app
     printf 'existing Linux build\n' > .hum/bin/app/app

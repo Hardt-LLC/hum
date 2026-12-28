@@ -33,7 +33,8 @@ const usage = `hum new --list
 hum new [--native] [--STARTER] [--ci] [--dry-run] DIRECTORY
 hum new --hosted [--STARTER] [--postgres] [--ci] [--dry-run] DIRECTORY
 hum verify hum-STARTER.tar.gz
-hum doctor [--native]
+hum doctor [--native | --vm | --mac | --mac-native] [--json]
+hum doctor --json [--offline]    Diagnose development without running the app
 hum dev | watch | build | check | test | audit | routes | openapi | pack
 hum preview [--check]
 hum package {search|versions|install|update|list|status|verify|restore} ...
@@ -50,7 +51,10 @@ Inside a trusted native project run hum dev. Check build prerequisites with ./hu
 
 func main() {
 	if err := run(os.Args[1:]); err != nil {
-		if errors.Is(err, packages.ErrStatus) {
+		if errors.Is(err, errDoctorUsage) {
+			os.Exit(2)
+		}
+		if errors.Is(err, packages.ErrStatus) || errors.Is(err, errDiagnosis) {
 			os.Exit(1)
 		}
 		var exit *exec.ExitError
@@ -104,7 +108,12 @@ func run(args []string) error {
 		if err := setCLI(); err != nil {
 			return err
 		}
-		return tools(args)
+		err := tools(args)
+		var exit *exec.ExitError
+		if args[0] == "doctor" && slices.Contains(args, "--json") && err != nil && !errors.As(err, &exit) {
+			return writeDiagnosis(os.Stdout, "none", "preflight_unavailable", "Check temporary directory permissions and the installed CLI.")
+		}
+		return err
 	case slices.Contains([]string{"dev", "watch", "build", "check", "test", "audit", "serve", "native", "routes", "openapi", "fmt", "pack", "release", "migrate", "pg-tunnel"}, args[0]):
 		if err := project(); err != nil {
 			return err
@@ -125,7 +134,7 @@ func setCLI() error {
 }
 
 // Only explicit project commands may invoke the trusted project's launcher.
-// In particular doctor, new and generate never search the working directory.
+// Doctor can inspect preview inputs, but never executes the project launcher.
 func project() error {
 	for _, path := range []string{"hum", "host/native.sh", "app/src/main.rt"} {
 		if info, err := os.Lstat(path); err != nil || !info.Mode().IsRegular() {
@@ -305,6 +314,10 @@ func tools(args []string) error {
 		return err
 	}
 	defer os.RemoveAll(dir)
+	dir, err = filepath.Abs(dir)
+	if err != nil {
+		return err
+	}
 	root, err := os.OpenRoot(dir)
 	if err != nil {
 		return err
@@ -314,6 +327,16 @@ func tools(args []string) error {
 		return err
 	}
 	cmd := exec.Command("/bin/bash", append([]string{filepath.Join(dir, "hum")}, args...)...)
-	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+	cmd.Stdout = os.Stdout
+	if args[0] == "doctor" && slices.Contains(args, "--json") {
+		// Never load a startup hook or a relative tool from the project.
+		cmd.Dir = dir
+		cmd.Env = slices.DeleteFunc(cmd.Environ(), func(v string) bool {
+			return strings.HasPrefix(v, "BASH_ENV=") || strings.HasPrefix(v, "BASH_FUNC_") ||
+				strings.HasPrefix(v, "SHELLOPTS=") || strings.HasPrefix(v, "CDPATH=")
+		})
+	} else {
+		cmd.Stdin, cmd.Stderr = os.Stdin, os.Stderr
+	}
 	return cmd.Run()
 }

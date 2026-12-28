@@ -184,6 +184,8 @@ func (k macKit) path(p *os.Root, install bool, from string) (string, error) {
 	return filepath.Join(p.Name(), k.directory), nil
 }
 
+var errMacSandbox = errors.New("the macOS sandbox is required; no other builder was started")
+
 // Both targets share the exact compiler and proof inputs. The optional
 // backend is a smaller, independently versioned download.
 func macPaths(mode string, install bool, from string) (string, string, error) {
@@ -194,7 +196,7 @@ func macPaths(mode string, install bool, from string) (string, string, error) {
 		return "", "", fmt.Errorf("%s requires Apple Silicon and a non-root account", mode)
 	}
 	if st, err := os.Stat(macSandbox); err != nil || !st.Mode().IsRegular() || st.Mode().Perm()&0111 == 0 {
-		return "", "", errors.New("the macOS sandbox is required; no other builder was started")
+		return "", "", errMacSandbox
 	}
 	home, err := os.UserHomeDir()
 	if err != nil {

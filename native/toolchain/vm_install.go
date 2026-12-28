@@ -204,33 +204,74 @@ func stableVMDir(path string) error {
 	return nil
 }
 
+func previewSlotPresent(slot string) bool {
+	home := os.Getenv("HOME")
+	if home == "" {
+		return false
+	}
+	_, err := os.Lstat(filepath.Join(home, ".local/share/hum", slot))
+	return !errors.Is(err, fs.ErrNotExist)
+}
+
 // PreviewMode returns the installed preview target or, if none is present,
 // the flag to suggest for installation. Presence is only a selection hint:
 // CompileMac and CompileVM still verify the chosen kit before any cache hit.
 // A broken link or an unreadable slot must not trigger a different builder.
 func PreviewMode() (mode string, installed bool) {
-	home := os.Getenv("HOME")
-	present := func(slot string) bool {
-		if home == "" {
-			return false
-		}
-		_, err := os.Lstat(filepath.Join(home, ".local/share/hum", slot))
-		return !errors.Is(err, fs.ErrNotExist)
-	}
 	recommended := "--vm"
 	if runtime.GOOS == "darwin" && runtime.GOARCH == "arm64" {
 		recommended = "--mac-native"
-		if present(macBackend.directory) {
+		if previewSlotPresent(macBackend.directory) {
 			return "--mac-native", true
 		}
-		if present(macCompiler.directory) {
+		if previewSlotPresent(macCompiler.directory) {
 			return "--mac", true
 		}
 	}
-	if present(vmDirectory) {
+	if previewSlotPresent(vmDirectory) {
 		return "--vm", true
 	}
 	return recommended, false
+}
+
+var errVMRunner = errors.New("Linux VM mode requires /usr/bin/qemu-system-x86_64; for Linux/amd64 prefer hum toolchain install without --vm")
+
+// PreviewStatus uses the build's read-only kit verification. Return only
+// shareable diagnostics: an error can contain a username or private path.
+func PreviewStatus(mode string) (code, message string) {
+	if mode != "--vm" && (runtime.GOOS != "darwin" || runtime.GOARCH != "arm64") {
+		return "unsupported_platform", "The requested Mac compiler requires Apple Silicon."
+	}
+	if os.Geteuid() == 0 {
+		return "unprivileged_user_required", "Run Hum as a regular user, not root."
+	}
+	if os.Getenv("HOME") == "" {
+		return "home_unavailable", "Set HOME to your private home directory."
+	}
+
+	var err error
+	slot := vmDirectory
+	if mode == "--vm" {
+		_, err = vmPath()
+	} else {
+		slot = macCompiler.directory
+		if mode == "--mac-native" {
+			slot = macBackend.directory
+		}
+		_, _, err = macPaths(mode, false, "")
+	}
+	switch {
+	case err == nil:
+		return "ready", "Verified the compiler files. App code and permissions have not been tested."
+	case errors.Is(err, errVMRunner):
+		return "vm_runner_missing", "Linux VM mode requires the system QEMU x86-64 executable. Ask the owner before installing it."
+	case errors.Is(err, errMacSandbox):
+		return "sandbox_unavailable", "The macOS sandbox is required. Do not switch builders automatically."
+	case errors.Is(err, fs.ErrNotExist) && !previewSlotPresent(slot):
+		return "compiler_missing", "Ask before downloading the missing compiler. Rerun the diagnosis after installation."
+	default:
+		return "compiler_unverified", "Check home and kit permissions and verify the installation privately. Do not overwrite it or switch builders."
+	}
 }
 
 func vmBase(create bool) (*os.Root, error) {
@@ -239,7 +280,7 @@ func vmBase(create bool) (*os.Root, error) {
 	}
 	if runtime.GOOS == "linux" {
 		if st, err := os.Stat(linuxRunner); err != nil || !st.Mode().IsRegular() || st.Mode()&0111 == 0 {
-			return nil, errors.New("Linux VM mode requires /usr/bin/qemu-system-x86_64; for Linux/amd64 prefer hum toolchain install without --vm")
+			return nil, errVMRunner
 		}
 	}
 	home, err := os.UserHomeDir()

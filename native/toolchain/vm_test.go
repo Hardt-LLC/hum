@@ -58,6 +58,56 @@ func TestPreviewMode(t *testing.T) {
 	check(recommended, true)
 }
 
+func TestPreviewStatus(t *testing.T) {
+	home, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", home)
+	if runtime.GOOS != "darwin" || runtime.GOARCH != "arm64" {
+		if code, _ := PreviewStatus("--mac"); code != "unsupported_platform" {
+			t.Fatalf("suggested a Mac installation on another platform: %s", code)
+		}
+	}
+	mode, _ := PreviewMode()
+	code, _ := PreviewStatus(mode)
+	if os.Geteuid() == 0 {
+		if code != "unprivileged_user_required" {
+			t.Fatal(code)
+		}
+		return
+	}
+	if runtime.GOOS == "linux" {
+		if _, err := os.Stat(linuxRunner); errors.Is(err, os.ErrNotExist) {
+			if code != "vm_runner_missing" {
+				t.Fatal(code)
+			}
+			return
+		}
+	}
+	if code != "compiler_missing" {
+		t.Fatalf("fresh home: %s", code)
+	}
+	base := filepath.Join(home, ".local/share/hum")
+	if _, err := os.Stat(base); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("preflight created a kit directory")
+	}
+	if err := os.MkdirAll(base, 0700); err != nil {
+		t.Fatal(err)
+	}
+	slot := vmDirectory
+	if mode == "--mac-native" {
+		slot = macBackend.directory
+	}
+	if err := os.Symlink("private-contents", filepath.Join(base, slot)); err != nil {
+		t.Fatal(err)
+	}
+	code, message := PreviewStatus(mode)
+	if code != "compiler_unverified" || strings.Contains(message, home) || strings.Contains(message, "private-contents") {
+		t.Fatalf("broken kit was treated as absent or exposed private details: %s %s", code, message)
+	}
+}
+
 func TestCompilerDisk(t *testing.T) {
 	payload := append([]byte("\x7fELF\x02\x01\x01"), make([]byte, 100)...)
 	payload[18] = 62 // EM_X86_64

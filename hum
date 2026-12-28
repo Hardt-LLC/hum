@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 # Resolve output paths relative to the caller, not the template.
-root=$(dirname "$0")
+case $0 in
+    /*) root=${0%/*}; root=${root:-/} ;;
+    *) root=$(dirname "$0") ;;
+esac
 # Source-only checks do not depend on any build or runtime configuration.
 if [[ ${1:-} = audit ]]; then
     cd -- "$root"
@@ -46,6 +49,49 @@ if [[ ${1:-} = identity ]]; then
 fi
 cd -- "$root"
 if [[ ${1:-} = package ]]; then exec bash host/tools.sh "$@"; fi
+# JSON is a separate stdout protocol. Only fixed labels and messages go
+# through this formatter, never paths, subprocess output or option values.
+machine_doctor=false
+doctor_result() {
+    local mode=$1 code=$2 message=$3 ok=false status=1 platform=unknown
+    case $OSTYPE:$MACHTYPE in
+        darwin*:arm64-*|darwin*:aarch64-*) platform=darwin-arm64 ;;
+        darwin*:x86_64-*) platform=darwin-amd64 ;;
+        linux*:aarch64-*|linux*:arm64-*) platform=linux-arm64 ;;
+        linux*:x86_64-*) platform=linux-amd64 ;;
+    esac
+    if [[ $code = ready ]]; then ok=true; status=0
+    elif [[ $code = usage ]]; then status=2; fi
+    printf '{"schemaVersion":1,"ok":%s,"platform":"%s","mode":"%s","code":"%s","message":"%s","next":[],"requiresApproval":false}\n' \
+        "$ok" "$platform" "$mode" "$code" "$message"
+    exit "$status"
+}
+prerequisite_failed() {
+    if [[ $machine_doctor = true ]]; then doctor_result "$1" "$2" "$3"; fi
+    echo "$3" >&2
+    exit "${4:-2}"
+}
+if [[ ${1:-} = doctor ]]; then
+    for option in "${@:2}"; do
+        if [[ $option = --json ]]; then machine_doctor=true; fi
+    done
+    if [[ $machine_doctor = true ]]; then
+        if [[ $native_project = true && -z ${HUM_CLI+x} ]]; then
+            cli=$(type -P hum || :)
+            if [[ $cli = /* && -x $cli && ! $cli -ef ./hum ]]; then exec "$cli" "$@"; fi
+        fi
+        if [[ $# = 2 ]]; then
+            set -- doctor
+        elif [[ $# = 3 && ( $2 = --native || $3 = --native ) && -f host/native.sh ]]; then
+            set -- doctor --native
+        elif [[ $# = 3 && ( $2 = --vm || $2 = --mac || $2 = --mac-native || $2 = --offline ||
+                           $3 = --vm || $3 = --mac || $3 = --mac-native || $3 = --offline ) ]]; then
+            doctor_result none cli_required 'Use the installed Hum CLI to check a preview target.'
+        else
+            doctor_result none usage 'Use ./hum doctor --json with at most one target.'
+        fi
+    fi
+fi
 for option in "$@"; do
     if [[ $option = --vm || $option = --mac || $option = --mac-native ]]; then
         if [[ $native_project = true && -z ${HUM_CLI+x} && ( $1 = build || $1 = doctor || $1 = dev || $1 = watch || $1 = preview ) ]]; then
@@ -63,19 +109,18 @@ if [[ $native_project = true && ( ${1:-dev} = dev || ${1:-} = watch ) && -z ${HU
     if [[ $cli = /* && -x $cli && ! $cli -ef ./hum ]]; then exec "$cli" "${1:-dev}" "${@:2}"; fi
 fi
 if [[ -n ${HUM_SANDBOX_RATTLE+x} && -n ${HUM_LOCAL_RATTLE+x} ]]; then
-    echo 'Select either the isolated or the local Linux toolchain, not both.' >&2
-    exit 2
+    prerequisite_failed none build_conflict 'Select either the isolated or the local Linux toolchain, not both.'
 fi
 case ${HUM_BUILD_MODE-auto} in
     auto) ;;
-    docker) if [[ -n ${HUM_SANDBOX_RATTLE+x}${HUM_LOCAL_RATTLE+x} ]]; then echo 'Conflicting build modes.' >&2; exit 2; fi ;;
-    *) echo 'HUM_BUILD_MODE must be auto or docker.' >&2; exit 2 ;;
+    docker) if [[ -n ${HUM_SANDBOX_RATTLE+x}${HUM_LOCAL_RATTLE+x} ]]; then prerequisite_failed none build_conflict 'Conflicting build modes.'; fi ;;
+    *) prerequisite_failed none invalid_build_mode 'HUM_BUILD_MODE must be auto or docker.' ;;
 esac
 if [[ ${HUM_BUILD_MODE-auto} != docker && -z ${HUM_LOCAL_RATTLE+x}${HUM_SANDBOX_RATTLE+x} && -n ${HOME:-} &&
       -e $HOME/.local/share/hum/rattle-3237c1496 ]]; then
     if [[ ! -s $HOME/.local/share/hum/rattle-3237c1496/.hum-ready ]]; then
-        echo 'Isolated toolchain setup is incomplete. Run hum toolchain install, or explicitly select HUM_BUILD_MODE=docker.' >&2
-        exit 2
+        if [[ $machine_doctor = true ]]; then doctor_result sandbox sandbox_incomplete 'Ask the owner to review the incomplete Linux toolchain installation.'; fi
+        prerequisite_failed sandbox sandbox_incomplete 'Isolated toolchain setup is incomplete. Run hum toolchain install, or explicitly select HUM_BUILD_MODE=docker.'
     fi
     export HUM_SANDBOX_RATTLE="$HOME/.local/share/hum/rattle-3237c1496/rattle/rattle"
     export HUM_SANDBOX_BAZEL="$HOME/.local/share/hum/rattle-3237c1496/bin/bazel"
@@ -114,7 +159,7 @@ usage() {
         if [[ -f site/build.sh ]]; then echo 'Focused repository checks: ./hum test {native|hosted|bench|http [--no-build]|site}' >&2; fi
     fi
     echo 'Check an app: ./hum fmt [package] [--check] | ./hum check [package] | ./hum openapi [package] | ./hum routes [package] [--json]' >&2
-    echo 'Manage an app: ./hum doctor | ./hum add {postgres|identity|websocket|redis|s3} ... | ./hum migrate [package] [--status|--check|--plan|--manifest]' >&2
+    echo 'Manage an app: ./hum doctor [--json] | ./hum add {postgres|identity|websocket|redis|s3} ... | ./hum migrate [package] [--status|--check|--plan|--manifest]' >&2
     echo 'Dependencies: ./hum package {search|versions|install|update|list|status|verify|restore} ... | ./hum pg-tunnel {up|socket|down} NAME' >&2
     echo 'Issue an HTTP access key: ./hum key USER KEY_FILE [--roles ROLE[,ROLE...]]' >&2
     echo 'Deploy a private release: ./hum deploy IMAGE [--keys|--identity] [--rollback-from CURRENT_IMAGE_ID] [--apply]' >&2
@@ -277,7 +322,7 @@ release() (
 )
 
 command=${1:-dev}
-if [[ $command = doctor ]]; then build_boundary "${2:-}"; fi
+if [[ $command = doctor && $machine_doctor = false ]]; then build_boundary "${2:-}"; fi
 # The local compiler runs with the caller's privileges. Opt in only for a
 # trusted Linux checkout, including its Bazel rules, compiler and proof cache.
 if [[ -n ${HUM_LOCAL_RATTLE+x} ]]; then
@@ -285,8 +330,8 @@ if [[ -n ${HUM_LOCAL_RATTLE+x} ]]; then
           ! -s $HUM_LOCAL_RATTLE/MODULE.bazel || ! -s $HUM_LOCAL_RATTLE/build/notices/README.md ||
           ! -d $HUM_LOCAL_RATTLE/build/checked || ! -s $HUM_LOCAL_RATTLE/../LICENSE || ! -s $HUM_LOCAL_RATTLE/../NOTICE ]] ||
           ! command -v bazel >/dev/null || ! command -v timeout >/dev/null; then
-        echo 'HUM_LOCAL_RATTLE selects local builds. It requires a trusted absolute Rattle checkout on x86-64 Linux with build/rattle, build/checked, build/notices, Bazel and timeout. Unset HUM_LOCAL_RATTLE to use Docker.' >&2
-        exit 2
+        if [[ $machine_doctor = true ]]; then doctor_result local local_unavailable 'Check the trusted Linux x86-64 Rattle checkout, Bazel and timeout with the owner. Local builds run as your account.'; fi
+        prerequisite_failed local local_unavailable 'HUM_LOCAL_RATTLE selects local builds. It requires a trusted absolute Rattle checkout on x86-64 Linux with build/rattle, build/checked, build/notices, Bazel and timeout. Unset HUM_LOCAL_RATTLE to use Docker.'
     fi
 fi
 native_migration=false
@@ -358,14 +403,27 @@ case "$command" in
         exec node host/triage-preview.mjs "$package" "${@:2}" ;;
     doctor)
         if [[ -e hum-packages.lock || -L hum-packages.lock || -e hum_packages || -L hum_packages ]]; then
-            bash host/tools.sh package status
+            if [[ $machine_doctor = true ]]; then
+                bash host/tools.sh package verify >/dev/null 2>&1 || doctor_result none packages_invalid 'Review locked dependencies privately with ./hum package status before building.'
+            else
+                bash host/tools.sh package status
+            fi
         fi
-        if [[ -n ${HUM_SANDBOX_RATTLE+x} ]]; then exec bash host/sandbox.sh doctor; fi
+        if [[ -n ${HUM_SANDBOX_RATTLE+x} ]]; then
+            if [[ $machine_doctor = false ]]; then exec bash host/sandbox.sh doctor; fi
+            bash host/sandbox.sh doctor >/dev/null 2>&1 || doctor_result sandbox sandbox_unavailable 'Check the Linux toolchain, AVX2, bubblewrap and user namespaces. Do not disable isolation.'
+            doctor_result sandbox ready 'The isolated Linux build environment passed its launch check.'
+        fi
         if [[ $native_project = true || ${2:-} = --native || ( -f host/new-native.sh && $# = 1 ) ]]; then
             [[ $# = 1 || ( $# = 2 && $2 = --native ) ]] && [[ -f host/native.sh ]] || usage
-            exec bash host/native.sh doctor "$image"
+            source host/native.sh doctor "$image"
         fi
-        [[ $# = 1 ]] || usage; exec node host/doctor.mjs "$image" ;;
+        [[ $# = 1 ]] || usage
+        if [[ $machine_doctor = true ]]; then
+            command -v node >/dev/null || doctor_result none node_unavailable 'The legacy hosted project requires Node 22.13 or newer.'
+            exec node host/doctor.mjs "$image" --json 2>/dev/null
+        fi
+        exec node host/doctor.mjs "$image" ;;
     add) exec node host/adapters.mjs "$@" ;;
     pg-tunnel) shift; exec bash host/pg-tunnel.sh "$@" ;;
     deploy) shift; exec bash host/deploy.sh "$@" ;;

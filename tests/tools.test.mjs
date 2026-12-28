@@ -242,6 +242,41 @@ for (const native of [false, true]) {
     assert.doesNotMatch(ready.stdout + ready.stderr, /private-suffix/);
   });
 
+  test(`${kind} doctor --json returns one safe build diagnosis even when a prerequisite fails`, t => {
+    const {cwd, env, tool, run} = diagnosticProject(t, native);
+    function diagnose(status, mode, code, ...args) {
+      const r = run('doctor', '--json', ...args);
+      assert.equal(r.status, status, r.stderr);
+      assert.equal(r.stderr, '');
+      assert.doesNotMatch(r.stdout, /private-|repairs/);
+      const d = JSON.parse(r.stdout);
+      assert.equal(d.ok, status === 0);
+      assert.equal(d.mode, mode);
+      assert.equal(d.code, code);
+      assert.equal(d.requiresApproval, false);
+      assert.deepEqual(d.next, []);
+      assert.match(d.platform, /^(darwin|linux)-(amd64|arm64)$/);
+      assert.ok(d.message);
+    }
+    tool('docker', 'echo private-engine-endpoint >&2; exit 1');
+    diagnose(1, 'docker', 'docker_unavailable');
+    tool('docker', 'case "$1" in info) echo "28.1.0-private-suffix 8589934592";; image) exit 1;; *) exit 9;; esac');
+    diagnose(0, 'docker', 'ready');
+    tool('docker', 'case "$1" in info) echo "28.1.0 8589934592";; image) echo cached;; *) echo private-log; exit 1;; esac');
+    diagnose(1, 'docker', 'docker_launch_failed');
+    diagnose(2, 'none', 'usage', '--json');
+    env.HUM_LOCAL_RATTLE = join(cwd, 'private-toolchain');
+    diagnose(1, 'local', 'local_unavailable');
+    env.HUM_BUILD_MODE = 'docker';
+    diagnose(1, 'none', 'build_conflict');
+    delete env.HUM_LOCAL_RATTLE;
+    env.HUM_BUILD_MODE = 'private-unknown';
+    diagnose(1, 'none', 'invalid_build_mode');
+    delete env.HUM_BUILD_MODE;
+    mkdirSync(join(env.HOME, '.local/share/hum/rattle-3237c1496'), {recursive:true});
+    diagnose(1, 'sandbox', 'sandbox_incomplete');
+  });
+
   test(`${kind} doctor checks inherited local Rattle without trying Docker or disclosing paths`, t => {
     const {cwd, env, tool, run} = diagnosticProject(t, native);
     const rattle = join(cwd, '..', 'private-toolchain');

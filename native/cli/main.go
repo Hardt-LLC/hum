@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"syscall"
 	"time"
 
@@ -17,11 +18,14 @@ import (
 	"hum/sqlite"
 )
 
-const usage = "usage: hum new [--native] [--STARTER] [--dry-run] NAME | new --list | doctor | build | check | test | pack DEST | dev [PORT] | serve [PORT] | preview [--check] | routes [--json] | openapi | migrate [--manifest|--plan|--status|--check] | backup FILE | restore FILE | account ... | package ... | --version"
+const usage = "usage: hum new [--native] [--STARTER] [--dry-run] NAME | new --list | doctor [--json] | build | check | test | pack DEST | dev [PORT] | serve [PORT] | preview [--check] | routes [--json] | openapi | migrate [--manifest|--plan|--status|--check] | backup FILE | restore FILE | account ... | package ... | --version"
 
 func main() {
 	if err := run(os.Args[1:]); err != nil {
-		if errors.Is(err, packages.ErrStatus) {
+		if errors.Is(err, errDoctorUsage) {
+			os.Exit(2)
+		}
+		if errors.Is(err, packages.ErrStatus) || errors.Is(err, errDiagnosis) {
 			os.Exit(1)
 		}
 		fmt.Fprintln(os.Stderr, "hum:", err)
@@ -70,18 +74,22 @@ func run(args []string) error {
 			}
 		}
 		return preview.Run(args)
-	case "doctor", "build", "check", "test":
+	case "doctor":
+		if len(args) == 0 || slices.Equal(args, []string{"--json"}) {
+			return doctor(os.Stdout, len(args) != 0)
+		}
+		if slices.Contains(args, "--json") {
+			return writeDiagnosis(os.Stdout, "none", "usage", "Use hum doctor --json for the local Linux toolchain.")
+		}
+		return errors.New(usage)
+	case "build", "check", "test":
 		if len(args) != 0 {
 			return errors.New(usage)
 		}
-		switch cmd {
-		case "doctor":
-			return doctor(os.Stdout)
-		case "test":
+		if cmd == "test" {
 			return checkedBuild(true, runBazel, testProject)
-		default:
-			return checkedBuild(cmd == "check", runBazel, publishApp)
 		}
+		return checkedBuild(cmd == "check", runBazel, publishApp)
 	case "pack":
 		if len(args) != 1 || args[0] == "" {
 			return errors.New(usage)

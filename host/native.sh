@@ -1,28 +1,36 @@
 #!/usr/bin/env bash
 set -euo pipefail
 if [[ $1 = doctor ]]; then
-    command -v tar >/dev/null || { echo 'Missing tar.' >&2; exit 1; }
-    if [[ -n ${HUM_LOCAL_RATTLE+x} ]]; then
-        bazel --version >/dev/null 2>&1 || { echo 'Local Bazel unavailable. Check the selected toolchain.' >&2; exit 1; }
+    # Sourced by the launcher so the JSON and text paths run the same probes.
+    mode=docker
+    if [[ -n ${HUM_LOCAL_RATTLE+x} ]]; then mode=local; fi
+    command -v tar >/dev/null || prerequisite_failed "$mode" tar_missing 'Missing tar.' 1
+    if [[ $mode = local ]]; then
+        bazel --version >/dev/null 2>&1 || prerequisite_failed local bazel_unavailable 'Local Bazel unavailable. Check the selected toolchain.' 1
+        if [[ $machine_doctor = true ]]; then doctor_result local ready 'Local Linux prerequisites passed. Build code runs as your account.'; fi
         echo 'Local Bazel, Bash and tar available. No Node required.'
         exit
     fi
     if ! engine=$(docker info --format '{{.ServerVersion}} {{.MemTotal}}' 2>/dev/null) ||
             [[ ! $engine =~ ^([0-9]{1,4})\.[^[:space:]]+\ ([0-9]{1,18})$ ]]; then
-        echo 'Docker Engine unavailable. Start Docker and check the selected context.' >&2
-        exit 1
+        prerequisite_failed docker docker_unavailable 'Docker Engine unavailable. Start Docker and check the selected context.' 1
     fi
     major=${BASH_REMATCH[1]} memory=${BASH_REMATCH[2]}
-    echo "Docker Engine $major, Bash and tar available. No Node required."
-    if (( 10#$major < 28 )); then echo 'Use Docker Engine 28+ for loopback port isolation.' >&2; exit 1; fi
-    if (( 10#$memory < 8589934592 )); then echo 'Allow at least 8 GiB for builds.' >&2; fi
+    if [[ $machine_doctor = false ]]; then echo "Docker Engine $major, Bash and tar available. No Node required."; fi
+    if (( 10#$major < 28 )); then prerequisite_failed docker docker_outdated 'Use Docker Engine 28+ for loopback port isolation.' 1; fi
+    if (( 10#$memory < 8589934592 )) && [[ $machine_doctor = false ]]; then echo 'Allow at least 8 GiB for builds.' >&2; fi
     if docker image inspect "$2" >/dev/null 2>&1; then
         docker run --rm --pull=never --network none --platform linux/amd64 --cap-drop ALL --security-opt no-new-privileges "$2" \
-            bash -ec '[[ $(uname -m) = x86_64 ]]' >/dev/null 2>&1 || { echo 'Pinned linux/amd64 toolchain failed to launch.' >&2; exit 1; }
-        echo 'Pinned linux/amd64 toolchain launched (build requires AVX2).'
+            bash -ec '[[ $(uname -m) = x86_64 ]]' >/dev/null 2>&1 || prerequisite_failed docker docker_launch_failed 'Pinned linux/amd64 toolchain failed to launch.' 1
+        detail='Pinned linux/amd64 toolchain launched (build requires AVX2).'
     else
-        echo 'The first build downloads the pinned linux/amd64 toolchain. AVX2 required.'
+        detail='The first build downloads the pinned linux/amd64 toolchain. AVX2 required.'
     fi
+    if [[ $machine_doctor = true ]]; then
+        if (( 10#$memory < 8589934592 )); then detail="$detail Allow at least 8 GiB for builds."; fi
+        doctor_result docker ready "$detail The builder can read the entire project and use the network."
+    fi
+    echo "$detail"
     exit
 fi
 

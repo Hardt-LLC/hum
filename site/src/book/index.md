@@ -50,6 +50,8 @@ For the inbox or counter, `hum dev` picks an installed [preview compiler](native
 
 Without a compiler, `hum dev` runs the unchanged starter. After an edit it shows the install command for your computer. Ask the agent to explain the download before installing it, then run `hum dev` again. To use only the bundled copy, run `hum dev --offline` or `hum preview --offline --check` for the inbox checks. Both stop if the project doesn’t match.
 
+If the preview won’t start, ask your agent: “Run `hum doctor --json` and explain what’s blocking me. Ask before installing anything.”
+
 Other starters, packages, framework changes and configured services need a regular build. Ask your agent to run `./hum doctor` first. The default build needs:
 
 - Bash, `tar` and standard Unix tools.
