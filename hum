@@ -181,7 +181,7 @@ usage() {
         echo 'Apply model changes: ./hum generate models <name> <schema.json> --update [--native | --previous old.json] --apply' >&2
         if [[ -f site/build.sh ]]; then
             echo 'Check uncommitted edits: ./hum test changed [--plan] [--json] [--allow-full]' >&2
-            echo 'Focused repository checks: ./hum test {native|hosted [--build-only|--no-build]|bench|http [--no-build]|site}' >&2
+            echo 'Focused repository checks: ./hum test {native|hosted [--build-only [downloads|runtime]|--no-build]|bench|http [--no-build]|site}' >&2
         fi
     fi
     echo 'Check an app: ./hum fmt [package] [--check] | ./hum check [package] | ./hum openapi [package] | ./hum routes [package] [--json]' >&2
@@ -483,6 +483,9 @@ fi
 [[ $package =~ ^[a-zA-Z_][a-zA-Z0-9_]*(/[a-zA-Z_][a-zA-Z0-9_]*)*$ ]] || usage
 binary="$out/$package/${package##*/}"
 if [[ $command = worker && -n ${HUM_CANDIDATE:-} ]]; then binary=$HUM_CANDIDATE; fi
+if [[ $command = test || $command = export ]]; then
+    site_targets=(site examples/{counter,desk,dispatch})
+fi
 case "$command" in
     fmt)
         if [[ -n ${HUM_SANDBOX_RATTLE+x} ]]; then echo 'The isolated compiler does not run formatter actions. Select HUM_BUILD_MODE=docker explicitly to format.' >&2; exit 2; fi
@@ -509,6 +512,7 @@ case "$command" in
         exec node host/openapi.mjs "$package" ;;
     test)
         hosted_phase=all
+        hosted_group=all
         if [[ $# = 1 && $default != app && -f tests/native-tools.sh ]]; then
             bash tests/native-tools.sh
             build test examples/native examples/triage examples/fieldnotes
@@ -516,12 +520,14 @@ case "$command" in
         fi
         if [[ $# -ge 2 && $default != app && -f site/build.sh ]]; then
             [[ $# = 2 || ( $# = 3 && ( ( $2 = http && $3 = --no-build ) ||
-                ( $2 = hosted && ( $3 = --build-only || $3 = --no-build ) ) ) ) ]] || usage
+                ( $2 = hosted && ( $3 = --build-only || $3 = --no-build ) ) ) ) ||
+                ( $# = 4 && $2 = hosted && $3 = --build-only && ( $4 = downloads || $4 = runtime ) ) ]] || usage
             case $2 in
                 native)
                     exec bash tests/native-tools.sh ;;
                 hosted)
-                    if [[ $# = 3 ]]; then hosted_phase=$3; fi
+                    hosted_phase=${3-all}
+                    hosted_group=${4-all}
                     set -- test ;;
                 bench)
                     GO111MODULE=off go test ./bench/http/client
@@ -562,9 +568,16 @@ case "$command" in
             if (( ${#tests[@]} )); then exec node --test "${tests[@]}"; fi
             exit 0
         fi
-        # Keep one target list for the combined check and both CI phases.
-        targets=(examples/{desk,counter,server,api,ledger,gateway,native,dispatch,jobs,catalog,fieldnotes,relay,triage,oncall,roster}
-            site bench/{routes,service/app,service/codec,batch/app,reliability/app})
+        # The publisher and Linux package need only the first group. CI can
+        # build the rest in parallel; --no-build still requires the union.
+        downloads=("${site_targets[@]}" examples/{oncall,roster})
+        runtime=(examples/{server,api,ledger,gateway,native,jobs,catalog,fieldnotes,relay,triage}
+            bench/{routes,service/app,service/codec,batch/app,reliability/app})
+        case $hosted_group in
+            downloads) build build "${downloads[@]}"; exit ;;
+            runtime) build test "${runtime[@]}"; exit ;;
+        esac
+        targets=("${downloads[@]}" "${runtime[@]}")
         if [[ $hosted_phase = --no-build ]]; then
             echo 'Testing existing executables only. This does not verify changes to Rattle sources.' >&2
             if [[ ! -s $out/rattle-licenses.tar.gz || -L $out/rattle-licenses.tar.gz || ! -f $out/rattle-licenses.tar.gz ]]; then
@@ -589,7 +602,7 @@ case "$command" in
     export)
         [[ $# -le 2 ]] || usage
         if [[ $package = site && -f site/build.mjs ]]; then
-            build build site examples/counter examples/desk examples/dispatch
+            build build "${site_targets[@]}"
             exec bash site/build.sh
         fi
         build build "$package"

@@ -21,9 +21,9 @@ gh() {
                 head_repository:{full_name:"org/hum"},head_sha:env.head,pull_requests:[],
                 run_attempt:2,status:"completed",conclusion:"success",updated_at:"2026-01-01T11:59:00Z"}]}' | jq "$run_filter" ;;
         repos/org/hum/actions/runs/42/attempts/2/jobs)
-            jq -n --arg merge "$merge" '{total_count:9, jobs:[
+            jq -n --arg merge "$merge" '{total_count:10, jobs:[
                 {name:"scope",conclusion:"success",steps:[{name:("Select checks for refs/pull/7/merge at " + $merge),conclusion:"success"}]},
-                ("board","build","platform","starters","models","runtime" | {name:.,conclusion:"success"}),
+                ("board","build","platform","starters","models","runtime","apps" | {name:.,conclusion:"success"}),
                 ("guide","deploy" | {name:.,conclusion:"skipped"})
             ]}' | jq "$jobs_filter" ;;
         "repos/org/hum/git/commits/$merge")
@@ -39,7 +39,7 @@ must_refuse() {
     if verified; then echo "Unexpectedly trusted $1" >&2; exit 1; fi
 }
 verified
-distribution='(.jobs[] | select(.name=="board" or .name=="runtime")).conclusion="skipped"'
+distribution='(.jobs[] | select(.name=="board" or .name=="runtime" or .name=="apps")).conclusion="skipped"'
 suite=distribution jobs_filter="$distribution" verified
 jobs_filter="$distribution" must_refuse 'distribution run for a framework change'
 suite=distribution jobs_filter="$distribution | .jobs[4].conclusion=\"skipped\"" must_refuse 'missing starter coverage'
@@ -64,6 +64,11 @@ jobs_filter='del(.jobs[5]) | .total_count -= 1' must_refuse 'old run without mod
 jobs_filter='.jobs[5].name="starters"' must_refuse 'duplicate starters instead of models'
 jobs_filter='.jobs[6].conclusion="skipped"' must_refuse 'skipped runtime and database tests'
 jobs_filter='del(.jobs[6]) | .total_count -= 1' must_refuse 'old run without an independent runtime job'
+jobs_filter='del(.jobs[7]) | .total_count -= 1' must_refuse 'old run without a separate application build'
+jobs_filter='.jobs[7].conclusion="skipped"' must_refuse 'missing application and library checks'
+jobs_filter='.jobs[7].conclusion="failure"' must_refuse 'failed application build'
+jobs_filter='.jobs[2].conclusion="skipped"' must_refuse 'missing download build'
+suite=distribution jobs_filter="$distribution | .jobs[2].conclusion=\"skipped\"" must_refuse 'missing distribution binaries'
 jobs_filter='.total_count += 1' must_refuse 'incomplete metadata'
 jobs_filter='.jobs[0].steps=[]' must_refuse 'missing merge evidence'
 jobs_filter='.jobs[0].steps[0].name |= sub("/7/";"/9/")' must_refuse 'another PR at the same head'

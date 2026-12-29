@@ -95,7 +95,9 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/hum-actions
-          key: hum-actions-v2-${{ needs.scope.outputs.fingerprint }}
+          # Independent producers must not race to save different subsets
+          # under one immutable key. Each consumer follows its own producer.
+          key: hum-${{ (github.job == 'apps' || github.job == 'runtime') && 'runtime' || 'actions' }}-v2-${{ needs.scope.outputs.fingerprint }}
           restore-keys: &publisher-key hum-publisher-v2-${{ needs.scope.outputs.fingerprint }}
       - &mount-actions
         name: Prepare the action cache for the unprivileged compiler container
@@ -162,8 +164,8 @@ jobs:
         with:
           path: .hum/site
 
-  # Produce one set of checked executables. Runtime, packaging and starter
-  # checks consume this run's immutable artifact, not an earlier PR's build.
+  # Start the downstream install checks as soon as the downloads are ready.
+  # They do not need the other apps, benchmarks or framework test harnesses.
   build:
     needs: scope
     if: needs.scope.outputs.suite == 'full' || needs.scope.outputs.suite == 'distribution'
@@ -179,30 +181,21 @@ jobs:
         run: |
           ./hum doctor
           ./hum test native
-      - name: Compile all application and benchmark targets and run library tests
-        if: needs.scope.outputs.suite == 'full'
-        run: ./hum test hosted --build-only
-      - name: Check the installer and generators and build only the Linux package apps
+      # Full runs exercise these same tests in the runtime job.
+      - name: Check the offline audit, installer and generators
         if: needs.scope.outputs.suite == 'distribution'
-        run: |
-          node --test tests/audit.test.mjs tests/new.test.mjs tests/generate.test.mjs
-          ./hum build examples/oncall
-          ./hum build examples/roster
+        run: node --test tests/audit.test.mjs tests/new.test.mjs tests/generate.test.mjs
+      - name: Compile the publisher, demos and Linux package apps together
+        run: ./hum test hosted --build-only downloads
       - name: Render the guide and test release binaries and browser exports
         env:
           HUM_BROWSER: chrome
-          SUITE: ${{ needs.scope.outputs.suite }}
         run: |
-          if [[ $SUITE == distribution ]]; then
-            ./hum test site
-          else
-            GO111MODULE=off go test ./site/publisher
-            bash site/build.sh
-            bash tests/first-run.sh "$PWD/.hum/site/builds/$GITHUB_SHA/hum-linux-amd64"
-            node --test tests/site-downloads.test.mjs
-            npm run test:site
-            npm run test:export
-          fi
+          GO111MODULE=off go test ./site/publisher
+          bash site/build.sh
+          bash tests/first-run.sh "$PWD/.hum/site/builds/$GITHUB_SHA/hum-linux-amd64"
+          node --test tests/site-downloads.test.mjs tests/site.test.mjs
+          npm run test:export
       - name: Bundle checked executables and packaging inputs with executable bits
         run: |
           tar -cf "$RUNNER_TEMP/checked.tar" .hum/site/hum-*.tar.gz \
@@ -213,7 +206,8 @@ jobs:
           path: ${{ runner.temp }}/checked.tar
           if-no-files-found: error
           retention-days: 2
-      - name: Share checked actions with this run's integration jobs
+      - &save-actions
+        name: Share checked actions with this run's integration jobs
         if: steps.actions.outputs.cache-hit != 'true' && steps.actions.outputs.cache-primary-key != ''
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -221,8 +215,29 @@ jobs:
           key: ${{ steps.actions.outputs.cache-primary-key }}
       - *pages
 
+  apps:
+    needs: scope
+    if: needs.scope.outputs.suite == 'full'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - *checkout
+      - *restore-actions
+      - *mount-actions
+      - name: Compile remaining apps and benchmarks and run library tests
+        run: ./hum test hosted --build-only runtime
+      - name: Bundle only the complementary executables
+        run: tar -cf "$RUNNER_TEMP/apps.tar" .hum/bin/{examples,bench}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: checked-apps
+          path: ${{ runner.temp }}/apps.tar
+          if-no-files-found: error
+          retention-days: 2
+      - *save-actions
+
   runtime:
-    needs: [scope, build]
+    needs: [scope, build, apps]
     if: needs.scope.outputs.suite == 'full'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -256,6 +271,14 @@ jobs:
       - &extract
         name: Restore checked binaries and starter archives
         run: tar -xf "$RUNNER_TEMP/checked.tar"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: checked-apps
+          path: ${{ runner.temp }}
+      # Both archives come from this run. Reject overlapping executables;
+      # hosted --no-build checks for missing ones before starting any test.
+      - name: Join checked executables without replacing any download inputs
+        run: tar -xkf "$RUNNER_TEMP/apps.tar"
       - *restore-actions
       - *mount-actions
       - name: Prepare the pinned image before timed runtime tests
@@ -701,11 +724,12 @@ jobs:
           api "$base/api/tasks/3" | jq -e '.title == "Check restart"'
 
   deploy:
-    needs: [scope, guide, build, runtime, board, platform, models, starters]
+    needs: [scope, guide, build, apps, runtime, board, platform, models, starters]
     if: >-
       github.ref == 'refs/heads/main' && !cancelled() && needs.scope.result == 'success' &&
       ((needs.scope.outputs.suite == 'guide' && needs.guide.result == 'success') ||
-       (needs.scope.outputs.suite == 'full' && needs.build.result == 'success' && needs.runtime.result == 'success' &&
+       (needs.scope.outputs.suite == 'full' && needs.build.result == 'success' && needs.apps.result == 'success' &&
+        needs.runtime.result == 'success' &&
         needs.board.result == 'success' && needs.platform.result == 'success' &&
         needs.models.result == 'success' && needs.starters.result == 'success'))
     runs-on: ubuntu-24.04
