@@ -5,7 +5,7 @@ set -euo pipefail
 [[ $GITHUB_EVENT_NAME == push && $GITHUB_REF == refs/heads/main && $1 =~ ^[0-9a-f]{40}$ ]] || exit 1
 repo="repos/$GITHUB_REPOSITORY"
 case $2 in
-    full) required='["board","build","models","platform","runtime","scope","starters"]' ;;
+    full) required='["apps","board","build","models","platform","runtime","scope","starters"]' ;;
     distribution) required='["build","models","platform","scope","starters"]' ;;
     *) exit 1 ;;
 esac

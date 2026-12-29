@@ -39,6 +39,8 @@ HUM_BROWSER=chrome npm run test:export
 
 For host-only edits, `./hum test hosted --build-only` builds the full target set and runs the library tests. Repeat `HUM_BROWSER=chrome ./hum test hosted --no-build` against those executables. This does **not** check source freshness. After changing Rattle code, build rules or the compiler, run the combined command again.
 
+CI splits `--build-only` into `release` (the site, demos, packaged apps, container targets and library tests) and `runtime` (the other apps and benchmarks) in separate clean checkouts. Neither group is a full check. The runtime tests require both groups from the same workflow run.
+
 Optional integration tests create and drop tables. Use **eight separate empty disposable PostgreSQL databases** for `HUM_TEST_POSTGRES`, `HUM_TEST_RECOVERY_POSTGRES`, `HUM_TEST_DISPATCH`, `HUM_TEST_CATALOG`, `HUM_TEST_FIELDNOTES`, `HUM_TEST_TRIAGE`, `HUM_TEST_ONCALL` and `HUM_TEST_JOBS`. Use a disposable Redis URL for `HUM_TEST_REDIS`. Never use an application database.
 
 Set `HUM_TEST_NATIVE_PG=1` and `HUM_TEST_NATIVE_TLS=1` for isolated Docker clusters, `HUM_TEST_OTLP_TLS=1` for collector certificate checks or `HUM_TEST_S3_GATEWAY` to the [VersityGW v1.12.0](https://github.com/versity/versitygw/releases/tag/v1.12.0) executable. `HUM_TEST_PACKAGE_GITHUB=1` checks a pinned public dependency.
