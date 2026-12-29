@@ -353,6 +353,33 @@ test('formatter refuses a linked package source instead of replacing a file outs
   assert.equal(readFileSync(outside, 'utf8'), 'fn other(){}');
 });
 
+test('Docker formatter refuses damaged or linked cached tools before editing', async t => {
+  if (Object.hasOwn(process.env, 'HUM_LOCAL_RATTLE') || Object.hasOwn(process.env, 'HUM_SANDBOX_RATTLE')) {
+    return t.skip('Only the Docker formatter uses the shared executable.');
+  }
+  const {createProject} = await import('../host/new.mjs');
+  const root = project(t);
+  const cwd = createProject(join(root, 'starter'));
+  const cache = join(root, 'cache');
+  mkdirSync(cache);
+  const tool = join(cache, 'hum-format-3237c1496bb7566637d2bacf51c67d8c984d4e56');
+  const main = join(cwd, 'app/src/main.rt');
+  const source = 'fn f(n:u8)->u8{n}\n';
+  writeFileSync(main, source);
+  const env = {...process.env, HUM_BAZEL_CACHE:cache};
+  function refused() {
+    const run = spawnSync('./hum', ['fmt'], {cwd, env, encoding:'utf8'});
+    assert.notEqual(run.status, 0);
+    assert.match(run.stderr, /refusing.*formatter/i);
+    assert.equal(readFileSync(main, 'utf8'), source);
+  }
+  writeFileSync(tool, 'damaged executable\n');
+  refused();
+  rmSync(tool);
+  symlinkSync('missing', tool);
+  refused();
+});
+
 // Exercise the upstream parser/formatter, not a JS/Rust pretty-printer. The
 // disposable project has its own sources but shares the normal toolchain cache.
 test('official formatter handles proof syntax and protected text, checks without mutation, and refuses partial writes', async t => {
@@ -371,8 +398,12 @@ test('official formatter handles proof syntax and protected text, checks without
   assert.equal(run.status, 1, run.stderr);
   assert.match(run.stdout + run.stderr, /app\/src\/main\.rt/);
   assert.equal(readFileSync(main, 'utf8'), source);
+  // With the Docker tool ready, even new sources must be checked without Bazel.
+  if (!Object.hasOwn(process.env, 'HUM_LOCAL_RATTLE')) rmSync(join(cwd, 'host/bazel.sh'));
   writeFileSync(module, 'fn broken(\n');
-  assert.notEqual(fmt().status, 0);
+  run = fmt();
+  assert.notEqual(run.status, 0);
+  assert.match(run.stderr, /syntax error/);
   assert.equal(readFileSync(main, 'utf8'), source);
   rmSync(module);
   run = fmt();

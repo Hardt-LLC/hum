@@ -65,7 +65,7 @@ Run these commands in the project folder. The default is `app` in a starter. In 
 `./hum watch [package] [port]`
 : With a preview compiler, `dev` and `watch` reload browser pages on save. Each rebuild resets preview data and blocks the old app until checks pass. Regular builds can keep serving the last working version on failure.
 `./hum fmt [package] --check`
-: Check formatting without changing files. Omit `--check` to format them.
+: Check formatting without changing files. Omit `--check` to format them. Docker builds the formatter once per toolchain cache and verifies it before each run. If verification fails, use a fresh trusted cache; do not run the rejected file.
 `./hum check [package]`
 : Compile and run the library checks without starting a listener.
 `hum check --json`
