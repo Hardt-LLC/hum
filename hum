@@ -302,6 +302,12 @@ native_release() (
     fi
     trap 'rm -rf -- "$stage"' EXIT
     cp "$binary" "$stage/app"
+    # Check the staged inbox, not an earlier preview or a second build.
+    if [[ ( $native_project = true && ( -e host/preview.sh || -L host/preview.sh || -e native/preview || -L native/preview ) ) ||
+          ( -f host/new-native.sh && $package = examples/triage ) ]]; then
+        chmod 0555 "$stage/app"
+        bash host/tools.sh check-inbox-package "$(cd -P -- "$stage" && pwd)/app" >&2 || exit 1
+    fi
     cp "$out/rattle-licenses.tar.gz" LICENSE "$stage/"
     if [[ $command = pack ]]; then
         COPYFILE_DISABLE=1 tar -czf "$stage/package.tar.gz" -C "$stage" app LICENSE rattle-licenses.tar.gz
@@ -615,6 +621,7 @@ case "$command" in
         exec node host/export.mjs "$package" ;;
     release|pack)
         [[ $# -le 2 || ( $command = release && $# = 3 ) ]] || usage
+        unset HUM_WATCH_DIR HUM_CANDIDATE
         build test "$package"
         if [[ $native_image = true ]]; then native_release "${3:-hum-${package##*/}:native}"
         else release "${3:-hum-${package##*/}:local}"; fi

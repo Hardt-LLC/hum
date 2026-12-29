@@ -62,6 +62,17 @@ grep -Fq '"scope":"inbox"' "$work/report"
 changed 0 passed ./hum test changed
 grep -Fq '"workspaceWrites":["' "$work/report"
 grep -Fq '"mode":"offline"' "$work/report"
+grep -Fq '"accessReview":"within_policy"' "$work/report"
+# A setting for an unrelated app, malformed input or a built-in override must
+# never stand in for approval. The raw approval is not a diagnostic.
+changed 2 invalid_access_approval HUM_APPROVED_ACCESS='{"GET /api/workspaces/:team/private-value":"member"}' hum test changed
+grep -Fq '"ok":false' "$work/report"
+grep -Fq '"stage":"access"' "$work/report"
+if grep -Eq '"(next|accessChanges)"' "$work/report"; then exit 1; fi
+changed 2 invalid_access_approval HUM_APPROVED_ACCESS='{"GET /api/workspaces/:team/billing":"member"}' hum test changed --offline
+changed 2 invalid_access_approval HUM_APPROVED_ACCESS='{' hum test changed --offline
+changed 0 passed HUM_APPROVED_ACCESS='{}' hum test changed --offline
+grep -Fq '"accessReview":"within_policy"' "$work/report"
 printf '%s\n' '{"access":{"GET /api/workspaces/:team/missing":"private-value"}}' > app/preview.json
 changed 1 failed hum test changed
 grep -Fq '"ok":false' "$work/report"

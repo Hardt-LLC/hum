@@ -35,7 +35,7 @@ func testChanged(args []string) error {
 	finish := func(status int, code, message string) error {
 		result.Code, result.Message = code, message
 		result.OK = code == "passed"
-		if status == 1 && len(result.Findings) != 0 {
+		if status == 1 && len(result.Findings) != 0 && code != "access_expanded" {
 			result.Next = []string{"hum", "test", "changed", "--json"}
 			// Keep an explicit target. A sample-only fix may become a source
 			// edit, so do not pin an implicitly selected bundled worker.
@@ -51,6 +51,14 @@ func testChanged(args []string) error {
 			fmt.Printf("%s (%s): %s\n", result.Scope, result.Mode, message)
 			if result.Failed != "" {
 				fmt.Println(result.Failed, result.Actor, result.Method, result.Route, result.Reason)
+			}
+			for _, change := range result.AccessChanges {
+				fmt.Printf("%s %s: approved %s, tested %s", change.Method, change.Route, change.Approved, change.Actual)
+				if len(change.Added) > 0 {
+					fmt.Println("; newly allowed:", strings.Join(change.Added, ", "))
+				} else {
+					fmt.Println("; no longer allowed:", strings.Join(change.Removed, ", "))
+				}
 			}
 			for _, f := range result.Findings {
 				fmt.Printf("[%s] ", f.Code)
@@ -122,6 +130,12 @@ func testChanged(args []string) error {
 	log := check.NewLog("app", result.Mode)
 	err := runChecked(ctx, mode, name, "changed", true, false, 0, app, log)
 	if err == nil && ctx.Err() == nil && result.OK {
+		if result.Scope == "inbox" {
+			if result.AccessReview != "within_policy" {
+				return finish(2, "check_incomplete", "No access verdict. Stop before publishing.")
+			}
+			return finish(0, "passed", "Inbox checks passed within the approved audience. No server was opened.")
+		}
 		return finish(0, "passed", "Fresh preview checks passed. No server was opened.")
 	}
 	if errors.Is(err, errSourcesChanged) || ctx.Err() != nil {
@@ -132,6 +146,16 @@ func testChanged(args []string) error {
 		return finish(2, "preview_inputs", inputs)
 	}
 	if result.Failed != "" {
+		if len(result.Findings) > 0 {
+			switch result.Findings[0].Code {
+			case "invalid_access_approval":
+				result.Stage = "access"
+				return finish(2, "invalid_access_approval", "Stop. Ask the owner to review the independent approval list.")
+			case "access_expanded":
+				result.Stage = "access"
+				return finish(1, "access_expanded", "Stop before publishing. Review the newly allowed roles with the owner.")
+			}
+		}
 		result.Stage = "preview"
 		return finish(1, "failed", "Preview checks failed. Fix the reported cause without bypassing access rules.")
 	}

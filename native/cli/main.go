@@ -76,7 +76,7 @@ func run(args []string) error {
 		return account(args)
 	case "package":
 		return packages.Run(args)
-	case "preview":
+	case "preview", "check-inbox-package":
 		dir, err := os.Executable()
 		if err != nil {
 			return err
@@ -85,6 +85,9 @@ func run(args []string) error {
 			if err := os.Setenv("HUM_SANDBOX_SQLITE", filepath.Join(filepath.Dir(dir), "hum-sqlite")); err != nil {
 				return err
 			}
+		}
+		if cmd == "check-inbox-package" {
+			return preview.CheckPackage(args, false)
 		}
 		return preview.Run(args)
 	case "doctor":

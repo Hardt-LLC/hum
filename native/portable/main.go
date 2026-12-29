@@ -100,6 +100,7 @@ func run(args []string) error {
 		if starterCommand != nil {
 			fmt.Println("Unchanged starters: hum dev --offline | hum preview --offline [--check] (Triage)")
 			fmt.Println("Quick counter or inbox check: hum test changed [--plan] [--json] [--offline | --vm | --mac | --mac-native]")
+			fmt.Println("Inbox checks require independent HUM_APPROVED_ACCESS approval for sharing custom routes.")
 			fmt.Println("Counter or inbox: dev, watch and preview choose an installed compiler (--mac-native, --mac, then --vm). No automatic downloads.")
 			fmt.Println("Install once: hum toolchain install --vm | hum doctor --vm")
 			fmt.Println("Local VM: hum build --vm | hum dev --vm | hum preview --vm [--check] (Triage)")
@@ -125,6 +126,8 @@ func run(args []string) error {
 		return setup(args[1:])
 	case args[0] == "sandbox-relay":
 		return relay.Run(args[1:])
+	case args[0] == "check-inbox-package":
+		return preview.CheckPackage(args[1:], starterCommand != nil)
 	case args[0] == "unpack-build":
 		return unpackBuild(args[1:], os.Stdin)
 	case args[0] == "generate" || args[0] == "doctor" || args[0] == "account":

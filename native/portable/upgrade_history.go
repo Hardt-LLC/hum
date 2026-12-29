@@ -9,6 +9,16 @@ type upgradeRelease struct {
 }
 
 var upgradeHistory = []upgradeRelease{
+	{"v0.1.0-alpha.48", map[string]string{
+		"AGENTS.md":                 "b8856d784cdd3d76ce411ceb3d1a61d1b55755014f6acc5b813f5ed122b95a73",
+		"host/tools.sh":             "9653c402ef920138919842aa9f9881112777d14ca78e5b08bed2ccf2df39072b",
+		"hum":                       "aa7618730a94239701a20829f09bfe99de89f19209bd40647971c311572da25a",
+		"native/preview/access.go":  "",
+		"native/preview/checks.go":  "90ff72d0ffc72e2643487f39895d2cc9b985b37b6c706e81aba682889da282ec",
+		"native/preview/release.go": "",
+		"native/preview/run.go":     "dbc192ee807c6ccf4d8300fa28530605aa93bb6cb3b63ab67ba0b95a4b1720e3",
+		"native/preview/samples.go": "a94928061b29efe13e0ea44660956ba374fc819bf17beaf937a39c87ad0ea267",
+	}},
 	{"v0.1.0-alpha.47", map[string]string{
 		"AGENTS.md": "a074c0e68791ef4ec5a45c3436383305d6fa2af9cfbbb8eb40c6f24b884b23dc",
 		"hum":       "6e2ec28bb595956fbb5e4f8f4e65ac40883c5e168ac71eb6aa115d8e499f17cf",
