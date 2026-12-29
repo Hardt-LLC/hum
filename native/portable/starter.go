@@ -176,6 +176,9 @@ func starterName() string {
 }
 
 func runStarter(args []string) (bool, error) {
+	if len(args) >= 2 && args[0] == "test" && args[1] == "changed" {
+		return true, testChanged(args[2:])
+	}
 	if args[0] == "doctor" && slices.Contains(args[1:], "--json") {
 		return diagnosePreview(args[1:])
 	}

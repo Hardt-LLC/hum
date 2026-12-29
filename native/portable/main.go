@@ -95,6 +95,7 @@ func run(args []string) error {
 		fmt.Println(usage)
 		if starterCommand != nil {
 			fmt.Println("Unchanged starters: hum dev --offline | hum preview --offline [--check] (Triage)")
+			fmt.Println("Quick counter or inbox check: hum test changed [--plan] [--json] [--offline | --vm | --mac | --mac-native]")
 			fmt.Println("Counter or inbox: dev, watch and preview choose an installed compiler (--mac-native, --mac, then --vm). No automatic downloads.")
 			fmt.Println("Install once: hum toolchain install --vm | hum doctor --vm")
 			fmt.Println("Local VM: hum build --vm | hum dev --vm | hum preview --vm [--check] (Triage)")

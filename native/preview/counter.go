@@ -35,6 +35,22 @@ func (s Starter) Counter(parent context.Context, port int) error {
 		}
 		return errWorker
 	}
+	if s.Result != nil {
+		// Ask the actual worker for the home page without opening a socket.
+		// Only its status can influence the report, never the response body.
+		*s.Result = Report{Failed: "GET /", Reason: "Expected the counter home page to return HTTP 200."}
+		deadline.Reset(10 * time.Second)
+		frame, err := p.exchange([]byte("GET\t/\t\t\t\n"))
+		if !deadline.Stop() || err != nil {
+			return errWorker
+		}
+		rep, err := decodeReply(frame)
+		if err != nil || rep.Status != http.StatusOK {
+			return errWorker
+		}
+		*s.Result = Report{OK: true, Checks: []string{"GET /"}}
+		return nil
+	}
 	calls := make(chan counterCall)
 	handler := func(host string) http.Handler { return counterHTTP(host, calls, ctx.Done()) }
 	var serving chan error

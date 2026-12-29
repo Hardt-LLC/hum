@@ -12,9 +12,10 @@ tests native-control.py audit.test.mjs
 tests serve.mjs native-cli.sh auth.test.mjs browser.test.mjs catalog.test.mjs export.test.mjs fieldnotes.test.mjs files.test.mjs gateway.test.mjs generate.test.mjs http.test.mjs ledger.test.mjs live.test.mjs new.test.mjs operations.test.mjs policy.test.mjs release.test.mjs security.test.mjs tools.test.mjs service.test.mjs site.test.mjs site-downloads.test.mjs sql.test.mjs state.test.mjs store.test.mjs streams.test.mjs watch.test.mjs dispatch.test.mjs identity.test.mjs jobs.test.mjs native.test.mjs postgres.test.mjs redis.test.mjs package.test.mjs pg-tunnel.test.mjs relay-browser.test.mjs s3.test.mjs triage-browser.test.mjs visits.test.mjs oncall-browser.test.mjs generate-native.test.mjs native-live.test.mjs native-login.test.mjs native-sqlite.test.mjs native-objects.test.mjs native-models.sh
 site build.mjs build.sh dispatch.html dispatch.js dispatch-worker.js BUILD.bazel source.files assets.files
 site/publisher main.go archives.go cli.go demos.go starters.go guest.go main_test.go
-native/portable main.go setup.go build.go install.sh starter.go emulator.go vm.go changes.go doctor.go cli.mod cli.sum
+native/portable main.go setup.go build.go install.sh starter.go emulator.go vm.go changes.go changed.go doctor.go cli.mod cli.sum
 native/packages packages_test.go source_test.go
 native/check check_test.go
+native/check/cmd/changed main.go main_test.go paths.go paths_test.go plan.go plan_test.go
 native/preview accounts_test.go checks_test.go samples_test.go worker_test.go counter.go counter_test.go watch.go reload.go watch_test.go
 native/relay go.mod relay.go
 native/toolchain go.mod install.go registry.go extract.go publish_linux_amd64.go publish_other.go extract_test.go publish_linux_amd64_test.go status_linux_amd64_test.go testdata/SHA256SUMS

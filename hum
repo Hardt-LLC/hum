@@ -49,6 +49,23 @@ if [[ ${1:-} = identity ]]; then
 fi
 cd -- "$root"
 if [[ ${1:-} = package ]]; then exec bash host/tools.sh "$@"; fi
+if [[ ${1:-} = test && ${2:-} = changed ]]; then
+    if [[ -f host/new.mjs && -f site/build.sh ]]; then
+        exec bash host/tools.sh changed "${@:3}"
+    fi
+    # No project build, Git history or previous executable can authorize a
+    # preview. Only a release CLI has the matching workers and starter bytes.
+    if [[ $native_project = true && -z ${HUM_CLI+x} ]]; then
+        cli=$(type -P hum || :)
+        if [[ $cli = /* && -x $cli && ! $cli -ef ./hum ]]; then exec "$cli" "$@"; fi
+    fi
+    if [[ " $* " == *' --json '* ]]; then
+        echo '{"schemaVersion":1,"ok":false,"scope":"none","code":"cli_required","message":"Run hum test changed with the installed CLI in a native counter or inbox."}'
+    else
+        echo 'Run hum test changed with the installed CLI in a native counter or inbox.' >&2
+    fi
+    exit 2
+fi
 if [[ ${1:-} = check ]]; then
     for option in "${@:2}"; do
         if [[ $option = --json ]]; then exec bash host/tools.sh "$@"; fi
@@ -162,7 +179,10 @@ usage() {
         echo 'Generate related APIs: ./hum generate models <name> <schema.json> [--native] [--admin] [--ci] [--dry-run]' >&2
         echo 'Plan model changes: ./hum generate models <name> <schema.json> --update [--native | --previous old.json] [--check] [--plan-json]' >&2
         echo 'Apply model changes: ./hum generate models <name> <schema.json> --update [--native | --previous old.json] --apply' >&2
-        if [[ -f site/build.sh ]]; then echo 'Focused repository checks: ./hum test {native|hosted [--build-only|--no-build]|bench|http [--no-build]|site}' >&2; fi
+        if [[ -f site/build.sh ]]; then
+            echo 'Check uncommitted edits: ./hum test changed [--plan] [--json] [--allow-full]' >&2
+            echo 'Focused repository checks: ./hum test {native|hosted [--build-only|--no-build]|bench|http [--no-build]|site}' >&2
+        fi
     fi
     echo 'Check an app: ./hum fmt [package] [--check] | ./hum check [package] | ./hum openapi [package] | ./hum routes [package] [--json]' >&2
     echo 'Manage an app: ./hum doctor [--json] | ./hum add {postgres|identity|websocket|redis|s3} ... | ./hum migrate [package] [--status|--check|--plan|--manifest]' >&2

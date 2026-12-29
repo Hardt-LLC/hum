@@ -16,6 +16,8 @@ Edit [the chapters](site/src/book/) and their [navigation](site/src/book.rt). Ke
 
 ## Choose a focused check
 
+In a trusted Git checkout, run `./hum test changed --plan --json` to inspect the commands for staged, unstaged and untracked files. Run `./hum test changed` for logs or add `--json` for step results. A plan or no changes returns `ok: false` without running tests. Shared or unknown paths stop with `full_required` until you opt in with `--allow-full`. Check the prerequisites below first. The runner omits optional `HUM_TEST_*` services, stops on the first failure and never replaces CI.
+
 - `node --test tests/new.test.mjs` checks offline installation, verification and generation. `bash site/build.sh --cli DIR` creates the same standard-library-only host test build, without embedded app workers.
 - `bash tests/first-run.sh /absolute/path/to/hum` checks the actual release binary with no compiler or container tools on its search path. Run `CGO_ENABLED=0 go -C deploy/sqlite test -run '^TestPreview' .` for its in-memory SQLite driver.
 - `bash tests/edited-build.sh /absolute/path/to/hum --vm` checks an installed VM kit. On Apple Silicon use `--mac` for Linux output or `--mac-native` to run the actual ARM64 executable. Each builds edited sources, replaces a tampered project output, rejects a failed replacement and rechecks permissions after an expectation-only change. Use `--fresh` on individual builds to compare against an uncached run. Normal native tests do not download compilers or boot VMs.

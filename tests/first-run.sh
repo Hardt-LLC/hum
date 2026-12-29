@@ -52,6 +52,26 @@ run ./hum preview --offline --check > "$work/result.json"
 grep -q '"ok":true' "$work/result.json"
 grep -q '"workspaceWrites":\["' "$work/result.json"
 test ! -e .hum
+# Check the bundled worker without Git or a project executable. Changing only
+# expectations must still run fresh probes; never accept a previous report.
+changed() { diagnose "$@" --json; }
+changed 0 planned hum test changed --plan
+grep -Fq '"ok":false' "$work/report"
+grep -Fq '"scope":"inbox"' "$work/report"
+changed 0 passed ./hum test changed
+grep -Fq '"workspaceWrites":["' "$work/report"
+grep -Fq '"mode":"offline"' "$work/report"
+printf '%s\n' '{"access":{"GET /api/workspaces/:team/missing":"private-value"}}' > app/preview.json
+changed 1 failed hum test changed
+grep -Fq '"ok":false' "$work/report"
+printf '{}\n' > app/preview.json
+changed 0 passed hum test changed --offline
+grep -Fq '"workspaceReads":["' "$work/report"
+rm app/preview.json
+changed 2 configured HUM_NATIVE_KEYS=private-value hum test changed
+changed 2 usage hum test changed --vm --offline
+changed 2 usage hum test changed --plan --plan
+test ! -e .hum
 refuse HUM_BUILD_MODE=docker hum preview --check --offline
 refuse HUM_NATIVE_KEYS=keys hum dev --offline
 refuse HUM_LOCAL_RATTLE= hum dev --offline
@@ -77,6 +97,11 @@ cp app/src/main.rt "$work/original.rt"
 cp hum "$work/launcher"
 printf '\n// local change\n' >> app/src/main.rt
 printf '#!/bin/sh\necho called > ../invoked\nexit 1\n' > hum
+changed 2 offline_mismatch hum test changed --offline
+status=0
+run hum test changed --json > "$work/report" 2> "$work/error" || status=$?
+[[ $status == 2 && ! -e "$work/invoked" ]] || exit 1
+grep -Eq '"code":"(compiler_missing|vm_runner_missing|unprivileged_user_required)"' "$work/report"
 diagnose 1 offline_mismatch hum doctor --offline --json
 status=0
 run hum doctor --json >"$work/report" 2>"$work/error" || status=$?
@@ -153,6 +178,7 @@ mv app/src/other.rt app/src/pages.rt
 printf '\n// edit\n' >> lib/hum/src/lib.rt
 diagnose 1 preview_inputs hum doctor --json
 grep -Fq '"next":[]' "$work/report"
+changed 2 preview_inputs hum test changed
 refuse hum preview --offline --check
 vmrefuse hum preview --vm --check
 # A library change cannot silently switch a private preview to the project
@@ -163,6 +189,10 @@ grep -q 'No other builder was started' "$work/error"
 if run HUM_BUILD_MODE=docker hum preview --check > "$work/output" 2> "$work/error"; then exit 1; fi
 grep -q 'preview stopped at audit' "$work/error"
 cd ../counter
+changed 0 passed hum test changed
+grep -Fq '"scope":"counter"' "$work/report"
+grep -Fq '"checks":["GET /"]' "$work/report"
+test ! -e .hum
 diagnose 0 ready hum doctor --json
 grep -Fq '"next":["hum","dev","--offline"]' "$work/report"
 printf 'private-value' > hum-packages.lock

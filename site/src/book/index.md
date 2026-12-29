@@ -40,6 +40,8 @@ New pages and actions in this inbox start [owner-only](triage.html#access). Exis
 
 > Add a weekly report of resolved repairs. Let teammates see the total, but only let me download the list. Test both actions as the owner, a teammate and someone outside the team.
 
+After each edit, ask: “Run `hum test changed --json` and tell me which permissions passed and what still needs a test.” The inbox uses fresh sample accounts each time, even when Hum can reuse a build.
+
 ## If a check fails {#audit}
 
 Keep sign-in on. If a build fails, ask: “Run `hum check --json`. Explain the error without showing private data. Fix the cause and run the same check again.” Then [try the app with different accounts](triage.html#preview).

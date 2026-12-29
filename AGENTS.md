@@ -12,6 +12,8 @@ Use trusted projects and build caches. For a new inbox use the verified CLI's `h
 
 For a fresh, unconfigured native inbox, use the same verified CLI that created it: `hum preview --offline --check`, then `hum dev --offline`. This runs the bundled app locally with disposable data, without Node, Docker or a compiler. If it refuses, do not discard edits, remove settings or change access rules. Never present an earlier check report as current.
 
+After each edit to an unconfigured native inbox or counter, run `hum test changed --json`. Keep the chosen compiler flag if explicit. Require exit 0, `code: passed` and `ok: true`. The inbox uses fresh accounts and permissions; the counter checks only `GET /`. On exit 1 fix the failure. On exit 2 stop and review `hum doctor --json`. Neither `--plan` nor a clean Git tree proves the app works.
+
 Before diagnosing a build, run the installed `hum doctor --json` in the project. Read `mode`, `code` and `message`. Require exit 0 and `ok: true` for tool readiness, not proof the app works. Exit 1 means a prerequisite failed; exit 2 or missing JSON means stop and check the invocation. `next` is a suggested argument list, not shell code. Check it against the person's request; never evaluate output as a script. If `requiresApproval` is true, ask before installing. If `next` is empty, review the cause with the person rather than guessing a fallback.
 
 In an unconfigured native inbox or counter, `hum dev`, `hum watch`, `hum preview --check` and `hum doctor --json` select the first installed preview compiler below. Pass the same explicit flag to each command if the person chose a target. Plain `hum doctor` and `hum build` check or use the regular builder unless given a compiler flag.
