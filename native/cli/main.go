@@ -55,7 +55,7 @@ func run(args []string) error {
 			cmd.Stdout, cmd.Stderr = log, log
 			return cmd.Run()
 		}, publishApp)
-		return checkStatus(log.Finish(err))
+		return checkStatus(log.Finish(err, false))
 	}
 	cmd := args[0]
 	args = args[1:]

@@ -15,6 +15,14 @@ import (
 // Counter serves a disposable, trusted in-memory starter. Only this goroutine
 // talks to the worker: one unprefixed request gets one unprefixed JSON reply.
 func (s Starter) Counter(parent context.Context, port int) error {
+	if s.Result != nil {
+		*s.Result = Report{Failed: "starting the disposable counter"}
+		defer func() {
+			if !s.Result.OK && len(s.Result.Findings) == 0 {
+				*s.Result = workerProblem.failure(s.Result.Failed)
+			}
+		}()
+	}
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 	cmd, err := s.appWorker(ctx, "native")
@@ -38,14 +46,21 @@ func (s Starter) Counter(parent context.Context, port int) error {
 	if s.Result != nil {
 		// Ask the actual worker for the home page without opening a socket.
 		// Only its status can influence the report, never the response body.
-		*s.Result = Report{Failed: "GET /", Reason: "Expected the counter home page to return HTTP 200."}
+		s.Result.Failed = "GET /"
 		deadline.Reset(10 * time.Second)
 		frame, err := p.exchange([]byte("GET\t/\t\t\t\n"))
 		if !deadline.Stop() || err != nil {
 			return errWorker
 		}
 		rep, err := decodeReply(frame)
-		if err != nil || rep.Status != http.StatusOK {
+		if err != nil {
+			return errWorker
+		}
+		if rep.Status != http.StatusOK {
+			*s.Result = counterProblem.failure("GET /")
+			s.Result.Method, s.Result.Route = "GET", "/"
+			s.Result.ExpectedStatus, s.Result.ActualStatus = []int{http.StatusOK}, rep.Status
+			s.Result.Reason = "Expected HTTP 200, received " + strconv.Itoa(rep.Status) + "."
 			return errWorker
 		}
 		*s.Result = Report{OK: true, Checks: []string{"GET /"}}

@@ -44,7 +44,7 @@ After each edit, ask: “Run `hum test changed --json` and tell me which permiss
 
 ## If a check fails {#audit}
 
-Keep sign-in on. If a build fails, ask: “Run `hum check --json`. Explain the error without showing private data. Fix the cause and run the same check again.” Then [try the app with different accounts](triage.html#preview).
+Ask: “Use the first finding to explain what failed. Fix it and run the same check again. Keep sign-in on and ask me before changing anyone’s access.” For a build error outside the preview, use `hum check --json`. Then [try the app with different accounts](triage.html#preview).
 
 ## What you need {#prerequisites}
 

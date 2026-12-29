@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"strings"
 	"unicode/utf16"
+
+	"hum/check"
 )
 
 // ProbeResult.Route is the actual registered handler observed for this request,
@@ -35,6 +37,10 @@ type Report struct {
 	Method            string            `json:"method,omitempty"`
 	Route             string            `json:"route,omitempty"`
 	Reason            string            `json:"reason,omitempty"`
+	Actor             string            `json:"actor,omitempty"`
+	ExpectedStatus    []int             `json:"expectedStatus,omitempty"`
+	ActualStatus      int               `json:"actualStatus,omitempty"`
+	Findings          []check.Finding   `json:"findings,omitempty"`
 }
 
 type checkRoute struct {
@@ -53,17 +59,8 @@ type checker struct {
 	reads, writes []*checkRoute
 	custom        map[string]string
 	active        *checkRoute
+	actor         string
 	send          Probe
-}
-
-type checkFailure string
-
-// Only fixed diagnostic text and expected/received HTTP status numbers may
-// enter the report. Never wrap errors from files, JSON, HTTP or the worker.
-func requireCheck(ok bool, safeReason string) {
-	if !ok {
-		panic(checkFailure(safeReason))
-	}
 }
 
 func runCheck(run func(*checker)) (report Report) {
@@ -74,9 +71,10 @@ func runCheck(run func(*checker)) (report Report) {
 			if !ok {
 				panic(p)
 			}
-			report = Report{Checks: c.checks, Failed: c.stage, Reason: string(f)}
+			report = Report{Checks: c.checks, Failed: c.stage, Reason: f.reason, Findings: []check.Finding{f.finding},
+				ExpectedStatus: f.expected, ActualStatus: f.actual}
 			if c.active != nil {
-				report.Method, report.Route = c.active.method, c.active.pattern
+				report.Method, report.Route, report.Actor = c.active.method, c.active.pattern, c.actor
 			}
 		}
 	}()
@@ -117,19 +115,19 @@ func routeLess(a, b string) bool {
 
 func (c *checker) inspect(routes [][]string) {
 	c.stage = "reading registered workspace routes"
-	requireCheck(routes != nil, "")
+	inventory.require(routes != nil, "")
 	seen := make(map[string]bool, len(routes))
 	for _, entry := range routes {
-		requireCheck(len(entry) == 2, "")
+		inventory.require(len(entry) == 2, "")
 		method, pattern := entry[0], entry[1]
 		switch method {
 		case "GET", "POST", "PUT", "PATCH", "DELETE":
 		default:
-			requireCheck(false, "")
+			inventory.require(false, "")
 		}
-		requireCheck(safePattern(pattern), "")
+		inventory.require(safePattern(pattern), "")
 		key := method + " " + pattern
-		requireCheck(!seen[key], "")
+		inventory.require(!seen[key], "")
 		seen[key] = true
 		if slices.Contains(requiredRoutes[:4], key) {
 			continue
@@ -143,7 +141,7 @@ func (c *checker) inspect(routes [][]string) {
 	}
 	for _, key := range requiredRoutes {
 		if !seen[key] {
-			requireCheck(false, "Missing required inbox route: "+key+".")
+			inventory.require(false, "Missing required inbox route: "+key+".")
 		}
 	}
 	for _, routes := range [][]*checkRoute{c.reads, c.writes} {
@@ -157,16 +155,17 @@ func (c *checker) checkResponse(r ProbeResult, cookie string, statuses []int) {
 		for i, s := range statuses {
 			n[i] = strconv.Itoa(s)
 		}
-		requireCheck(false, "Expected HTTP "+strings.Join(n, ",")+", received "+strconv.Itoa(r.Status)+".")
+		panic(checkFailure{finding: check.Finding(c.statusProblem(statuses, r.Status)), expected: statuses, actual: r.Status,
+			reason: "Expected HTTP " + strings.Join(n, ",") + ", received " + strconv.Itoa(r.Status) + "."})
 	}
 	if c.active != nil && cookie != "" {
-		requireCheck(r.Header.Get("X-Request-Id") != "" && r.Route == c.active.pattern, "The sample did not reach the registered handler.")
+		handlerProblem.require(r.Header.Get("X-Request-Id") != "" && r.Route == c.active.pattern, handlerProblem.Message)
 	}
 }
 
 func (c *checker) request(cookie, path, method string, data sampleBody, html bool, trial int64, statuses ...int) ProbeResult {
 	r, err := c.send(method, path, cookie, data.contentType, data.body, html, trial)
-	requireCheck(err == nil, "")
+	workerProblem.require(err == nil, "")
 	c.checkResponse(r, cookie, statuses)
 	return r
 }

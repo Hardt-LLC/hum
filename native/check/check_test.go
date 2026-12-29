@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -24,7 +25,7 @@ func readReport(t *testing.T, mode, text string, status int) report {
 		err = errors.New("PRIVATE")
 	}
 	var out bytes.Buffer
-	if got := log.finish(&out, err); got != status {
+	if got := log.finish(&out, err, "./hum", false); got != status {
 		t.Fatalf("expected exit %d, got %d: %s", status, got, out.String())
 	}
 	var r report
@@ -40,7 +41,7 @@ func TestCompilerOutput(t *testing.T) {
 		"error: this value may have been moved\n --> ./app/src/sub/module.rt:22:5\nnote: the move is at app/src/sub/module.rt:15:3\n" +
 		"error: `PRIVATE` doesn't implement `hum::Bind`\n --> /workspace/lib/hum/src/bind.rt:6:7\nnote: in the macro call at app/src/custom_api.rt:3:2"
 	r := readReport(t, "docker", log, 1)
-	if r.Stage != "compiler" || len(r.Findings) != 3 {
+	if r.Stage != "compiler" || len(r.Findings) != 3 || !slices.Equal(r.Next, []string{"./hum", "check", "app", "--json"}) {
 		t.Fatal(r)
 	}
 	for i, expected := range []struct {
@@ -56,7 +57,7 @@ func TestCompilerOutput(t *testing.T) {
 			t.Errorf("bad diagnostic: %+v", f)
 		}
 	}
-	if result := readReport(t, "docker", log, 0); len(result.Findings) != 0 || result.Stage != "test" {
+	if result := readReport(t, "docker", log, 0); len(result.Findings) != 0 || result.Stage != "test" || len(result.Next) != 0 {
 		t.Fatalf("text overrode successful build: %+v", result)
 	}
 }
@@ -103,7 +104,7 @@ func TestDistinctFailuresAndTestVerdict(t *testing.T) {
 func TestNoFalseVerdict(t *testing.T) {
 	for _, text := range []string{"", "18 | error: PRIVATE", "hum: PRIVATE", "{\"ok\":true}", "docker: Cannot connect to the Docker daemon at PRIVATE"} {
 		r := readReport(t, "docker", text, 2)
-		if len(r.Findings) != 1 || r.Findings[0].Fix == "" {
+		if len(r.Findings) != 1 || r.Findings[0].Fix == "" || len(r.Next) != 0 {
 			t.Fatal(r)
 		}
 	}
@@ -111,6 +112,26 @@ func TestNoFalseVerdict(t *testing.T) {
 		if _, ok := Parse(args); ok {
 			t.Errorf("accepted %q", args)
 		}
+	}
+}
+
+func TestRecheckKeepsPinnedTargetAndFreshBuild(t *testing.T) {
+	log := NewLog("app", "mac-native")
+	fmt.Fprint(log, "Rattle compiler: bodies (exit 1): syntax error at app/src/main.rt:74:4")
+	var out bytes.Buffer
+	var r report
+	if status := log.finish(&out, errors.New("private-path"), "hum", true); status != 1 || json.Unmarshal(out.Bytes(), &r) != nil ||
+		!slices.Equal(r.Next, []string{"hum", "check", "app", "--json", "--mac-native", "--fresh"}) {
+		t.Fatal(out.String())
+	}
+}
+
+func TestIsolatedAuditDoesNotTrustDiagnosticText(t *testing.T) {
+	r := readReport(t, "vm", "app/src/PRIVATE.rt:8 [sensitive-log] PRIVATE\n  Fix: PRIVATE\napp/src/main.rt:12 [triage-owner] PRIVATE\n", 1)
+	if len(r.Findings) != 2 || r.Findings[0].File != "" || r.Findings[0].Line != 8 ||
+		r.Findings[1].File != "app/src/main.rt" || !strings.Contains(r.Findings[1].Fix, "Access::Owner") ||
+		r.Findings[1].Fix == r.Findings[0].Fix {
+		t.Fatal(r.Findings)
 	}
 }
 

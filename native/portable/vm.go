@@ -260,9 +260,8 @@ func checkWithKit(r check.Request) (bool, int) {
 	defer stop()
 	err := runChecked(ctx, mode, name, "check", false, r.Fresh, 0, preview.Starter{}, log)
 	if err == nil {
-		return true, log.Finish(nil)
+		return true, log.Finish(nil, r.Fresh)
 	}
-	var compiler toolchain.CompilerError
 	switch {
 	case errors.Is(err, errSourcesChanged):
 		return true, check.Blocked("app", target, "sources_changed", "The check was interrupted or its inputs changed.", "Save your changes and check the current files again.")
@@ -272,14 +271,12 @@ func checkWithKit(r check.Request) (bool, int) {
 		if log.First().Code == "" {
 			return true, check.Blocked("app", target, "audit_incomplete", "The source audit could not finish.", "Run ./hum audit --json and resolve the blocker before compiling.")
 		}
-	case errors.As(err, &compiler):
-		fmt.Fprintln(log, compiler)
-	default:
+	case log.First().Code == "":
 		if code, detail := toolchain.PreviewStatus(mode); code != "ready" {
 			return true, check.Blocked("app", target, code, detail, "Run hum doctor --json "+mode+" and ask before making changes.")
 		}
 	}
-	return true, log.Finish(err)
+	return true, log.Finish(err, r.Fresh)
 }
 
 func runChecked(ctx context.Context, mode, name, action string, checkOnly, fresh bool, port int, app preview.Starter, auditOutput io.Writer) error {
@@ -359,6 +356,12 @@ func runChecked(ctx context.Context, mode, name, action string, checkOnly, fresh
 		if action == "check" || action == "changed" {
 			if changed := current(); changed != nil {
 				return changed
+			}
+			// Only the typed compiler summary belongs in the isolated log.
+			// File, process and sandbox errors may contain private paths.
+			var compiler toolchain.CompilerError
+			if errors.As(err, &compiler) {
+				fmt.Fprintln(auditOutput, compiler)
 			}
 		}
 		return err
