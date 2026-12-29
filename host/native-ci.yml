@@ -23,5 +23,7 @@ jobs:
         run: ./hum package restore
       - run: ./hum test
       - run: ./hum routes
-      - if: hashFiles('host/preview.sh') != ''
+      - if: hashFiles('host/preview.sh', 'native/preview/go.mod') != ''
+        env:
+          HUM_APPROVED_ACCESS: ${{ vars.HUM_APPROVED_ACCESS || '{}' }}
         run: ./hum preview --check

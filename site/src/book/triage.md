@@ -58,7 +58,9 @@ Tell your agent what each person should see or be able to change. For example: �
 
 In the current Triage starter, **new workspace routes are owner-only** unless explicitly shared. Delegated admins are not owners. Existing shared pages and responses stay shared: adding a staff note to a shared response does not make it private. Ask the agent to put a made-up marker in the note and check the member’s actual page, JSON response and download, not just what is visible on screen.
 
-After an edit, ask the agent to run `hum test changed --json` in the native inbox. Hum tries new pages and actions as an owner, a member, a delegated admin and someone outside the team. If a check fails, ask which role got a different result and why. A blocked request doesn’t mean the person should be granted access. After a pass, compare `customRouteAccess` with what you asked for and try the feature in a fresh preview.
+Ask your agent: “Run `hum test changed --json`. Tell me who can now read or change something they couldn’t before. Stop if access grew. Don’t approve it for me.”
+
+In the native inbox, Hum tests the running app with temporary accounts, then compares custom routes with your approval. Without approval, only the owner may use them. If a report meant for owners and delegated admins also opens for a member, `access_expanded` names the route and the newly allowed role. Changing the app and its test expectations together won’t pass this check. Narrower access passes and is listed under `accessChanges`.
 
 ## Builder reference: check a new page or API {#preview-reads}
 
@@ -66,7 +68,15 @@ Keep the root membership guard and [workspace row scope](sql.html#row-scope). In
 
 In `app/preview.json`, record each approved exception separately under `access`. Use `member` for all accepted members or `manager` for owners and delegated admins. This tells the check what to expect; it grants nothing. Omit owner-only routes. Only exact methods and patterns for new routes are accepted. A denied team member must receive `403` without changing any data.
 
-Preview supplies `:team` and `:issue`. For example, to check a report shared with the whole team, give it an extra `:month` sample and its expected audience:
+**Approve sharing outside the project.** On native Triage, the owner or a trusted CI administrator sets `HUM_APPROVED_ACCESS` separately. It is a JSON object of exact custom method and route pairs with the widest approved audience: `owner`, `manager` or `member`. Omitted routes are owner-only. Do not copy the agent’s output into it. For example, if the owner approves monthly reports for all members, the owner can run:
+
+```sh
+HUM_APPROVED_ACCESS='{"GET /api/workspaces/:team/reports/:month":"member"}' hum test changed --json
+```
+
+Keep the same approvals for `hum preview --check`, `./hum pack` and `./hum release`. New native `--ci` projects read the GitHub Actions variable of that name. Keep control of the workflow and variable separate from the agent. Remove retired entries after review. A missing or malformed verdict is not approval. Require `ok: true` and `accessReview: within_policy`. This checks sampled route access, not individual response fields, and doesn’t restrict someone who controls the check environment.
+
+Preview supplies `:team` and `:issue`. For the monthly report, give it an extra `:month` sample and its expected audience:
 
 ```json
 {

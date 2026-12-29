@@ -62,6 +62,8 @@ func sampleRoot(pkg string) (*os.Root, error) {
 	return root, nil
 }
 
+const sampleLimit = 65536
+
 // Inspect and read the same regular file under the pinned directory.
 // Nonblocking open also covers a FIFO substituted during open.
 func readSamples(pkg string) (object, error) {
@@ -71,12 +73,11 @@ func readSamples(pkg string) (object, error) {
 	}
 	defer root.Close()
 	const name = "preview.json"
-	const limit = 65536
 	info, err := root.Lstat(name)
 	if errors.Is(err, os.ErrNotExist) {
 		return object{}, nil
 	}
-	if err != nil || !info.Mode().IsRegular() || info.Size() > limit {
+	if err != nil || !info.Mode().IsRegular() || info.Size() > sampleLimit {
 		return nil, invalidSamples
 	}
 	f, err := root.OpenFile(name, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
@@ -88,8 +89,15 @@ func readSamples(pkg string) (object, error) {
 	if err != nil || !os.SameFile(info, opened) || !opened.Mode().IsRegular() {
 		return nil, invalidSamples
 	}
-	text, err := io.ReadAll(io.LimitReader(f, limit+1))
-	if err != nil || len(text) > limit || !utf8.Valid(text) || !validEscapes(text) {
+	text, err := io.ReadAll(io.LimitReader(f, sampleLimit+1))
+	if err != nil || len(text) > sampleLimit {
+		return nil, invalidSamples
+	}
+	return sampleObject(text)
+}
+
+func sampleObject(text []byte) (object, error) {
+	if !utf8.Valid(text) || !validEscapes(text) {
 		return nil, invalidSamples
 	}
 	dec := json.NewDecoder(bytes.NewReader(bytes.TrimPrefix(text, []byte("\xef\xbb\xbf"))))

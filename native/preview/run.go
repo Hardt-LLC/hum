@@ -50,13 +50,18 @@ func Run(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGHUP, syscall.SIGTERM)
 	defer stop()
 	return Starter{}.serve(ctx, pkg, checkOnly, func(ctx context.Context) (*exec.Cmd, *exec.Cmd, error) {
-		// Prepare the immutable driver image before starting the frame deadline.
-		// Local Linux and sandboxed builds use a separately installed driver.
-		prepare := exec.CommandContext(ctx, "./hum", "preview-db", "prepare")
-		prepare.Stderr = os.Stderr
-		image, err := prepare.Output()
-		return launcher(ctx, "worker", pkg), launcher(ctx, "preview-db", strings.TrimSpace(string(image))), err
+		db, err := projectDatabase(ctx)
+		return launcher(ctx, "worker", pkg), db, err
 	})
+}
+
+func projectDatabase(ctx context.Context) (*exec.Cmd, error) {
+	// Prepare the immutable driver image before starting the frame deadline.
+	// Local Linux and sandboxed builds use a separately installed driver.
+	prepare := exec.CommandContext(ctx, "./hum", "preview-db", "prepare")
+	prepare.Stderr = os.Stderr
+	image, err := prepare.Output()
+	return launcher(ctx, "preview-db", strings.TrimSpace(string(image))), err
 }
 
 // Starter keeps SQLite separate from the application. Use at most one of
@@ -174,6 +179,13 @@ func (s Starter) serve(parent context.Context, pkg string, checkOnly bool, worke
 	}
 	const internal = "hum-4317.localhost:4317"
 	report = Check(pkg, routes, probe(e.handler(internal, css), internal))
+	if report.OK && checkOnly {
+		approval, supplied := os.LookupEnv("HUM_APPROVED_ACCESS")
+		if !supplied {
+			approval = "{}"
+		}
+		report.reviewAccess(approval)
+	}
 	if !report.OK || checkOnly || s.Result != nil {
 		return stop()
 	}
@@ -231,7 +243,14 @@ func (s Starter) serve(parent context.Context, pkg string, checkOnly bool, worke
 // Command builds and runs the same sources as the installed CLI when working
 // from a source checkout or an independently downloaded native starter.
 func Command() {
-	if err := Run(os.Args[1:]); err != nil {
+	args := os.Args[1:]
+	var err error
+	if len(args) > 0 && args[0] == "check-inbox-package" {
+		err = CheckPackage(args[1:], false)
+	} else {
+		err = Run(args)
+	}
+	if err != nil {
 		fmt.Fprintln(os.Stderr, "hum:", err)
 		os.Exit(1)
 	}

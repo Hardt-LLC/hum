@@ -105,6 +105,8 @@ The audit looks for common literal credentials, sensitive logging, request echoe
 
 Run `./hum test` in the starter. It builds the app, checks the library and runs the project’s tests when present. Native tests run without Node or npm; in the framework checkout use `./hum test native` for focused native checks. For a hosted server, adapt the [HTTP test](http.html#testing) alongside your routes. For the inbox, `./hum preview --check` tests sample accounts without keeping a server running. Require a successful exit and `ok: true`.
 
+For **native team inboxes**, `./hum pack` and `./hum release` check the staged executable with disposable data before publishing. Custom routes are owner-only unless [separately approved](triage.html#preview-reads). If `access_expanded` appears, stop and ask the owner about the added roles. A working `hum dev` session is not a release check. [Upgrade older projects](#upgrade) to get the packaging check; existing CI files stay yours.
+
 Add `--ci` when creating a project, for example `hum new --api --ci records`, to include a GitHub Actions workflow. It checks pushes to `main` and manual runs, not unreviewed pull requests. It does not deploy your app.
 
 ## Generate a database app {#generate}

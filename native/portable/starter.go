@@ -32,7 +32,8 @@ func init() {
 // (including a broken one) with an anonymous, disposable session.
 func unconfigured() bool {
 	for _, item := range os.Environ() {
-		if strings.HasPrefix(item, "HUM_") && !strings.HasPrefix(item, "HUM_CLI=") && item != "HUM_BUILD_MODE=auto" {
+		if strings.HasPrefix(item, "HUM_") && !strings.HasPrefix(item, "HUM_CLI=") &&
+			!strings.HasPrefix(item, "HUM_APPROVED_ACCESS=") && item != "HUM_BUILD_MODE=auto" {
 			return false
 		}
 	}

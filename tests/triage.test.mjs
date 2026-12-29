@@ -201,6 +201,34 @@ if (pkg !== 'app') test('preview checks custom routes against actual accepted me
   assert.match(check({[get]:200}, false).reason, /member or manager/);
   const access = {[get]:'member',[post]:'manager'};
   assert.deepEqual(check(access, true).customRouteAccess, {...access, [ownerRead]:'owner', [ownerWrite]:'owner'});
+
+  // Reuse this exact edited app as a package candidate. Both the grant and
+  // preview.json changed, but neither can approve the wider audience.
+  const native = join(dir, 'native');
+  execFileSync('./hum', ['new', '--triage', native]);
+  copyFileSync(join(cwd, 'app/preview.json'), join(native, 'app/preview.json'));
+  const review = (approval, status) => {
+    const env = {...process.env};
+    delete env.HUM_APPROVED_ACCESS;
+    if (approval) env.HUM_APPROVED_ACCESS = JSON.stringify(approval);
+    const args = ['host/tools.sh', 'check-inbox-package', join(cwd, '.hum/bin/app/app')];
+    // A source-only installation can require a cold SQLite image build.
+    const run = spawnSync('bash', args, {cwd:native, env, encoding:'utf8', timeout:240000});
+    assert.ifError(run.error);
+    assert.equal(run.status, status, run.stderr);
+    assert.equal(run.stdout, '');
+    return JSON.parse(run.stderr.split('\n').find(line => line.startsWith('{"ok":')));
+  };
+  const blocked = review(undefined, 1);
+  assert.equal(blocked.ok, false);
+  assert.equal(blocked.findings[0].code, 'access_expanded');
+  assert.deepEqual(blocked.accessChanges, [
+    {method:'GET', route:readRoute, approved:'owner', actual:'member', addedRoles:['manager','member']},
+    {method:'POST', route:writeRoute, approved:'owner', actual:'manager', addedRoles:['manager']},
+  ]);
+  const approved = review(access, 0);
+  assert.equal(approved.ok, true);
+  assert.equal(approved.accessReview, 'within_policy');
 });
 
 if (pkg !== 'app') test('an app with login but no workspace contract cannot open a private preview', () => {

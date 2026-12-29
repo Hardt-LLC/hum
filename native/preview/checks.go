@@ -33,6 +33,8 @@ type Report struct {
 	WorkspaceReads    []string          `json:"workspaceReads,omitzero"`
 	WorkspaceWrites   []string          `json:"workspaceWrites,omitzero"`
 	CustomRouteAccess map[string]string `json:"customRouteAccess,omitzero"`
+	AccessReview      string            `json:"accessReview,omitempty"`
+	AccessChanges     []accessChange    `json:"accessChanges,omitempty"`
 	Failed            string            `json:"failed,omitempty"`
 	Method            string            `json:"method,omitempty"`
 	Route             string            `json:"route,omitempty"`

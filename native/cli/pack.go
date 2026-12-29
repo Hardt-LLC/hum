@@ -15,6 +15,8 @@ import (
 	"strings"
 	"syscall"
 	"unicode"
+
+	"hum/preview"
 )
 
 func pack(dest string) error {
@@ -30,6 +32,17 @@ func pack(dest string) error {
 			defer app.Close()
 			if err := probeNative(source, "command"); err != nil {
 				return err
+			}
+			_, scriptErr := os.Lstat("host/preview.sh")
+			_, moduleErr := os.Lstat("native/preview")
+			if !errors.Is(scriptErr, fs.ErrNotExist) || !errors.Is(moduleErr, fs.ErrNotExist) {
+				self, err := os.Executable()
+				if err != nil {
+					return err
+				}
+				if err := preview.CheckLocalPackage(app, filepath.Join(filepath.Dir(self), "hum-sqlite")); err != nil {
+					return err
+				}
 			}
 			return deploymentTar(out, os.Getenv("HUM_LOCAL_RATTLE"), app)
 		})

@@ -17,6 +17,7 @@ case $command in
     check) module=check ;;
     changed) module=check; entry=./cmd/changed ;;
     preview) module=preview ;;
+    check-inbox-package) module=preview; set -- "$command" "$@" ;;
     *) exit 2 ;;
 esac
 check_unavailable() {
@@ -41,5 +42,5 @@ GOWORK=off GO111MODULE=on GOTOOLCHAIN=local GOENV=off GOPROXY=off CGO_ENABLED=0 
 trap - ERR
 "$work/tool" "$@" <&0 &
 pid=$!
-trap 'kill -TERM "$pid" 2>/dev/null || :; wait "$pid" || :; if [[ $command = changed ]]; then exit 2; fi; exit 0' INT TERM HUP
+trap 'kill -TERM "$pid" 2>/dev/null || :; wait "$pid" || :; if [[ $command = changed || $command = check-inbox-package ]]; then exit 2; fi; exit 0' INT TERM HUP
 wait "$pid"
