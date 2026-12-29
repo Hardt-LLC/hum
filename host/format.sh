@@ -34,9 +34,34 @@ tar -C "$stage/before" -cf - . | "$@" bash -euc '
     trap "rm -rf -- \"\$stage\"" EXIT
     tar --no-same-owner -C "$stage" -xf -
     chmod -R u+rwX "$stage"
-    bash host/bazel.sh run --symlink_prefix="$stage/hum-" --script_path="$stage/hum-rattle-format" \
-        @rattle//tools/format/cli:rattle_format >&2
-    find "$stage" -type f -name "*.rt" -print0 | LC_ALL=C sort -z | xargs -0 "$stage/hum-rattle-format" >&2
+    target=@rattle//tools/format/cli:rattle_format
+    formatter=$stage/hum-rattle-format
+    if [[ -n ${HUM_LOCAL_RATTLE+x} ]]; then
+        # A local checkout may have changed since the last invocation.
+        bash host/bazel.sh run --symlink_prefix="$stage/hum-" --script_path="$formatter" "$target" >&2
+    else
+        # The pinned Docker target is a standalone linux/amd64 executable.
+        # Copy first: never execute a mutable cache path or a Bazel wrapper from it.
+        digest=d9893bd0487256e963f516eca68a561bf52b8503ff1b3c556f048e11e5161851
+        cached=/root/.cache/bazel/hum-format-$(</opt/rattle-revision)
+        refuse() { echo "Refusing unverified Rattle formatter. Use a fresh trusted HUM_BAZEL_CACHE." >&2; exit 1; }
+        if [[ -e $cached || -L $cached ]]; then
+            [[ -f $cached && ! -L $cached ]] || refuse
+            install -m 500 -- "$cached" "$formatter"
+        else
+            # Let Bazel locate the binary, but do not run it before verification.
+            bash host/bazel.sh run --symlink_prefix="$stage/hum-" --run_under="/usr/bin/install -m 500" \
+                "$target" -- "$formatter" >&2
+        fi
+        printf "%s  %s\n" "$digest" "$formatter" | sha256sum --check --status || refuse
+        if [[ ! -e $cached ]]; then
+            pending=$(mktemp "$cached.XXXXXXXX")
+            trap "rm -f -- \"\$pending\"; rm -rf -- \"\$stage\"" EXIT
+            cp -- "$formatter" "$pending"
+            mv -fT -- "$pending" "$cached"
+        fi
+    fi
+    find "$stage" -type f -name "*.rt" -print0 | LC_ALL=C sort -z | xargs -0 "$formatter" >&2
     rm -f -- "$stage"/hum-*
     tar -C "$stage" -cf - .
 ' | tar --no-same-owner -C "$stage/after" -xf -
