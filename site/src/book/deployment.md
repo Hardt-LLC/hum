@@ -19,6 +19,18 @@ For an offline install, save `install.sh` and your binary from the [same release
 
 To update, run `curl -qfsS https://hardt-llc.github.io/hum/install.sh | sh -s -- --upgrade`. This replaces only a matching previous binary, never your projects. If you used the old Python installer, inspect the `hum` symlink and remove only that link before installing. To uninstall the new CLI, remove `hum` and its `.hum.sha256` receipt from the install directory.
 
+## Update an existing project {#upgrade}
+
+Updating the CLI leaves your projects alone. To bring framework fixes into a project, stop its dev server, back it up and run **the installed `hum`**, not `./hum`, inside that folder:
+
+```sh
+hum upgrade
+```
+
+This previews the files to change. Ask your agent: “Show me the framework update. Keep my app and access rules. Stop if anything conflicts.” If the list looks right, run `hum upgrade --apply`, review the diff and rerun your app checks. For an unconfigured native inbox or counter use `hum test changed --json`.
+
+The command works offline with matching native and hosted projects from alpha.36 onward. It uses the framework inside your installed CLI. It leaves app code, migrations, data, dependencies you installed, CI settings and personalized `AGENTS.md` instructions alone. It does not run your app. If framework edits, missing files or links block the update, compare with a fresh starter and keep your changes. If interrupted, review the `.hum-upgrade` directories and saved `old-*` files with your backup before continuing.
+
 ## Verify a starter download {#verify}
 
 Prefer `hum new --triage inbox`. It uses the complete starter inside the verified binary, including the instructions your coding agent will read. No second download is needed.

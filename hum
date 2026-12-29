@@ -5,6 +5,12 @@ case $0 in
     /*) root=${0%/*}; root=${root:-/} ;;
     *) root=$(dirname "$0") ;;
 esac
+# Project upgrades must be driven by the verified installation, not by an
+# older copy of the project's own build tools.
+if [[ ${1:-} = upgrade ]]; then
+    echo 'Use the installed hum upgrade (without ./) in a generated project. It previews changes first.' >&2
+    exit 2
+fi
 # Source-only checks do not depend on any build or runtime configuration.
 if [[ ${1:-} = audit ]]; then
     cd -- "$root"

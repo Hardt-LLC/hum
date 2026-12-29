@@ -620,6 +620,23 @@ jobs:
           cmp .hum/bin/app/app .hum/export/app/app.elf
       - name: Install the packaged CLI
         run: *install-cli
+      - name: Upgrade a pinned older inbox without running project code
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -qfsSL --proto '=https' --proto-redir '=https' -o previous.tar.gz \
+            https://github.com/Hardt-LLC/hum/releases/download/v0.1.0-alpha.43/hum-native-triage.tar.gz
+          echo 'd119784bc67df4b7592460808cee40246e7fb779ffe40fd8886150f98acc8c77  previous.tar.gz' | sha256sum -c -
+          mkdir previous && cd previous
+          tar -xzf ../previous.tar.gz
+          cli() { env -i HOME="$RUNNER_TEMP" PATH=/no/tools "$RUNNER_TEMP/installer/.local/bin/hum" "$@"; }
+          sha256sum app/src/*.rt > ../app.sha256
+          sha256sum hum > ../launcher.sha256
+          cli upgrade --json | jq -e '.code == "planned" and (.ok | not) and (.files | index("hum") != null)'
+          sha256sum -c ../launcher.sha256
+          cli upgrade --apply --json | jq -e '.code == "applied" and .ok'
+          sha256sum -c ../app.sha256
+          cli upgrade --json | jq -e '.code == "current" and .ok and .files == []'
+          cli test changed --offline --json | jq -e '.ok and .scope == "inbox" and (.checks | length) == 9'
       - name: Build the native and jobs starters
         run: |
           export HOME="$RUNNER_TEMP/installer"
