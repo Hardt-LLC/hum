@@ -133,8 +133,11 @@ func (s Starter) serve(parent context.Context, pkg string, checkOnly bool, worke
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 	e := engine{ctx: ctx, cancel: cancel}
-	report := Report{Failed: "starting the inbox with temporary accounts"}
+	var report Report
 	stop := func() error {
+		if !report.OK && report.Failed == "" {
+			report = workerProblem.failure("starting the inbox with temporary accounts")
+		}
 		if s.Result != nil {
 			*s.Result = report
 		} else if checkOnly {

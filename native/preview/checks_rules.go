@@ -95,13 +95,20 @@ func builtinRead(pattern string) string {
 
 func (c *checker) bind(pkg string, own, peer checkSpace, rules map[string]writeRule) {
 	c.stage = "loading preview.json samples"
+	// A compiled preview uses a private, temporary directory. Report the
+	// public project-relative filename, not the path supplied by the caller.
+	problem := samplesProblem
+	problem.File = "app/preview.json"
+	if pkg == "examples/triage" {
+		problem.File = "examples/triage/preview.json"
+	}
 	samples, err := readSamples(pkg)
-	requireCheck(err == nil, "")
+	problem.require(err == nil, "")
 	var access object
 	if val, exists := samples["access"]; exists {
 		var ok bool
 		access, ok = val.(object)
-		requireCheck(ok, "Use an access object in preview.json.")
+		problem.require(ok, "Use an access object in preview.json.")
 		delete(samples, "access")
 	}
 	custom := func(r *checkRoute) string {
@@ -109,7 +116,7 @@ func (c *checker) bind(pkg string, own, peer checkSpace, rules map[string]writeR
 		if val, exists := access[r.key]; exists {
 			var ok bool
 			role, ok = val.(string)
-			requireCheck(ok && (role == "member" || role == "manager"), "Use member or manager for an access expectation.")
+			problem.require(ok && (role == "member" || role == "manager"), "Use member or manager for an access expectation.")
 			delete(access, r.key)
 		}
 		c.custom[r.key] = role
@@ -126,38 +133,38 @@ func (c *checker) bind(pkg string, own, peer checkSpace, rules map[string]writeR
 		if v, exists := samples[r.pattern]; exists {
 			var ok bool
 			params, ok = v.(object)
-			requireCheck(ok, bad)
+			problem.require(ok, bad)
 		}
 		var ok bool
 		r.target, ok = workspacePath(r.pattern, own.team, own.issue, params)
-		requireCheck(ok, bad)
+		problem.require(ok, bad)
 		r.peer, ok = workspacePath(r.pattern, peer.team, peer.issue, params)
-		requireCheck(ok, bad)
+		problem.require(ok, bad)
 		delete(samples, r.pattern)
 	}
 	for _, r := range c.writes {
 		c.active = r
 		if rule, ok := rules[r.key]; ok {
 			_, exists := samples[r.key]
-			requireCheck(!exists, "Do not replace a built-in write sample.")
+			problem.require(!exists, "Do not replace a built-in write sample.")
 			r.writeRule = rule
 			r.target, _ = workspacePath(r.pattern, own.team, own.issue, nil)
 			r.peer, _ = workspacePath(r.pattern, peer.team, peer.issue, nil)
 		} else {
 			const bad = "Use :team and provide a write sample keyed by method and pattern in preview.json."
 			target, body, ok := sampleWrite(r.pattern, own.team, own.issue, samples[r.key])
-			requireCheck(ok, bad)
+			problem.require(ok, bad)
 			// The body is independent of the workspace. Rebind only the path.
 			m := samples[r.key].(object)
 			params, _ := m["params"].(object)
 			r.peer, ok = workspacePath(r.pattern, peer.team, peer.issue, params)
-			requireCheck(ok, bad)
+			problem.require(ok, bad)
 			r.target, r.phase, r.access = target, "owner", custom(r)
 			r.input = func(string, checkSpace) sampleBody { return body }
 			delete(samples, r.key)
 		}
 	}
 	c.active = nil
-	requireCheck(len(samples) == 0, "Remove samples for unregistered routes.")
-	requireCheck(len(access) == 0, "Each access expectation must name a new registered route by its exact method and pattern.")
+	problem.require(len(samples) == 0, "Remove samples for unregistered routes.")
+	problem.require(len(access) == 0, "Each access expectation must name a new registered route by its exact method and pattern.")
 }

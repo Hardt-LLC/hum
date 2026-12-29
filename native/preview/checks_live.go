@@ -68,10 +68,10 @@ func (v *verifier) create(cookie, path string, fields object) object {
 	return checkObject(v.post(cookie, path, fields, 201).Body)
 }
 func (v *verifier) hidden(r ProbeResult) {
-	requireCheck(!strings.Contains(r.Body, v.marker) && !strings.Contains(r.Body, v.details), "Response exposed private sample data.")
+	privateResponse.require(!strings.Contains(r.Body, v.marker) && !strings.Contains(r.Body, v.details), "Response exposed private sample data.")
 }
 func (v *verifier) noDecoy(r ProbeResult) {
-	requireCheck(!strings.Contains(r.Body, v.decoy), "Response mixed data from different teams.")
+	privateResponse.require(!strings.Contains(r.Body, v.decoy), "Response mixed data from different teams.")
 }
 
 func (v *verifier) verify(pkg string) {
@@ -121,7 +121,7 @@ func (v *verifier) verify(pkg string) {
 	}
 	v.stage = "owner access to workspace reads"
 	for _, r := range v.reads {
-		v.active = r
+		v.active, v.actor = r, "owner"
 		reply := v.request(owner, r.target, "GET", sampleBody{}, r.html, 0, 200)
 		v.noDecoy(reply)
 		if r.target == v.team || r.target == v.page {
@@ -139,17 +139,19 @@ func (v *verifier) verify(pkg string) {
 	v.stage = "owner writes stay in their own workspace"
 	for _, r := range v.writes {
 		if r.phase == "owner" {
-			v.trial(r, v.first, 0, false)
-			v.trial(r, v.peer, 0, true)
+			v.trial(r, v.first, "owner", 0, false)
+			v.trial(r, v.peer, "owner", 0, true)
 		}
 	}
 	v.passed()
 	for _, visitor := range []checkSpace{{}, v.peer} {
 		anonymous := visitor.cookie == ""
+		actor := "other_team"
 		directoryStatus, homeStatus := 200, 200
 		v.stage = "another team cannot read or write"
 		if anonymous {
 			v.stage = "signed-out visitors cannot read or write"
+			actor = "signed_out"
 			directoryStatus, homeStatus = 401, 303
 		}
 		directory := v.request(visitor.cookie, checkDirectory, "GET", sampleBody{}, false, 0, directoryStatus)
@@ -162,13 +164,13 @@ func (v *verifier) verify(pkg string) {
 			rows := checkRows(checkObject(directory.Body))
 			requireCheck(len(rows) == 1 && checkID(rowObject(rows[0])) == peerID, "")
 		}
-		v.checkVisitor(visitor, false)
+		v.checkVisitor(visitor, actor)
 	}
 
 	v.stage = "pending invitations permit acceptance, not workspace access"
 	memberGrant := object{"account": v.member.account}
 	v.create(owner, v.api+"/invites", memberGrant)
-	v.checkVisitor(v.member, true)
+	v.checkVisitor(v.member, "invitee")
 	v.post(cookie, v.api+"/accept", object{}, 204)
 	v.create(owner, v.api+"/invites", object{"account": account})
 	v.post(other, v.api+"/accept", object{}, 204)
@@ -187,27 +189,27 @@ func (v *verifier) verify(pkg string) {
 	requireCheck(saved["title"] == updated && saved["revision"] == float64(2), "")
 	v.stage = "removal revokes workspace reads and writes"
 	v.post(owner, v.api+"/remove", memberGrant, 204)
-	v.checkVisitor(v.member, false)
+	v.checkVisitor(v.member, "removed")
 }
 
 func (v *verifier) checkTrial(reply ProbeResult, denied, peer bool) {
-	requireCheck(reply.Trial != "outside", "Write affected another workspace or an unscoped table.")
+	workspaceScope.require(reply.Trial != "outside", "Write affected another workspace or an unscoped table.")
 	if denied {
 		v.hidden(reply)
-		requireCheck(!strings.Contains(reply.Body, v.decoy), "Refused write exposed sample data from another workspace.")
-		requireCheck(reply.Trial == "" || reply.Trial == "unchanged", "Refused write changed sample data before rollback.")
+		privateResponse.require(!strings.Contains(reply.Body, v.decoy), "Refused write exposed sample data from another workspace.")
+		deniedWrite.require(reply.Trial == "" || reply.Trial == "unchanged", "Refused write changed sample data before rollback.")
 	} else {
-		requireCheck(reply.Trial == "scoped", "Expected a change to the sample workspace. Check the handler and input.")
+		writeEffect.require(reply.Trial == "scoped", "Expected a change to the sample workspace. Check the handler and input.")
 		if peer {
 			v.hidden(reply)
 		} else {
-			requireCheck(!strings.Contains(reply.Body, v.decoy), "Write response exposed the other workspace.")
+			privateResponse.require(!strings.Contains(reply.Body, v.decoy), "Write response exposed the other workspace.")
 		}
 	}
 }
 
-func (v *verifier) trial(r *checkRoute, visitor checkSpace, denial int, peer bool) {
-	v.active = r
+func (v *verifier) trial(r *checkRoute, visitor checkSpace, actor string, denial int, peer bool) {
+	v.active, v.actor = r, actor
 	space, target := v.first, r.target
 	if peer {
 		space, target = v.peer, r.peer
@@ -225,9 +227,9 @@ func (v *verifier) trial(r *checkRoute, visitor checkSpace, denial int, peer boo
 	v.active = nil
 }
 
-func (v *verifier) checkVisitor(visitor checkSpace, invited bool) {
+func (v *verifier) checkVisitor(visitor checkSpace, actor string) {
 	for _, r := range v.reads {
-		v.active = r
+		v.active, v.actor = r, actor
 		status := 404
 		if visitor.cookie == "" {
 			if r.html {
@@ -248,12 +250,12 @@ func (v *verifier) checkVisitor(visitor checkSpace, invited bool) {
 		if visitor.cookie == "" {
 			status = 401
 		}
-		if invited && r.phase == "invited" {
+		if actor == "invitee" && r.phase == "invited" {
 			status = 0
 		}
-		v.trial(r, visitor, status, false)
+		v.trial(r, visitor, actor, status, false)
 	}
-	requireCheck(reflect.DeepEqual(v.read(v.first.cookie, v.path), v.original), "The original issue or its history changed.")
+	deniedWrite.require(reflect.DeepEqual(v.read(v.first.cookie, v.path), v.original), "The original issue or its history changed.")
 	v.passed()
 }
 
@@ -275,9 +277,9 @@ func (v *verifier) checkRole(role string) {
 			break
 		}
 	}
-	requireCheck(listing["role"] == expected, "The test account does not have the expected workspace role.")
+	roleProblem.require(listing["role"] == expected, "The test account does not have the expected workspace role.")
 	for _, r := range v.reads {
-		v.active = r
+		v.active, v.actor = r, role
 		status := r.roleDenial(role)
 		accepted := status == 0
 		if accepted {
@@ -292,15 +294,15 @@ func (v *verifier) checkRole(role string) {
 				requireCheck(reflect.DeepEqual(checkObject(reply.Body)["issue"], v.issue), "")
 			}
 			if _, custom := v.custom[r.key]; !manager && !custom {
-				requireCheck(!strings.Contains(reply.Body, v.first.pending) && !strings.Contains(reply.Body, v.first.payment), "Response exposed administrative sample data.")
+				privateResponse.require(!strings.Contains(reply.Body, v.first.pending) && !strings.Contains(reply.Body, v.first.payment), "Response exposed administrative sample data.")
 			}
 		}
 	}
 	v.active = nil
 	for _, r := range v.writes {
-		v.trial(r, v.member, r.roleDenial(role), false)
+		v.trial(r, v.member, role, r.roleDenial(role), false)
 		if r.phase == phase {
-			v.trial(r, v.first, 0, false)
+			v.trial(r, v.first, "owner", 0, false)
 		}
 	}
 	v.passed()

@@ -5,13 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"os/signal"
 	"slices"
 	"strings"
 	"syscall"
 
+	"hum/check"
 	"hum/preview"
 	"hum/toolchain"
 )
@@ -20,17 +20,29 @@ import (
 // Git tree says nothing about whether its code matches the bundled worker.
 func testChanged(args []string) error {
 	result := struct {
-		SchemaVersion int    `json:"schemaVersion"`
-		Scope         string `json:"scope"`
-		Mode          string `json:"mode"`
-		Code          string `json:"code"`
-		Message       string `json:"message"`
+		SchemaVersion int      `json:"schemaVersion"`
+		Scope         string   `json:"scope"`
+		Mode          string   `json:"mode"`
+		Code          string   `json:"code"`
+		Message       string   `json:"message"`
+		Stage         string   `json:"stage,omitempty"`
+		Truncated     bool     `json:"truncated,omitempty"`
+		Next          []string `json:"next,omitempty"`
 		preview.Report
 	}{SchemaVersion: 1, Scope: "none", Mode: "none"}
 	machine := slices.Contains(args, "--json")
+	var mode string
 	finish := func(status int, code, message string) error {
 		result.Code, result.Message = code, message
 		result.OK = code == "passed"
+		if status == 1 && len(result.Findings) != 0 {
+			result.Next = []string{"hum", "test", "changed", "--json"}
+			// Keep an explicit target. A sample-only fix may become a source
+			// edit, so do not pin an implicitly selected bundled worker.
+			if mode != "--offline" || slices.Contains(args, "--offline") {
+				result.Next = append(result.Next, mode)
+			}
+		}
 		if machine {
 			if err := json.NewEncoder(os.Stdout).Encode(result); err != nil {
 				return errIncomplete
@@ -38,12 +50,27 @@ func testChanged(args []string) error {
 		} else {
 			fmt.Printf("%s (%s): %s\n", result.Scope, result.Mode, message)
 			if result.Failed != "" {
-				fmt.Println(result.Failed, result.Method, result.Route, result.Reason)
+				fmt.Println(result.Failed, result.Actor, result.Method, result.Route, result.Reason)
+			}
+			for _, f := range result.Findings {
+				fmt.Printf("[%s] ", f.Code)
+				if f.File != "" {
+					fmt.Printf("%s ", f.File)
+				}
+				if f.Line > 0 {
+					fmt.Printf("line %d ", f.Line)
+				}
+				if f.Column > 0 {
+					fmt.Printf("column %d ", f.Column)
+				}
+				fmt.Println(f.Message, f.Fix)
+			}
+			if len(result.Next) != 0 {
+				fmt.Println("After fixing:", strings.Join(result.Next, " "))
 			}
 		}
 		return checkStatus(status)
 	}
-	var mode string
 	var dry, jsonSeen bool
 	for _, arg := range args {
 		switch {
@@ -92,7 +119,8 @@ func testChanged(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGHUP, syscall.SIGTERM)
 	defer stop()
 	app := preview.Starter{Result: &result.Report}
-	err := runChecked(ctx, mode, name, "changed", true, false, 0, app, io.Discard)
+	log := check.NewLog("app", result.Mode)
+	err := runChecked(ctx, mode, name, "changed", true, false, 0, app, log)
 	if err == nil && ctx.Err() == nil && result.OK {
 		return finish(0, "passed", "Fresh preview checks passed. No server was opened.")
 	}
@@ -104,15 +132,23 @@ func testChanged(args []string) error {
 		return finish(2, "preview_inputs", inputs)
 	}
 	if result.Failed != "" {
+		result.Stage = "preview"
 		return finish(1, "failed", "Preview checks failed. Fix the reported cause without bypassing access rules.")
 	}
+	result.Stage, result.Findings, result.Truncated = log.Failure()
 	if errors.Is(err, errSourceAudit) {
-		return finish(1, "audit_failed", "The source audit stopped the build. Review ./hum audit --json.")
+		if len(result.Findings) == 0 {
+			return finish(2, "audit_incomplete", "The source audit could not finish. Review the project inputs before compiling.")
+		}
+		return finish(1, "audit_failed", "The source audit stopped the build.")
+	}
+	if len(result.Findings) != 0 {
+		return finish(1, "failed", "Compilation failed. No preview checks ran.")
 	}
 	if mode != "--offline" {
 		if code, detail := toolchain.PreviewStatus(mode); code != "ready" {
 			return finish(2, code, detail)
 		}
 	}
-	return finish(1, "failed", "Could not verify the app. Check hum doctor --json and hum check --json with the same compiler.")
+	return finish(2, "check_incomplete", "No usable verdict. Run hum doctor --json with the same target. Do not switch builders automatically.")
 }

@@ -57,6 +57,7 @@ test ! -e .hum
 changed() { diagnose "$@" --json; }
 changed 0 planned hum test changed --plan
 grep -Fq '"ok":false' "$work/report"
+if grep -Eq '"(findings|next)"' "$work/report"; then exit 1; fi
 grep -Fq '"scope":"inbox"' "$work/report"
 changed 0 passed ./hum test changed
 grep -Fq '"workspaceWrites":["' "$work/report"
@@ -64,11 +65,20 @@ grep -Fq '"mode":"offline"' "$work/report"
 printf '%s\n' '{"access":{"GET /api/workspaces/:team/missing":"private-value"}}' > app/preview.json
 changed 1 failed hum test changed
 grep -Fq '"ok":false' "$work/report"
+grep -Fq '"code":"preview_samples"' "$work/report"
+grep -Fq '"file":"app/preview.json"' "$work/report"
+grep -Fq '"next":["hum","test","changed","--json"]' "$work/report"
+printf '%s\n' '{"access": "private-value"' > app/preview.json
+changed 1 failed hum test changed --offline
+grep -Fq '"code":"preview_samples"' "$work/report"
+grep -Fq '"next":["hum","test","changed","--json","--offline"]' "$work/report"
 printf '{}\n' > app/preview.json
 changed 0 passed hum test changed --offline
 grep -Fq '"workspaceReads":["' "$work/report"
+if grep -Eq '"(findings|next)"' "$work/report"; then exit 1; fi
 rm app/preview.json
 changed 2 configured HUM_NATIVE_KEYS=private-value hum test changed
+if grep -Eq '"(findings|next)"' "$work/report"; then exit 1; fi
 changed 2 usage hum test changed --vm --offline
 changed 2 usage hum test changed --plan --plan
 test ! -e .hum
@@ -97,6 +107,16 @@ cp app/src/main.rt "$work/original.rt"
 cp hum "$work/launcher"
 printf '\n// local change\n' >> app/src/main.rt
 printf '#!/bin/sh\necho called > ../invoked\nexit 1\n' > hum
+# Even without a kit, use the trusted source audit once. Never suggest
+# executing the edited launcher or repeat source text in a fix.
+printf '\nfn bad_log() { let password = "private-value"; }\n' >> app/src/main.rt
+changed 1 audit_failed hum test changed --vm
+grep -Fq '"stage":"audit"' "$work/report"
+grep -Fq '"code":"hardcoded-credential","file":"app/src/main.rt","line":' "$work/report"
+grep -Fq '"next":["hum","test","changed","--json","--vm"]' "$work/report"
+test ! -e "$work/invoked"
+cp "$work/original.rt" app/src/main.rt
+printf '\n// local change\n' >> app/src/main.rt
 changed 2 offline_mismatch hum test changed --offline
 status=0
 run hum test changed --json > "$work/report" 2> "$work/error" || status=$?

@@ -2,6 +2,31 @@ package check
 
 import "strings"
 
+// Audit lines can contain arbitrary source or paths. Classify only the rule
+// ID; do not treat the following line of output as an instruction to an agent.
+func auditFinding(code string) Finding {
+	var fix string
+	switch code {
+	case "hardcoded-credential":
+		fix = "Remove the value, rotate any real credential and load secrets from private runtime configuration."
+	case "sensitive-log":
+		fix = "Log only the request ID and status, not credentials or request data."
+	case "encoded-response":
+		fix = "Pass an explicit public object to Response::json or Response::json_for_form without calling encode()."
+	case "request-echo":
+		fix = "Bind the request and return only public fields authorized for this caller."
+	case "wildcard-select":
+		fix = "Select only the columns this operation needs instead of every column."
+	case "triage-guard":
+		fix = "Restore provide_route with the workspace key and authorize_workspace on the root router."
+	case "triage-owner":
+		fix = "Restore the Access::Owner default in workspace_access. Keep grants limited to approved method and route pairs."
+	case "triage-scope":
+		fix = "Restore db.scope_workspace for triage_workspaces using the verified workspace ID and propagate failures."
+	}
+	return Finding{Code: code, Message: "The source audit blocked compilation.", Fix: fix}
+}
+
 // Match compiler headers only. Never include identifiers, inferred types,
 // compiler notes or the contents of an expression in either output field.
 func compilerFinding(header string) Finding {

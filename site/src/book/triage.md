@@ -58,7 +58,7 @@ Tell your agent what each person should see or be able to change. For example: �
 
 In the current Triage starter, **new workspace routes are owner-only** unless explicitly shared. Delegated admins are not owners. Existing shared pages and responses stay shared: adding a staff note to a shared response does not make it private. Ask the agent to put a made-up marker in the note and check the member’s actual page, JSON response and download, not just what is visible on screen.
 
-After an edit, ask the agent to run `./hum preview --check`. Expect exit code zero and `ok: true`. Ask it to show who was allowed in `customRouteAccess` and compare that with what you asked for. Hum tries new pages and actions as an owner, an accepted member and a delegated admin as well as someone outside the team. Try the feature yourself in a fresh preview.
+After an edit, ask the agent to run `hum test changed --json` in the native inbox. Hum tries new pages and actions as an owner, a member, a delegated admin and someone outside the team. If a check fails, ask which role got a different result and why. A blocked request doesn’t mean the person should be granted access. After a pass, compare `customRouteAccess` with what you asked for and try the feature in a fresh preview.
 
 ## Builder reference: check a new page or API {#preview-reads}
 

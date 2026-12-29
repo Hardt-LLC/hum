@@ -82,8 +82,14 @@ func (l *Log) preview(line string) {
 		l.add(f)
 	} else if m := audit.FindStringSubmatch(line); m != nil {
 		l.result.Stage = "audit"
-		n, _ := strconv.Atoi(m[2])
-		l.add(Finding{Code: m[3], File: m[1], Line: n, Message: "The source audit blocked compilation.", Fix: "Run ./hum audit --json and address this finding before retrying."})
+		f := auditFinding(m[3])
+		// As with the proof worker, only disclose public starter filenames.
+		switch m[1] {
+		case "app/src/main.rt", "app/src/billing.rt", "app/src/pages.rt":
+			f.File = m[1]
+		}
+		f.Line, _ = strconv.Atoi(m[2])
+		l.add(f)
 	}
 }
 
@@ -154,9 +160,26 @@ func (l *Log) First() Finding {
 	return l.build
 }
 
-func (l *Log) Finish(err error) int { return l.finish(os.Stdout, err) }
+// Failure returns the bounded, redacted findings from a failed build without
+// writing a second JSON document. No finding means no actionable verdict.
+func (l *Log) Failure() (stage string, findings []Finding, truncated bool) {
+	first := l.First()
+	r := &l.result
+	if first.Code != "" && len(r.Findings) == 0 {
+		r.Stage = "build"
+		if first.Code == "test_failed" {
+			r.Stage = "test"
+		}
+		l.add(first)
+	}
+	return r.Stage, r.Findings, r.Truncated
+}
 
-func (l *Log) finish(out io.Writer, err error) int {
+func (l *Log) Finish(err error, fresh bool) int {
+	return l.finish(os.Stdout, err, "hum", fresh)
+}
+
+func (l *Log) finish(out io.Writer, err error, command string, fresh bool) int {
 	r := &l.result
 	if err == nil {
 		r.Stage = "test"
@@ -166,18 +189,19 @@ func (l *Log) finish(out io.Writer, err error) int {
 		r.Findings, r.Truncated = nil, false
 		return r.write(out, 0)
 	}
-	first := l.First()
-	if first.Code == "" {
+	if _, findings, _ := l.Failure(); len(findings) == 0 {
 		r.Stage = "setup"
 		l.add(Finding{Code: "check_incomplete", Message: "The build stopped without a usable diagnostic.", Fix: "Check hum doctor --json, dependencies and workspace permissions. Do not switch builders automatically."})
 		return r.write(out, 2)
 	}
-	if len(r.Findings) == 0 {
-		r.Stage = "build"
-		if first.Code == "test_failed" {
-			r.Stage = "test"
+	// Never put text parsed from a diagnostic in a command. Package and
+	// compiler selection come from the validated invocation, not a finding.
+	r.Next = []string{command, "check", r.Package, "--json"}
+	if l.isolated {
+		r.Next = append(r.Next, "--"+r.Mode)
+		if fresh {
+			r.Next = append(r.Next, "--fresh")
 		}
-		l.add(first)
 	}
 	return r.write(out, 1)
 }

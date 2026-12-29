@@ -51,13 +51,20 @@ if [[ $mode != --vm ]]; then
     # The production inputs are unchanged. A bad test must still stop the build.
     cp app/src/main.rt "$work/main.rt"
     printf '\n#[test]\nfn invalid_test() { missing_counter(); }\n' >> app/src/main.rt
-    status=0
-    run check "$mode" --json >"$work/out" 2>"$work/err" || status=$?
-    test "$status" = 1 && grep -Fq '"stage":"test_theorem"' "$work/out" || { cat "$work/out" >&2; exit 1; }
-    grep -Fq '"code":"name_resolution"' "$work/out"
-    grep -Eq '"file":"app/src/main.rt","line":[1-9][0-9]*,"column":[1-9]' "$work/out"
-    if grep -Fq -e missing_counter -e "$work" "$work/out" "$work/err"; then exit 1; fi
-    cmp "$app" "$work/good"
+    check_invalid_test() {
+        local next=$1 status=0
+        shift
+        run "$@" --json "$mode" >"$work/out" 2>"$work/err" || status=$?
+        test "$status" = 1
+        grep -Fq '"stage":"test_theorem"' "$work/out"
+        grep -Fq '"code":"name_resolution"' "$work/out"
+        grep -Fq "\"next\":[\"hum\",$next,\"--json\",\"$mode\"]" "$work/out"
+        grep -Eq '"file":"app/src/main.rt","line":[1-9][0-9]*,"column":[1-9]' "$work/out"
+        if grep -Fq -e missing_counter -e "$work" "$work/out" "$work/err"; then exit 1; fi
+        cmp "$app" "$work/good"
+    }
+    check_invalid_test '"check","app"' check
+    check_invalid_test '"test","changed"' test changed
     cp "$work/main.rt" app/src/main.rt
     cat >> app/src/main.rt <<'TEST'
 
@@ -111,12 +118,24 @@ grep -q '/api/workspaces/:team/workshop' "$work/report"
 printf '%s\n' '{"access":{"GET /api/workspaces/:team/workshop":"member"}}' > app/preview.json
 run test changed "$mode" --json >"$work/denied" 2>"$work/recheck" && exit 1
 grep -Fq '"code":"failed"' "$work/denied"
+grep -Fq '"code":"access_denied"' "$work/denied"
+grep -Fq '"actor":"member"' "$work/denied"
+grep -Fq '"expectedStatus":[200]' "$work/denied"
+grep -Fq '"actualStatus":403' "$work/denied"
+grep -Fq "\"next\":[\"hum\",\"test\",\"changed\",\"--json\",\"$mode\"]" "$work/denied"
 grep -F 'Reused checked build' "$work/recheck"
 grep -Fq 'workshop' "$work/denied"
 if run preview "$mode" --check >"$work/denied" 2>"$work/recheck"; then exit 1; fi
 grep -F 'Reused checked build' "$work/recheck"
 grep -q '"ok":false' "$work/denied"
 grep -q '/api/workspaces/:team/workshop' "$work/denied"
+# The approved policy in this fixture is owner-only. Correct the erroneous
+# sample and repeat the same check without changing any grant.
+printf '{}\n' > app/preview.json
+run test changed --json "$mode" >"$work/corrected"
+grep -Fq '"ok":true' "$work/corrected"
+grep -Fq '"GET /api/workspaces/:team/workshop":"owner"' "$work/corrected"
+if grep -Eq '"(findings|next|actor|expectedStatus|actualStatus)"' "$work/corrected"; then exit 1; fi
 test ! -e .hum/bin/app/app
 test ! -e .hum/bin/app/app-macos-arm64
 printf '%s\n' 'Verified edited counter, authenticated reuse, failed candidate preservation and fresh inbox access checks.'

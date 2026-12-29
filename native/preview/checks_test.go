@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -12,7 +13,8 @@ import (
 func TestInventoryFailsBeforeProbingInvalidRoutes(t *testing.T) {
 	for _, entry := range [][]string{{"GET", "/x\u202eprivate"}, {"GET", "//other/:team"}, {"HEAD", "/x"}, {"GET", "/"}, {"GET", "/:team/%2f"}, {"GET"}} {
 		r := Check(".", [][]string{{"GET", "/"}, entry}, nil)
-		if r.OK || r.Failed != "reading registered workspace routes" || r.Route != "" {
+		if r.OK || r.Failed != "reading registered workspace routes" || r.Route != "" ||
+			len(r.Findings) != 1 || r.Findings[0].Code != "route_inventory" || r.Findings[0].Fix == "" {
 			t.Fatalf("unexpected report: %+v", r)
 		}
 	}
@@ -31,7 +33,8 @@ func TestSampleGrantsNeverOverrideBuiltins(t *testing.T) {
 			c.writes = []*checkRoute{newRoute("POST", "/api/workspaces/:team/grant")}
 			c.bind(dir, checkSpace{team: 1, issue: 1}, checkSpace{team: 2, issue: 1}, inboxWrites("member", "other", editFields()))
 		})
-		if r.OK || !strings.Contains(r.Reason, "new registered route") {
+		if r.OK || !strings.Contains(r.Reason, "new registered route") || len(r.Findings) != 1 ||
+			r.Findings[0].Code != "preview_samples" || r.Findings[0].File != "app/preview.json" || r.Actor != "" {
 			t.Fatalf("forged grant accepted or misclassified: %+v", r)
 		}
 		encoded, _ := json.Marshal(r)
@@ -64,6 +67,7 @@ func TestCustomExpectationCannotAuthorizeItsCaller(t *testing.T) {
 			if tc.method == "POST" {
 				c.active = post
 			}
+			c.actor = tc.role
 			status := c.active.roleDenial(tc.role)
 			if status == 0 {
 				status = 200
@@ -72,6 +76,21 @@ func TestCustomExpectationCannotAuthorizeItsCaller(t *testing.T) {
 		})
 		if r.OK != tc.ok {
 			t.Errorf("wrong verdict for %+v: %+v", tc, r)
+		}
+		if tc.ok {
+			if len(r.Findings) != 0 || r.Actor != "" || len(r.ExpectedStatus) != 0 || r.ActualStatus != 0 {
+				t.Fatalf("stale failure on success: %+v", r)
+			}
+		} else {
+			code, expected := "unexpected_access", 403
+			if tc.liveStatus == 403 {
+				code, expected = "access_denied", 200
+			}
+			if len(r.Findings) != 1 || r.Findings[0].Code != code || r.Findings[0].Fix == "" ||
+				r.Actor != tc.role || r.Method != tc.method || r.Route != pattern ||
+				!slices.Equal(r.ExpectedStatus, []int{expected}) || r.ActualStatus != tc.liveStatus {
+				t.Fatalf("missing or misleading role diagnosis: %+v", r)
+			}
 		}
 		encoded, _ := json.Marshal(r)
 		if strings.Contains(string(encoded), "private-") {
@@ -96,6 +115,49 @@ func TestTrialRequiresEffectConfinedToAuthorizedWorkspace(t *testing.T) {
 		if r.OK != tc.wantOK || (tc.body != "" && strings.Contains(r.Reason, tc.body)) {
 			t.Errorf("incorrect verdict for %+v: %+v", tc, r)
 		}
+		if !tc.wantOK {
+			code := "private_response"
+			switch {
+			case tc.verdict == "outside":
+				code = "workspace_scope"
+			case tc.denied && tc.body == "":
+				code = "denied_write"
+			case tc.body == "":
+				code = "write_effect"
+			}
+			if len(r.Findings) != 1 || r.Findings[0].Code != code || r.Findings[0].Fix == "" {
+				t.Errorf("wrong recovery for %+v: %+v", tc, r)
+			}
+		}
+	}
+}
+
+func TestStatusFailureDoesNotInferGrantsFromUnrelatedErrors(t *testing.T) {
+	for _, tc := range []struct {
+		actor    string
+		expected []int
+		actual   int
+		code     string
+	}{
+		{"signed_out", []int{303}, 200, "unexpected_access"},
+		{"other_team", []int{404}, 204, "unexpected_access"},
+		{"removed", []int{404}, 403, "status_mismatch"},
+		{"manager", []int{403}, 500, "status_mismatch"},
+		{"member", []int{200, 201, 204, 303}, 403, "access_denied"},
+		{"owner", []int{200, 201, 204}, 422, "status_mismatch"},
+	} {
+		r := runCheck(func(c *checker) {
+			c.active, c.actor = newRoute("POST", "/workspaces/:team/reports"), tc.actor
+			c.checkResponse(ProbeResult{Status: tc.actual, Body: "private-response", Route: "private-handler"}, "private-cookie", tc.expected)
+		})
+		if r.OK || len(r.Findings) != 1 || r.Findings[0].Code != tc.code || !slices.Equal(r.ExpectedStatus, tc.expected) ||
+			r.ActualStatus != tc.actual || r.Actor != tc.actor {
+			t.Errorf("misleading status diagnosis for %+v: %+v", tc, r)
+		}
+		data, err := json.Marshal(r)
+		if err != nil || strings.Contains(string(data), "private-") {
+			t.Fatalf("unsafe failure report: %s", data)
+		}
 	}
 }
 
@@ -104,7 +166,11 @@ func TestObservedHandlerAndExactDeniedStatusRequired(t *testing.T) {
 	header := http.Header{"X-Request-Id": {"request-1"}}
 	for _, reply := range []ProbeResult{{Status: 403, Header: header, Route: "/api/workspaces/:team/reports/special"}, {Status: 404, Header: header, Route: route.pattern}, {Status: 403, Header: header}, {Status: 403, Route: route.pattern}} {
 		r := runCheck(func(c *checker) { c.active = route; c.checkResponse(reply, "session-cookie", []int{403}) })
-		if r.OK || r.Route != route.pattern || r.Method != "GET" {
+		code := "handler_mismatch"
+		if reply.Status == 404 {
+			code = "status_mismatch"
+		}
+		if r.OK || r.Route != route.pattern || r.Method != "GET" || len(r.Findings) != 1 || r.Findings[0].Code != code {
 			t.Fatalf("unexpected report: %+v", r)
 		}
 	}

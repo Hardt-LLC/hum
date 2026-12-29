@@ -30,6 +30,7 @@ type report struct {
 	Stage         string    `json:"stage"`
 	Findings      []Finding `json:"findings"`
 	Truncated     bool      `json:"truncated,omitempty"`
+	Next          []string  `json:"next,omitempty"`
 }
 
 func (r report) write(out io.Writer, status int) int {
@@ -107,5 +108,5 @@ func (r Request) Project() int {
 	log := NewLog(r.Package, "none")
 	cmd.Stdout, cmd.Stderr = log, log
 	cmd.WaitDelay = 2 * time.Second
-	return log.finish(os.Stdout, cmd.Run())
+	return log.finish(os.Stdout, cmd.Run(), "./hum", false)
 }
