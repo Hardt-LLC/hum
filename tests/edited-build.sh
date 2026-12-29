@@ -95,6 +95,9 @@ run check app --json "$mode" >"$work/out"
 grep -Fq '"ok":true' "$work/out"
 grep -Fq "\"mode\":\"${mode#--}\",\"stage\":\"verdict\",\"findings\":[]" "$work/out"
 grep -qx 'unchanged output' "$app"
+run test changed --json "$mode" > "$work/out"
+grep -Fq '"checks":["GET /"]' "$work/out"
+grep -qx 'unchanged output' "$app"
 cd ../inbox
 # The extra route has to appear in the running router. A cached starter cannot pass.
 sed '/app.try_read("\/api\/workspaces\/:team\/issues", queue);/a\
@@ -106,6 +109,10 @@ grep -q '/api/workspaces/:team/workshop' "$work/report"
 # Expectations are not compiler inputs. A hit must still check them against
 # the real app: the route is private, even if the new sample claims otherwise.
 printf '%s\n' '{"access":{"GET /api/workspaces/:team/workshop":"member"}}' > app/preview.json
+run test changed "$mode" --json >"$work/denied" 2>"$work/recheck" && exit 1
+grep -Fq '"code":"failed"' "$work/denied"
+grep -F 'Reused checked build' "$work/recheck"
+grep -Fq 'workshop' "$work/denied"
 if run preview "$mode" --check >"$work/denied" 2>"$work/recheck"; then exit 1; fi
 grep -F 'Reused checked build' "$work/recheck"
 grep -q '"ok":false' "$work/denied"

@@ -294,7 +294,7 @@ func runChecked(ctx context.Context, mode, name, action string, checkOnly, fresh
 	}
 	start, err := checkedSnapshot(name, stage)
 	if err != nil {
-		if action == "check" {
+		if action == "check" || action == "changed" {
 			return errPreviewInputs
 		}
 		return err
@@ -305,6 +305,23 @@ func runChecked(ctx context.Context, mode, name, action string, checkOnly, fresh
 			return errSourcesChanged
 		}
 		return nil
+	}
+	// Keep expectation data in the same private snapshot used by the compiler.
+	// Never hand back a successful changed check for a superseded revision.
+	probe := func() error {
+		err := startPreview(ctx, name, filepath.Join(stage, "app"), app, checkOnly, port)
+		if action == "changed" {
+			if changed := current(); changed != nil {
+				return changed
+			}
+		}
+		return err
+	}
+	if mode == "--offline" {
+		if !matchesStarter(name, false) {
+			return errSourcesChanged
+		}
+		return probe()
 	}
 	if err := os.Mkdir(filepath.Join(stage, "host"), 0700); err != nil {
 		return err
@@ -328,7 +345,7 @@ func runChecked(ctx context.Context, mode, name, action string, checkOnly, fresh
 	audit.Dir, audit.Env = stage, []string{"PATH=/usr/bin:/bin"}
 	audit.Stderr, audit.Stdout = auditOutput, auditOutput
 	if err := audit.Run(); err != nil {
-		if action == "check" {
+		if action == "check" || action == "changed" {
 			if changed := current(); changed != nil {
 				return changed
 			}
@@ -339,7 +356,7 @@ func runChecked(ctx context.Context, mode, name, action string, checkOnly, fresh
 		Source: start.source, Version: version, Optimize: name == "native", Fresh: fresh,
 	})
 	if err != nil {
-		if action == "check" {
+		if action == "check" || action == "changed" {
 			if changed := current(); changed != nil {
 				return changed
 			}
@@ -372,12 +389,14 @@ func runChecked(ctx context.Context, mode, name, action string, checkOnly, fresh
 	if err := current(); err != nil {
 		return err
 	}
-	fmt.Fprintln(os.Stderr, "Checked edited app. Isolated preview with disposable data.")
+	if action != "changed" {
+		fmt.Fprintln(os.Stderr, "Checked edited app. Isolated preview with disposable data.")
+	}
 	app.Revision = start.all
 	if mode == "--mac-native" {
 		app.NativeApp = program.Name()
 	} else {
 		app.Program = program
 	}
-	return startPreview(ctx, name, filepath.Join(stage, "app"), app, checkOnly, port)
+	return probe()
 }

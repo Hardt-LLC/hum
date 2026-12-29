@@ -66,6 +66,8 @@ type Starter struct {
 	Executable string
 	Program    *os.File
 	NativeApp  string
+	// A one-shot check defers reporting until its caller revalidates inputs.
+	Result *Report
 	// Only the installed development command keeps a listener across builds.
 	Revision [32]byte
 	attach   func(context.Context, [32]byte, func(string) http.Handler) (detach func(), err error)
@@ -133,7 +135,9 @@ func (s Starter) serve(parent context.Context, pkg string, checkOnly bool, worke
 	e := engine{ctx: ctx, cancel: cancel}
 	report := Report{Failed: "starting the inbox with temporary accounts"}
 	stop := func() error {
-		if checkOnly {
+		if s.Result != nil {
+			*s.Result = report
+		} else if checkOnly {
 			if err := json.NewEncoder(os.Stdout).Encode(report); err != nil {
 				return err
 			}
@@ -167,7 +171,7 @@ func (s Starter) serve(parent context.Context, pkg string, checkOnly bool, worke
 	}
 	const internal = "hum-4317.localhost:4317"
 	report = Check(pkg, routes, probe(e.handler(internal, css), internal))
-	if !report.OK || checkOnly {
+	if !report.OK || checkOnly || s.Result != nil {
 		return stop()
 	}
 	if ctx.Err() != nil {
