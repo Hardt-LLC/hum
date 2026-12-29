@@ -95,9 +95,9 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/hum-actions
-          # Independent producers must not race to save different subsets
-          # under one immutable key. Each consumer follows its own producer.
-          key: hum-${{ (github.job == 'apps' || github.job == 'runtime') && 'runtime' || 'actions' }}-v2-${{ needs.scope.outputs.fingerprint }}
+          # Save independent builds under separate immutable keys. Consumers
+          # need release actions (including the harnesses), not the benchmarks.
+          key: hum-${{ github.job == 'apps' && 'apps' || 'release' }}-v3-${{ needs.scope.outputs.fingerprint }}
           restore-keys: &publisher-key hum-publisher-v2-${{ needs.scope.outputs.fingerprint }}
       - &mount-actions
         name: Prepare the action cache for the unprivileged compiler container
@@ -164,8 +164,8 @@ jobs:
         with:
           path: .hum/site
 
-  # Start the downstream install checks as soon as the downloads are ready.
-  # They do not need the other apps, benchmarks or framework test harnesses.
+  # Compile the library harnesses once here, before the package checks fan
+  # out. Bazel still runs the tests on each subsequent test invocation.
   build:
     needs: scope
     if: needs.scope.outputs.suite == 'full' || needs.scope.outputs.suite == 'distribution'
@@ -185,8 +185,8 @@ jobs:
       - name: Check the offline audit, installer and generators
         if: needs.scope.outputs.suite == 'distribution'
         run: node --test tests/audit.test.mjs tests/new.test.mjs tests/generate.test.mjs
-      - name: Compile the publisher, demos and Linux package apps together
-        run: ./hum test hosted --build-only downloads
+      - name: Compile publisher, demos and release apps and run library tests
+        run: ./hum test hosted --build-only release
       - name: Render the guide and test release binaries and browser exports
         env:
           HUM_BROWSER: chrome
@@ -207,7 +207,7 @@ jobs:
           if-no-files-found: error
           retention-days: 2
       - &save-actions
-        name: Share checked actions with this run's integration jobs
+        name: Save checked actions for matching builds
         if: steps.actions.outputs.cache-hit != 'true' && steps.actions.outputs.cache-primary-key != ''
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -224,7 +224,7 @@ jobs:
       - *checkout
       - *restore-actions
       - *mount-actions
-      - name: Compile remaining apps and benchmarks and run library tests
+      - name: Compile remaining apps and benchmarks
         run: ./hum test hosted --build-only runtime
       - name: Bundle only the complementary executables
         run: tar -cf "$RUNNER_TEMP/apps.tar" .hum/bin/{examples,bench}

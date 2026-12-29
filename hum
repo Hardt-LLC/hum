@@ -181,7 +181,7 @@ usage() {
         echo 'Apply model changes: ./hum generate models <name> <schema.json> --update [--native | --previous old.json] --apply' >&2
         if [[ -f site/build.sh ]]; then
             echo 'Check uncommitted edits: ./hum test changed [--plan] [--json] [--allow-full]' >&2
-            echo 'Focused repository checks: ./hum test {native|hosted [--build-only [downloads|runtime]|--no-build]|bench|http [--no-build]|site}' >&2
+            echo 'Focused repository checks: ./hum test {native|hosted [--build-only [release|runtime]|--no-build]|bench|http [--no-build]|site}' >&2
         fi
     fi
     echo 'Check an app: ./hum fmt [package] [--check] | ./hum check [package] | ./hum openapi [package] | ./hum routes [package] [--json]' >&2
@@ -521,7 +521,7 @@ case "$command" in
         if [[ $# -ge 2 && $default != app && -f site/build.sh ]]; then
             [[ $# = 2 || ( $# = 3 && ( ( $2 = http && $3 = --no-build ) ||
                 ( $2 = hosted && ( $3 = --build-only || $3 = --no-build ) ) ) ) ||
-                ( $# = 4 && $2 = hosted && $3 = --build-only && ( $4 = downloads || $4 = runtime ) ) ]] || usage
+                ( $# = 4 && $2 = hosted && $3 = --build-only && ( $4 = release || $4 = runtime ) ) ]] || usage
             case $2 in
                 native)
                     exec bash tests/native-tools.sh ;;
@@ -568,16 +568,16 @@ case "$command" in
             if (( ${#tests[@]} )); then exec node --test "${tests[@]}"; fi
             exit 0
         fi
-        # The publisher and Linux package need only the first group. CI can
-        # build the rest in parallel; --no-build still requires the union.
-        downloads=("${site_targets[@]}" examples/{oncall,roster})
-        runtime=(examples/{server,api,ledger,gateway,native,jobs,catalog,fieldnotes,relay,triage}
+        # All integration jobs reuse the release group's checked actions,
+        # including the library harnesses and both container image inputs.
+        release_targets=("${site_targets[@]}" examples/{oncall,roster,server,native})
+        runtime_targets=(examples/{api,ledger,gateway,jobs,catalog,fieldnotes,relay,triage}
             bench/{routes,service/app,service/codec,batch/app,reliability/app})
         case $hosted_group in
-            downloads) build build "${downloads[@]}"; exit ;;
-            runtime) build test "${runtime[@]}"; exit ;;
+            release) build test "${release_targets[@]}"; exit ;;
+            runtime) build build "${runtime_targets[@]}"; exit ;;
         esac
-        targets=("${downloads[@]}" "${runtime[@]}")
+        targets=("${release_targets[@]}" "${runtime_targets[@]}")
         if [[ $hosted_phase = --no-build ]]; then
             echo 'Testing existing executables only. This does not verify changes to Rattle sources.' >&2
             if [[ ! -s $out/rattle-licenses.tar.gz || -L $out/rattle-licenses.tar.gz || ! -f $out/rattle-licenses.tar.gz ]]; then
