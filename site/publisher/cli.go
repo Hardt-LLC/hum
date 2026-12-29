@@ -12,7 +12,7 @@ import (
 	"strings"
 )
 
-const cliVersion = "v0.1.0-alpha.47"
+const cliVersion = "v0.1.0-alpha.48"
 
 func revision() string {
 	rev := os.Getenv("GITHUB_SHA")
@@ -48,7 +48,11 @@ func buildEnv() []string {
 func binaries(output, stage, base string, hostOnly bool) {
 	command := filepath.Join(stage, "command")
 	bundle := filepath.Join(command, "bundle")
-	for _, src := range []string{"native/portable/main.go", "native/portable/setup.go", "native/portable/build.go", "native/cli/new.go", "native/cli/files.go", "native/cli/report.go"} {
+	for _, src := range []string{
+		"native/portable/main.go", "native/portable/setup.go", "native/portable/build.go",
+		"native/portable/upgrade.go", "native/portable/upgrade_history.go",
+		"native/cli/new.go", "native/cli/files.go", "native/cli/report.go", "native/cli/upgrade_files.go",
+	} {
 		copyFile(".", src, filepath.Join(command, filepath.Base(src)))
 	}
 	for _, manifest := range []string{"host/native.files", "host/preview.files", "site/source.files"} {

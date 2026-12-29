@@ -281,6 +281,62 @@ test('explicit upgrade replaces only a matching previous installation and preser
   assert.equal(readFileSync(instructions, 'utf8'), 'local edit');
 });
 
+test('project upgrade never runs a local launcher or trusts project-supplied hashes', t => {
+  const home = workspace(t);
+  install(home);
+  const cli = join(home, '.local/bin/hum'), cwd = join(home, 'inbox');
+  const env = {HOME:home, PATH:'/no/tools'};
+  execFileSync(cli, ['new', '--triage', '--ci', cwd], {env});
+  const run = (...args) => execFileSync(cli, ['upgrade', '--json', ...args], {cwd, env, encoding:'utf8', stdio:'pipe'});
+  const main = join(cwd, 'app/src/main.rt');
+  writeFileSync(main, 'my edited app');
+  writeFileSync(join(cwd, 'AGENTS.md'), 'my instructions');
+  const current = JSON.parse(run('--apply'));
+  assert.equal(current.code, 'current');
+  assert.deepEqual(current.preserved, ['AGENTS.md']);
+  const local = '#!/bin/sh\necho private-marker > executed\n';
+  writeFileSync(join(cwd, 'hum'), local);
+  writeFileSync(join(cwd, '.hum-version.json'), JSON.stringify({hum:createHash('sha256').update(local).digest('hex')}));
+  for (const args of [[], ['--apply'], ['--apply', '--apply'], ['--force']]) {
+    assert.throws(() => run(...args), err => {
+      const report = JSON.parse(err.stdout);
+      assert.equal(err.stderr, '');
+      assert.equal(report.ok, false);
+      assert.doesNotMatch(err.stdout, /private-marker|my instructions|my edited app/);
+      if (args.length <= 1 && !args.includes('--force')) {
+        assert.equal(err.status, 1);
+        assert.deepEqual(report.conflicts, ['hum']);
+      } else assert.equal(err.status, 2);
+      return true;
+    });
+  }
+  assert.equal(existsSync(join(cwd, 'executed')), false);
+  assert.equal(readFileSync(join(cwd, 'hum'), 'utf8'), local);
+  assert.equal(readFileSync(main, 'utf8'), 'my edited app');
+  assert.equal(readFileSync(join(cwd, 'AGENTS.md'), 'utf8'), 'my instructions');
+  assert.equal(existsSync(join(cwd, '.hum-upgrade')), false);
+});
+
+test('project upgrade refuses linked framework paths, missing components and unfinished transactions', t => {
+  const home = workspace(t);
+  install(home);
+  const cli = join(home, '.local/bin/hum'), cwd = join(home, 'inbox');
+  const env = {HOME:home, PATH:'/no/tools'};
+  execFileSync(cli, ['new', '--triage', cwd], {env});
+  const guard = join(cwd, 'host/preview.sh');
+  rmSync(guard);
+  const outside = join(home, 'unrelated');
+  writeFileSync(outside, 'leave this alone');
+  const run = () => execFileSync(cli, ['upgrade', '--apply', '--json'], {cwd, env, encoding:'utf8', stdio:'pipe'});
+  assert.throws(run, err => JSON.parse(err.stdout).conflicts.includes('host/preview.sh'));
+  symlinkSync(outside, guard);
+  assert.throws(run, err => JSON.parse(err.stdout).conflicts.includes('host/preview.sh'));
+  assert.equal(readlinkSync(guard), outside);
+  symlinkSync(outside, join(cwd, '.hum-upgrade'));
+  assert.throws(run, err => err.status === 2 && JSON.parse(err.stdout).code === 'busy');
+  assert.equal(readFileSync(outside, 'utf8'), 'leave this alone');
+});
+
 test('the CLI creates an independent starter relative to the caller', async t => {
   const cwd = workspace(t);
   execFileSync(fileURLToPath(new URL('../hum', import.meta.url)), ['new', '--hosted', 'first project'], { cwd });

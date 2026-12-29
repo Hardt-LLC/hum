@@ -35,6 +35,7 @@ const usage = `hum new --list
 hum new [--native] [--STARTER] [--ci] [--dry-run] DIRECTORY
 hum new --hosted [--STARTER] [--postgres] [--ci] [--dry-run] DIRECTORY
 hum verify hum-STARTER.tar.gz
+hum upgrade [--apply] [--json]    Preview framework updates; only --apply writes
 hum doctor [--native | --vm | --mac | --mac-native] [--json]
 hum doctor --json [--offline]    Diagnose development without running the app
 hum check [package] --json [--vm | --mac | --mac-native] [--fresh]
@@ -70,6 +71,9 @@ func main() {
 }
 
 func run(args []string) error {
+	if len(args) != 0 && args[0] == "upgrade" {
+		return upgrade(args[1:])
+	}
 	if check.Requested(args) {
 		r, ok := check.Parse(args[1:])
 		if !ok {

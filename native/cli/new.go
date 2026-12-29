@@ -136,6 +136,12 @@ func createConfigured(dest string, dry bool, source io.Reader, out io.Writer, fi
 // Links are installed last: no archive member is ever opened through a link.
 // Validate the same member graph in preview mode without creating a directory.
 func unpack(root *os.Root, source io.Reader, preview io.Writer) error {
+	return readStarter(root, source, preview, nil)
+}
+
+// Visits are for read-only inspection. A visitor may leave a member unread;
+// tar.Next skips it. Don't act on the result until the whole archive validates.
+func readStarter(root *os.Root, source io.Reader, preview io.Writer, visit func(string, io.Reader) error) error {
 	z, err := gzip.NewReader(source)
 	if err != nil {
 		return err
@@ -188,6 +194,11 @@ func unpack(root *os.Root, source io.Reader, preview io.Writer) error {
 				return errors.New("oversized starter files")
 			}
 			fileBytes += h.Size
+			if visit != nil {
+				if err := visit(name, t); err != nil {
+					return err
+				}
+			}
 			if root != nil {
 				mode := fs.FileMode(0644)
 				if h.Mode&0111 != 0 {
