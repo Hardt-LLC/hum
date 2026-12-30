@@ -9,6 +9,9 @@ type upgradeRelease struct {
 }
 
 var upgradeHistory = []upgradeRelease{
+	{"v0.1.0-alpha.53", map[string]string{
+		"AGENTS.md": "62fb58f3ed2ce24a7cbd8ebbeae7811ec19dccd6a36c21c2364bdc9f819766fc",
+	}},
 	{"v0.1.0-alpha.50", map[string]string{
 		"host/watch.mjs": "de329472078afc2120d547805b86ffa41b6d536a5a006ad23fd757710815a431",
 	}},

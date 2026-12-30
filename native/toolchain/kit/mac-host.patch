@@ -1,0 +1,190 @@
+--- a/antt/crates/antt-appendvec/Cargo.toml
++++ b/antt/crates/antt-appendvec/Cargo.toml
+@@ -11,5 +11,9 @@
+ [dependencies]
+ libc.workspace = true
+
++# Modified by Hardt LLC: use the upstream RustCrypto backend on Apple Silicon.
++[target.aarch64-apple-darwin.dependencies]
++sha2 = { version = "=0.11.0", default-features = false }
++
+ [lints]
+ workspace = true
+--- a/antt/third_party/sha2/crates/antt-appendvec/src/sha_ni.rs
++++ b/antt/third_party/sha2/crates/antt-appendvec/src/sha_ni.rs
+@@ -7,9 +7,15 @@
+ //! and only the time differs.
+ //!
+ //! This module is in this crate because it needs one `unsafe` block, the call in [`compress`], and antt-text, which
+-//! calls it, forbids `unsafe`. It has nothing to do with the vectors beside it. Only x86-64 is served: ARM has such
+-//! instructions too, and gets the portable code until somebody can test them.
++//! calls it, forbids `unsafe`. It has nothing to do with the vectors beside it.
++//! Modified by Hardt LLC: on Apple Silicon, use RustCrypto's standard SHA-256 backend.
+
++#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
++pub fn compress(state: &mut [u32; 8], blocks: &[[u8; 64]]) -> bool {
++    sha2::block_api::compress256(state, blocks);
++    true
++}
++
+ /// Update `state`, the hash value H0 to H7 of FIPS 180-4, with each of `blocks` in turn. `false`: this CPU has no
+ /// instructions for it, and `state` is as it was.
+ #[cfg(target_arch = "x86_64")]
+@@ -25,7 +31,7 @@
+ }
+
+ /// [`compress`] where there is no code for the CPU's instructions.
+-#[cfg(not(target_arch = "x86_64"))]
++#[cfg(not(any(target_arch = "x86_64", all(target_arch = "aarch64", target_os = "macos"))))]
+ pub fn compress(_: &mut [u32; 8], _: &[[u8; 64]]) -> bool {
+     false
+ }
+--- a/port-macos/antt-link/Cargo.toml
++++ b/port-macos/antt-link/Cargo.toml
+@@ -16,7 +16,9 @@
+ members = ["facade"]
+
+ [profile.release]
+-codegen-units = 16
++# Modified by Hardt LLC: match antt/Cargo.toml's release profile.
++lto = "fat"
++codegen-units = 1
+ # AnTT requires these two of any workspace that links it.
+ overflow-checks = true
+ package.antt-appendvec.debug-assertions = true
+--- a/port-macos/antt-link/Cargo.lock
++++ b/port-macos/antt-link/Cargo.lock
+@@ -7,6 +7,7 @@
+ version = "0.0.0"
+ dependencies = [
+  "libc",
++ "sha2",
+ ]
+
+ [[package]]
+@@ -188,6 +189,15 @@
+ checksum = "c08606f8c3cbf4ce6ec8e28fb0014a2c086708fe954eaa885384a6165172e7e8"
+
+ [[package]]
++name = "block-buffer"
++version = "0.12.3"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "43e7eabd7bc4da18c621ff9b7b3c6709f373bc4894616cdc37a72d4cf98b5e88"
++dependencies = [
++ "hybrid-array",
++]
++
++[[package]]
+ name = "cc"
+ version = "1.4.3"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+@@ -198,12 +208,55 @@
+ ]
+
+ [[package]]
++name = "cfg-if"
++version = "1.0.5"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
++
++[[package]]
++name = "cpufeatures"
++version = "0.3.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "792875f53bfca91efff5671af88fdc4e2522c9f2252002f23045316c3aaaba4f"
++dependencies = [
++ "libc",
++]
++
++[[package]]
++name = "crypto-common"
++version = "0.2.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "ce6e4c961d6cd6c9a86db418387425e8bdeaf05b3c8bc1411e6dca4c252f1453"
++dependencies = [
++ "hybrid-array",
++]
++
++[[package]]
++name = "digest"
++version = "0.11.3"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "f1dd6dbb5841937940781866fa1281a1ff7bd3bf827091440879f9994983d5c2"
++dependencies = [
++ "block-buffer",
++ "crypto-common",
++]
++
++[[package]]
+ name = "find-msvc-tools"
+ version = "0.1.11"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "d45db016d36b838f563236e9193d0ee6ce38f3f68b6c94e914b4929c96bbb890"
+
+ [[package]]
++name = "hybrid-array"
++version = "0.4.16"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "bddab54b28b8a2c2c8b5c976a5a325b3f166910cf5b0f64f0a415e9317072a89"
++dependencies = [
++ "typenum",
++]
++
++[[package]]
+ name = "itoa"
+ version = "1.0.18"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+@@ -328,6 +381,17 @@
+ ]
+
+ [[package]]
++name = "sha2"
++version = "0.11.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "446ba717509524cb3f22f17ecc096f10f4822d76ab5c0b9822c5f9c284e825f4"
++dependencies = [
++ "cfg-if",
++ "cpufeatures",
++ "digest",
++]
++
++[[package]]
+ name = "shlex"
+ version = "2.0.1"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+@@ -345,6 +409,12 @@
+ ]
+
+ [[package]]
++name = "typenum"
++version = "1.20.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
++
++[[package]]
+ name = "unicode-ident"
+ version = "1.0.24"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+--- a/port-macos/build.sh
++++ b/port-macos/build.sh
+@@ -3,9 +3,17 @@
+ set -euo pipefail
+ cd "$(dirname "$0")"; mkdir -p build
+ [ -d seed/mir ] || ./fetch-seed.sh
+-(cd rattle-arm64 && cargo build --release)
+-(cd antt-link && cargo build --release)
+-LTO= ./compiler.sh seed/mir build/rattle
++# Modified by Hardt LLC: check the checksum backend and enable the port's ThinLTO link.
++export MACOSX_DEPLOYMENT_TARGET=14.4
++export RUSTFLAGS="--remap-path-prefix=$(cd .. && pwd -P)=/rattle --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo"
++(cd rattle-arm64 && cargo build --frozen --release)
++(
++    cd antt-link
++    cargo test --frozen --release -p antt-bytes --lib hash::tests::
++    cargo test --frozen --release -p antt-appendvec --lib sha_ni::tests::
++    cargo build --frozen --release
++)
++LTO=-flto=thin ./compiler.sh seed/mir build/rattle
+ rm -rf build/self; python3 self.py build/rattle build/self
+ for f in seed/mir/*.bodies; do cmp "$f" "build/self/$(basename "$f")"; done
+ echo "The compiler reproduces its MIR"

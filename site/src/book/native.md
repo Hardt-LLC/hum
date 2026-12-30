@@ -65,7 +65,7 @@ Run `hum dev` in an unconfigured native counter or Triage inbox. It picks the fi
 
 Without a compiler, `hum dev` runs the unchanged starter or suggests an install command for edits. Only `install` downloads tools. Allow 5 GiB and run as a regular user.
 
-**Apple Silicon, Mac app (experimental).** Build and run the app natively without Rosetta, a VM or Xcode. The download is about 814 MB, or 80 MB if you already installed `--mac`.
+**Apple Silicon, Mac app (experimental).** Build and run the app natively without Rosetta, a VM or Xcode. The download is about 830 MB, or 80 MB if you already installed this version’s `--mac`.
 
 ```sh
 hum toolchain install --mac-native
@@ -74,7 +74,9 @@ hum dev
 
 `hum dev --mac-native` runs the app in the macOS sandbox. `hum build --mac-native` saves `.hum/bin/app/app-macos-arm64` separately from Linux builds. **Running the file directly is not sandboxed.** Only for a trusted counter, use `.hum/bin/app/app-macos-arm64 --hum-local 4317`. For inbox sign-in and storage, use `dev`.
 
-**Apple Silicon, Linux app (experimental).** Use `--mac` in place of `--mac-native` for Linux x86-64 output, also without a VM or Rosetta (about 734 MB). Both Mac modes use an [unofficial Rattle compiler port](https://github.com/roscopeco/rattle/tree/5a4ea32c0131410eeeecd852e735c43165920990/port-macos). Rattle checks the same program in both modes, but its proofs do not cover the ARM64 translation or Mac runtime. The compiler itself is not formally verified.
+**Apple Silicon, Linux app (experimental).** Use `--mac` in place of `--mac-native` for Linux x86-64 output, also without a VM or Rosetta (about 750 MB). Both Mac modes use an [unofficial Rattle compiler port](https://github.com/roscopeco/rattle/tree/5a4ea32c0131410eeeecd852e735c43165920990/port-macos). Rattle checks the same program in both modes, but its proofs do not cover the ARM64 translation or Mac runtime. The compiler itself is not formally verified.
+
+**Upgrading Hum?** If `hum doctor --json` reports `compiler_missing` after a CLI update, rerun `hum toolchain install` with your previous Mac flag. The new compiler and its proofs download together. Hum keeps a verified ARM64 backend if it already matches.
 
 **Local VM.** Allow 10 GiB of RAM for the VM. The download is about 850 MB.
 

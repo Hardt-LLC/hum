@@ -88,10 +88,16 @@ def write_kit(names, inputs, deps, port, cargo, target):
     entries['licenses/mac/port.txt'] = (
         'Native host port: https://github.com/roscopeco/rattle/tree/' + PORT + '/port-macos\n'
         'The compiler runs on Apple Silicon. Its Linux target and Rattle sources are unchanged.\n'
+        'Hardt LLC built AnTT with its release profile and the RustCrypto SHA-256 backend on macOS.\n'
         'The compiler notices include the original Linux distribution; this host uses libSystem,\n'
-        'not musl. Additional allocator notices are under licenses/mac/.\n').encode()
-    for name in ('mimalloc-0.1.52/LICENSE.txt', 'libmimalloc-sys-0.1.49/LICENSE.txt',
-                 'libmimalloc-sys-0.1.49/c_src/mimalloc/v2/LICENSE'):
+        'not musl. Additional allocator and checksum notices are under licenses/mac/.\n').encode()
+    notices = ['mimalloc-0.1.52/LICENSE.txt', 'libmimalloc-sys-0.1.49/LICENSE.txt',
+               'libmimalloc-sys-0.1.49/c_src/mimalloc/v2/LICENSE']
+    # Additional registry packages pinned by mac-host.patch.
+    for crate in ('sha2-0.11.0', 'cfg-if-1.0.5', 'cpufeatures-0.3.2', 'digest-0.11.3',
+                  'block-buffer-0.12.3', 'hybrid-array-0.4.16', 'crypto-common-0.2.2', 'typenum-1.20.1'):
+        notices.append(crate + '/LICENSE-MIT')
+    for name in notices:
         [file] = (cargo / 'registry/src').glob('*/' + name)
         entries['licenses/mac/' + name] = file
 

@@ -256,10 +256,15 @@ func macPaths(mode string, install bool, from string) (string, string, error) {
 	}
 	defer p.Close()
 	dir, err := macCompiler.path(p, install, from)
-	if err != nil || mode == "--mac" {
+	if mode == "--mac" || err != nil && (install || !errors.Is(err, fs.ErrNotExist)) {
 		return dir, "", err
 	}
-	backend, err := macBackend.path(p, install, from)
+	// A compiler upgrade can leave a valid backend in place. Check it
+	// before advising installation: a damaged backend must still block.
+	backend, backendErr := macBackend.path(p, install, from)
+	if backendErr != nil {
+		return dir, "", backendErr
+	}
 	return dir, backend, err
 }
 
