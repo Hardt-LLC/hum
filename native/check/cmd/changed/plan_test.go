@@ -20,11 +20,20 @@ func TestPlanFocused(t *testing.T) {
 	assertPlan(t, []string{"bench/http/client/main.go", "bench/service/client.test.mjs", "tests/audit.test.mjs", ".github/check-scope.sh"}, false, "./hum test bench", "node --test tests/audit.test.mjs", "bash .github/check-scope.test.sh")
 }
 
+func TestWatchChecks(t *testing.T) {
+	const watch = "node --test tests/watch.test.mjs"
+	assertPlan(t, []string{"tests/watch.test.mjs"}, false, watch)
+	assertPlan(t, []string{"host/watch.mjs"}, false, watch, "node --test tests/new.test.mjs")
+	assertPlan(t, []string{"host/watch.mjs", "tests/watch.test.mjs", "tests/new.test.mjs"}, false, watch, "node --test tests/new.test.mjs")
+	assertPlan(t, []string{"native/check/cmd/changed/plan.go", "tests/watch.test.mjs"}, false, watch, "go -C native/check test -mod=readonly -count=1 ./...")
+}
+
 func TestPlanConservativeFallback(t *testing.T) {
 	fullSuite := []string{"./hum test native", "./hum test hosted", "bash site/build.sh", "npm run test:browser", "npm run test:site", "npm run test:export"}
 	for _, path := range []string{"hum", "native/check/go.mod", "examples/desk/BUILD.bazel", "examples/triage-new/src/main.rt", "examples/desk;touch bad/src/main.rt", "examples/--help/src/main.rt", "examples/desk\n/src/main.rt", "examples/desk/../../shared/source.rt", ".github/workflows/pages.yml", "tests/native.test.mjs"} {
 		t.Run(path, func(t *testing.T) { assertPlan(t, []string{path}, true, fullSuite...) })
 	}
+	assertPlan(t, []string{"host/watch.mjs", "tests/watch.test.mjs", "hum"}, true, fullSuite...)
 	paths := []string{"examples/triage/app/preview.json", "deploy/pg-tunnel/main_test.go", "hum", "native/preview/preview_test.go"}
 	want := append(slices.Clone(fullSuite), "./hum preview --check", "go -C deploy/pg-tunnel test -mod=readonly -count=1 ./...")
 	assertPlan(t, paths, true, want...)

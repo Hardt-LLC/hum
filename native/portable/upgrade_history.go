@@ -9,6 +9,9 @@ type upgradeRelease struct {
 }
 
 var upgradeHistory = []upgradeRelease{
+	{"v0.1.0-alpha.50", map[string]string{
+		"host/watch.mjs": "de329472078afc2120d547805b86ffa41b6d536a5a006ad23fd757710815a431",
+	}},
 	{"v0.1.0-alpha.49", map[string]string{
 		"AGENTS.md":                     "deabb9caeccb3bd77e019999c8ce1cb3cc6548b8d5f77f8f6cc09f35724333a0",
 		"native/preview/checks.go":      "61aa97394d84aba797c9a855204201c23b77d10cc00742c112e55ab91eb534ce",

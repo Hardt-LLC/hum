@@ -15,7 +15,7 @@ var isolatedExamples = [...]string{"api", "catalog", "counter", "desk", "dispatc
 func plan(paths []string) (full bool, commands [][]string) {
 	modules := make(map[string]bool)
 	examples := make(map[string]bool)
-	var native, site, preview, http, bench, audit, fresh, scope, merge bool
+	var native, site, preview, http, bench, audit, fresh, watch, scope, merge bool
 	for _, file := range paths {
 		if !fs.ValidPath(file) {
 			full = true
@@ -37,7 +37,7 @@ func plan(paths []string) (full bool, commands [][]string) {
 				site = true
 			case buildRule:
 				modules[module] = true
-			case strings.HasSuffix(file, "_test.go"):
+			case strings.HasSuffix(file, "_test.go"), path.Dir(file) == "native/check/cmd/changed" && strings.HasSuffix(file, ".go"):
 				modules[module] = true
 			case strings.HasSuffix(file, ".go") || (module == "deploy/sqlite" && (base == "driver.c" || base == "driver.h")):
 				switch module {
@@ -117,6 +117,9 @@ func plan(paths []string) (full bool, commands [][]string) {
 				audit = true
 			case "tests/new.test.mjs":
 				fresh = true
+			case "host/watch.mjs", "tests/watch.test.mjs":
+				watch = true
+				fresh = fresh || file == "host/watch.mjs"
 			case ".github/check-scope.sh", ".github/check-scope.test.sh":
 				scope = true
 			case ".github/verified-merge.sh", ".github/verified-merge.test.sh":
@@ -165,6 +168,9 @@ func plan(paths []string) (full bool, commands [][]string) {
 	}
 	if audit && !full {
 		add("node", "--test", "tests/audit.test.mjs")
+	}
+	if watch && !full {
+		add("node", "--test", "tests/watch.test.mjs")
 	}
 	if fresh && !full {
 		add("node", "--test", "tests/new.test.mjs")
