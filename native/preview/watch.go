@@ -32,10 +32,14 @@ func (s *liveSite) set(app http.Handler, version string) {
 
 var errSuperseded = errors.New("sources changed during preview checks")
 
+const watchPoll = 100 * time.Millisecond
+
 // Watch gives each stable snapshot its own build, worker and disposable state.
 // Neither a failed first check nor a missing compiler opens a TCP port. After
 // startup only the reload control and a 503 page survive a failed revision.
-func Watch(ctx context.Context, port int, inbox bool, scan func(full bool) ([32]byte, error), run func(context.Context, Starter) error) error {
+// A poll reports both content identity and observed writes. A full scan
+// independently verifies the content before startup and at handoff.
+func Watch(ctx context.Context, port int, inbox bool, scan func(full bool) (id [32]byte, touched bool, err error), run func(context.Context, Starter) error) error {
 	var site liveSite
 	var server *http.Server
 	served := make(chan error, 1)
@@ -83,7 +87,7 @@ func Watch(ctx context.Context, port int, inbox bool, scan func(full bool) ([32]
 			app := Starter{attach: func(worker context.Context, built [32]byte, handler func(string) http.Handler) (func(), error) {
 				// The inbox preflight can outlast a save. Recheck the source
 				// and expectations after it, not just after compilation.
-				if now, err := scan(true); err != nil {
+				if now, _, err := scan(true); err != nil {
 					return nil, err
 				} else if now != id || built != id {
 					return nil, errSuperseded
@@ -114,14 +118,14 @@ func Watch(ctx context.Context, port int, inbox bool, scan func(full bool) ([32]
 		}()
 	}
 	// Reject an unrelated working directory before starting the file watcher.
-	previous, err := scan(true)
+	previous, _, err := scan(true)
 	if err != nil {
 		return err
 	}
 	start(previous)
 	known, pending := true, false
-	ticker := time.NewTicker(500 * time.Millisecond)
-	defer ticker.Stop()
+	timer := time.NewTimer(watchPoll)
+	defer timer.Stop()
 	failed := func(err error) {
 		site.set(nil, "failed")
 		fmt.Fprintln(os.Stderr, "Preview blocked. Fix the project and save to retry:", err)
@@ -138,7 +142,7 @@ func Watch(ctx context.Context, port int, inbox bool, scan func(full bool) ([32]
 			if ctx.Err() != nil {
 				return nil
 			}
-			if now, scanErr := scan(true); scanErr == nil && (now != previous || errors.Is(err, errSuperseded)) {
+			if now, _, scanErr := scan(true); scanErr == nil && (now != previous || errors.Is(err, errSuperseded)) {
 				known = false
 				continue
 			}
@@ -149,27 +153,28 @@ func Watch(ctx context.Context, port int, inbox bool, scan func(full bool) ([32]
 				return err
 			}
 			failed(err)
-		case <-ticker.C:
-			id, err := scan(false)
-			if err != nil {
+		case <-timer.C:
+			id, touched, err := scan(false)
+			switch {
+			case err != nil:
 				if known {
 					stop()
 					failed(err)
-					known = false
+					known, pending = false, false
 				}
-				continue
-			}
-			if !known || id != previous {
+			case !known || id != previous:
 				stop()
 				site.set(nil, "")
 				previous, known, pending = id, true, true
-				continue
-			}
-			if pending {
+			case pending && !touched:
+				// A save and undo between polls can have the same digest.
 				pending = false
 				fmt.Fprintln(os.Stderr, "Changes detected. Checking the latest revision.")
 				start(id)
 			}
+			// A slow scan or worker shutdown must not consume the interval
+			// between observing a change and confirming the same snapshot.
+			timer.Reset(watchPoll)
 		}
 	}
 }
