@@ -22,11 +22,22 @@ type liveSite struct {
 	mu      sync.RWMutex
 	app     http.Handler
 	version string
+	changed chan struct{}
+	waiters chan struct{}
+}
+
+func newLiveSite() *liveSite {
+	// Leave HTTP/1.1 connections free for navigation, styles and the app.
+	return &liveSite{changed: make(chan struct{}), waiters: make(chan struct{}, 4)}
 }
 
 func (s *liveSite) set(app http.Handler, version string) {
 	s.mu.Lock()
 	s.app, s.version = app, version
+	if version != "" {
+		close(s.changed)
+		s.changed = make(chan struct{})
+	}
 	s.mu.Unlock()
 }
 
@@ -40,7 +51,7 @@ const watchPoll = 100 * time.Millisecond
 // A poll reports both content identity and observed writes. A full scan
 // independently verifies the content before startup and at handoff.
 func Watch(ctx context.Context, port int, inbox bool, scan func(full bool) (id [32]byte, touched bool, err error), run func(context.Context, Starter) error) error {
-	var site liveSite
+	site := newLiveSite()
 	var server *http.Server
 	served := make(chan error, 1)
 	listen := func() error {
@@ -56,7 +67,8 @@ func Watch(ctx context.Context, port int, inbox bool, scan func(full bool) (id [
 			n := ln.Addr().(*net.TCPAddr).Port
 			site.host = fmt.Sprintf("hum-%d.localhost:%d", n, n)
 		}
-		server = &http.Server{Handler: protectHTTP(&site), DisableGeneralOptionsHandler: true,
+		server = &http.Server{Handler: protectHTTP(site), DisableGeneralOptionsHandler: true,
+			BaseContext:       func(net.Listener) context.Context { return ctx },
 			ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 35 * time.Second,
 			IdleTimeout: 30 * time.Second, MaxHeaderBytes: 16384, ErrorLog: log.New(io.Discard, "", 0)}
 		go func() { served <- server.Serve(ln) }()
