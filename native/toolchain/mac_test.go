@@ -67,6 +67,44 @@ func TestMacKitPublisherOrder(t *testing.T) {
 	}
 }
 
+func TestMacKitMixedInputs(t *testing.T) {
+	r := privateRoot(t)
+	for _, dir := range []string{"external/a", "external/b"} {
+		if err := r.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for name, data := range map[string][]byte{
+		"a/data": []byte("one"), "a/index": []byte("two"),
+		"a/proof": bytes.Repeat([]byte("r"), (4<<20)+1), "a/source": []byte("src"),
+		"b/data": []byte("tri"), "b/index": nil,
+	} {
+		if err := r.WriteFile("external/"+name, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// kit/mac.py's digest includes both copies of each basename and the
+	// short final read of the proof, independent of completion order.
+	const want = "cb62a740b04837f6cf16f18b8ec624d610519587fda195a27f245e8cd5dee510"
+	if got, err := macCompiler.digest(r); err != nil || got != want {
+		t.Fatalf("mixed kit: %s, %v", got, err)
+	}
+	const name = "external/a/index"
+	before, err := r.Stat(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.WriteFile(name, []byte("bad"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Chtimes(name, before.ModTime(), before.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := macCompiler.digest(r); err == nil && got == want {
+		t.Fatal("accepted changed sibling with original size and modification time")
+	}
+}
+
 func TestMacKitRejectsArchiveAliases(t *testing.T) {
 	for _, bad := range [][]entry{
 		{{"../a", tar.TypeReg, ""}},

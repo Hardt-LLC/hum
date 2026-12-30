@@ -49,7 +49,10 @@ var macCompiler = macKit{
 	},
 }
 
-const maxMacFiles = 20000
+const (
+	maxMacFiles = 20000
+	macLarge    = 4 << 20
+)
 
 type macInput struct {
 	name string
@@ -58,8 +61,8 @@ type macInput struct {
 	err  error
 }
 
-func (m *macInput) hash(r *os.Root, buf []byte) error {
-	f, err := r.OpenFile(m.name, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+func (m *macInput) hash(r *os.Root, name string, buf []byte) error {
+	f, err := r.OpenFile(name, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return err
 	}
@@ -78,18 +81,48 @@ func (m *macInput) hash(r *os.Root, buf []byte) error {
 	return nil
 }
 
-// Read every byte on every invocation, including build-cache hits. Hash
-// independent files in parallel, then bind their names, lengths and SHA-256
-// digests in WalkDir order, matching kit/mac.py. No installed manifest.
+// Resolve a shared parent once for adjacent small files. Each leaf still
+// needs its own no-follow open and identity check against the walk.
+func hashMacBatch(r *os.Root, files []*macInput, buf []byte) error {
+	if len(files) == 1 {
+		return files[0].hash(r, files[0].name, buf)
+	}
+	dir := filepath.Dir(files[0].name)
+	parent, err := openDir(r, dir, false)
+	if err != nil {
+		return err
+	}
+	defer parent.Close()
+	for _, file := range files {
+		if err := file.hash(parent, filepath.Base(file.name), buf); err != nil {
+			return err
+		}
+	}
+	// A directory handle survives a rename. Reject a detached batch.
+	opened, err := parent.Stat(".")
+	if err != nil {
+		return err
+	}
+	current, err := r.Lstat(dir)
+	if err != nil || !os.SameFile(opened, current) || !owned(current) || current.Mode().Perm()&0022 != 0 {
+		return errIntegrity
+	}
+	return nil
+}
+
+// Read every byte on every invocation, including build-cache hits. Start
+// large proofs during the walk, then share directory handles in bounded
+// batches. Only the walk order determines the digest, matching kit/mac.py.
 func (k macKit) digest(r *os.Root) (string, error) {
 	var files []*macInput
-	jobs := make(chan *macInput)
+	count := min(8, runtime.GOMAXPROCS(0))
+	jobs := make(chan []*macInput, count)
 	var workers sync.WaitGroup
-	for range min(4, runtime.GOMAXPROCS(0)) {
+	for range count {
 		workers.Go(func() {
 			buf := make([]byte, 128<<10)
-			for file := range jobs {
-				file.err = file.hash(r, buf)
+			for batch := range jobs {
+				batch[0].err = hashMacBatch(r, batch, buf)
 			}
 		})
 	}
@@ -117,11 +150,25 @@ func (k macKit) digest(r *os.Root) (string, error) {
 			return errIntegrity
 		}
 		left -= st.Size()
-		file := &macInput{name: name, info: st}
-		files = append(files, file)
-		jobs <- file
+		files = append(files, &macInput{name: name, info: st})
+		if st.Size() >= macLarge {
+			jobs <- files[len(files)-1:]
+		}
 		return nil
 	})
+	for pending := files; err == nil && len(pending) != 0; {
+		if pending[0].info.Size() >= macLarge {
+			pending = pending[1:]
+			continue
+		}
+		dir := filepath.Dir(pending[0].name)
+		n := 1
+		for n < min(128, len(pending)) && pending[n].info.Size() < macLarge && filepath.Dir(pending[n].name) == dir {
+			n++
+		}
+		jobs <- pending[:n]
+		pending = pending[n:]
+	}
 	close(jobs)
 	workers.Wait()
 	if err != nil {
