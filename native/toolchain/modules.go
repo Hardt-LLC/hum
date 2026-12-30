@@ -7,8 +7,6 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"runtime"
-	"sync"
 	"syscall"
 )
 
@@ -42,32 +40,6 @@ type moduleJob struct {
 	input, output string
 }
 
-// Each llc process has a separate sandbox and output directory. Keep the
-// first error and reap every sibling before the caller can link or clean up.
-func compileObjects(ctx context.Context, kit, tools string, jobs []moduleJob) error {
-	if len(jobs) == 0 {
-		return ctx.Err()
-	}
-	ctx, cancel := context.WithCancelCause(ctx)
-	defer cancel(nil)
-	var workers sync.WaitGroup
-	width := min(4, runtime.GOMAXPROCS(0), len(jobs))
-	for start := range width {
-		workers.Go(func() {
-			for i := start; i < len(jobs) && ctx.Err() == nil; i += width {
-				job := jobs[i]
-				if err := backendStep(ctx, kit, tools, job.input, "llc", job.output,
-					"-O0", "-filetype=obj", "-relocation-model=pic", "-o", job.output, job.input); err != nil {
-					cancel(err)
-					return
-				}
-			}
-		})
-	}
-	workers.Wait()
-	return context.Cause(ctx)
-}
-
 // The pinned translator emits 000.ll (data), then numbered code modules.
 // Preserve numeric link order. Only the current translation selects objects;
 // a previous, longer program cannot contribute extra modules.
@@ -97,7 +69,7 @@ func (m *macObjects) compileModules(ctx context.Context, kit, tools, ir, obj str
 				return err
 			}
 			entry := cacheEntry{slot: cache.slot + "-" + name, id: id}
-			if path, _, err := cache.materialize(entry, obj); err == nil {
+			if path, _, err := cache.materialize(entry, obj, resultSize); err == nil {
 				m.paths[i] = path
 				m.reused++
 				continue
@@ -109,5 +81,10 @@ func (m *macObjects) compileModules(ctx context.Context, kit, tools, ir, obj str
 		jobs = append(jobs, moduleJob{input, output})
 		m.paths[i] = output
 	}
-	return compileObjects(ctx, kit, tools, jobs)
+	// Each llc process has a separate sandbox and output directory.
+	return macBatch(ctx, len(jobs), func(ctx context.Context, i int) error {
+		job := jobs[i]
+		return backendStep(ctx, kit, tools, job.input, "llc", job.output,
+			"-O0", "-filetype=obj", "-relocation-model=pic", "-o", job.output, job.input)
+	})
 }

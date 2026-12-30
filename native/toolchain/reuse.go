@@ -24,7 +24,7 @@ type BuildInputs struct {
 	Fresh    bool
 }
 
-// Cache only completed compiler results, never proof scratch directories,
+// Cache only completed compiler results, never whole scratch directories,
 // preview data, access decisions or failures. The caller checks the installed
 // kit first and rechecks the snapshot before publishing or running either path.
 func (b BuildInputs) compile(ctx context.Context, mode, work string, guest []byte, run func(*buildCache) (*os.File, int64, error)) (*os.File, int64, error) {
@@ -182,23 +182,35 @@ func (c *buildCache) readKey(p *os.Root) error {
 }
 
 func privateFile(dir *os.Root, name string) (*os.File, int64, error) {
-	before, err := dir.Lstat(name)
+	f, st, err := ownedFile(dir, name)
 	if err != nil {
 		return nil, 0, err
 	}
-	if !before.Mode().IsRegular() {
-		return nil, 0, errIntegrity
-	}
-	f, err := dir.OpenFile(name, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
-	if err != nil {
-		return nil, 0, err
-	}
-	st, err := f.Stat()
-	if err != nil || !os.SameFile(before, st) || st.Mode() != 0600 || !owned(st) || st.Sys().(*syscall.Stat_t).Nlink != 1 {
+	if st.Mode() != 0600 {
 		f.Close()
 		return nil, 0, errIntegrity
 	}
 	return f, st.Size(), nil
+}
+
+func ownedFile(dir *os.Root, name string) (*os.File, fs.FileInfo, error) {
+	before, err := dir.Lstat(name)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !before.Mode().IsRegular() {
+		return nil, nil, errIntegrity
+	}
+	f, err := dir.OpenFile(name, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, nil, err
+	}
+	st, err := f.Stat()
+	if err != nil || !os.SameFile(before, st) || !owned(st) || st.Sys().(*syscall.Stat_t).Nlink != 1 {
+		f.Close()
+		return nil, nil, errIntegrity
+	}
+	return f, st, nil
 }
 
 // Authenticate the format and slot as well as both IDs and the payload. An
@@ -252,14 +264,14 @@ func (c *buildCache) store(entry cacheEntry, src io.Reader, size int64) error {
 	return c.dir.Rename(name, entry.slot)
 }
 
-func (c *buildCache) materialize(entry cacheEntry, work string) (string, int64, error) {
+func (c *buildCache) materialize(entry cacheEntry, work string, limit int64) (string, int64, error) {
 	f, n, err := privateFile(c.dir, entry.slot)
 	if err != nil {
 		return "", 0, err
 	}
 	defer f.Close()
 	size := n - 3*sha256.Size
-	if size <= 0 || size > resultSize {
+	if size <= 0 || size > limit {
 		return "", 0, errIntegrity
 	}
 	var id, verdict, tag [sha256.Size]byte
@@ -298,12 +310,12 @@ func (c *buildCache) materialize(entry cacheEntry, work string) (string, int64, 
 }
 
 func (c *buildCache) restore(work string) (*os.File, int64, error) {
-	path, size, err := c.materialize(c.cacheEntry, work)
+	path, size, err := c.materialize(c.cacheEntry, work, resultSize)
 	if err != nil {
 		firstErr := err
 		other := c.cacheEntry
 		other.slot += "-2"
-		path, size, err = c.materialize(other, work)
+		path, size, err = c.materialize(other, work, resultSize)
 		if errors.Is(err, fs.ErrNotExist) {
 			return nil, 0, firstErr
 		}

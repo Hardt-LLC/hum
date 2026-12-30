@@ -61,24 +61,24 @@ For persistent SQL projects, choose [SQLite](#sqlite) or [PostgreSQL](#postgres)
 
 ## Edit without Docker {#vm}
 
-Run `hum dev` in an unconfigured native counter or Triage inbox. It picks the first installed compiler below, as do `hum watch` and `hum preview --check`. An explicit flag wins. A failed check stops the build, never switches compilers or starts Docker.
+In an unconfigured counter or Triage inbox, `hum dev`, `hum watch` and `hum preview --check` use the first installed compiler below unless you specify a flag. If checks fail, Hum stops rather than switching compilers or starting Docker.
 
-Without a compiler, `hum dev` runs the unchanged starter or suggests an install command for edits. Only `install` downloads tools. Allow 5 GiB and run as a regular user.
+Without a compiler, `hum dev` previews the unchanged starter or suggests an install for edits. Only `install` downloads tools. Allow 5 GiB and use a regular account.
 
-**Apple Silicon, Mac app (experimental).** Build and run the app natively without Rosetta, a VM or Xcode. The download is about 830 MB, or 80 MB if you already installed this version’s `--mac`.
+**Apple Silicon, Mac app (experimental).** No Rosetta, VM or Xcode needed. Download: 830 MB, or 80 MB with this version’s `--mac` installed.
 
 ```sh
 hum toolchain install --mac-native
 hum dev
 ```
 
-`hum dev --mac-native` runs the app in the macOS sandbox. `hum build --mac-native` saves `.hum/bin/app/app-macos-arm64` separately from Linux builds. **Running the file directly is not sandboxed.** Only for a trusted counter, use `.hum/bin/app/app-macos-arm64 --hum-local 4317`. For inbox sign-in and storage, use `dev`.
+`hum dev --mac-native` runs in the macOS sandbox. `hum build --mac-native` saves `.hum/bin/app/app-macos-arm64`. **Running it directly is not sandboxed.** Use `.hum/bin/app/app-macos-arm64 --hum-local 4317` only for a trusted counter. Use `dev` for inbox sign-in and storage.
 
-**Apple Silicon, Linux app (experimental).** Use `--mac` in place of `--mac-native` for Linux x86-64 output, also without a VM or Rosetta (about 750 MB). Both Mac modes use an [unofficial Rattle compiler port](https://github.com/roscopeco/rattle/tree/5a4ea32c0131410eeeecd852e735c43165920990/port-macos). Rattle checks the same program in both modes, but its proofs do not cover the ARM64 translation or Mac runtime. The compiler itself is not formally verified.
+**Apple Silicon, Linux app (experimental).** Use `--mac` for Linux x86-64 output (750 MB download, no VM or Rosetta). Both modes use an [unofficial Rattle port](https://github.com/roscopeco/rattle/tree/5a4ea32c0131410eeeecd852e735c43165920990/port-macos). Rattle checks the program, not the ARM64 translation, Mac runtime or compiler itself.
 
-**Upgrading Hum?** If `hum doctor --json` reports `compiler_missing` after a CLI update, rerun `hum toolchain install` with your previous Mac flag. The new compiler and its proofs download together. Hum keeps a verified ARM64 backend if it already matches.
+If `hum doctor --json` reports `compiler_missing` after an update, rerun `hum toolchain install` with your previous Mac flag. Hum downloads the compiler and proofs but keeps a matching ARM64 backend.
 
-**Local VM.** Allow 10 GiB of RAM for the VM. The download is about 850 MB.
+**Local VM.** 10 GiB RAM, 850 MB download.
 
 - **Mac:** use macOS 15+ with virtualization and, on Apple Silicon, Rosetta for Linux. Hum downloads signed vfkit, not Rosetta. Intel Macs need AVX2.
 - **Linux:** requires `/usr/bin/qemu-system-x86_64`. Emulation is slower, particularly on ARM. On x86-64, prefer the [Linux sandbox](#local-rattle).
@@ -88,19 +88,17 @@ hum toolchain install --vm
 hum dev
 ```
 
-**Save to reload.** Leave `hum dev` running. Edit `app/src/main.rt`, another module under `app/src`, or the inbox’s `app/app.css` or `app/preview.json`. Hum checks the latest save and refreshes HTML pages at the same address. Without JavaScript, refresh manually.
+**Save to reload.** Leave `hum dev` running while editing `app/src`, or the inbox’s `app/app.css` or `app/preview.json`. Each rebuild **clears preview accounts and data** and blocks the old app until checks pass. Pages reload at the same URL (refresh manually without JavaScript). Fix errors and save again. If the initial build failed, rerun `hum dev`. Stop with Ctrl+C.
 
-Each rebuild **clears preview accounts and data** and blocks the old app until checks pass. On failure, fix the error shown in the terminal and save again. If the first build failed, rerun the command. Stop with Ctrl+C.
+For inbox checks alone, run `hum preview --check`. Pass a target flag to `hum doctor` to verify a kit or `hum build` to save an executable. Hum interprets Linux builds in preview and saves them as `.hum/bin/app/app`.
 
-For inbox checks alone, run `hum preview --check`. To verify a kit or save an executable, pass its flag explicitly to `hum doctor` or `hum build`. Linux targets interpret the build in preview and save it as `.hum/bin/app/app` on `build`.
+**What gets reused?** Hum rechecks your files and kit, but keeps two builds per starter and target so undo can skip compilation. Editing only `app/preview.json` reruns access and privacy checks without recompiling.
 
-Hum keeps up to two checked builds per starter and target, so undoing an edit can skip compilation. It rechecks your files and compiler kit every time. Editing only `app/preview.json` reruns access and privacy checks without recompiling.
+On Mac, Hum authenticates each piece of a saved application proof. Rattle checks its inputs and dependencies and rebuilds missing, damaged or outdated pieces. Changed tests still run through the compiler. `--mac-native` can reuse ARM64 objects and prepare new ones during verification, but links and saves new objects only after approval.
 
-Both Mac modes check changed tests before reusing an executable. For changed programs, `--mac-native` prepares ARM64 objects while Rattle finishes checking. It can reuse unchanged objects, but only links an executable and saves new objects after approval.
+Use `hum preview --mac-native --check --fresh` to skip all build cache reads and writes. Delete `~/.local/share/hum/checked-builds` to clear saved builds, proofs and objects.
 
-Add `--fresh` to skip all cache reads and writes, for example `hum preview --mac-native --check --fresh`. Delete `~/.local/share/hum/checked-builds` to clear saved builds and ARM64 objects.
-
-The compiler has no network or home directory access. None of these modes switches to Docker on failure. Keep secrets out of source. Use regular builds for packages, custom build rules, library changes, persistent services and full tests.
+The compiler cannot access your home directory or network. Keep secrets out of source. Use regular builds for packages, custom build rules, library changes, persistent services and full tests.
 
 ## Build with a local Linux compiler {#local-rattle}
 
@@ -117,9 +115,9 @@ export HUM_LOCAL_RATTLE=/absolute/path/to/rattle
 ./hum serve app 4317
 ```
 
-For repeated builds in this workspace, `export HUM_BAZEL_SERVER=1` before `./hum watch` or `./hum check`. With `HUM_LOCAL_RATTLE` set, the project launcher and Linux CLI reuse Bazel’s analysis between commands. Rattle still checks changed inputs. A new Bazel server can outlive the watcher by up to 60 idle seconds; run `bazel shutdown` in the project to stop it now. Unset `HUM_BAZEL_SERVER` to return to batch mode. The default Docker launcher always runs in batch mode.
+To reuse Bazel analysis locally, `export HUM_BAZEL_SERVER=1` before `./hum watch` or `./hum check`. Rattle still checks changes. The server stops after 60 idle seconds or `bazel shutdown`. Unset `HUM_BAZEL_SERVER` to resume batch mode. Docker always uses batch mode.
 
-`./hum serve app 4317` serves on loopback without a container. With `HUM_LOCAL_RATTLE` set, you can also use a private [account file](#accounts) and a local PostgreSQL server. For a generated SQL project, point `HUM_NATIVE_PG_PORT` at a trusted PostgreSQL instance bound to `127.0.0.1` and configured for the app’s database and role (both `hum` by default). Only use a disposable instance or a tightly isolated host: this connection does not negotiate passwords or TLS. Never enable trust for arbitrary local users.
+`./hum serve app 4317` listens on loopback. You can use a private [account file](#accounts) and local PostgreSQL. For generated SQL projects, set `HUM_NATIVE_PG_PORT` to a trusted instance on `127.0.0.1` (database and role default to `hum`). **No passwords or TLS.** Use a disposable instance or tightly isolated host. Never enable trust for arbitrary local users.
 
 ```sh
 export HUM_NATIVE_PG_PORT=5432

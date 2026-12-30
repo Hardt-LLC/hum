@@ -3,6 +3,7 @@ package toolchain
 import (
 	"bytes"
 	"crypto/sha256"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -278,13 +279,13 @@ func TestReuseObjectAuthenticatesModuleAndSlot(t *testing.T) {
 	if err := c.store(original, bytes.NewBufferString("object A"), 8); err != nil {
 		t.Fatal(err)
 	}
-	path, _, err := c.materialize(original, work)
+	path, _, err := c.materialize(original, work, resultSize)
 	if err != nil {
 		t.Fatal(err)
 	}
 	reject := func(entry cacheEntry) {
 		t.Helper()
-		if _, _, err := c.materialize(entry, work); err == nil {
+		if _, _, err := c.materialize(entry, work, resultSize); err == nil {
 			t.Fatal("reused the wrong object")
 		}
 	}
@@ -305,6 +306,137 @@ func TestReuseObjectAuthenticatesModuleAndSlot(t *testing.T) {
 	reject(original)
 	if got, err := os.ReadFile(path); err != nil || string(got) != "object A" {
 		t.Fatalf("cached bytes changed after authentication: %q, %v", got, err)
+	}
+}
+
+// Match the private compiler scratch directory regardless of the host umask.
+func proofDir(t *testing.T) string {
+	t.Helper()
+	dir := filepath.Join(t.TempDir(), "app.theorem.cache")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+func TestReuseProofPiecesAcrossEdits(t *testing.T) {
+	isolatedHome(t)
+	open := func(version, source string) *buildCache {
+		t.Helper()
+		c, err := (BuildInputs{Version: version, Source: sha256.Sum256([]byte(source))}).cache("--mac-native", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { c.dir.Close() })
+		return c
+	}
+	const first = "Rattle-app-crate-needs.piece'0.oantt"
+	const second = "Rattle-app-crate-needs.piece'1.oantt"
+	const third = "Rattle-app-crate-needs.piece'2.oantt"
+	before := open("v1", "source A")
+	dir := proofDir(t)
+	for _, name := range []string{first, second, third, "Program.oantt", "judged", "Rattle-app-crate-needs.piece'99999.oantt"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("proof "+name), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pieces := theoremPieces{cache: before, dir: dir}
+	if err := os.Chmod(filepath.Join(dir, first), 0644); err != nil {
+		t.Fatal(err)
+	}
+	fault := filepath.Join(dir, "fault")
+	if err := os.WriteFile(fault, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := pieces.save(t.Context()); err == nil {
+		t.Fatal("promoted proof pieces after an internal verifier fault")
+	}
+	if files, err := os.ReadDir(before.dir.Name()); err != nil || len(files) != 0 {
+		t.Fatalf("persisted faulted artifacts: %v, %v", files, err)
+	}
+	if err := os.Remove(fault); err != nil {
+		t.Fatal(err)
+	}
+	if err := pieces.save(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if files, err := os.ReadDir(before.dir.Name()); err != nil || len(files) != 3 {
+		t.Fatalf("cached unrelated compiler state: %v, %v", files, err)
+	}
+	// Swapping two authentic records or changing a byte must not inject
+	// anything into the next compiler's scratch directory.
+	one, _, _ := pieces.piece(0)
+	two, _, _ := pieces.piece(1)
+	three, _, _ := pieces.piece(2)
+	record, err := before.dir.ReadFile(one.slot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := before.dir.WriteFile(two.slot, record, 0600); err != nil {
+		t.Fatal(err)
+	}
+	corrupt, err := before.dir.ReadFile(three.slot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	corrupt[len(corrupt)-1] ^= 1
+	if err := before.dir.WriteFile(three.slot, corrupt, 0600); err != nil {
+		t.Fatal(err)
+	}
+	restore := func(c *buildCache, want int) *theoremPieces {
+		t.Helper()
+		next := &theoremPieces{cache: c, dir: proofDir(t)}
+		if err := next.restore(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if files, err := os.ReadDir(next.dir); err != nil || len(files) != want {
+			t.Fatalf("unexpected proof inputs: %v, %v", files, err)
+		}
+		return next
+	}
+	restore(open("v2", "source A"), 0)
+	after := restore(open("v1", "source B"), 1)
+	if got, err := os.ReadFile(filepath.Join(after.dir, first)); err != nil || string(got) != "proof "+first {
+		t.Fatalf("missing authenticated piece: %q, %v", got, err)
+	}
+	if err := before.dir.Remove(one.slot); err != nil {
+		t.Fatal(err)
+	}
+	if err := after.save(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	// A restored piece that Rattle left untouched should not be re-published.
+	restore(before, 0)
+}
+
+func TestReuseProofExcludesLinksAndOversizedRecords(t *testing.T) {
+	isolatedHome(t)
+	c, err := (BuildInputs{Version: "v1"}).cache("--mac", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.dir.Close()
+	p := theoremPieces{cache: c, dir: proofDir(t)}
+	entry, name, _ := p.piece(0)
+	data := bytes.Repeat([]byte("x"), maxPieceSize+1)
+	if err := c.store(entry, bytes.NewReader(data), int64(len(data))); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.restore(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(filepath.Join(p.dir, name)); !os.IsNotExist(err) {
+		t.Fatalf("restored oversized piece: %v", err)
+	}
+	outside := filepath.Join(t.TempDir(), "outside")
+	if err := os.WriteFile(outside, []byte("not a proof"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(p.dir, name)); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.save(t.Context()); !errors.Is(err, errIntegrity) {
+		t.Fatalf("linked proof must fail integrity checks: %v", err)
 	}
 }
 
