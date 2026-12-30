@@ -4,10 +4,13 @@ import (
 	"archive/tar"
 	"bytes"
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"hum/toolchain/internal/proof"
 )
@@ -152,6 +155,49 @@ func TestMacBackendRejectsUnexpectedTools(t *testing.T) {
 	}
 }
 
+func TestMacRejectedVerdictDrainsPreparation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		rejected := errors.New("verdict rejected")
+		started := make(chan struct{})
+		stopped := false
+		err := macTogether(t.Context(), func() error {
+			<-started
+			return rejected
+		}, func(ctx context.Context) error {
+			close(started)
+			<-ctx.Done()
+			time.Sleep(time.Second) // The compiler still owns the private stage.
+			stopped = true
+			return ctx.Err()
+		})
+		if !errors.Is(err, rejected) || !stopped {
+			t.Fatalf("lost verdict or returned before cleanup: %v, stopped=%t", err, stopped)
+		}
+	})
+}
+
+func TestMacLinkRequiresBothResults(t *testing.T) {
+	rejected := errors.New("verdict rejected")
+	unsupported := errors.New("unsupported instruction")
+	for _, tc := range []struct{ proof, prep, want error }{
+		{rejected, nil, rejected},
+		{rejected, unsupported, rejected},
+		{nil, unsupported, unsupported},
+	} {
+		ready := make(chan struct{})
+		err := macTogether(t.Context(), func() error {
+			<-ready
+			return tc.proof
+		}, func(context.Context) error {
+			close(ready)
+			return tc.prep
+		})
+		if !errors.Is(err, tc.want) {
+			t.Fatalf("proof %v, preparation %v: got %v, want %v", tc.proof, tc.prep, err, tc.want)
+		}
+	}
+}
+
 func TestMacBackendBoundary(t *testing.T) {
 	if runtime.GOOS != "darwin" || runtime.GOARCH != "arm64" {
 		t.Skip("Apple Silicon only")
@@ -194,6 +240,20 @@ func TestMacBackendBoundary(t *testing.T) {
 	if got, err := os.ReadFile(first); err != nil || string(got) != "checked" {
 		t.Fatalf("backend changed an earlier product: %q, %v", got, err)
 	}
+	// Preparation sees the sealed bodies, not the proof being checked
+	// alongside them. Its output directory cannot modify the verdict.
+	verdict := filepath.Join(build, "app.verdict")
+	if err := os.WriteFile(verdict, []byte("checking"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, op := range []struct{ name, src, dst string }{
+		{"read", verdict, filepath.Join(build, "read/out")},
+		{"write", first, verdict},
+	} {
+		if err := backendRun(t.Context(), kit, "/bin", first, "cp", filepath.Join(build, op.name), op.src, op.dst); err == nil {
+			t.Fatalf("backend could %s a concurrent verdict", op.name)
+		}
+	}
 }
 
 func TestMacCompilerBoundary(t *testing.T) {
@@ -216,6 +276,7 @@ func TestMacCompilerBoundary(t *testing.T) {
 		"app/src/main.rt", "app/preview.json", "../other", "../kit/input",
 		proof.AppOut + "/app.rtb", proof.AppOut + "/app.rtg", proof.AppOut + "/app.theorem",
 		proof.AppOut + "/app.tests.theorem", proof.AppOut + "/app.theorem.cache/item",
+		proof.AppOut + "/ir/000.ll", proof.AppOut + "/obj/000/app.o",
 	} {
 		path := filepath.Join(work, name)
 		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {

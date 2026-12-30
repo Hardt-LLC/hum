@@ -96,7 +96,7 @@ For inbox checks alone, run `hum preview --check`. To verify a kit or save an ex
 
 Hum keeps up to two checked builds per starter and target, so undoing an edit can skip compilation. It rechecks your files and compiler kit every time. Editing only `app/preview.json` reruns access and privacy checks without recompiling.
 
-Both Mac modes check changed tests before reusing an executable. If the program changes, `--mac-native` can still reuse unchanged ARM64 objects after Rattle approves it.
+Both Mac modes check changed tests before reusing an executable. For changed programs, `--mac-native` prepares ARM64 objects while Rattle finishes checking. It can reuse unchanged objects, but only links an executable and saves new objects after approval.
 
 Add `--fresh` to skip all cache reads and writes, for example `hum preview --mac-native --check --fresh`. Delete `~/.local/share/hum/checked-builds` to clear saved builds and ARM64 objects.
 
