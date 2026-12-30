@@ -383,12 +383,18 @@ func sandboxTool(ctx context.Context, work string, args []string) *exec.Cmd {
 	return cmd
 }
 
-func macStage(ctx context.Context, dir, work string, i int, args []string) error {
+func macStage(ctx context.Context, dir, work string, i int, args []string, pieces *theoremPieces) error {
 	stage := proof.Stages[i]
 	out := filepath.Join(work, proof.AppOut, stage.Product)
 	cache := out + ".cache"
 	if err := os.Mkdir(cache, 0700); err != nil {
 		return err
+	}
+	if pieces != nil {
+		pieces.dir = cache
+		if err := pieces.restore(ctx); err != nil {
+			return err
+		}
 	}
 	cmd := macCommand(ctx, filepath.Join(dir, proof.Compiler), dir, work, stage.Product, args[1:])
 	var log proof.Diagnostic
@@ -399,8 +405,10 @@ func macStage(ctx context.Context, dir, work string, i int, args []string) error
 		}
 		return CompilerError(fmt.Sprintf("%s (%v)%s", stage.Label, err, log.Summary()))
 	}
-	if err := os.RemoveAll(cache); err != nil {
-		return err
+	if pieces == nil {
+		if err := os.RemoveAll(cache); err != nil {
+			return err
+		}
 	}
 	products := []string{out}
 	if i == 0 {
@@ -448,6 +456,30 @@ func CompileMac(parent context.Context, mode, work string, inputs BuildInputs) (
 	})
 }
 
+// Bound disk and compiler concurrency. Reap all siblings before a caller
+// can start the next sandbox, link a program or remove the private stage.
+func macBatch(ctx context.Context, count int, run func(context.Context, int) error) error {
+	if count == 0 {
+		return ctx.Err()
+	}
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	var workers sync.WaitGroup
+	width := min(4, runtime.GOMAXPROCS(0), count)
+	for start := range width {
+		workers.Go(func() {
+			for i := start; i < count && ctx.Err() == nil; i += width {
+				if err := run(ctx, i); err != nil {
+					cancel(err)
+					return
+				}
+			}
+		})
+	}
+	workers.Wait()
+	return context.Cause(ctx)
+}
+
 // Independent sandbox actions share a private stage. Keep the primary
 // diagnostic and join the other action before linking or removing the stage.
 func macTogether(ctx context.Context, primary func() error, other func(context.Context) error) error {
@@ -466,17 +498,17 @@ func macTogether(ctx context.Context, primary func() error, other func(context.C
 	return ctx.Err()
 }
 
-func macProofInputs(ctx context.Context, dir, work string, commands [][]string) error {
+func macProofInputs(ctx context.Context, dir, work string, commands [][]string, pieces *theoremPieces) error {
 	// The application theorem depends on the sources, not the bodies or tests.
 	return macTogether(ctx, func() error {
 		for i, args := range commands[:2] {
-			if err := macStage(ctx, dir, work, i, args); err != nil {
+			if err := macStage(ctx, dir, work, i, args, nil); err != nil {
 				return err
 			}
 		}
 		return nil
 	}, func(ctx context.Context) error {
-		return macStage(ctx, dir, work, 2, commands[2])
+		return macStage(ctx, dir, work, 2, commands[2], pieces)
 	})
 }
 
@@ -492,13 +524,18 @@ func runMacCompiler(parent context.Context, dir, backend, work string, commands 
 	ctx, cancel := context.WithTimeout(parent, 15*time.Minute)
 	defer cancel()
 	fmt.Fprintln(os.Stderr, "Checking Rattle with the experimental Apple Silicon cross-compiler. macOS sandbox, no network or VM.")
-	if err := macProofInputs(ctx, dir, work, commands); err != nil {
+	var pieces *theoremPieces
+	if cache != nil {
+		pieces = &theoremPieces{cache: cache}
+	}
+	if err := macProofInputs(ctx, dir, work, commands, pieces); err != nil {
 		return nil, 0, err
 	}
 	build := filepath.Join(work, proof.AppOut)
 	if cache != nil {
-		// Never reuse AnTT scratch state. Only reuse a completed program
-		// after rechecking the tests and reproducing both verdict inputs.
+		defer os.RemoveAll(pieces.dir)
+		// Recheck tests and reproduce both verdict inputs even when
+		// Rattle could use earlier application proof pieces.
 		id, err := cache.actionID(filepath.Join(build, "app.rtb"), filepath.Join(build, "app.theorem"))
 		if err != nil {
 			return nil, 0, err
@@ -508,14 +545,25 @@ func runMacCompiler(parent context.Context, dir, backend, work string, commands 
 			return program, size, nil
 		}
 	}
-	verdict := func() error { return macStage(ctx, dir, work, 3, commands[3]) }
+	program, size, err := macVerdict(ctx, dir, backend, work, commands[3], cache)
+	if err == nil && pieces != nil && ctx.Err() == nil {
+		if saveErr := pieces.save(ctx); saveErr != nil && ctx.Err() == nil {
+			fmt.Fprintln(os.Stderr, "Could not save application proofs; using the checked build directly.")
+		}
+	}
+	return program, size, err
+}
+
+func macVerdict(ctx context.Context, dir, backend, work string, args []string, cache *buildCache) (*os.File, int64, error) {
+	verdict := func() error { return macStage(ctx, dir, work, 3, args, nil) }
+	build := filepath.Join(work, proof.AppOut)
 	path := filepath.Join(build, "app.verdict")
 	if backend != "" {
 		// The port consumes the sealed bodies, not the verifier's MIR.
 		// Only prepare private, unlinked objects while the verdict runs.
 		var objects macObjects
 		if err := macTogether(ctx, verdict, func(ctx context.Context) error {
-			return objects.prepare(ctx, dir, backend, work, commands[3], cache)
+			return objects.prepare(ctx, dir, backend, work, args, cache)
 		}); err != nil {
 			return nil, 0, err
 		}

@@ -98,7 +98,9 @@ Hum keeps up to two checked builds per starter and target, so undoing an edit ca
 
 Both Mac modes check changed tests before reusing an executable. For changed programs, `--mac-native` prepares ARM64 objects while Rattle finishes checking. It can reuse unchanged objects, but only links an executable and saves new objects after approval.
 
-Add `--fresh` to skip all cache reads and writes, for example `hum preview --mac-native --check --fresh`. Delete `~/.local/share/hum/checked-builds` to clear saved builds and ARM64 objects.
+On Mac, Hum also saves small pieces of successful application proofs. Hum authenticates each piece, then Rattle checks whether its inputs and dependencies still match. A missing or damaged piece is rebuilt. Preview access and privacy checks always run again.
+
+Add `--fresh` to skip all build cache reads and writes, for example `hum preview --mac-native --check --fresh`. Delete `~/.local/share/hum/checked-builds` to clear saved builds, proofs and ARM64 objects.
 
 The compiler has no network or home directory access. None of these modes switches to Docker on failure. Keep secrets out of source. Use regular builds for packages, custom build rules, library changes, persistent services and full tests.
 
