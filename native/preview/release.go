@@ -66,8 +66,8 @@ func checkPackage(pkg string, workers func(context.Context) (*exec.Cmd, *exec.Cm
 	if err != nil {
 		return err
 	}
-	if !report.OK || report.AccessReview != "within_policy" {
-		return errors.New("missing inbox access verdict; package not approved")
+	if !report.OK || report.AccessReview != "within_policy" || report.PrivacyReview != "sampled" {
+		return errors.New("missing inbox access or privacy verdict; package not approved")
 	}
 	return ctx.Err()
 }

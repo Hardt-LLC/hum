@@ -51,15 +51,17 @@ test ! -e "$work/.local"
 run ./hum preview --offline --check > "$work/result.json"
 grep -q '"ok":true' "$work/result.json"
 grep -q '"workspaceWrites":\["' "$work/result.json"
+grep -Fq '"privacyReview":"sampled"' "$work/result.json"
 test ! -e .hum
 # Check the bundled worker without Git or a project executable. Changing only
 # expectations must still run fresh probes; never accept a previous report.
 changed() { diagnose "$@" --json; }
 changed 0 planned hum test changed --plan
 grep -Fq '"ok":false' "$work/report"
-if grep -Eq '"(findings|next)"' "$work/report"; then exit 1; fi
+if grep -Eq '"(findings|next|privacyReview)"' "$work/report"; then exit 1; fi
 grep -Fq '"scope":"inbox"' "$work/report"
 changed 0 passed ./hum test changed
+grep -Fq '"privacyReview":"sampled"' "$work/report"
 grep -Fq '"workspaceWrites":["' "$work/report"
 grep -Fq '"mode":"offline"' "$work/report"
 grep -Fq '"accessReview":"within_policy"' "$work/report"
@@ -78,6 +80,7 @@ changed 1 failed hum test changed
 grep -Fq '"ok":false' "$work/report"
 grep -Fq '"code":"preview_samples"' "$work/report"
 grep -Fq '"file":"app/preview.json"' "$work/report"
+if grep -Fq '"privacyReview"' "$work/report"; then exit 1; fi
 grep -Fq '"next":["hum","test","changed","--json"]' "$work/report"
 printf '%s\n' '{"access": "private-value"' > app/preview.json
 changed 1 failed hum test changed --offline

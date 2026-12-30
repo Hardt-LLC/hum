@@ -59,8 +59,9 @@ This is Rattle's Rust dialect, not Cargo. Use `./hum` in the project root. Follo
 
 - Choose the public fields before writing the query or response. Use explicit columns and a small `Json::object` or `ApiObject`, not `SELECT *`, a request echo or an entire account record. A workspace grant does not make every field public.
 - `Response::json`, typed JSON routes and `Response::json_for_form` omit reserved fields even inside lists. Examples: `password_hash`, `accessToken`, `api_key`, `is_admin`, `internal_notes`. Use `internal_` for staff-only data. Never rename private values to get them through the filter.
-- This checks names, not values. Free text, HTML, logs, files, channel messages and `Json::encode()` are **not** filtered. Never put a credential in a message or send hand-encoded JSON as text.
-- Test with made-up markers. Inspect the actual response, including nested lists, downloads and errors, not just the visible page. Check that only the intended fields arrive and no private marker appears. Do not print the data in your report.
+- The runtime filter checks names, not values. Free text, HTML, logs, files, channel messages and `Json::encode()` are **not** filtered. Never put a credential in a message or send hand-encoded JSON as text.
+- For native inboxes require `privacyReview: sampled` as well as the access verdict. Use invented staff-only values like `hum-private-review42` to catch copies into other fields. On `stage: privacy`, stop. Report only the actor, method, registered route and finding category. Remove private data from the response; never remove the marker, change the audience, hide it with CSS or repeat the value. `privacy_unchecked` is not a pass.
+- Check untested data, downloads, filters and alternate views separately. Check what reaches the caller, not just what the page displays.
 
 ## Check and hand back
 

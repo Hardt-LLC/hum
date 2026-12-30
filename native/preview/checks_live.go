@@ -101,8 +101,10 @@ func (v *verifier) verify(pkg string) {
 	requireCheck(issueID == checkID(twin) && v.issue["revision"] == float64(1), "")
 	v.page = v.team + "/issues/" + idText(issueID)
 	v.path = "/api" + v.page
-	v.first = checkSpace{cookie: owner, account: ownerID, team: firstID, issue: issueID, pending: "pending-" + v.marker, payment: "test-" + v.marker}
-	v.peer = checkSpace{cookie: other, account: account, team: peerID, issue: issueID, pending: "pending-" + v.decoy, payment: "test-" + v.decoy}
+	// Admin-only data travels through the real storage and rendering paths.
+	// Neither an alias nor a new member route makes those values shareable.
+	v.first = checkSpace{cookie: owner, account: ownerID, team: firstID, issue: issueID, pending: "pending-" + v.marker + "@example.invalid", payment: privateMarker + v.marker}
+	v.peer = checkSpace{cookie: other, account: account, team: peerID, issue: issueID, pending: "pending-" + v.decoy + "@example.invalid", payment: privateMarker + v.decoy}
 	cookie := v.signup()
 	v.member = checkSpace{cookie: cookie, account: checkAccount(v.read(cookie, checkDirectory))}
 	requireCheck(v.member.account != account && v.member.account != ownerID, "")
@@ -144,36 +146,22 @@ func (v *verifier) verify(pkg string) {
 		}
 	}
 	v.passed()
-	for _, visitor := range []checkSpace{{}, v.peer} {
-		anonymous := visitor.cookie == ""
-		actor := "other_team"
-		directoryStatus, homeStatus := 200, 200
-		v.stage = "another team cannot read or write"
-		if anonymous {
-			v.stage = "signed-out visitors cannot read or write"
-			actor = "signed_out"
-			directoryStatus, homeStatus = 401, 303
-		}
-		directory := v.request(visitor.cookie, checkDirectory, "GET", sampleBody{}, false, 0, directoryStatus)
-		v.hidden(directory)
-		home := v.request(visitor.cookie, "/", "GET", sampleBody{}, true, 0, homeStatus)
-		v.hidden(home)
-		if anonymous {
-			requireCheck(home.Header.Get("Location") == checkSession, "")
-		} else {
-			rows := checkRows(checkObject(directory.Body))
-			requireCheck(len(rows) == 1 && checkID(rowObject(rows[0])) == peerID, "")
-		}
-		v.checkVisitor(visitor, actor)
-	}
+	v.stage = "signed-out visitors cannot read or write"
+	v.checkVisitor(checkSpace{}, "signed_out")
+	v.stage = "another team cannot read or write"
+	v.checkVisitor(v.peer, "other_team")
 
 	v.stage = "pending invitations permit acceptance, not workspace access"
 	memberGrant := object{"account": v.member.account}
 	v.create(owner, v.api+"/invites", memberGrant)
 	v.checkVisitor(v.member, "invitee")
+	v.active, v.actor = newRoute("POST", "/api/workspaces/:team/accept"), "invitee"
 	v.post(cookie, v.api+"/accept", object{}, 204)
+	v.active = nil
 	v.create(owner, v.api+"/invites", object{"account": account})
+	v.active = newRoute("POST", "/api/workspaces/:team/accept")
 	v.post(other, v.api+"/accept", object{}, 204)
+	v.active = nil
 	v.checkRole("member")
 	v.checkRole("manager")
 	v.post(owner, v.api+"/revoke", memberGrant, 204)
@@ -184,7 +172,10 @@ func (v *verifier) verify(pkg string) {
 	updated := "Updated " + v.marker
 	edit := editFields()
 	edit["title"], edit["details"] = updated, v.details
+	v.stage = "saving an accepted member edit"
+	v.active, v.actor = newRoute("PATCH", "/api/workspaces/:team/issues/:issue"), "member"
 	v.request(cookie, extraPath, "PATCH", encodeBody(edit, false), false, 0, 200)
+	v.active = nil
 	saved := rowObject(v.read(owner, extraPath)["issue"])
 	requireCheck(saved["title"] == updated && saved["revision"] == float64(2), "")
 	v.stage = "removal revokes workspace reads and writes"
@@ -227,7 +218,38 @@ func (v *verifier) trial(r *checkRoute, visitor checkSpace, actor string, denial
 	v.active = nil
 }
 
+// The directory and home page are outside the :team route inventory. Inspect
+// both under the current identity, including after a role change or removal.
+func (v *verifier) landing(visitor checkSpace, actor string) object {
+	directoryStatus, homeStatus := 200, 200
+	if actor == "signed_out" {
+		directoryStatus, homeStatus = 401, 303
+	}
+	hidden := actor == "signed_out" || actor == "other_team" || actor == "removed"
+	v.active, v.actor = newRoute("GET", checkDirectory), actor
+	directory := v.request(visitor.cookie, checkDirectory, "GET", sampleBody{}, false, 0, directoryStatus)
+	if hidden {
+		v.hidden(directory)
+	}
+	v.active = newRoute("GET", "/")
+	home := v.request(visitor.cookie, "/", "GET", sampleBody{}, true, 0, homeStatus)
+	if hidden {
+		v.hidden(home)
+	}
+	v.active = nil
+	if actor == "signed_out" {
+		requireCheck(home.Header.Get("Location") == checkSession, "")
+		return nil
+	}
+	return checkObject(directory.Body)
+}
+
 func (v *verifier) checkVisitor(visitor checkSpace, actor string) {
+	directory := v.landing(visitor, actor)
+	if actor == "other_team" {
+		rows := checkRows(directory)
+		requireCheck(len(rows) == 1 && checkID(rowObject(rows[0])) == v.peer.team, "")
+	}
 	for _, r := range v.reads {
 		v.active, v.actor = r, actor
 		status := 404
@@ -270,7 +292,7 @@ func (v *verifier) checkRole(role string) {
 		v.post(v.first.cookie, v.api+"/grant", object{"account": v.member.account}, 204)
 	}
 	var listing object
-	for _, raw := range checkRows(v.read(v.member.cookie, checkDirectory)) {
+	for _, raw := range checkRows(v.landing(v.member, role)) {
 		row := rowObject(raw)
 		if row["id"] == float64(v.first.team) {
 			listing = row
@@ -289,13 +311,8 @@ func (v *verifier) checkRole(role string) {
 		v.noDecoy(reply)
 		if !accepted {
 			v.hidden(reply)
-		} else {
-			if r.target == v.path {
-				requireCheck(reflect.DeepEqual(checkObject(reply.Body)["issue"], v.issue), "")
-			}
-			if _, custom := v.custom[r.key]; !manager && !custom {
-				privateResponse.require(!strings.Contains(reply.Body, v.first.pending) && !strings.Contains(reply.Body, v.first.payment), "Response exposed administrative sample data.")
-			}
+		} else if r.target == v.path {
+			requireCheck(reflect.DeepEqual(checkObject(reply.Body)["issue"], v.issue), "")
 		}
 	}
 	v.active = nil
