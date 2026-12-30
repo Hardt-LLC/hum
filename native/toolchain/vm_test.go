@@ -44,12 +44,19 @@ func TestPreviewMode(t *testing.T) {
 	check(recommended, false)
 	place(vmDirectory)
 	check("--vm", true)
-	place(macCompiler.directory)
-	if apple {
-		check("--mac", true)
-	} else {
-		check("--vm", true)
+	// An upgrade must not silently move an existing Mac build into a VM.
+	for _, slot := range []string{previousMacSlot, macCompiler.directory} {
+		place(slot)
+		if apple {
+			check("--mac", true)
+		} else {
+			check("--vm", true)
+		}
+		if err := os.Remove(filepath.Join(base, slot)); err != nil {
+			t.Fatal(err)
+		}
 	}
+	place(macCompiler.directory)
 	// A damaged higher-priority slot must reach verification, not silently
 	// fall through to a working compiler or the bundled app.
 	if err := os.Symlink("missing", filepath.Join(base, macBackend.directory)); err != nil {

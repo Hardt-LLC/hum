@@ -224,7 +224,8 @@ func PreviewMode() (mode string, installed bool) {
 		if previewSlotPresent(macBackend.directory) {
 			return "--mac-native", true
 		}
-		if previewSlotPresent(macCompiler.directory) {
+		// The previous slot selects the target, never its compiler or proofs.
+		if previewSlotPresent(macCompiler.directory) || previewSlotPresent(previousMacSlot) {
 			return "--mac", true
 		}
 	}
@@ -254,11 +255,12 @@ func PreviewStatus(mode string) (code, message string) {
 	if mode == "--vm" {
 		_, err = vmPath()
 	} else {
+		var compiler string
+		compiler, _, err = macPaths(mode, false, "")
 		slot = macCompiler.directory
-		if mode == "--mac-native" {
+		if mode == "--mac-native" && compiler != "" {
 			slot = macBackend.directory
 		}
-		_, _, err = macPaths(mode, false, "")
 	}
 	switch {
 	case err == nil:

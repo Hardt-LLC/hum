@@ -27,8 +27,8 @@ In an unconfigured native inbox or counter, `hum dev`, `hum watch`, `hum preview
 
 If a kit is missing, ask before running the suggested install command. If a kit fails verification, stop. Never silently switch compilers or start Docker. These modes audit a fresh snapshot without network access. Use them for app source and stylesheet edits only, not custom build rules, packages, library changes or configured services.
 
-- `--mac-native` on Apple Silicon: experimental Mac ARM64 output (about 814 MB, or 80 MB with the Mac compiler installed). The ARM64 backend is not formally verified. For preview, use the sandboxed CLI, not the standalone executable.
-- `--mac` on Apple Silicon: experimental cross-compiler, Linux x86-64 output (about 734 MB).
+- `--mac-native` on Apple Silicon: experimental Mac ARM64 output (about 830 MB, or 80 MB with this version’s Mac compiler installed). The ARM64 backend is not formally verified. For preview, use the sandboxed CLI, not the standalone executable.
+- `--mac` on Apple Silicon: experimental cross-compiler, Linux x86-64 output (about 750 MB).
 - `--vm` on Mac or Linux: local VM, Linux x86-64 output (about 850 MB).
 
 With a compiler, leave `hum dev` running. Saves trigger a rebuild and browser reload at the same address. Wait for the checked update before reporting success. If an update fails, the old app is blocked; correct the error and save again. Each rebuild discards preview accounts and data.
