@@ -421,7 +421,7 @@ func macStage(ctx context.Context, dir, work string, i int, args []string) error
 }
 
 // CompileMac verifies the installed tools even on a hit. Only a complete
-// Rattle verdict authorizes lowering the same bodies to an unproved Mach-O.
+// Rattle verdict authorizes linking an executable or committing new objects.
 func CompileMac(parent context.Context, mode, work string, inputs BuildInputs) (*os.File, int64, error) {
 	if err := stableVMDir(work); err != nil {
 		return nil, 0, err
@@ -448,22 +448,36 @@ func CompileMac(parent context.Context, mode, work string, inputs BuildInputs) (
 	})
 }
 
-// The application theorem depends on the sources, not the bodies or test
-// theorem. Overlap it with those two short actions, but keep their diagnostic
-// priority. Join both lanes before looking up a verdict or removing the stage.
-func macProofInputs(ctx context.Context, dir, work string, commands [][]string) error {
-	ctx, cancel := context.WithCancel(ctx)
+// Independent sandbox actions share a private stage. Keep the primary
+// diagnostic and join the other action before linking or removing the stage.
+func macTogether(ctx context.Context, primary func() error, other func(context.Context) error) error {
+	child, cancel := context.WithCancel(ctx)
 	defer cancel()
-	app := make(chan error, 1)
-	go func() { app <- macStage(ctx, dir, work, 2, commands[2]) }()
-	for i, args := range commands[:2] {
-		if err := macStage(ctx, dir, work, i, args); err != nil {
-			cancel()
-			<-app
-			return err
-		}
+	done := make(chan error, 1)
+	go func() { done <- other(child) }()
+	if err := primary(); err != nil {
+		cancel()
+		<-done
+		return err
 	}
-	return <-app
+	if err := <-done; err != nil {
+		return err
+	}
+	return ctx.Err()
+}
+
+func macProofInputs(ctx context.Context, dir, work string, commands [][]string) error {
+	// The application theorem depends on the sources, not the bodies or tests.
+	return macTogether(ctx, func() error {
+		for i, args := range commands[:2] {
+			if err := macStage(ctx, dir, work, i, args); err != nil {
+				return err
+			}
+		}
+		return nil
+	}, func(ctx context.Context) error {
+		return macStage(ctx, dir, work, 2, commands[2])
+	})
 }
 
 func runMacCompiler(parent context.Context, dir, backend, work string, commands [][]string, cache *buildCache) (*os.File, int64, error) {
@@ -494,17 +508,24 @@ func runMacCompiler(parent context.Context, dir, backend, work string, commands 
 			return program, size, nil
 		}
 	}
-	if err := macStage(ctx, dir, work, 3, commands[3]); err != nil {
-		return nil, 0, err
-	}
+	verdict := func() error { return macStage(ctx, dir, work, 3, commands[3]) }
 	path := filepath.Join(build, "app.verdict")
 	if backend != "" {
-		// The port consumes the checked .rtb files, not the whole-program
-		// MIR container. Never publish or execute that intermediate.
+		// The port consumes the sealed bodies, not the verifier's MIR.
+		// Only prepare private, unlinked objects while the verdict runs.
+		var objects macObjects
+		if err := macTogether(ctx, verdict, func(ctx context.Context) error {
+			return objects.prepare(ctx, dir, backend, work, commands[3], cache)
+		}); err != nil {
+			return nil, 0, err
+		}
 		if err := os.Remove(path); err != nil {
 			return nil, 0, err
 		}
-		return emitMacApp(ctx, dir, backend, work, commands[3], cache)
+		return objects.link(ctx, dir, backend, build, cache)
+	}
+	if err := verdict(); err != nil {
+		return nil, 0, err
 	}
 	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {

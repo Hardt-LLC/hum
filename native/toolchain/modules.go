@@ -71,49 +71,43 @@ func compileObjects(ctx context.Context, kit, tools string, jobs []moduleJob) er
 // The pinned translator emits 000.ll (data), then numbered code modules.
 // Preserve numeric link order. Only the current translation selects objects;
 // a previous, longer program cannot contribute extra modules.
-func compileModules(ctx context.Context, kit, tools, ir, obj string, cache *buildCache) ([]string, []pendingObject, error) {
+func (m *macObjects) compileModules(ctx context.Context, kit, tools, ir, obj string, cache *buildCache) error {
 	files, err := os.ReadDir(ir)
 	if err != nil || len(files) < 2 {
-		return nil, nil, errors.New("missing ARM64 translation modules")
+		return errors.New("missing ARM64 translation modules")
 	}
 	if err := os.Mkdir(obj, 0700); err != nil {
-		return nil, nil, err
+		return err
 	}
-	objects := make([]string, len(files))
-	var pending []pendingObject
+	m.paths = make([]string, len(files))
 	var jobs []moduleJob
 	for i := range files {
 		if err := ctx.Err(); err != nil {
-			return nil, nil, err
+			return err
 		}
 		name := fmt.Sprintf("%03d", i)
 		input := filepath.Join(ir, name+".ll")
 		if err := sealOutput("rattle-arm64", input); err != nil {
-			return nil, nil, err
+			return err
 		}
 		output := filepath.Join(obj, name, "app.o")
 		if cache != nil && i < objectSlots {
 			id, err := cache.actionID(input)
 			if err != nil {
-				return nil, nil, err
+				return err
 			}
 			entry := cacheEntry{slot: cache.slot + "-" + name, id: id}
 			if path, _, err := cache.materialize(entry, obj); err == nil {
-				objects[i] = path
+				m.paths[i] = path
+				m.reused++
 				continue
 			} else if !errors.Is(err, fs.ErrNotExist) {
-				fmt.Fprintln(os.Stderr, "Ignored an invalid cached ARM64 object; recompiling the module.")
+				m.invalid = true
 			}
-			pending = append(pending, pendingObject{entry, output})
+			m.pending = append(m.pending, pendingObject{entry, output})
 		}
 		jobs = append(jobs, moduleJob{input, output})
-		objects[i] = output
+		m.paths[i] = output
 	}
-	if err := compileObjects(ctx, kit, tools, jobs); err != nil {
-		return nil, nil, err
-	}
-	if reused := len(objects) - len(jobs); reused > 0 {
-		fmt.Fprintf(os.Stderr, "Reused ARM64 objects for %d of %d modules.\n", reused, len(objects))
-	}
-	return objects, pending, nil
+	return compileObjects(ctx, kit, tools, jobs)
 }

@@ -90,12 +90,16 @@ func sealOutput(tool, output string) error {
 	return os.Chmod(output, 0400)
 }
 
-func emitMacApp(ctx context.Context, kit, tools, work string, verdict []string, cache *buildCache) (*os.File, int64, error) {
-	fmt.Fprintln(os.Stderr, "Generating experimental macOS ARM64 code. Rattle checks the input; the ARM64 backend is not formally verified.")
+type macObjects struct {
+	paths   []string
+	pending []pendingObject
+	reused  int
+	invalid bool
+}
+
+func (m *macObjects) prepare(ctx context.Context, kit, tools, work string, verdict []string, cache *buildCache) error {
 	build := filepath.Join(work, proof.AppOut)
 	ir := filepath.Join(build, "ir")
-	obj := filepath.Join(build, "obj")
-	app := filepath.Join(build, "mac/app")
 	// Feed only the bodies from the validated verdict invocation, in order.
 	// Do not invoke rattlec: it would parse the sources again without proofs.
 	args := []string{"ir", "app", ir}
@@ -110,22 +114,31 @@ func emitMacApp(ctx context.Context, kit, tools, work string, verdict []string, 
 	}
 	// An output directory selects the port's split-module translation.
 	if err := backendRun(ctx, kit, tools, filepath.Join(build, "app.rtb"), "rattle-arm64", ir, args...); err != nil {
-		return nil, 0, err
+		return err
 	}
-	objects, pending, err := compileModules(ctx, kit, tools, ir, obj, cache)
-	if err != nil {
-		return nil, 0, err
+	return m.compileModules(ctx, kit, tools, ir, filepath.Join(build, "obj"), cache)
+}
+
+func (m *macObjects) link(ctx context.Context, kit, tools, build string, cache *buildCache) (*os.File, int64, error) {
+	fmt.Fprintln(os.Stderr, "Linking experimental macOS ARM64 code. Rattle checks the input; the ARM64 backend is not formally verified.")
+	if m.invalid {
+		fmt.Fprintln(os.Stderr, "Ignored an invalid cached ARM64 object; recompiled the module.")
 	}
+	if m.reused > 0 {
+		fmt.Fprintf(os.Stderr, "Reused ARM64 objects for %d of %d modules.\n", m.reused, len(m.paths))
+	}
+	obj := filepath.Join(build, "obj")
+	app := filepath.Join(build, "mac/app")
 	link := []string{"-flavor", "darwin", "-arch", "arm64", "-platform_version", "macos", "14.4", "14.4",
 		"-Z", "-adhoc_codesign", "-dead_strip", "-pie", "-o", app}
-	link = append(link, objects...)
+	link = append(link, m.paths...)
 	link = append(link, filepath.Join(tools, "runtime.o"), filepath.Join(tools, "libSystem.tbd"))
 	if err := backendStep(ctx, kit, tools, obj, "rust-lld", app, link...); err != nil {
 		return nil, 0, err
 	}
 	f, size, err := openMacApp(app)
 	if err == nil && ctx.Err() == nil {
-		for _, object := range pending {
+		for _, object := range m.pending {
 			if err := object.save(cache); err != nil {
 				fmt.Fprintln(os.Stderr, "Could not cache ARM64 objects; using the new build directly.")
 				break
