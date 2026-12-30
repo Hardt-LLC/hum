@@ -282,9 +282,9 @@ func PrepareMac(mode string, install bool, from string) error {
 	return nil
 }
 
-// Each invocation can read the audited snapshot, verified dependencies and
-// earlier products, but can write only its own declared outputs. No network,
-// home, subprocess creation, application launch, or other project files.
+// Source actions share only the audited snapshot and verified dependencies.
+// Each has its own outputs and scratch directory. No network, home,
+// subprocess creation, application launch, or other project files.
 // Parameters are passed as data, never interpolated into the sandbox policy.
 const macToolPolicy = `(version 1)
 (deny default)
@@ -297,15 +297,16 @@ const macToolPolicy = `(version 1)
 
 const macPolicy = macToolPolicy + `
 (allow file-read-metadata (path-ancestors (param "KIT")) (path-ancestors (param "SOURCE")) (path-ancestors (param "OUT")))
-(allow file-read* (literal (param "WORK")) (subpath (param "KIT")) (subpath (param "SOURCE")) (subpath (param "BUILD"))
+(allow file-read* (literal (param "WORK")) (subpath (param "KIT")) (subpath (param "SOURCE"))
     (literal (param "EXTERNAL")) (literal (param "LIB")) (literal (param "DEPS"))
     (subpath (param "CACHE")) (literal (param "OUT")) (literal (param "EXTRA")))
 (allow file-write* (subpath (param "CACHE")) (literal (param "OUT")) (literal (param "EXTRA")))`
 
 func macCommand(ctx context.Context, bin, kit, work, product string, args []string) *exec.Cmd {
 	out := filepath.Join(work, proof.AppOut, product)
-	source, build := filepath.Join(work, "app/src"), filepath.Join(work, "bazel-out")
-	extra := out
+	source, extra := filepath.Join(work, "app/src"), out
+	policy := macPolicy
+	flags := []string{"-D", "BIN=" + bin, "-D", "KIT=" + kit, "-D", "WORK=" + work}
 	switch product {
 	case "app.rtb":
 		extra = filepath.Join(work, proof.AppOut, "app.rtg")
@@ -313,13 +314,13 @@ func macCommand(ctx context.Context, bin, kit, work, product string, args []stri
 		// The only variable inputs to this action. In particular, the
 		// verdict cannot consult sources, test proofs or earlier caches.
 		source = filepath.Join(work, proof.AppOut, "app.rtb")
-		build = filepath.Join(work, proof.AppOut, "app.theorem")
+		flags = append(flags, "-D", "THEOREM="+filepath.Join(work, proof.AppOut, "app.theorem"))
+		policy += "\n" + `(allow file-read* (literal (param "THEOREM")))`
 		extra = out + ".0.partial"
 	}
-	flags := []string{"-D", "BIN=" + bin, "-D", "KIT=" + kit, "-D", "WORK=" + work, "-D", "SOURCE=" + source,
-		"-D", "BUILD=" + build, "-D", "EXTERNAL=" + filepath.Join(work, "external"),
-		"-D", "LIB=" + filepath.Join(work, proof.Bin, "lib"), "-D", "DEPS=" + filepath.Join(work, proof.Bin, "external"),
-		"-D", "OUT=" + out, "-D", "CACHE=" + out + ".cache", "-D", "EXTRA=" + extra, "-p", macPolicy, bin}
+	flags = append(flags, "-D", "SOURCE="+source, "-D", "EXTERNAL="+filepath.Join(work, "external"),
+		"-D", "LIB="+filepath.Join(work, proof.Bin, "lib"), "-D", "DEPS="+filepath.Join(work, proof.Bin, "external"),
+		"-D", "OUT="+out, "-D", "CACHE="+out+".cache", "-D", "EXTRA="+extra, "-p", policy, bin)
 	return sandboxTool(ctx, work, append(flags, args...))
 }
 
@@ -395,6 +396,24 @@ func CompileMac(parent context.Context, mode, work string, inputs BuildInputs) (
 	})
 }
 
+// The application theorem depends on the sources, not the bodies or test
+// theorem. Overlap it with those two short actions, but keep their diagnostic
+// priority. Join both lanes before looking up a verdict or removing the stage.
+func macProofInputs(ctx context.Context, dir, work string, commands [][]string) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	app := make(chan error, 1)
+	go func() { app <- macStage(ctx, dir, work, 2, commands[2]) }()
+	for i, args := range commands[:2] {
+		if err := macStage(ctx, dir, work, i, args); err != nil {
+			cancel()
+			<-app
+			return err
+		}
+	}
+	return <-app
+}
+
 func runMacCompiler(parent context.Context, dir, backend, work string, commands [][]string, cache *buildCache) (*os.File, int64, error) {
 	if err := os.MkdirAll(filepath.Join(work, proof.AppOut), 0700); err != nil {
 		return nil, 0, err
@@ -407,10 +426,8 @@ func runMacCompiler(parent context.Context, dir, backend, work string, commands 
 	ctx, cancel := context.WithTimeout(parent, 15*time.Minute)
 	defer cancel()
 	fmt.Fprintln(os.Stderr, "Checking Rattle with the experimental Apple Silicon cross-compiler. macOS sandbox, no network or VM.")
-	for i, args := range commands[:3] {
-		if err := macStage(ctx, dir, work, i, args); err != nil {
-			return nil, 0, err
-		}
+	if err := macProofInputs(ctx, dir, work, commands); err != nil {
+		return nil, 0, err
 	}
 	build := filepath.Join(work, proof.AppOut)
 	if cache != nil {

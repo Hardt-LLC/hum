@@ -172,15 +172,26 @@ func TestMacCompilerBoundary(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	for _, name := range []string{"app/src/main.rt", "app/preview.json", "../other", "../kit/input", proof.AppOut + "/app.rtb", proof.AppOut + "/app.theorem", proof.AppOut + "/app.tests.theorem"} {
+	// The three source actions can run together. No action may read a
+	// sibling's in-progress output, including proof scratch files.
+	for _, name := range []string{
+		"app/src/main.rt", "app/preview.json", "../other", "../kit/input",
+		proof.AppOut + "/app.rtb", proof.AppOut + "/app.rtg", proof.AppOut + "/app.theorem",
+		proof.AppOut + "/app.tests.theorem", proof.AppOut + "/app.theorem.cache/item",
+	} {
 		path := filepath.Join(work, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			t.Fatal(err)
+		}
 		if err := os.WriteFile(path, []byte("input"), 0600); err != nil {
 			t.Fatal(err)
 		}
-		for _, product := range []string{"app.rtb", "app.verdict"} {
+		for _, product := range []string{"app.rtb", "app.tests.theorem", "app.theorem", "app.verdict"} {
 			cmd := macCommand(context.Background(), "/bin/cat", kit, work, product, []string{path})
 			data, err := cmd.Output()
-			allowed := name != "app/preview.json" && name != "../other"
+			allowed := name == "app/src/main.rt" || name == "../kit/input" ||
+				name == proof.AppOut+"/"+product || name == proof.AppOut+"/"+product+".cache/item" ||
+				product == "app.rtb" && name == proof.AppOut+"/app.rtg"
 			if product == "app.verdict" {
 				allowed = name == "../kit/input" || name == proof.AppOut+"/app.rtb" || name == proof.AppOut+"/app.theorem"
 			}
