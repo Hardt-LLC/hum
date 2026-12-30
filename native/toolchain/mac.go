@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"sync"
 	"syscall"
 	"time"
 
@@ -48,12 +49,50 @@ var macCompiler = macKit{
 	},
 }
 
-// digest binds the precise file set, names, lengths and bytes, not just the
-// executable. AnTT's dependency proofs belong to this specific compiler build.
-// Hash in WalkDir order, matching kit/mac.py. No project-provided manifest.
-func (k macKit) digest(r *os.Root) (string, error) {
+const maxMacFiles = 20000
+
+type macInput struct {
+	name string
+	info fs.FileInfo
+	sum  [sha256.Size]byte
+	err  error
+}
+
+func (m *macInput) hash(r *os.Root, buf []byte) error {
+	f, err := r.OpenFile(m.name, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	got, err := f.Stat()
+	if err != nil || !os.SameFile(got, m.info) || got.Mode() != m.info.Mode() ||
+		!owned(got) || got.Sys().(*syscall.Stat_t).Nlink != 1 {
+		return errIntegrity
+	}
 	h := sha256.New()
-	buf := make([]byte, 128<<10)
+	n, err := io.CopyBuffer(h, io.LimitReader(f, m.info.Size()+1), buf)
+	if err != nil || n != m.info.Size() {
+		return errIntegrity
+	}
+	h.Sum(m.sum[:0])
+	return nil
+}
+
+// Read every byte on every invocation, including build-cache hits. Hash
+// independent files in parallel, then bind their names, lengths and SHA-256
+// digests in WalkDir order, matching kit/mac.py. No installed manifest.
+func (k macKit) digest(r *os.Root) (string, error) {
+	var files []*macInput
+	jobs := make(chan *macInput)
+	var workers sync.WaitGroup
+	for range min(4, runtime.GOMAXPROCS(0)) {
+		workers.Go(func() {
+			buf := make([]byte, 128<<10)
+			for file := range jobs {
+				file.err = file.hash(r, buf)
+			}
+		})
+	}
 	left := int64(4 << 30)
 	err := fs.WalkDir(r.FS(), ".", func(name string, entry fs.DirEntry, err error) error {
 		if err != nil || name == "." {
@@ -74,30 +113,36 @@ func (k macKit) digest(r *os.Root) (string, error) {
 			st.Mode().Perm()&0111 != mode&0111 || st.Mode()&(os.ModeSetuid|os.ModeSetgid) != 0 {
 			return errIntegrity
 		}
+		if len(files) >= maxMacFiles {
+			return errIntegrity
+		}
 		left -= st.Size()
-		f, err := r.OpenFile(name, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
-		if err != nil {
-			return err
-		}
-		defer f.Close()
-		if got, err := f.Stat(); err != nil || !os.SameFile(got, st) {
-			return errIntegrity
-		}
-		fmt.Fprintf(h, "%s\x00%d\x00", name, st.Size())
-		n, err := io.CopyBuffer(h, io.LimitReader(f, st.Size()+1), buf)
-		if err != nil || n != st.Size() {
-			return errIntegrity
-		}
+		file := &macInput{name: name, info: st}
+		files = append(files, file)
+		jobs <- file
 		return nil
 	})
-	return fmt.Sprintf("%x", h.Sum(nil)), err
+	close(jobs)
+	workers.Wait()
+	if err != nil {
+		return "", err
+	}
+	h := sha256.New()
+	for _, file := range files {
+		if file.err != nil {
+			return "", file.err
+		}
+		fmt.Fprintf(h, "%s\x00%d\x00", file.name, file.info.Size())
+		h.Write(file.sum[:])
+	}
+	return fmt.Sprintf("%x", h.Sum(nil)), nil
 }
 
 func (k macKit) unpack(r *os.Root, input io.Reader) error {
 	t := tar.NewReader(input)
 	left := int64(4 << 30)
 	buf := make([]byte, 128<<10)
-	for range 20000 {
+	for range maxMacFiles {
 		h, err := t.Next()
 		if err == io.EOF {
 			return nil
