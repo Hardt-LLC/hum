@@ -2,7 +2,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import { closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync,
-  readlinkSync, readSync, realpathSync, renameSync, rmSync, statSync, watch as watchDirectory, writeFileSync } from 'node:fs';
+  readlinkSync, readSync, realpathSync, renameSync, rmSync, statSync, watch as watchPath, writeFileSync } from 'node:fs';
 import { constants } from 'node:os';
 import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -11,11 +11,15 @@ import { assetGuard, readAssetSync } from './files.mjs';
 
 const workspaceFiles = ['.bazelrc', '.bazelversion', 'MODULE.bazel', 'BUILD', 'BUILD.bazel'];
 
-// Directory notifications are a wakeup, never a verdict. Coalesce a burst into
+// Notifications are a wakeup, never a verdict. Coalesce a burst into
 // one pending bit and retain a periodic scan for mount, link and rename cases
 // in which the OS never reports an event. No recursive watch of ignored trees.
 function saveEvents(pkg, signal) {
-  const roots = new Set([...workspaceFiles, 'hum', 'hum_packages', 'hum-packages.lock', 'lib', pkg.split(sep)[0]]);
+  // macOS directory streams can miss saves and block shutdown in a sandbox.
+  // File watches use kqueue instead. Bound descriptors; new files, links and
+  // overflow still participate in the same periodic scan and publication checks.
+  const byFile = process.platform === 'darwin';
+  const roots = byFile ? null : new Set([...workspaceFiles, 'hum', 'hum_packages', 'hum-packages.lock', 'lib', pkg.split(sep)[0]]);
   const handles = new Map();
   let epoch = 0, pending = false, disabled = false, wake;
   function notify() { pending = true; wake?.(); }
@@ -30,32 +34,38 @@ function saveEvents(pkg, signal) {
     close(); notify();
   }
   signal.addEventListener('abort', () => { close(); notify(); }, {once:true});
-  return {
-    directory(dir) {
-      if (disabled) return;
-      const entry = handles.get(dir);
-      if (entry) { entry.epoch = epoch; return; }
-      try {
-        const handle = watchDirectory(dir, (event, name) => {
-          if (dir === '.' && name && !roots.has(name)) return;
-          if (name && event === 'rename') {
-            // Directory watches on Unix belong to an inode, not the new
-            // directory an editor may have put at the same path.
-            const path = join(dir, name);
-            if (handles.has(path)) for (const [key, entry] of handles) {
-              if (key === path || key.startsWith(path + sep)) { entry.handle.close(); handles.delete(key); }
-            }
+  function subscribe(path, item) {
+    if (disabled) return;
+    const entry = handles.get(path);
+    if (entry) {
+      if (entry.item === item) { entry.epoch = epoch; return; }
+      // A replacement can have identical bytes but a different watched inode.
+      entry.handle.close();
+      handles.delete(path);
+    }
+    if (byFile && handles.size >= 128) return;
+    try {
+      const handle = watchPath(path, byFile ? notify : (event, name) => {
+        if (path === '.' && name && !roots.has(name)) return;
+        if (name && event === 'rename') {
+          const child = join(path, name);
+          if (handles.has(child)) for (const [key, entry] of handles) {
+            if (key === child || key.startsWith(child + sep)) { entry.handle.close(); handles.delete(key); }
           }
-          notify();
-        });
-        handle.on('error', disable);
-        handles.set(dir, {handle, epoch});
-      } catch (error) {
-        if (error.code !== 'ENOENT' && error.code !== 'ENOTDIR') disable(error);
-      }
-    },
+        }
+        notify();
+      });
+      handle.on('error', disable);
+      handles.set(path, {handle, epoch, item});
+    } catch (error) {
+      if (error.code !== 'ENOENT' && error.code !== 'ENOTDIR') disable(error);
+    }
+  }
+  return {
+    directory: byFile ? undefined : subscribe,
+    file: byFile ? subscribe : undefined,
     finishScan() {
-      for (const [dir, entry] of handles) if (entry.epoch !== epoch) { entry.handle.close(); handles.delete(dir); }
+      for (const [path, entry] of handles) if (entry.epoch !== epoch) { entry.handle.close(); handles.delete(path); }
       epoch++;
       pending = false;
     },
@@ -153,6 +163,7 @@ function observe(pkg, events) {
       }
       if (!item) return;
       seen.set(path, item);
+      if (!linked && !item.unavailable) events.file?.(path, item);
       if (path === stylesheet) css = item;
       else record(path, item);
       if (item.embeds || (item.unavailable && path.endsWith('.rt'))) embeds = true;
@@ -172,7 +183,7 @@ function observe(pkg, events) {
           if (!stat.isDirectory()) return;
         }
         children = readdirSync(dir, {withFileTypes: true});
-        events.directory(dir);
+        events.directory?.(dir);
       }
       catch (err) {
         if (err.code === 'ENOENT' || err.code === 'ENOTDIR') return;
@@ -186,7 +197,7 @@ function observe(pkg, events) {
         else file(path, child.isSymbolicLink() || path === modulePath);
       }
     }
-    events.directory('.');
+    events.directory?.('.');
     if (pkg !== 'lib' && !pkg.startsWith('lib/')) tree(pkg);
     tree('lib');
     tree('hum_packages', true);

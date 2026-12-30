@@ -24,6 +24,7 @@ In a trusted Git checkout, run `./hum test changed --plan --json` to inspect the
 - `HUM_TEST_TRIAGE_PREVIEW_BUILD=1 node --test --test-name-pattern='preview checks custom routes' tests/triage.test.mjs` builds one modified project and checks actual role grants.
 - `./hum test bench` checks the load generator and evidence readers without building apps.
 - `./hum test http` builds the native counter and exercises real sockets, descriptor limits and shutdown. Use `--no-build` only for harness edits; it reuses the previous executable.
+- `node --test tests/watch.test.mjs` exercises save, rebuild and shutdown without a compiler. `./hum test changed` selects it for watcher test edits and also checks hosted starter generation for `host/watch.mjs` edits.
 - `./hum watch examples/desk` checks edits to the checklist. A failed build leaves the last working version in place. Stop with Ctrl+C.
 
 For a full checkout run, build once before testing the browser exports:

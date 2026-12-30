@@ -47,7 +47,11 @@ if (command === 'build') {
 
 function project(t, pkg = 'app') {
   const root = mkdtempSync(join(tmpdir(), 'hum-watch-'));
-  t.after(() => rmSync(root, {recursive: true, force: true}));
+  let stop;
+  t.after(async () => {
+    try { await stop?.(); }
+    finally { rmSync(root, {recursive: true, force: true}); }
+  });
   mkdirSync(join(root, pkg, 'src'), {recursive: true});
   mkdirSync(join(root, 'lib/hum'), {recursive: true});
   writeFileSync(join(root, 'commands.cjs'), commands);
@@ -69,7 +73,7 @@ exit $?
     const diagnostics = createInterface({input: child.stderr})[Symbol.asyncIterator]();
     let errors = '';
     child.stderr.setEncoding('utf8').on('data', chunk => { errors += chunk; });
-    t.after(async () => { child.stdin.end(); child.kill('SIGTERM'); await closed; });
+    stop = async () => { child.stdin.end(); child.kill('SIGTERM'); await closed; };
     async function next(type) {
       const {value, done} = await lines.next();
       assert.ok(!done, `Watch exited before ${type}: ${errors}`);
@@ -192,7 +196,7 @@ test('saving a local library rebuilds the app and a terminal hangup reaps both c
 });
 
 test('same-size in-place saves with a restored mtime reach the checked application', {timeout: 6000}, async t => {
-  const {root, source, start} = project(t);
+  const {root, start} = project(t);
   const file = join(root, 'app/src/main.rt');
   const timestamp = new Date('2020-01-01T00:00:00Z');
   utimesSync(file, timestamp, timestamp);
@@ -201,14 +205,32 @@ test('same-size in-place saves with a restored mtime reach the checked applicati
   const server = await loop.next('serve');
   await loop.message(/Checked app\./);
   const latencies = [];
-  for (const version of ['other', 'third', 'final']) {
-    const start = performance.now();
-    source(version); utimesSync(file, timestamp, timestamp);
+  let previous = 'first';
+  async function save(version, restoreDuringBuild = false) {
+    const started = performance.now();
+    writeFileSync(file, version, {flag:'r+'});
+    if (!restoreDuringBuild) utimesSync(file, timestamp, timestamp);
     assert.equal((await loop.next('build')).version, version);
-    latencies.push(Math.round(performance.now() - start));
-    loop.verdict('+'); await loop.message(/Checked app\./);
+    latencies.push(Math.round(performance.now() - started));
+    if (restoreDuringBuild) utimesSync(file, timestamp, timestamp);
+    loop.verdict('+');
+
+    // Even back-to-back writes and utimes can straddle a build. A discarded
+    // candidate never emits "Checked": its replacement needs its own verdict.
+    const result = await loop.message(/Checked app\.|Inputs changed during the check/);
+    const discarded = result.startsWith('Inputs changed');
+    if (restoreDuringBuild) assert.ok(discarded);
+    if (discarded) {
+      assert.equal((await loop.next('build')).version, version);
+      assert.equal((await refresh(server)).version, previous);
+      loop.verdict('+');
+      await loop.message(/Checked app\./);
+    }
     assert.equal((await refresh(server)).version, version);
+    previous = version;
   }
+  await save('split', true);
+  for (const version of ['other', 'third', 'final']) await save(version);
   t.diagnostic(`Save to build subprocess, ms: ${latencies.join(', ')}`);
 });
 
