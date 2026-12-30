@@ -34,6 +34,7 @@ type Report struct {
 	WorkspaceWrites   []string          `json:"workspaceWrites,omitzero"`
 	CustomRouteAccess map[string]string `json:"customRouteAccess,omitzero"`
 	AccessReview      string            `json:"accessReview,omitempty"`
+	PrivacyReview     string            `json:"privacyReview,omitempty"`
 	AccessChanges     []accessChange    `json:"accessChanges,omitempty"`
 	Failed            string            `json:"failed,omitempty"`
 	Method            string            `json:"method,omitempty"`
@@ -94,7 +95,11 @@ func runCheck(run func(*checker)) (report Report) {
 // Check inventories the registered routes and runs all probes sequentially on
 // the very same instance that can subsequently be offered as a local preview.
 func Check(pkg string, routes [][]string, send Probe) Report {
-	return runCheck(func(c *checker) { c.inspect(routes); c.send = send; v := verifier{checker: c}; v.verify(pkg) })
+	report := runCheck(func(c *checker) { c.inspect(routes); c.send = send; v := verifier{checker: c}; v.verify(pkg) })
+	if report.OK {
+		report.PrivacyReview = "sampled"
+	}
+	return report
 }
 
 func (c *checker) passed() { c.checks = append(c.checks, c.stage) }
@@ -160,8 +165,11 @@ func (c *checker) checkResponse(r ProbeResult, cookie string, statuses []int) {
 		panic(checkFailure{finding: check.Finding(c.statusProblem(statuses, r.Status)), expected: statuses, actual: r.Status,
 			reason: "Expected HTTP " + strings.Join(n, ",") + ", received " + strconv.Itoa(r.Status) + "."})
 	}
-	if c.active != nil && cookie != "" {
-		handlerProblem.require(r.Header.Get("X-Request-Id") != "" && r.Route == c.active.pattern, handlerProblem.Message)
+	if c.active != nil {
+		if cookie != "" {
+			handlerProblem.require(r.Header.Get("X-Request-Id") != "" && r.Route == c.active.pattern, handlerProblem.Message)
+		}
+		c.checkPrivacy(r)
 	}
 }
 

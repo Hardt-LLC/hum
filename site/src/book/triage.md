@@ -56,11 +56,13 @@ To remove someone, reassign or clear all their issues, including resolved ones. 
 
 Tell your agent what each person should see or be able to change. For example: “Add a monthly issue report. Let teammates read it, but let only the owner download it. Show me both links as the owner and as a member. Check that neither link opens from another team.” Use two sample inboxes, each with issue 1, so you can spot a report or edit that uses the wrong team’s records.
 
-In the current Triage starter, **new workspace routes are owner-only** unless explicitly shared. Delegated admins are not owners. Existing shared pages and responses stay shared: adding a staff note to a shared response does not make it private. Ask the agent to put a made-up marker in the note and check the member’s actual page, JSON response and download, not just what is visible on screen.
+**New workspace routes are owner-only** unless explicitly shared. Delegated admins are not owners. Adding a staff note to an existing shared page doesn’t make it private.
 
-Ask your agent: “Run `hum test changed --json`. Tell me who can now read or change something they couldn’t before. Stop if access grew. Don’t approve it for me.”
+Ask your agent: “Use a made-up staff note like `hum-private-review42`. Run `hum test changed --json`. Stop if access grew or private data reached a teammate. Tell me which action and role were affected without quoting the data. Don’t approve changes for me.”
 
 In the native inbox, Hum tests the running app with temporary accounts, then compares custom routes with your approval. Without approval, only the owner may use them. If a report meant for owners and delegated admins also opens for a member, `access_expanded` names the route and the newly allowed role. Changing the app and its test expectations together won’t pass this check. Narrower access passes and is listed under `accessChanges`.
+
+**What did the member receive?** Even an approved route can send too much. Native checks flag email addresses, common staff note fields such as `staffNote`, and values marked `hum-private-` in sampled member responses and denials. This includes nested JSON, HTML, text and redirects, even after a save. Use account IDs instead of addresses. Check other views and downloads separately: these tests don’t inspect live traffic or recognize every private value.
 
 ## Builder reference: check a new page or API {#preview-reads}
 
@@ -74,7 +76,7 @@ In `app/preview.json`, record each approved exception separately under `access`.
 HUM_APPROVED_ACCESS='{"GET /api/workspaces/:team/reports/:month":"member"}' hum test changed --json
 ```
 
-Keep the same approvals for `hum preview --check`, `./hum pack` and `./hum release`. New native `--ci` projects read the GitHub Actions variable of that name. Keep control of the workflow and variable separate from the agent. Remove retired entries after review. A missing or malformed verdict is not approval. Require `ok: true` and `accessReview: within_policy`. This checks sampled route access, not individual response fields, and doesn’t restrict someone who controls the check environment.
+Keep the same approvals for `hum preview --check`, `./hum pack` and `./hum release`. New native `--ci` projects read the GitHub Actions variable of that name. Protect the workflow and variable from unreviewed edits. Remove retired entries after review. Require `ok: true`, `accessReview: within_policy` and `privacyReview: sampled`. A `private_email` or `private_note` finding means the response must change, not the route approval. `privacy_unchecked` means Hum couldn’t inspect the response.
 
 Preview supplies `:team` and `:issue`. For the monthly report, give it an extra `:month` sample and its expected audience:
 

@@ -35,7 +35,7 @@ func testChanged(args []string) error {
 	finish := func(status int, code, message string) error {
 		result.Code, result.Message = code, message
 		result.OK = code == "passed"
-		if status == 1 && len(result.Findings) != 0 && code != "access_expanded" {
+		if status == 1 && len(result.Findings) != 0 && result.Stage != "access" && result.Stage != "privacy" {
 			result.Next = []string{"hum", "test", "changed", "--json"}
 			// Keep an explicit target. A sample-only fix may become a source
 			// edit, so do not pin an implicitly selected bundled worker.
@@ -121,7 +121,7 @@ func testChanged(args []string) error {
 		if result.Scope == "counter" {
 			return finish(0, "planned", "Would check GET / for HTTP 200. No checks ran.")
 		}
-		return finish(0, "planned", "Would check inbox routes and permissions with temporary accounts and data. No checks ran.")
+		return finish(0, "planned", "Would check inbox access and response privacy with temporary accounts and data. No checks ran.")
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGHUP, syscall.SIGTERM)
@@ -131,10 +131,10 @@ func testChanged(args []string) error {
 	err := runChecked(ctx, mode, name, "changed", true, false, 0, app, log)
 	if err == nil && ctx.Err() == nil && result.OK {
 		if result.Scope == "inbox" {
-			if result.AccessReview != "within_policy" {
-				return finish(2, "check_incomplete", "No access verdict. Stop before publishing.")
+			if result.AccessReview != "within_policy" || result.PrivacyReview != "sampled" {
+				return finish(2, "check_incomplete", "Missing inbox access or privacy verdict. Stop before publishing.")
 			}
-			return finish(0, "passed", "Inbox checks passed within the approved audience. No server was opened.")
+			return finish(0, "passed", "Inbox access and sampled response privacy checks passed. No server was opened.")
 		}
 		return finish(0, "passed", "Fresh preview checks passed. No server was opened.")
 	}
@@ -148,6 +148,12 @@ func testChanged(args []string) error {
 	if result.Failed != "" {
 		if len(result.Findings) > 0 {
 			switch result.Findings[0].Code {
+			case "private_email", "private_note":
+				result.Stage = "privacy"
+				return finish(1, "private_response", "Stop before publishing. Remove private data from the reported response.")
+			case "privacy_unchecked":
+				result.Stage = "privacy"
+				return finish(2, "privacy_unchecked", "No privacy verdict. Correct the response and check again.")
 			case "invalid_access_approval":
 				result.Stage = "access"
 				return finish(2, "invalid_access_approval", "Stop. Ask the owner to review the independent approval list.")

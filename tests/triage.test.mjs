@@ -170,13 +170,19 @@ if (pkg !== 'app') test('preview checks custom routes against actual accepted me
   const dir = mkdtempSync(join(tmpdir(), 'hum-role-fixture-'));
   t.after(() => rmSync(dir, {recursive:true, force:true}));
   const cwd = createProject(join(dir, 'inbox'), 'triage');
-  const readRoute = '/api/workspaces/:team/issues/:issue/report', writeRoute = '/api/workspaces/:team/requests';
+  const readRoute = '/api/workspaces/:team/issues/:issue/report/:view', writeRoute = '/api/workspaces/:team/requests';
   const get = `GET ${readRoute}`, post = `POST ${writeRoute}`;
   // The opposite verbs exist too, but are deliberately left owner-only.
   const ownerRead = `GET ${writeRoute}`, ownerWrite = `POST ${readRoute}`;
   const source = join(cwd, 'app/src/main.rt');
   writeFileSync(source, readFileSync(source, 'utf8')
-    .replace('    match transport {', `    app.try_read("${readRoute}", detail);
+    .replace('    match transport {', `    app.try_read("${readRoute}", |db, req| {
+        match req.params().get("view") {
+            Some("contacts") => Ok(Response::json(200, Json::Array(roster(db, true)?))),
+            Some("notes") => Ok(Response::json(200, Json::Array(db.query("SELECT reference AS summary FROM triage_billing_activity ORDER BY revision", vec![])?))),
+            _ => detail(db, req),
+        }
+    });
     app.try_read("${writeRoute}", queue);
     app.post("${readRoute}", |db, req| submitted(req, new_issue(db, req)));
     app.post("${writeRoute}", |db, req| submitted(req, new_issue(db, req)));
@@ -187,7 +193,8 @@ if (pkg !== 'app') test('preview checks custom routes against actual accepted me
   execFileSync('./hum', ['build','app'], {cwd});
   function check(access, ok) {
     const sample = {json:{title:'Shared request',details:'Sample only'}};
-    writeFileSync(join(cwd, 'app/preview.json'), JSON.stringify({[post]:sample, [ownerWrite]:sample, access}));
+    const params = {view:'public'};
+    writeFileSync(join(cwd, 'app/preview.json'), JSON.stringify({[readRoute]:params, [post]:sample, [ownerWrite]:{...sample, params}, access}));
     const result = spawnSync(process.execPath, ['host/triage-preview.mjs','app','--check'], {cwd, encoding:'utf8', timeout:30000});
     assert.equal(result.status, ok ? 0 : 1, result.stderr);
     return JSON.parse(result.stdout);
@@ -229,6 +236,23 @@ if (pkg !== 'app') test('preview checks custom routes against actual accepted me
   const approved = review(access, 0);
   assert.equal(approved.ok, true);
   assert.equal(approved.accessReview, 'within_policy');
+  assert.equal(approved.privacyReview, 'sampled');
+
+  // Permissions and executable stay identical. Only the requested report view
+  // changes. A real invitation and an aliased admin record must stay private.
+  const samples = JSON.parse(readFileSync(join(cwd, 'app/preview.json'), 'utf8'));
+  for (const [view, code] of [['contacts','private_email'], ['notes','private_note']]) {
+    samples[readRoute].view = view;
+    writeFileSync(join(native, 'app/preview.json'), JSON.stringify(samples));
+    const leak = review(access, 1);
+    assert.equal(leak.ok, false);
+    assert.equal(leak.findings[0].code, code);
+    assert.equal(leak.actor, 'member');
+    assert.equal(leak.method, 'GET');
+    assert.equal(leak.route, readRoute);
+    assert.equal(leak.privacyReview, undefined);
+    assert.doesNotMatch(JSON.stringify(leak), /@example\.invalid|hum-private-/);
+  }
 });
 
 if (pkg !== 'app') test('an app with login but no workspace contract cannot open a private preview', () => {
