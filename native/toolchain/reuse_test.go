@@ -3,6 +3,7 @@ package toolchain
 import (
 	"bytes"
 	"crypto/sha256"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -308,6 +309,16 @@ func TestReuseObjectAuthenticatesModuleAndSlot(t *testing.T) {
 	}
 }
 
+// Match the private compiler scratch directory regardless of the host umask.
+func proofDir(t *testing.T) string {
+	t.Helper()
+	dir := filepath.Join(t.TempDir(), "app.theorem.cache")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
 func TestReuseProofPiecesAcrossEdits(t *testing.T) {
 	isolatedHome(t)
 	open := func(version, source string) *buildCache {
@@ -323,11 +334,7 @@ func TestReuseProofPiecesAcrossEdits(t *testing.T) {
 	const second = "Rattle-app-crate-needs.piece'1.oantt"
 	const third = "Rattle-app-crate-needs.piece'2.oantt"
 	before := open("v1", "source A")
-	build := t.TempDir()
-	dir := filepath.Join(build, "app.theorem.cache")
-	if err := os.Mkdir(dir, 0700); err != nil {
-		t.Fatal(err)
-	}
+	dir := proofDir(t)
 	for _, name := range []string{first, second, third, "Program.oantt", "judged", "Rattle-app-crate-needs.piece'99999.oantt"} {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte("proof "+name), 0600); err != nil {
 			t.Fatal(err)
@@ -378,7 +385,7 @@ func TestReuseProofPiecesAcrossEdits(t *testing.T) {
 	}
 	restore := func(c *buildCache, want int) *theoremPieces {
 		t.Helper()
-		next := &theoremPieces{cache: c, dir: t.TempDir()}
+		next := &theoremPieces{cache: c, dir: proofDir(t)}
 		if err := next.restore(t.Context()); err != nil {
 			t.Fatal(err)
 		}
@@ -409,7 +416,7 @@ func TestReuseProofExcludesLinksAndOversizedRecords(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer c.dir.Close()
-	p := theoremPieces{cache: c, dir: t.TempDir()}
+	p := theoremPieces{cache: c, dir: proofDir(t)}
 	entry, name, _ := p.piece(0)
 	data := bytes.Repeat([]byte("x"), maxPieceSize+1)
 	if err := c.store(entry, bytes.NewReader(data), int64(len(data))); err != nil {
@@ -428,8 +435,8 @@ func TestReuseProofExcludesLinksAndOversizedRecords(t *testing.T) {
 	if err := os.Symlink(outside, filepath.Join(p.dir, name)); err != nil {
 		t.Fatal(err)
 	}
-	if err := p.save(t.Context()); err == nil {
-		t.Fatal("accepted a linked proof")
+	if err := p.save(t.Context()); !errors.Is(err, errIntegrity) {
+		t.Fatalf("linked proof must fail integrity checks: %v", err)
 	}
 }
 
