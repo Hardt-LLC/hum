@@ -7,11 +7,64 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
+
+func TestWatchWaitsForStableSaveAfterSlowShutdown(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		var revision atomic.Uint32
+		var touched atomic.Bool
+		revision.Store(1)
+		scan := func(full bool) ([32]byte, bool, error) {
+			id := revision.Load()
+			if id == 0 {
+				return [32]byte{}, false, errors.New("missing input during save")
+			}
+			return [32]byte{byte(id)}, !full && touched.Swap(false), nil
+		}
+		var builds []uint32
+		done := make(chan error, 1)
+		go func() {
+			done <- Watch(ctx, 0, false, scan, func(worker context.Context, _ Starter) error {
+				builds = append(builds, revision.Load())
+				<-worker.Done()
+				if len(builds) == 1 {
+					time.Sleep(3 * watchPoll)
+				}
+				return worker.Err()
+			})
+		}()
+		synctest.Wait()
+		save := func(id uint32, wait time.Duration) {
+			revision.Store(id)
+			touched.Store(true)
+			time.Sleep(wait)
+			synctest.Wait()
+		}
+		// A tick queued while the old worker drains is not a quiet period.
+		save(2, 4*watchPoll+watchPoll/2)
+		save(3, watchPoll)
+		save(3, watchPoll) // replaced twice between scans, same content
+		save(4, 2*watchPoll)
+
+		save(5, watchPoll)
+		save(0, 2*watchPoll)
+		save(5, 2*watchPoll)
+		save(6, watchPoll)
+		cancel()
+		if err := <-done; err != nil || !slices.Equal(builds, []uint32{1, 4, 5}) {
+			t.Fatalf("expected only stable revisions 1, 4 and 5, got %v, %v", builds, err)
+		}
+	})
+}
 
 // An edit during the private probes can change the inputs or even restore the
 // original files after compiling a different snapshot. Neither can go live.
@@ -27,14 +80,14 @@ func TestWatchRejectsSupersededHandoff(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 			defer cancel()
 			first := true
-			scan := func(full bool) ([32]byte, error) {
+			scan := func(full bool) ([32]byte, bool, error) {
 				if !full || first {
 					if full {
 						first = false
 					}
-					return [32]byte{1}, nil
+					return [32]byte{1}, false, nil
 				}
-				return [32]byte{tc.final}, nil
+				return [32]byte{tc.final}, false, nil
 			}
 			var handoff error
 			err := Watch(ctx, 0, false, scan, func(ctx context.Context, s Starter) error {

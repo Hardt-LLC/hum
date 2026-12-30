@@ -5,6 +5,8 @@ import (
 	"io/fs"
 	"maps"
 	"os"
+	"strings"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -19,20 +21,45 @@ type inputStamp struct {
 	size     int64
 }
 
-func watchSources(name string) func(bool) ([32]byte, error) {
+func watchStamp(path string) (inputStamp, error) {
+	var info unix.Stat_t
+	if err := unix.Lstat(path, &info); err != nil {
+		return inputStamp{}, err
+	}
+	return inputStamp{uint64(info.Dev), uint64(info.Ino), info.Ctim, uint32(info.Mode), info.Size}, nil
+}
+
+func watchSources(name string) func(bool) ([32]byte, bool, error) {
 	previous, next := map[string]inputStamp{}, map[string]inputStamp{}
+	var app []string
+	var walkAt time.Time
+	appUnchanged := func() bool {
+		for _, path := range app {
+			if stamp, err := watchStamp(path); err != nil || stamp != previous[path] {
+				return false
+			}
+		}
+		return true
+	}
 	var last [32]byte
 	var lastErr error
 	// Only the watcher uses the maps. Preflight always takes the independent
 	// full path, including when concurrent with an idle scan.
-	return func(full bool) ([32]byte, error) {
+	return func(full bool) ([32]byte, bool, error) {
 		if full {
 			id, err := checkedSnapshot(name, "")
-			return id.all, err
+			return id.all, false, err
 		}
+		// Between project walks, check only the editable files and their
+		// parent directories (including adds, deletes and atomic saves).
+		if time.Now().Before(walkAt) && appUnchanged() {
+			return last, false, lastErr
+		}
+		walkAt = time.Time{}
+		app = app[:0]
 		root, err := os.OpenRoot(".")
 		if err != nil {
-			return [32]byte{}, err
+			return [32]byte{}, false, err
 		}
 		defer root.Close()
 		clear(next)
@@ -46,21 +73,29 @@ func watchSources(name string) func(bool) ([32]byte, error) {
 			if len(next) >= 4096 {
 				return errors.New("too many project entries to watch; keep generated files in .hum")
 			}
-			var info unix.Stat_t
-			if err := unix.Lstat(path, &info); err != nil {
+			stamp, err := watchStamp(path)
+			if err != nil {
 				return err
 			}
-			next[path] = inputStamp{uint64(info.Dev), uint64(info.Ino), info.Ctim, uint32(info.Mode), info.Size}
+			next[path] = stamp
+			if path == "." || path == "app" || strings.HasPrefix(path, "app/") {
+				app = append(app, path)
+			}
 			return nil
 		})
 		if err != nil {
-			return [32]byte{}, err
+			return [32]byte{}, false, err
 		}
-		if !maps.Equal(previous, next) {
+		touched := !maps.Equal(previous, next)
+		if touched {
 			id, err := checkedSnapshot(name, "")
 			previous, next = next, previous
 			last, lastErr = id.all, err
+		} else {
+			// Only skip walks while idle. A change always gets a second
+			// whole-project scan before the watcher starts the next build.
+			walkAt = time.Now().Add(500 * time.Millisecond)
 		}
-		return last, lastErr
+		return last, touched, lastErr
 	}
 }
