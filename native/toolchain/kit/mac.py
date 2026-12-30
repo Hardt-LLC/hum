@@ -98,22 +98,26 @@ def write_kit(names, inputs, deps, port, cargo, target):
     write_archive(entries, target, (pack.COMPILER,))
 
 
-def write_archive(entries, target, executables):
-    # WalkDir visits directory children in bytewise name order, depth first.
+def tree_digest(entries):
+    # Match WalkDir order, regardless of the order files finish hashing.
     tree = hashlib.sha256()
     for name in sorted(entries, key=lambda p: p.split('/')):
         data = entries[name]
         size = len(data) if isinstance(data, bytes) else data.stat().st_size
         tree.update(f'{name}\0{size}\0'.encode())
         if isinstance(data, bytes):
-            tree.update(data)
+            tree.update(hashlib.sha256(data).digest())
         else:
             with data.open('rb') as src:
-                while buf := src.read(1 << 20):
-                    tree.update(buf)
+                tree.update(hashlib.file_digest(src, 'sha256').digest())
+    return tree.hexdigest()
+
+
+def write_archive(entries, target, executables):
+    tree = tree_digest(entries)
     with target.open('xb') as f, gzip.GzipFile(filename='', fileobj=f, mode='wb', mtime=0, compresslevel=2) as z:
         pack.write_tar(entries, z, executables)
-    print('tree', tree.hexdigest(), 'bytes', target.stat().st_size, 'sha256', digest(target))
+    print('tree', tree, 'bytes', target.stat().st_size, 'sha256', digest(target))
 
 
 def main(port, project, graph, disk, output):

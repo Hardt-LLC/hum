@@ -92,7 +92,9 @@ Each rebuild **clears preview accounts and data** and blocks the old app until c
 
 For inbox checks alone, run `hum preview --check`. To verify a kit or save an executable, pass its flag explicitly to `hum doctor` or `hum build`. Linux targets interpret the build in preview and save it as `.hum/bin/app/app` on `build`.
 
-Hum rechecks files and the compiler kit before reusing builds. Editing only `app/preview.json` reruns permissions without recompiling. Both Mac modes check changed tests. If the app and proof still match, Hum can reuse the executable. Otherwise `--mac-native` can reuse unchanged ARM64 objects after Rattle approves the new program.
+Hum keeps up to two checked builds per starter and target, so undoing an edit can skip compilation. It rechecks your files and compiler kit every time. Editing only `app/preview.json` reruns access and privacy checks without recompiling.
+
+Both Mac modes check changed tests before reusing an executable. If the program changes, `--mac-native` can still reuse unchanged ARM64 objects after Rattle approves it.
 
 Add `--fresh` to skip all cache reads and writes, for example `hum preview --mac-native --check --fresh`. Delete `~/.local/share/hum/checked-builds` to clear saved builds and ARM64 objects.
 

@@ -81,13 +81,18 @@ TEST
 fi
 if [[ $mode = --mac-native ]]; then
     # A text edit must reach the binary even when its code modules match.
+    cp app/src/main.rt "$work/before-edit.rt"
     sed 's/Workshop counter/Training counter/g' app/src/main.rt > changed
     mv changed app/src/main.rt
     run build "$mode" 2>"$work/module" && grep -F 'Reused ARM64 object' "$work/module" ||
         { cat "$work/module" >&2; exit 1; }
     printf 'GET\t/\t\t\t\n' | env -i "$app" > "$work/replies"
     grep -q 'Training counter' "$work/replies"
-    cp "$app" "$work/good"
+    # Undo must restore the checked program, not the latest project output.
+    cp "$work/before-edit.rt" app/src/main.rt
+    run build "$mode" 2>"$work/undo"
+    grep -F 'Reused checked build for identical compiler inputs' "$work/undo"
+    cmp "$app" "$work/good"
 fi
 cp app/src/main.rt "$work/saved.rt"
 printf '\nfn broken( {\n' >> app/src/main.rt

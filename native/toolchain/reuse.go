@@ -68,8 +68,8 @@ type buildCache struct {
 	recipe [sha256.Size]byte
 }
 
-// One program per starter and target. All action IDs include the project,
-// CLI revision, host, mode and kits (including the pinned proof plan).
+// Two programs per starter and target, so undoing one edit can hit. All
+// action IDs include the project, CLI revision, host, mode and pinned kits.
 func (b BuildInputs) cache(mode string, guest []byte) (*buildCache, error) {
 	cwd, err := os.Getwd()
 	if err != nil {
@@ -216,7 +216,16 @@ func (c *buildCache) save(program *os.File, size int64) error {
 	if err != nil {
 		return err
 	}
-	return c.store(c.cacheEntry, io.NewSectionReader(program, start, size), size)
+	// Evict the older completed build. Timestamps only select a destination;
+	// neither they nor a concurrent writer can authorize a cache hit.
+	entry := c.cacheEntry
+	if first, err := c.dir.Lstat(c.slot); err == nil {
+		second, err := c.dir.Lstat(c.slot + "-2")
+		if errors.Is(err, fs.ErrNotExist) || err == nil && second.ModTime().Before(first.ModTime()) {
+			entry.slot += "-2"
+		}
+	}
+	return c.store(entry, io.NewSectionReader(program, start, size), size)
 }
 
 func (c *buildCache) store(entry cacheEntry, src io.Reader, size int64) error {
@@ -291,7 +300,16 @@ func (c *buildCache) materialize(entry cacheEntry, work string) (string, int64, 
 func (c *buildCache) restore(work string) (*os.File, int64, error) {
 	path, size, err := c.materialize(c.cacheEntry, work)
 	if err != nil {
-		return nil, 0, err
+		firstErr := err
+		other := c.cacheEntry
+		other.slot += "-2"
+		path, size, err = c.materialize(other, work)
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, 0, firstErr
+		}
+		if err != nil {
+			return nil, 0, err
+		}
 	}
 	defer func() {
 		if path != "" {

@@ -5,10 +5,20 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import mac
 import pack
 
 
 class PublisherTests(unittest.TestCase):
+    def test_mac_tree_matches_installer_for_mixed_entries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            proof = Path(tmp) / 'proof'
+            proof.write_bytes(b'x' * (128 * 1024 + 1))
+            entries = {'plan.json': b'', 'external/z': b'x',
+                       'external/a-thing': b'x', 'external/a/file': proof}
+            self.assertEqual(mac.tree_digest(entries),
+                             '1f03af49fae0af9286defbe1bf830e6865c5452e3971e4323b21c15cca889ad2')
+
     def test_library_manifest_covers_nested_files_in_path_order(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()

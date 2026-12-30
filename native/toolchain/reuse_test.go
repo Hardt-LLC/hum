@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func isolatedHome(t *testing.T) string {
@@ -108,6 +109,76 @@ func TestReuseBindsCompiledBytesToInputs(t *testing.T) {
 		}
 	}
 	assertImage(loaded, n)
+}
+
+func TestReuseAfterUndoAndEviction(t *testing.T) {
+	isolatedHome(t)
+	work := t.TempDir()
+	revision := func(source string) *buildCache {
+		t.Helper()
+		in := BuildInputs{Version: "v1", Source: sha256.Sum256([]byte(source))}
+		c, err := in.cache("--vm", []byte("guest"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { c.dir.Close() })
+		return c
+	}
+	save := func(c *buildCache, text string) {
+		t.Helper()
+		f, err := os.CreateTemp(work, "program-")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		if _, err := f.WriteAt([]byte(text), 0); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.save(f, int64(len(text))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(c *buildCache, want string) {
+		t.Helper()
+		f, n, err := c.restore(work)
+		if err != nil {
+			if want != "" {
+				t.Fatal(err)
+			}
+			return
+		}
+		defer f.Close()
+		if got, err := io.ReadAll(f); err != nil || want == "" || string(got) != want || n != int64(len(want)) {
+			t.Fatalf("restored %q, want %q: %v", got, want, err)
+		}
+	}
+	a, b, c := revision("one"), revision("two"), revision("three")
+	save(a, "first")
+	// Set eviction order explicitly, even on a coarse filesystem clock.
+	old := time.Unix(1000, 0)
+	if err := os.Chtimes(filepath.Join(a.dir.Name(), a.slot), old, old); err != nil {
+		t.Fatal(err)
+	}
+	save(b, "second")
+	check(a, "first")
+	check(b, "second")
+	check(c, "")
+	save(c, "third")
+	check(a, "")
+	check(b, "second")
+	check(c, "third")
+	// An older program needs its own valid tag, not just a matching ID.
+	other := b.slot + "-2"
+	record, err := b.dir.ReadFile(other)
+	if err != nil {
+		t.Fatal(err)
+	}
+	record = bytes.Replace(record, []byte("second"), []byte("forged"), 1)
+	if err := b.dir.WriteFile(other, record, 0600); err != nil {
+		t.Fatal(err)
+	}
+	check(b, "")
+	check(c, "third")
 }
 
 func TestReuseVerdictRequiresBothCheckedInputs(t *testing.T) {

@@ -45,6 +45,28 @@ func TestMacKitIdentity(t *testing.T) {
 	}
 }
 
+// Also exercised by the release packer. A directory sorts before a sibling
+// named "a-thing", even though '-' sorts before '/' in a flat path list.
+func TestMacKitPublisherOrder(t *testing.T) {
+	r := privateRoot(t)
+	if err := macCompiler.unpack(r, archive(t,
+		entry{"external/z", tar.TypeReg, ""}, entry{"external/a-thing", tar.TypeReg, ""},
+		entry{"external/a/file", tar.TypeReg, ""}, entry{"plan.json", tar.TypeReg, ""},
+	)); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.WriteFile("external/a/file", bytes.Repeat([]byte("x"), 128<<10+1), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.WriteFile("plan.json", nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	const want = "1f03af49fae0af9286defbe1bf830e6865c5452e3971e4323b21c15cca889ad2"
+	if got, err := macCompiler.digest(r); err != nil || got != want {
+		t.Fatalf("cannot verify publisher's kit: %s, %v", got, err)
+	}
+}
+
 func TestMacKitRejectsArchiveAliases(t *testing.T) {
 	for _, bad := range [][]entry{
 		{{"../a", tar.TypeReg, ""}},
