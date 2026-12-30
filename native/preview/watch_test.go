@@ -106,6 +106,83 @@ func TestWatchRejectsSupersededHandoff(t *testing.T) {
 	}
 }
 
+func TestWatchNotifiesOpenPagesWithoutBlockingPublication(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := newLiveSite()
+		s.host = "127.0.0.1:4317"
+		web := protectHTTP(s)
+		poll := func(ctx context.Context, version string) <-chan *httptest.ResponseRecorder {
+			r := httptest.NewRequestWithContext(ctx, "GET", "/_hum/reload", nil)
+			r.Host = s.host
+			r.Header.Set("X-Hum-Reload", "1")
+			r.Header.Set("X-Hum-Revision", version)
+			done := make(chan *httptest.ResponseRecorder, 1)
+			go func() {
+				w := httptest.NewRecorder()
+				web.ServeHTTP(w, r)
+				done <- w
+			}()
+			synctest.Wait()
+			return done
+		}
+		expect := func(done <-chan *httptest.ResponseRecorder, code int, body string) {
+			t.Helper()
+			synctest.Wait()
+			select {
+			case w := <-done:
+				if w.Code != code || w.Body.String() != body || w.Header().Get("X-Hum-Reload") != "1" {
+					t.Fatalf("unexpected reload response: %d %q %v", w.Code, w.Body.String(), w.Header())
+				}
+			default:
+				t.Fatalf("still waiting for %d %q", code, body)
+			}
+		}
+
+		ctx := context.Background()
+		s.set(http.NotFoundHandler(), "first")
+		open := poll(ctx, "first")
+		s.set(nil, "")
+		checking := poll(ctx, "checking")
+		if len(open) != 0 || len(checking) != 0 {
+			t.Fatal("notified a page before the checks finished")
+		}
+		s.set(nil, "failed")
+		expect(open, 200, "failed")
+		expect(checking, 200, "failed")
+		retry := poll(ctx, "failed")
+		s.set(nil, "")
+		s.set(http.NotFoundHandler(), "second")
+		expect(retry, 200, "second")
+		// Publication can beat the request from a just-loaded page.
+		expect(poll(ctx, "first"), 200, "second")
+
+		client, disconnect := context.WithCancel(ctx)
+		gone := poll(client, "second")
+		for i := 1; i < cap(s.waiters); i++ {
+			poll(ctx, "second")
+		}
+		extra := poll(ctx, "second")
+		if len(extra) == 0 {
+			t.Fatal("extra tab held another connection")
+		}
+		if w := <-extra; w.Code != 204 || w.Header().Get("X-Hum-Reload") != "" {
+			t.Fatal("extra tab was not told to back off")
+		}
+		expect(poll(ctx, "stale"), 200, "second")
+		disconnect()
+		synctest.Wait()
+		if len(gone) == 0 {
+			t.Fatal("disconnected page still occupies a connection")
+		}
+		idle := poll(ctx, "second")
+		if len(idle) != 0 {
+			t.Fatal("new page could not take the vacated slot")
+		}
+		time.Sleep(30 * time.Second)
+		expect(idle, 204, "")
+	})
+}
+
 func TestWatchRefreshOnlyOnDevelopmentHTML(t *testing.T) {
 	const host = "127.0.0.1:4317"
 	page := protectHTTP(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -115,7 +192,8 @@ func TestWatchRefreshOnlyOnDevelopmentHTML(t *testing.T) {
 		}
 		writeReply(w, r.Method, reply{Status: 200, Kind: "html", Body: "<p>checked</p>"}, false)
 	}))
-	s := &liveSite{host: host}
+	s := newLiveSite()
+	s.host = host
 	s.set(page, "revisionA")
 	for _, tc := range []struct {
 		name, method, path string
@@ -164,7 +242,8 @@ func checkReloadPage(t *testing.T, w *httptest.ResponseRecorder, live bool) {
 
 func TestWatchBlocksOldAppAndProtectsGeneration(t *testing.T) {
 	const host = "hum-4317.localhost:4317"
-	s := &liveSite{host: host}
+	s := newLiveSite()
+	s.host = host
 	web := protectHTTP(s)
 	request := func(method, path string, headers http.Header) *httptest.ResponseRecorder {
 		r := httptest.NewRequest(method, path, nil)
@@ -194,6 +273,7 @@ func TestWatchBlocksOldAppAndProtectsGeneration(t *testing.T) {
 		{"Host": {"elsewhere.example"}}, {"Origin": {"https://elsewhere.example"}},
 		{"Sec-Fetch-Site": {"same-site"}}, {"Cookie": {"hum=session"}}, {"Authorization": {"Bearer sample"}},
 		{"Access-Control-Request-Method": {"GET"}}, {"X-Hum-Reload": {"1", "1"}}, {"X-Hum-Reload": {""}},
+		{"X-Hum-Revision": {"revisionA", "revisionB"}}, {"X-Hum-Revision": {""}},
 	} {
 		if len(h.Values("X-Hum-Reload")) == 0 {
 			h.Set("X-Hum-Reload", "1")
