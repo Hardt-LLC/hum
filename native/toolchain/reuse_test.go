@@ -296,6 +296,79 @@ func TestReuseAfterUndoAndEviction(t *testing.T) {
 	check(c, "third")
 }
 
+func TestReuseMacTheoremAcrossOutputs(t *testing.T) {
+	isolatedHome(t)
+	open := func(in BuildInputs, target string) *buildCache {
+		t.Helper()
+		c, err := in.cache(target, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { c.dir.Close() })
+		return c
+	}
+	in := BuildInputs{Version: "v1", Source: sha256.Sum256([]byte("route A"))}
+	native := open(in, "--mac-native")
+	build := t.TempDir()
+	if err := os.WriteFile(filepath.Join(build, "app.theorem"), []byte("proof A"), 0400); err != nil {
+		t.Fatal(err)
+	}
+	if err := native.saveTheorem(build); err != nil {
+		t.Fatal(err)
+	}
+	restore := func(c *buildCache, want bool) {
+		t.Helper()
+		dir := t.TempDir()
+		hit, err := c.restoreTheorem(dir)
+		if err != nil || hit != want {
+			t.Fatalf("restore: got hit=%t, err=%v, want hit=%t", hit, err, want)
+		}
+		if !want {
+			if files, err := os.ReadDir(dir); err != nil || len(files) != 0 {
+				t.Fatalf("unverified bytes in private stage: %v, %v", files, err)
+			}
+			return
+		}
+		path := filepath.Join(dir, "app.theorem")
+		if got, err := os.ReadFile(path); err != nil || string(got) != "proof A" {
+			t.Fatalf("wrong restored theorem: %q, %v", got, err)
+		}
+		if st, err := os.Lstat(path); err != nil || st.Mode() != 0400 {
+			t.Fatalf("unsealed theorem: %v, %v", st, err)
+		}
+	}
+
+	linux := open(in, "--mac")
+	restore(linux, true)
+	changed, upgraded, otherStarter := in, in, in
+	changed.Source = sha256.Sum256([]byte("route B"))
+	upgraded.Version = "v2"
+	otherStarter.Optimize = true
+	edit := open(changed, "--mac")
+	restore(edit, false)
+	restore(open(upgraded, "--mac"), false)
+	restore(open(otherStarter, "--mac"), false)
+	t.Chdir(t.TempDir())
+	restore(open(in, "--mac"), false)
+
+	record, err := native.dir.ReadFile(native.theorem.slot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Neither changing the bytes nor relabeling a real proof for a new
+	// snapshot can put that proof in front of the final verifier.
+	forged := bytes.Replace(record, native.theorem.id[:], edit.theorem.id[:], 1)
+	if err := native.dir.WriteFile(native.theorem.slot, forged, 0600); err != nil {
+		t.Fatal(err)
+	}
+	restore(edit, false)
+	record[len(record)-sha256.Size-1] ^= 1
+	if err := native.dir.WriteFile(native.theorem.slot, record, 0600); err != nil {
+		t.Fatal(err)
+	}
+	restore(linux, false)
+}
+
 func TestReuseVerdictRequiresBothCheckedInputs(t *testing.T) {
 	isolatedHome(t)
 	work := t.TempDir()

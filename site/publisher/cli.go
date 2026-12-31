@@ -12,7 +12,7 @@ import (
 	"strings"
 )
 
-const cliVersion = "v0.1.0-alpha.63"
+const cliVersion = "v0.1.0-alpha.64"
 
 func revision() string {
 	rev := os.Getenv("GITHUB_SHA")

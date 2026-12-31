@@ -94,7 +94,9 @@ For inbox checks alone, run `hum preview --check`. Pass a target flag to `hum do
 
 **What gets reused?** `hum dev` and `hum test changed` can share a build of the same edit. Each checks your files, tools and app separately. Hum keeps two builds per starter and target for undo. Edits to `app/preview.json` alone rerun access and privacy checks without recompiling.
 
-On Mac, repeated edits to a function can reuse proofs for unchanged declarations in the same file. Hum authenticates the records. Rattle checks their inputs and dependencies and rechecks changed tests. `--mac-native` can reuse ARM64 objects but links only after verification.
+On Mac, repeated edits to a function can reuse proofs for unchanged declarations in the same file. Hum authenticates the records. Rattle checks their inputs and dependencies and rechecks changed tests.
+
+If you preview with `--mac-native` and then build the same sources with `--mac` (or vice versa), Hum can reuse the application proof. Each target still needs its own final verification. `--mac-native` can reuse ARM64 objects but links only after verification.
 
 Use `hum preview --mac-native --check --fresh` to skip all build cache reads and writes. Delete `~/.local/share/hum/checked-builds` to clear saved builds, proofs and objects.
 
