@@ -2,12 +2,14 @@ package toolchain
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"errors"
 	"io"
 	"os"
 	"path/filepath"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -110,6 +112,118 @@ func TestReuseBindsCompiledBytesToInputs(t *testing.T) {
 		}
 	}
 	assertImage(loaded, n)
+}
+
+// The watcher and the agent use independent cache handles and private stages.
+// Only a completed, authenticated image can cross that boundary.
+func TestReuseConcurrentEdit(t *testing.T) {
+	isolatedHome(t)
+	work := t.TempDir()
+	image, err := os.CreateTemp(work, "program-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer image.Close()
+	const body = "checked revision"
+	if _, err := image.WriteAt([]byte(body), 0); err != nil {
+		t.Fatal(err)
+	}
+	in := BuildInputs{Version: "v1", Source: sha256.Sum256([]byte("edit"))}
+	synctest.Test(t, func(t *testing.T) {
+		started, finish := make(chan struct{}), make(chan struct{})
+		leader := make(chan error, 1)
+		go func() {
+			_, _, err := in.compile(t.Context(), "--mac", work, nil, func(*buildCache) (*os.File, int64, error) {
+				close(started)
+				<-finish
+				return image, int64(len(body)), nil
+			})
+			leader <- err
+		}()
+		<-started
+
+		miss := errors.New("independent compilation")
+		check := func(ctx context.Context, inputs BuildInputs) error {
+			f, size, err := inputs.compile(ctx, "--mac", work, nil, func(*buildCache) (*os.File, int64, error) {
+				return nil, 0, miss
+			})
+			if err != nil {
+				return err
+			}
+			defer f.Close()
+			got, err := io.ReadAll(f)
+			if err != nil || size != int64(len(body)) || string(got) != body {
+				return errors.New("received the wrong revision")
+			}
+			return nil
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		cancelled, agent := make(chan error, 1), make(chan error, 1)
+		go func() { cancelled <- check(ctx, in) }()
+		go func() { agent <- check(t.Context(), in) }()
+		synctest.Wait()
+		cancel()
+		if err := <-cancelled; !errors.Is(err, context.Canceled) {
+			t.Errorf("cancelled waiter: %v", err)
+		}
+		// Neither a different source nor --fresh should wait on the edit.
+		other, fresh := in, in
+		other.Source = sha256.Sum256([]byte("next edit"))
+		fresh.Fresh = true
+		for _, input := range []BuildInputs{other, fresh} {
+			start := time.Now()
+			if err := check(t.Context(), input); !errors.Is(err, miss) || time.Since(start) != 0 {
+				t.Errorf("independent compile waited or reused an image: %v", err)
+			}
+		}
+		close(finish)
+		if err := <-leader; err != nil {
+			t.Fatal(err)
+		}
+		if err := <-agent; err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+func TestReuseInterruptedProducer(t *testing.T) {
+	isolatedHome(t)
+	work := t.TempDir()
+	in := BuildInputs{Version: "v1", Source: sha256.Sum256([]byte("unverified"))}
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		first, second := make(chan error, 1), make(chan error, 1)
+		ready := make(chan struct{})
+		go func() {
+			_, _, err := in.compile(ctx, "--vm", work, nil, func(*buildCache) (*os.File, int64, error) {
+				close(ready)
+				<-ctx.Done()
+				return nil, 0, ctx.Err()
+			})
+			first <- err
+		}()
+		<-ready
+		denied := CompilerError("false postcondition")
+		go func() {
+			_, _, err := in.compile(t.Context(), "--vm", work, nil, func(*buildCache) (*os.File, int64, error) {
+				if ctx.Err() == nil {
+					return nil, 0, errors.New("started a second VM while the first was still active")
+				}
+				return nil, 0, denied
+			})
+			second <- err
+		}()
+		synctest.Wait()
+		cancel()
+		if err := <-first; !errors.Is(err, context.Canceled) {
+			t.Fatal(err)
+		}
+		if err := <-second; !errors.Is(err, denied) {
+			t.Fatalf("expected the new caller's own diagnostic: %v", err)
+		}
+	})
 }
 
 func TestReuseAfterUndoAndEviction(t *testing.T) {

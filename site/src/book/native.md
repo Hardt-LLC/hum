@@ -92,7 +92,7 @@ hum dev
 
 For inbox checks alone, run `hum preview --check`. Pass a target flag to `hum doctor` to verify a kit or `hum build` to save an executable. Hum interprets Linux builds in preview and saves them as `.hum/bin/app/app`.
 
-**What gets reused?** Hum rechecks your files and kit, but keeps two builds per starter and target so undo can skip compilation. Editing only `app/preview.json` reruns access and privacy checks without recompiling.
+**What gets reused?** `hum dev` and `hum test changed` can share a build of the same edit. Each checks your files, tools and app separately. Hum keeps two builds per starter and target for undo. Edits to `app/preview.json` alone rerun access and privacy checks without recompiling.
 
 On Mac, Hum authenticates each piece of a saved application proof. Rattle checks its inputs and dependencies and rebuilds missing, damaged or outdated pieces. Changed tests still run through the compiler. `--mac-native` can reuse ARM64 objects and prepare new ones during verification, but links and saves new objects only after approval.
 

@@ -12,7 +12,7 @@ import (
 	"strings"
 )
 
-const cliVersion = "v0.1.0-alpha.60"
+const cliVersion = "v0.1.0-alpha.61"
 
 func revision() string {
 	rev := os.Getenv("GITHUB_SHA")
@@ -112,6 +112,13 @@ func binaries(output, stage, base string, hostOnly bool) {
 		cmd.Dir, cmd.Stderr = command, os.Stderr
 		cmd.Env = append(buildEnv(), "GOOS="+platform, "GOARCH="+arch, "GOPROXY=off")
 		check(cmd.Run())
+		// Go ad-hoc signs arm64 but not Intel. On the Mac release host,
+		// sign the Intel CLI for Rosetta before pinning its bytes and size.
+		if target == "darwin-amd64" && runtime.GOOS == "darwin" && !hostOnly {
+			sign := exec.Command("/usr/bin/codesign", "--timestamp=none", "--identifier", "io.github.hardt-llc.hum", "-s", "-", path)
+			sign.Stderr = os.Stderr
+			check(sign.Run())
+		}
 		hash := digest(path)
 		fmt.Fprintf(&pins, "        %s) expected=%s size=%d ;;\n", target, hash, must(os.Stat(path)).Size())
 		fmt.Fprintf(&manifest, "%s  %s\n", hash, binary)
