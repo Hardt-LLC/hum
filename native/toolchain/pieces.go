@@ -13,6 +13,52 @@ import (
 	"sync/atomic"
 )
 
+// One exact proof per starter, separate from the fragments Rattle can
+// reconsider across edits. A larger proof still works without being cached.
+const maxTheoremSize = 64 << 20
+
+func (c *buildCache) restoreTheorem(build string) (bool, error) {
+	path, _, err := c.materialize(c.theorem, build, maxTheoremSize)
+	if err != nil {
+		if !errors.Is(err, fs.ErrNotExist) {
+			fmt.Fprintln(os.Stderr, "Ignored an invalid cached application theorem; checking from source.")
+		}
+		return false, nil
+	}
+	// Match the seal on a fresh macStage output. Only this private copy
+	// is available to the verdict, never the shared cache file.
+	if err := os.Chmod(path, 0400); err != nil {
+		os.Remove(path)
+		return false, err
+	}
+	if err := os.Rename(path, filepath.Join(build, "app.theorem")); err != nil {
+		os.Remove(path)
+		return false, err
+	}
+	fmt.Fprintln(os.Stderr, "Reused authenticated application theorem for identical sources.")
+	return true, nil
+}
+
+func (c *buildCache) saveTheorem(build string) error {
+	dir, err := os.OpenRoot(build)
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	f, st, err := ownedFile(dir, "app.theorem")
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if st.Mode() != 0400 || st.Size() == 0 {
+		return errIntegrity
+	}
+	if st.Size() > maxTheoremSize {
+		return nil
+	}
+	return c.store(c.theorem, f, st.Size())
+}
+
 // Rattle splits proof obligations into six rounds of 32 ordinary pieces.
 // Within an edited piece, AnTT can also replay individual declaration groups
 // after checking their scoped keys and every recorded read. Keep only those

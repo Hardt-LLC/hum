@@ -56,6 +56,15 @@ printf 'not the checked app\n' > "$app"
 run build "$mode" 2>"$work/rebuild"
 grep -F 'Reused checked build' "$work/rebuild"
 cmp "$app" "$work/good"
+if [[ $mode = --mac-native ]]; then
+    # Identical app proof, different whole-program check and executable.
+    run test changed --mac --json >"$work/linux" 2>"$work/cross"
+    grep -F 'Reused authenticated application theorem' "$work/cross"
+    grep -Fq '"mode":"mac"' "$work/linux"
+    grep -Fq '"checks":["GET /"]' "$work/linux"
+    grep -qx 'existing Linux build' .hum/bin/app/app
+    cmp "$app" "$work/good"
+fi
 if [[ $mode != --vm ]]; then
     # The production inputs are unchanged. A bad test must still stop the build.
     cp app/src/main.rt "$work/main.rt"

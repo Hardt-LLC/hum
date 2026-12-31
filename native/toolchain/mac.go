@@ -512,9 +512,11 @@ func macTogether(ctx context.Context, primary func() error, other func(context.C
 	return ctx.Err()
 }
 
-func macProofInputs(ctx context.Context, dir, work string, commands [][]string, pieces *theoremPieces) error {
+func macProofInputs(ctx context.Context, dir, work string, commands [][]string, cache *buildCache) (*theoremPieces, error) {
 	// The application theorem depends on the sources, not the bodies or tests.
-	return macTogether(ctx, func() error {
+	// Always generate both of those independently, including on a theorem hit.
+	var pieces *theoremPieces
+	err := macTogether(ctx, func() error {
 		for i, args := range commands[:2] {
 			if err := macStage(ctx, dir, work, i, args, nil); err != nil {
 				return err
@@ -522,8 +524,16 @@ func macProofInputs(ctx context.Context, dir, work string, commands [][]string, 
 		}
 		return nil
 	}, func(ctx context.Context) error {
+		if cache != nil {
+			hit, err := cache.restoreTheorem(filepath.Join(work, proof.AppOut))
+			if hit || err != nil {
+				return err
+			}
+			pieces = &theoremPieces{cache: cache}
+		}
 		return macStage(ctx, dir, work, 2, commands[2], pieces)
 	})
+	return pieces, err
 }
 
 func runMacCompiler(parent context.Context, dir, backend, work string, commands [][]string, cache *buildCache) (*os.File, int64, error) {
@@ -538,30 +548,34 @@ func runMacCompiler(parent context.Context, dir, backend, work string, commands 
 	ctx, cancel := context.WithTimeout(parent, 15*time.Minute)
 	defer cancel()
 	fmt.Fprintln(os.Stderr, "Checking Rattle with the experimental Apple Silicon cross-compiler. macOS sandbox, no network or VM.")
-	var pieces *theoremPieces
-	if cache != nil {
-		pieces = &theoremPieces{cache: cache}
-	}
-	if err := macProofInputs(ctx, dir, work, commands, pieces); err != nil {
+	pieces, err := macProofInputs(ctx, dir, work, commands, cache)
+	if err != nil {
 		return nil, 0, err
 	}
-	build := filepath.Join(work, proof.AppOut)
-	if cache != nil {
+	if pieces != nil {
 		defer os.RemoveAll(pieces.dir)
-		// Recheck tests and reproduce both verdict inputs even when
-		// Rattle could use earlier application proof pieces.
+	}
+	build := filepath.Join(work, proof.AppOut)
+	var program *os.File
+	var size int64
+	if cache != nil {
+		// An application theorem alone never authorizes an executable.
 		id, err := cache.actionID(filepath.Join(build, "app.rtb"), filepath.Join(build, "app.theorem"))
 		if err != nil {
 			return nil, 0, err
 		}
 		cache.verdict = id
-		if program, size := cache.lookup(work, "verdict"); program != nil {
-			return program, size, nil
-		}
+		program, size = cache.lookup(work, "verdict")
 	}
-	program, size, err := macVerdict(ctx, dir, backend, work, commands[3], cache)
+	if program == nil {
+		program, size, err = macVerdict(ctx, dir, backend, work, commands[3], cache)
+	}
 	if err == nil && pieces != nil && ctx.Err() == nil {
-		if saveErr := pieces.save(ctx); saveErr != nil && ctx.Err() == nil {
+		saveErr := pieces.save(ctx)
+		if saveErr == nil && ctx.Err() == nil {
+			saveErr = cache.saveTheorem(build)
+		}
+		if saveErr != nil && ctx.Err() == nil {
 			fmt.Fprintln(os.Stderr, "Could not save application proofs; using the checked build directly.")
 		}
 	}

@@ -69,27 +69,44 @@ type cacheEntry struct {
 
 type buildCache struct {
 	cacheEntry
-	dir    *os.Root
-	native bool
-	key    [sha256.Size]byte
-	recipe [sha256.Size]byte
+	theorem cacheEntry
+	dir     *os.Root
+	native  bool
+	key     [sha256.Size]byte
+	recipe  [sha256.Size]byte
 }
 
-// Two programs per starter and target, so undoing one edit can hit. All
-// action IDs include the project, CLI revision, host, mode and pinned kits.
+// Two programs per starter and target, so undoing one edit can hit. Only the
+// application theorem has identical inputs for both Apple Silicon outputs.
 func (b BuildInputs) cache(mode string, guest []byte) (*buildCache, error) {
 	cwd, err := os.Getwd()
 	if err != nil {
 		return nil, err
 	}
-	h := sha256.New()
-	fmt.Fprintf(h, "hum-build-v2\x00%s\x00%s\x00%s/%s\x00%s\x00%t\x00%s\x00", cwd, b.Version, runtime.GOOS, runtime.GOARCH, mode, b.Optimize, LibraryDigest)
+	scope := func(action string) hash.Hash {
+		h := sha256.New()
+		fmt.Fprintf(h, "hum-build-v2\x00%s\x00%s\x00%s/%s\x00%s\x00%t\x00%s\x00", cwd, b.Version, runtime.GOOS, runtime.GOARCH, action, b.Optimize, LibraryDigest)
+		return h
+	}
+	starter := "-inbox"
+	if b.Optimize {
+		starter = "-counter"
+	}
+	c := &buildCache{native: mode == "--mac-native"}
+	h := scope(mode)
 	switch mode {
 	case "--vm":
 		_, image := kernel()
 		fmt.Fprint(h, diskDigest, image.sum, vfkit.sum)
 		h.Write(guest)
 	case "--mac", "--mac-native":
+		// The pinned plan uses the same application theorem action before
+		// target-specific verdict flags, code generation and linking.
+		app := scope("mac-theorem")
+		fmt.Fprint(app, macTreeDigest)
+		app.Write(b.Source[:])
+		app.Sum(c.theorem.id[:0])
+		c.theorem.slot = "mac-theorem" + starter
 		fmt.Fprint(h, macTreeDigest)
 		if mode == "--mac-native" {
 			fmt.Fprint(h, backendTreeDigest)
@@ -106,13 +123,7 @@ func (b BuildInputs) cache(mode string, guest []byte) (*buildCache, error) {
 	if err := p.Mkdir(name, 0700); err != nil && !errors.Is(err, fs.ErrExist) {
 		return nil, err
 	}
-	c := &buildCache{native: mode == "--mac-native"}
-	c.slot = mode[2:]
-	if b.Optimize {
-		c.slot += "-counter"
-	} else {
-		c.slot += "-inbox"
-	}
+	c.slot = mode[2:] + starter
 	h.Sum(c.recipe[:0])
 	h.Write(b.Source[:])
 	h.Sum(c.id[:0])
