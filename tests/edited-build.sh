@@ -25,6 +25,15 @@ test ! -e .hum
 if [[ $mode = --mac-native ]]; then
     mkdir -p .hum/bin/app
     printf 'existing Linux build\n' > .hum/bin/app/app
+    printf '\nmod policy;\n' >> app/src/main.rt
+    cat > app/src/policy.rt <<'POLICY'
+#![dialect(Rattle)]
+#[total]
+pub fn may_access() -> bool { false }
+
+#[total]
+pub fn check_access() -> bool { may_access() }
+POLICY
 fi
 run build "$mode"
 test -x "$app"
@@ -111,6 +120,14 @@ if [[ $mode = --mac-native ]]; then
         { cat "$work/module" >&2; exit 1; }
     printf 'GET\t/\t\t\t\n' | env -i "$app" > "$work/replies"
     grep -q 'Training counter' "$work/replies"
+    # Remove only the callee's guarantee. The unchanged caller on line 6
+    # can no longer prove it terminates, even with warm declaration records.
+    cp app/src/policy.rt "$work/policy.rt"
+    sed '2s/.*//' "$work/policy.rt" > app/src/policy.rt
+    if run check app --json "$mode" >"$work/out" 2>"$work/err"; then exit 1; fi
+    grep -Eq '[1-9][0-9]* declaration packs' "$work/err"
+    grep -Fq '"code":"proof","line":6,' "$work/out"
+    mv "$work/policy.rt" app/src/policy.rt
     # Undo must restore the checked program, not the latest project output.
     cp "$work/before-edit.rt" app/src/main.rt
     run build "$mode" 2>"$work/undo"
