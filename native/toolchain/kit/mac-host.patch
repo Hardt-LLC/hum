@@ -165,26 +165,38 @@
  name = "unicode-ident"
  version = "1.0.24"
  source = "registry+https://github.com/rust-lang/crates.io-index"
---- a/port-macos/build.sh
-+++ b/port-macos/build.sh
-@@ -3,9 +3,17 @@
- set -euo pipefail
- cd "$(dirname "$0")"; mkdir -p build
- [ -d seed/mir ] || ./fetch-seed.sh
--(cd rattle-arm64 && cargo build --release)
--(cd antt-link && cargo build --release)
--LTO= ./compiler.sh seed/mir build/rattle
-+# Modified by Hardt LLC: check the checksum backend and enable the port's ThinLTO link.
-+export MACOSX_DEPLOYMENT_TARGET=14.4
-+export RUSTFLAGS="--remap-path-prefix=$(cd .. && pwd -P)=/rattle --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo"
-+(cd rattle-arm64 && cargo build --frozen --release)
-+(
-+    cd antt-link
-+    cargo test --frozen --release -p antt-bytes --lib hash::tests::
-+    cargo test --frozen --release -p antt-appendvec --lib sha_ni::tests::
-+    cargo build --frozen --release
-+)
-+LTO=-flto=thin ./compiler.sh seed/mir build/rattle
- rm -rf build/self; python3 self.py build/rattle build/self
- for f in seed/mir/*.bodies; do cmp "$f" "build/self/$(basename "$f")"; done
- echo "The compiler reproduces its MIR"
+--- a/rattle/compiler/antt-facade/src/check.rs
++++ b/rattle/compiler/antt-facade/src/check.rs
+@@ -456,10 +456,14 @@
+     // folder is for later steps, and a check of files that leaves nothing is there to be repeated, with
+     // little change to what is generated.
+     let has_files = project.libraries.iter().any(|it| it.files().next().is_some());
++    // Modified by Hardt LLC: the final check consumes its dependencies but
++    // exports no modules. Don't serialize files just to throw them away.
++    let fresh = dir.read_dir().is_ok_and(|mut it| it.next().is_none());
++    let disposable = fresh && !has_files && matches!(leaves, Leaves::Nothing);
+     let keeps_records: fn(&str, bool) -> bool = match leaves {
+         Leaves::Nothing if has_files => |name, was_checked| was_checked || is_piece(name),
+         Leaves::Cache => |_, was_checked| was_checked,
+-        _ if dir.read_dir().is_ok_and(|mut it| it.next().is_some()) => |_, was_checked| was_checked,
++        _ if !fresh => |_, was_checked| was_checked,
+         _ => |_, _| false,
+     };
+ 
+@@ -476,6 +480,7 @@
+             antt_meter::left(u64::MAX)
+         }))),
+         keeps_records,
++        keeps_files: if disposable { |_| false } else { |_| true },
+         session_wanted: !project.computed.is_empty(),
+         ..CheckOptions::on(stack)
+     }
+--- a/port-macos/compiler.sh
++++ b/port-macos/compiler.sh
+@@ -8,4 +8,5 @@
+ F="-Wno-override-module -mmacosx-version-min=14.4 -O2"
+ ls "$w"/*.ll | xargs -P "$(sysctl -n hw.ncpu)" -I{} clang $F ${LTO--flto=thin} -c {} -o {}.o
+ clang $F -c rattle-arm64/src/runtime.c -o "$w/runtime.o"
+-clang $F ${LTO--flto=thin} -Wl,-dead_strip -o "$2" "$w"/*.o antt-link/target/release/libantt_link.a
++# Modified by Hardt LLC: accept extra arguments for the profile runtime at link time only.
++clang $F ${LTO--flto=thin} -Wl,-dead_strip -o "$2" "$w"/*.o antt-link/target/release/libantt_link.a "${@:3}"

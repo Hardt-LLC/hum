@@ -14,7 +14,10 @@ import (
 )
 
 func TestPreviewMode(t *testing.T) {
-	home := t.TempDir()
+	home, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	t.Setenv("HOME", home)
 	base := filepath.Join(home, ".local", "share", "hum")
 	apple := runtime.GOOS == "darwin" && runtime.GOARCH == "arm64"
@@ -45,10 +48,19 @@ func TestPreviewMode(t *testing.T) {
 	place(vmDirectory)
 	check("--vm", true)
 	// An upgrade must not silently move an existing Mac build into a VM.
-	for _, slot := range []string{previousMacSlot, macCompiler.directory} {
+	for _, slot := range []string{
+		"mac-v0.1.0-alpha.37-darwin-arm64",
+		"mac-v0.1.0-alpha.54-darwin-arm64",
+		macCompiler.directory,
+	} {
 		place(slot)
 		if apple {
 			check("--mac", true)
+			if slot != macCompiler.directory && os.Geteuid() != 0 {
+				if code, _ := PreviewStatus("--mac"); code != "compiler_missing" {
+					t.Fatalf("old slot %q should suggest the new compiler, got %s", slot, code)
+				}
+			}
 		} else {
 			check("--vm", true)
 		}

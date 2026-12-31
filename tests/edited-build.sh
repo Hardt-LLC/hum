@@ -65,6 +65,22 @@ if [[ $mode != --vm ]]; then
     }
     check_invalid_test '"check","app"' check
     check_invalid_test '"test","changed"' test changed
+    # Type-correct code with a false postcondition must fail inside the
+    # verifier, not just during parsing or name resolution.
+    cp "$work/main.rt" app/src/main.rt
+    printf '\nmod contract;\n' >> app/src/main.rt
+    cat > app/src/contract.rt <<'CONTRACT'
+#![dialect(Rattle)]
+#[total]
+pub fn must_not_grant_access() -> bool
+    ensures denied { result ≡ false }
+{ true }
+CONTRACT
+    if run check app --json "$mode" >"$work/out" 2>"$work/err"; then exit 1; fi
+    grep -Eq '"stage":"(application|test)_theorem"' "$work/out"
+    grep -Fq '"code":"proof"' "$work/out"
+    cmp "$app" "$work/good"
+    rm app/src/contract.rt
     # Valid bodies with no entry point must still fail the final check
     # even when application proof pieces are available from the last build.
     sed 's/^fn main(/fn no_entry(/' "$work/main.rt" > app/src/main.rt
