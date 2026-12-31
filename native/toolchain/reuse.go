@@ -13,6 +13,7 @@ import (
 	"os"
 	"runtime"
 	"syscall"
+	"time"
 )
 
 // BuildInputs comes from the CLI's private, audited snapshot, not a project
@@ -40,6 +41,12 @@ func (b BuildInputs) compile(ctx context.Context, mode, work string, guest []byt
 		return run(nil)
 	}
 	defer c.dir.Close()
+	if release := c.reserve(ctx); release != nil {
+		defer release()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, 0, err
+	}
 	if program, size := c.lookup(work, "compiler"); program != nil {
 		return program, size, nil
 	}
@@ -118,6 +125,62 @@ func (b BuildInputs) cache(mode string, guest []byte) (*buildCache, error) {
 		return nil, err
 	}
 	return c, nil
+}
+
+// A save can start both dev and an agent's test changed. Coordinate only
+// identical compiler inputs, never share a worker, diagnostics or test results.
+// The lock is a scheduling hint: even the next owner must authenticate the
+// completed image, or compile independently if nothing was published.
+func (c *buildCache) reserve(ctx context.Context) func() {
+	name := fmt.Sprintf(".building-%x", c.id)
+	lock, err := c.dir.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
+	if errors.Is(err, fs.ErrExist) {
+		var size int64
+		lock, size, err = privateFile(c.dir, name)
+		if err == nil && size != 0 {
+			lock.Close()
+			return nil
+		}
+	}
+	if err != nil {
+		return nil
+	}
+	fd := int(lock.Fd())
+	err = syscall.Flock(fd, syscall.LOCK_EX|syscall.LOCK_NB)
+	if err == syscall.EWOULDBLOCK {
+		fmt.Fprintln(os.Stderr, "Waiting for a checked build of these inputs.")
+		tick := time.NewTicker(50 * time.Millisecond)
+		defer tick.Stop()
+		limit := time.NewTimer(time.Minute)
+		defer limit.Stop()
+		for err == syscall.EWOULDBLOCK {
+			select {
+			case <-ctx.Done():
+				lock.Close()
+				return nil
+			case <-limit.C:
+				lock.Close()
+				return nil
+			case <-tick.C:
+				err = syscall.Flock(fd, syscall.LOCK_EX|syscall.LOCK_NB)
+			}
+		}
+	}
+	if err != nil {
+		lock.Close()
+		return nil
+	}
+	return func() {
+		// Waiters may hold an unlinked inode. Never remove a later owner's
+		// reservation. On a crash the kernel releases the lock itself.
+		held, err := lock.Stat()
+		if err == nil {
+			if current, err := c.dir.Lstat(name); err == nil && os.SameFile(held, current) {
+				c.dir.Remove(name)
+			}
+		}
+		lock.Close()
+	}
 }
 
 // Hash each file separately so changing the boundary between two inputs is
