@@ -4,6 +4,7 @@ The macos-arm64 host port leaves Rattle's compiler sources and Linux target
 alone. AnTT checks the *binary* identity too: rebuild every dependency proof
 with this exact native executable. Never transfer the Linux compiler's caches.
 """
+import argparse
 import gzip
 import hashlib
 import json
@@ -28,11 +29,16 @@ def digest(path):
         return hashlib.file_digest(src, 'sha256').hexdigest()
 
 
-def recheck(root, compiler, graph):
+def recheck(root, compiler, graph, profiles=None):
     def run(args):
         print('Checking', args[2], args[0], file=sys.stderr, flush=True)
-        subprocess.run([compiler, *args], cwd=root, check=True, stdin=subprocess.DEVNULL,
-                       env={'LC_ALL': 'C', 'HOME': '/var/empty', 'TMPDIR': '/var/empty'})
+        env = {'LC_ALL': 'C', 'HOME': '/var/empty', 'TMPDIR': '/var/empty'}
+        if profiles is not None:
+            profile = profiles / f'{args[2]}-{args[0]}.profraw'
+            env['LLVM_PROFILE_FILE'] = str(profile)
+        subprocess.run([compiler, *args], cwd=root, check=True, stdin=subprocess.DEVNULL, env=env)
+        if profiles is not None and not profile.stat().st_size:
+            raise ValueError(f'empty compiler profile: {profile.name}')
 
     plan = json.loads((root / 'plan.json').read_text())
     for i, name in enumerate(CHECKED):
@@ -87,8 +93,9 @@ def write_kit(names, inputs, deps, port, cargo, target):
     entries['licenses/mac/LICENSE'] = port / 'LICENSE'
     entries['licenses/mac/port.txt'] = (
         'Native host port: https://github.com/roscopeco/rattle/tree/' + PORT + '/port-macos\n'
-        'The compiler runs on Apple Silicon. Its Linux target and Rattle sources are unchanged.\n'
-        'Hardt LLC built AnTT with its release profile and the RustCrypto SHA-256 backend on macOS.\n'
+        'The compiler runs on Apple Silicon. Its Linux target and Rattle-language sources are unchanged.\n'
+        'Hardt LLC modified the host facade to omit disposable module files during final checks.\n'
+        'Hardt LLC built AnTT with profile-guided optimization and the RustCrypto SHA-256 backend on macOS.\n'
         'The compiler notices include the original Linux distribution; this host uses libSystem,\n'
         'not musl. Additional allocator and checksum notices are under licenses/mac/.\n').encode()
     notices = ['mimalloc-0.1.52/LICENSE.txt', 'libmimalloc-sys-0.1.49/LICENSE.txt',
@@ -126,7 +133,7 @@ def write_archive(entries, target, executables):
     print('tree', tree, 'bytes', target.stat().st_size, 'sha256', digest(target))
 
 
-def main(port, project, graph, disk, output):
+def main(port, project, graph, disk, output, *, train):
     if digest(disk) != 'a586f8d34d51d6b2dba29bdb55dba17e91a686109719f42f4503629ac4284942':
         raise ValueError('expected the pinned Hum compiler disk')
     cargo = Path(os.environ.get('CARGO_HOME', Path.home() / '.cargo'))
@@ -141,9 +148,19 @@ def main(port, project, graph, disk, output):
             raise ValueError('mismatched Hum library')
         shutil.copytree(project / 'lib/hum', root / 'lib/hum')
         shutil.copytree(port / 'rattle/library', root / 'external/rattle+/library')
-        recheck(root, port / 'port-macos/build/rattle', json.loads(graph.read_text()))
+        actions = json.loads(graph.read_text())
+        if train:
+            profiles = output / 'profiles'
+            profiles.mkdir(mode=0o700)
+            recheck(root, output / 'train', actions, profiles)
+            return
+        recheck(root, port / 'port-macos/build/rattle', actions)
         write_kit(names, root, root, port, cargo, output)
 
 
 if __name__ == '__main__':
-    main(*(Path(arg).resolve() for arg in sys.argv[1:]))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--train', action='store_true', help='collect profiles only, never package training artifacts')
+    for name in ('port', 'project', 'graph', 'disk', 'output'):
+        parser.add_argument(name, type=lambda path: Path(path).resolve())
+    main(**vars(parser.parse_args()))

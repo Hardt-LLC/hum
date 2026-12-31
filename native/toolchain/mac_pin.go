@@ -3,12 +3,10 @@ package toolchain
 // The native executable and AnTT artifacts are one indivisible release.
 // Generated with kit/mac.py from the macos-arm64 port of Rattle 3237c1496.
 const (
-	macRelease    = "v0.1.0-alpha.54"
-	macBytes      = 749608927
-	macDigest     = "2933ffc5f3c73bff15e0b9fbf0f6fea1899ecff7c832d719e0a45f0903584e01"
-	macTreeDigest = "3de46a2ba5106e1f8c847b7c1a07e56d2c48da55ad9cc96a69659490f98a91da"
-
-	previousMacSlot = "mac-v0.1.0-alpha.37-darwin-arm64"
+	macRelease    = "v0.1.0-alpha.60"
+	macBytes      = 752209366
+	macDigest     = "f3b078754420751266509e73dc42b4eabad8844b2c20c0ebff7c95cf0b69f28d"
+	macTreeDigest = "2f5ec26d268b22097362cc56ff3a5f30c1dfbffb23f1fd853764cd3d6cbcf4f1"
 
 	// Optional kit/macho.py tools, not part of the compiler's proof identity.
 	backendRelease    = "v0.1.0-alpha.38"

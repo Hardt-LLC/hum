@@ -23,7 +23,7 @@ native/toolchain vm.go vm_install.go vm_pin.go vm_test.go reuse.go reuse_test.go
 native/toolchain mac.go mac_test.go mac_pin.go macho.go modules.go pieces.go
 native/toolchain/internal/proof diagnostic.go plan.go plan_test.go
 native/toolchain/guest archive.go archive_test.go compiler_linux.go main_linux.go
-native/toolchain/kit build.sh pack.py test_pack.py mac.py macho.py darwin.c darwin_test.c
+native/toolchain/kit build.sh pack.py test_pack.py mac.sh mac.py mac-host.patch macho.py darwin.c darwin_test.c
 tests standalone.sh first-run.sh edited-build.sh native-tools.sh native-sandbox.sh native-fieldnotes.sh
 tests installed-cli.mjs
 deploy/rattle notices.patch

@@ -224,9 +224,15 @@ func PreviewMode() (mode string, installed bool) {
 		if previewSlotPresent(macBackend.directory) {
 			return "--mac-native", true
 		}
-		// The previous slot selects the target, never its compiler or proofs.
-		if previewSlotPresent(macCompiler.directory) || previewSlotPresent(previousMacSlot) {
-			return "--mac", true
+		// Older installations select the target, never their compiler or proofs.
+		for _, slot := range [...]string{
+			macCompiler.directory,
+			"mac-v0.1.0-alpha.54-darwin-arm64",
+			"mac-v0.1.0-alpha.37-darwin-arm64",
+		} {
+			if previewSlotPresent(slot) {
+				return "--mac", true
+			}
 		}
 	}
 	if previewSlotPresent(vmDirectory) {
