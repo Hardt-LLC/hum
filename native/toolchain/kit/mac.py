@@ -31,10 +31,11 @@ def digest(path):
 
 def recheck(root, compiler, graph, profiles=None):
     def run(args):
-        print('Checking', args[2], args[0], file=sys.stderr, flush=True)
+        crate = args[args.index('--crate-name') + 1]
+        print('Checking', crate, args[0], file=sys.stderr, flush=True)
         env = {'LC_ALL': 'C', 'HOME': '/var/empty', 'TMPDIR': '/var/empty'}
         if profiles is not None:
-            profile = profiles / f'{args[2]}-{args[0]}.profraw'
+            profile = profiles / f'{crate}-{args[0]}.profraw'
             env['LLVM_PROFILE_FILE'] = str(profile)
         subprocess.run([compiler, *args], cwd=root, check=True, stdin=subprocess.DEVNULL, env=env)
         if profiles is not None and not profile.stat().st_size:
@@ -76,6 +77,17 @@ def recheck(root, compiler, graph, profiles=None):
             if cache.exists():
                 shutil.rmtree(cache)
 
+    if profiles is not None:
+        # Only the release-host training run sees the pinned Counter fixture.
+        # The final compiler starts again without its files or proof outputs.
+        (root / pack.BIN / 'app').mkdir()
+        for i in (0, 2, 3):
+            args = plan[i][1:]
+            (root / (args[args.index('--output') + 1] + '.cache')).mkdir()
+            if i == 3:
+                args.insert(1, '--mir')
+            run(args)
+
 
 def write_kit(names, inputs, deps, port, cargo, target):
     entries = {}
@@ -94,7 +106,8 @@ def write_kit(names, inputs, deps, port, cargo, target):
     entries['licenses/mac/port.txt'] = (
         'Native host port: https://github.com/roscopeco/rattle/tree/' + PORT + '/port-macos\n'
         'The compiler runs on Apple Silicon. Its Linux target and Rattle-language sources are unchanged.\n'
-        'Hardt LLC modified the host facade to omit disposable module files during final checks.\n'
+        'Hardt LLC modified the host facade to reuse checked blocks within one interface and omit\n'
+        'disposable module files during final checks.\n'
         'Hardt LLC built AnTT with profile-guided optimization and the RustCrypto SHA-256 backend on macOS.\n'
         'The compiler notices include the original Linux distribution; this host uses libSystem,\n'
         'not musl. Additional allocator and checksum notices are under licenses/mac/.\n').encode()
@@ -150,6 +163,11 @@ def main(port, project, graph, disk, output, *, train):
         shutil.copytree(port / 'rattle/library', root / 'external/rattle+/library')
         actions = json.loads(graph.read_text())
         if train:
+            source = root / 'app/src/main.rt'
+            source.parent.mkdir(parents=True)
+            shutil.copyfile(project / 'app/src/main.rt', source)
+            if digest(source) != 'ef3ca62d37572ca794e53efefdcdf313f7ec1aceb6421e8dbf47f0dc39cd58ab':
+                raise ValueError('expected the pinned Counter training input')
             profiles = output / 'profiles'
             profiles.mkdir(mode=0o700)
             recheck(root, output / 'train', actions, profiles)

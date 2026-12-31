@@ -200,3 +200,206 @@
 -clang $F ${LTO--flto=thin} -Wl,-dead_strip -o "$2" "$w"/*.o antt-link/target/release/libantt_link.a
 +# Modified by Hardt LLC: accept extra arguments for the profile runtime at link time only.
 +clang $F ${LTO--flto=thin} -Wl,-dead_strip -o "$2" "$w"/*.o antt-link/target/release/libantt_link.a "${@:3}"
+--- a/rattle/compiler/antt-facade/src/lib.rs
++++ b/rattle/compiler/antt-facade/src/lib.rs
+@@ -26,4 +26,5 @@
+ mod packed;
+ mod packer;
++mod pages;
+ mod parsed;
+ mod parts;
+--- a/rattle/compiler/antt-facade/src/interface.rs
++++ b/rattle/compiler/antt-facade/src/interface.rs
+@@ -36,4 +36,5 @@
+ 
+ use crate::floors::Floors;
++use crate::pages::{PAGE as BLOCK, Pages};
+ use crate::pieces::homes;
+ use crate::pieces::homes::Homes;
+@@ -44,5 +45,4 @@
+ const NUMBER_LENGTH: usize = 16;
+ const HASH_LENGTH: usize = 32;
+-const BLOCK: usize = 1 << 12;
+ 
+ /// A part up to this length is read at once, since antt would read it in several pieces.
+@@ -265,5 +265,5 @@
+     /// Leaves each block in the file until it is needed.
+     pub(crate) fn over(self, stored: Stored) -> Interface {
+-        let body = Body::ByNeed(stored, AtomicBool::new(false));
++        let body = Body::ByNeed(stored, AtomicBool::new(false), Pages::new(self.body.len()));
+         Interface { head: self, body }
+     }
+@@ -290,5 +290,5 @@
+     Whole(Arc<Vec<u8>>),
+     /// With whether some read failed.
+-    ByNeed(Stored, AtomicBool),
++    ByNeed(Stored, AtomicBool, Pages),
+ }
+ 
+@@ -313,5 +313,5 @@
+     /// Nothing that was made from it counts then.
+     pub(crate) fn was_found_damaged(&self) -> bool {
+-        matches!(&self.body, Body::ByNeed(_, has_failed) if has_failed.load(Ordering::Relaxed))
++        matches!(&self.body, Body::ByNeed(_, has_failed, _) if has_failed.load(Ordering::Relaxed))
+     }
+ 
+@@ -320,6 +320,9 @@
+         match &self.body {
+             Body::Whole(body) => Box::new(&body[left]),
+-            Body::ByNeed(stored, has_failed) => Box::new(Blocks {
++            Body::ByNeed(stored, has_failed, pages) => Box::new(Blocks {
+                 head: &self.head,
++                // Modified by Hardt LLC: reuse checked pages for small lookups.
++                // The full damage scan always reads the underlying file directly.
++                pages: (left.len() != self.head.body.len()).then_some(pages),
+                 stored,
+                 has_failed,
+@@ -339,4 +342,5 @@
+     stored: &'a Stored,
+     has_failed: &'a AtomicBool,
++    pages: Option<&'a Pages>,
+     left: Range<usize>,
+ }
+@@ -358,5 +362,9 @@
+         let whole = (offset + length).next_multiple_of(BLOCK);
+         let whole = whole.min(self.head.body.len() - first * BLOCK);
+-        if whole == length {
++        if let Some(pages) = self.pages.filter(|_| length <= BLOCK) {
++            pages.read(self.left.start, &mut to[..length], |start, page| {
++                self.read_blocks(page, start / BLOCK)
++            })?;
++        } else if whole == length {
+             self.read_blocks(&mut to[..length], first)?;
+         } else if length > 0 {
+--- /dev/null
++++ b/rattle/compiler/antt-facade/src/pages.rs
+@@ -0,0 +1,129 @@
++// Copyright 2026 Hardt LLC
++// SPDX-License-Identifier: Apache-2.0
++
++//! Checked ranges in one immutable proof interface. Every fill is verified
++//! by the same reader as a full scan. Nothing survives the owning interface.
++
++use std::io;
++use std::sync::Mutex;
++
++pub(crate) const PAGE: usize = 1 << 12;
++// At most 8 MiB per interface, allocated on demand.
++const SLOTS: usize = 2048;
++
++#[derive(Default)]
++struct Slot {
++    start: usize,
++    bytes: Vec<u8>,
++}
++
++pub(crate) struct Pages {
++    length: usize,
++    slots: Box<[Mutex<Slot>]>,
++}
++
++impl Pages {
++    pub(crate) fn new(length: usize) -> Self {
++        let count = SLOTS.min(length.div_ceil(PAGE));
++        let slots = (0..count).map(|_| Mutex::default()).collect();
++        Self { length, slots }
++    }
++
++    /// A reader holds at most one lock, even across a page boundary.
++    pub(crate) fn read(
++        &self,
++        mut at: usize,
++        mut out: &mut [u8],
++        load: impl Fn(usize, &mut [u8]) -> io::Result<()>,
++    ) -> io::Result<()> {
++        while !out.is_empty() {
++            let index = at / PAGE;
++            let start = index * PAGE;
++            let mut slot = self.slots[index % self.slots.len()].lock().unwrap();
++            if slot.start != start || slot.bytes.is_empty() {
++                slot.bytes.resize(PAGE.min(self.length - start), 0);
++                if let Err(error) = load(start, &mut slot.bytes) {
++                    // A failed read may have overwritten the last occupant.
++                    slot.bytes.clear();
++                    return Err(error);
++                }
++                slot.start = start;
++            }
++            let data = &slot.bytes[at - start..];
++            let n = data.len().min(out.len());
++            out[..n].copy_from_slice(&data[..n]);
++            at += n;
++            out = &mut out[n..];
++        }
++        Ok(())
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::cell::Cell;
++
++    #[test]
++    fn overlapping_reads_and_short_last_page() {
++        let data: Vec<_> = (0..PAGE + 7).map(|i| (i % 251) as u8).collect();
++        let pages = Pages::new(data.len());
++        let reads = Cell::new(0);
++        let load = |at: usize, dst: &mut [u8]| {
++            reads.set(reads.get() + 1);
++            dst.copy_from_slice(&data[at..at + dst.len()]);
++            Ok(())
++        };
++        for at in [PAGE - 10, PAGE - 5, PAGE - 2, 17] {
++            let mut out = [0; 9];
++            pages.read(at, &mut out, load).unwrap();
++            assert_eq!(out, data[at..at + 9]);
++        }
++        assert_eq!(reads.get(), 2);
++    }
++
++    #[test]
++    fn failed_replacement_never_exposes_unverified_bytes() {
++        let other = SLOTS * PAGE;
++        let pages = Pages::new(other + 1);
++        let mut out = [0];
++        pages.read(0, &mut out, |_, b| {
++            b.fill(1);
++            Ok(())
++        }).unwrap();
++        let damaged = |_: usize, b: &mut [u8]| {
++            b.fill(3);
++            Err(io::ErrorKind::InvalidData.into())
++        };
++        for at in [other, other, 0] {
++            assert!(pages.read(at, &mut out, damaged).is_err());
++            assert_eq!(out, [1]);
++        }
++        pages.read(other, &mut out, |_, b| {
++            b.fill(2);
++            Ok(())
++        }).unwrap();
++        assert_eq!(out, [2]);
++    }
++
++    #[test]
++    fn concurrent_readers_do_not_mix_colliding_blocks() {
++        let other = SLOTS * PAGE;
++        let pages = Pages::new(other + PAGE);
++        std::thread::scope(|s| {
++            for start in [0, other, 0, other] {
++                let shared = &pages;
++                s.spawn(move || {
++                    let mut out = [0; 16];
++                    for at in 0..64 {
++                        shared.read(start + at, &mut out, |offset, page| {
++                            page.fill((offset == other) as u8);
++                            Ok(())
++                        }).unwrap();
++                        assert_eq!(out, [(start == other) as u8; 16]);
++                    }
++                });
++            }
++        });
++    }
++}

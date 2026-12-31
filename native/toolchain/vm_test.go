@@ -51,6 +51,7 @@ func TestPreviewMode(t *testing.T) {
 	for _, slot := range []string{
 		"mac-v0.1.0-alpha.37-darwin-arm64",
 		"mac-v0.1.0-alpha.54-darwin-arm64",
+		"mac-v0.1.0-alpha.60-darwin-arm64",
 		macCompiler.directory,
 	} {
 		place(slot)
