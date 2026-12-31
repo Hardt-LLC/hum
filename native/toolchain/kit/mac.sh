@@ -16,6 +16,8 @@ profdata=$rustlib/bin/llvm-profdata
 test -x "$profdata"
 export MACOSX_DEPLOYMENT_TARGET=14.4 LTO=-flto=thin
 export RUSTFLAGS="--remap-path-prefix=$(cd .. && pwd -P)=/rattle --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo"
+rustc --edition 2024 --test ../rattle/compiler/antt-facade/src/pages.rs -o "$work/check-pages"
+"$work/check-pages"
 (cd rattle-arm64 && cargo build --frozen --release)
 # cc-rs forwards profile flags to Apple Clang, whose profile format can
 # differ from rustc's. Instrument only Rust, with its matching runtime.
@@ -29,7 +31,9 @@ export RUSTFLAGS="--remap-path-prefix=$(cd .. && pwd -P)=/rattle --remap-path-pr
 ./compiler.sh seed/mir "$work/train" "-Wl,-cache_path_lto,$work/lto" \
     -Wl,-u,___llvm_profile_runtime "$rustlib"/lib/libprofiler_builtins-*.rlib
 python3 -B "$kit/mac.py" --train "$1" "$2" "$3" "$4" "$work"
-"$profdata" merge -o "$work/host.profdata" "$work"/profiles/*.profraw
+# One final check per edit, unlike the one-off checks of eight libraries.
+"$profdata" merge -o "$work/host.profdata" "$work"/profiles/*.profraw \
+    --weighted-input="7,$work/profiles/app-verdict.profraw"
 (
     cd antt-link
     CFLAGS=-fno-profile-use RUSTFLAGS="$RUSTFLAGS -Cprofile-use=$work/host.profdata" \

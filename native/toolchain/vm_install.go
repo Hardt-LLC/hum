@@ -227,6 +227,7 @@ func PreviewMode() (mode string, installed bool) {
 		// Older installations select the target, never their compiler or proofs.
 		for _, slot := range [...]string{
 			macCompiler.directory,
+			"mac-v0.1.0-alpha.60-darwin-arm64",
 			"mac-v0.1.0-alpha.54-darwin-arm64",
 			"mac-v0.1.0-alpha.37-darwin-arm64",
 		} {
