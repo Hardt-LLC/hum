@@ -523,6 +523,132 @@ func TestReuseProofPiecesAcrossEdits(t *testing.T) {
 	restore(before, 0)
 }
 
+func TestReuseDeclarationsStayWithTheirModule(t *testing.T) {
+	isolatedHome(t)
+	input := BuildInputs{Version: "v1"}
+	open := func() *theoremPieces {
+		t.Helper()
+		c, err := input.cache("--mac-native", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { c.dir.Close() })
+		p := &theoremPieces{cache: c, dir: proofDir(t)}
+		if err := p.restore(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	write := func(p *theoremPieces, path, body string) {
+		t.Helper()
+		dest := filepath.Join(p.dir, path)
+		if err := os.MkdirAll(filepath.Dir(dest), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(dest+".new", []byte(body), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(dest+".new", dest); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const source = "Rattle-app-crate-src.piece'1.oantt"
+	const group = "Rattle-app-crate-gathered.piece'81234.oantt"
+	const decl = "records/Rattle-app-crate-gathered.piece'81234.decls.oantt"
+	const needs = "records/Rattle-app-crate-needs.piece'7.decls.oantt"
+	const unrelated = "records/Program.decls.oantt"
+	const judged = "records/judged"
+	first := open()
+	for _, path := range []string{source, group, decl, needs, unrelated, judged} {
+		write(first, path, "from A: "+path)
+	}
+	if err := first.save(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	original, err := first.cache.dir.ReadFile(first.catalog().slot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	input.Source = sha256.Sum256([]byte("edit B"))
+	next := open()
+	check := func(p *theoremPieces, path, want string) {
+		t.Helper()
+		got, err := os.ReadFile(filepath.Join(p.dir, path))
+		if want == "" && os.IsNotExist(err) {
+			return
+		}
+		if err != nil || string(got) != want || want == "" {
+			t.Fatalf("%s: got %q (%v), want %q", path, got, err, want)
+		}
+	}
+	for _, path := range []string{source, group, decl, needs} {
+		check(next, path, "from A: "+path)
+	}
+	check(next, unrelated, "")
+	check(next, judged, "")
+	// An edit can add a pack before an existing one in directory order.
+	// Moving an old record into a different slot must not relabel it.
+	const added = "records/Rattle-app-crate-gathered.decls.oantt"
+	write(next, added, "new pack")
+	write(next, decl, "updated pack")
+	if err := next.save(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	edited := open()
+	check(edited, added, "new pack")
+	check(edited, decl, "updated pack")
+	check(edited, needs, "from A: "+needs)
+	// AnTT trusts record provenance. Damage to a single pack must not
+	// expose its bytes or prevent reuse of the other verified inputs.
+	for i, name := range edited.extras {
+		if name != needs {
+			continue
+		}
+		entry, _, _ := edited.piece(pieceSlots + 1 + i)
+		data, err := edited.cache.dir.ReadFile(entry.slot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		data[len(data)-1] ^= 1
+		if err := edited.cache.dir.WriteFile(entry.slot, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	damaged := open()
+	check(damaged, needs, "")
+	check(damaged, decl, "updated pack")
+	// Mix files from two legitimate publications for this project, as
+	// can happen if a writer stops before it publishes its new index.
+	if err := next.cache.dir.WriteFile(next.catalog().slot, original, 0600); err != nil {
+		t.Fatal(err)
+	}
+	mixed := open()
+	check(mixed, decl, "")
+	check(mixed, needs, "")
+	input.Version = "v2"
+	check(open(), source, "")
+}
+
+func TestReuseRejectsLinkedRecordDirectory(t *testing.T) {
+	isolatedHome(t)
+	c, err := (BuildInputs{Version: "v1"}).cache("--mac", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.dir.Close()
+	p := theoremPieces{cache: c, dir: proofDir(t)}
+	outside := t.TempDir()
+	if err := os.WriteFile(filepath.Join(outside, "Rattle-app-crate-src.decls.oantt"), []byte("untrusted"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(p.dir, "records")); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.save(t.Context()); err == nil {
+		t.Fatal("accepted a linked record directory")
+	}
+}
+
 func TestReuseProofExcludesLinksAndOversizedRecords(t *testing.T) {
 	isolatedHome(t)
 	c, err := (BuildInputs{Version: "v1"}).cache("--mac", nil)

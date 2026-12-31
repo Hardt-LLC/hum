@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"sync"
 	"syscall"
 	"time"
@@ -445,6 +446,19 @@ func CompileMac(parent context.Context, mode, work string, inputs BuildInputs) (
 	commands, err := proof.Parse(data, inputs.Optimize && backend == "")
 	if err != nil {
 		return nil, 0, err
+	}
+	// The source proofs run side by side. The final program check waits
+	// for all of them, so it can use idle cores on larger hosts. Keep the
+	// plan's bound on smaller machines and allow at most twice its width.
+	verdict := commands[3]
+	if i := slices.Index(verdict, "--threads"); i >= 0 {
+		width, err := strconv.Atoi(verdict[i+1])
+		if err != nil {
+			return nil, 0, err
+		}
+		if available := runtime.GOMAXPROCS(0); available > width {
+			verdict[i+1] = strconv.Itoa(min(available, 2*width))
+		}
 	}
 	if backend != "" {
 		// Same check_program, without building a throwaway Linux executable.
